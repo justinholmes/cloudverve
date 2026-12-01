@@ -6,10 +6,17 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use std::{path::Path, sync::Arc};
 
 #[cfg(unix)]
+use rustix::{
+    fs::{open, openat, Dir, Mode, OFlags},
+    process::geteuid,
+};
+#[cfg(unix)]
 use std::{
-    fs::{self, File},
+    ffi::OsStr,
+    fs::File,
     io::Read,
-    os::unix::fs::PermissionsExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::PathBuf,
 };
 
 use crate::{Error, Result};
@@ -85,33 +92,52 @@ pub struct FileKeyProvider {
 }
 
 impl FileKeyProvider {
-    /// Loads regular `*.pk8` files whose group and other read bits are clear.
+    /// Loads owner-only regular `*.pk8` files. The directory and keys must be
+    /// owned by root or the effective user, with group and other writes disabled.
     #[cfg(unix)]
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref();
+        // Strip trailing slashes and dot components so O_NOFOLLOW checks the directory itself.
+        let directory_path: PathBuf = dir.components().collect();
+        let directory = File::from(
+            open(
+                &directory_path,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|err| key_io(dir, err))?,
+        );
+        let directory_metadata = directory.metadata().map_err(|err| key_io(dir, err))?;
+        let euid = geteuid().as_raw();
+        let trusted_owner = |uid| uid == 0 || uid == euid;
+        if !trusted_owner(directory_metadata.uid()) || directory_metadata.mode() & 0o022 != 0 {
+            return Err(Error::InsecureKeyDirectory(dir.to_owned()));
+        }
+
         let mut newest = None;
         let mut verification_keys = Vec::new();
 
-        for entry in fs::read_dir(dir).map_err(|err| key_io(dir, err))? {
+        for entry in Dir::read_from(&directory).map_err(|err| key_io(dir, err))? {
             let entry = entry.map_err(|err| key_io(dir, err))?;
-            let path = entry.path();
-            if path.extension().is_none_or(|extension| extension != "pk8") {
+            let name = Path::new(OsStr::from_bytes(entry.file_name().to_bytes()));
+            if name.extension().is_none_or(|extension| extension != "pk8") {
                 continue;
             }
-            if !entry
-                .file_type()
-                .map_err(|err| key_io(&path, err))?
-                .is_file()
-            {
-                return Err(Error::InvalidKeyFile(path));
-            }
-
-            let mut file = File::open(&path).map_err(|err| key_io(&path, err))?;
+            let path = dir.join(name);
+            let mut file = File::from(
+                openat(
+                    &directory,
+                    entry.file_name(),
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|err| key_io(&path, err))?,
+            );
             let metadata = file.metadata().map_err(|err| key_io(&path, err))?;
             if !metadata.is_file() {
                 return Err(Error::InvalidKeyFile(path));
             }
-            if metadata.permissions().mode() & 0o044 != 0 {
+            if !trusted_owner(metadata.uid()) || metadata.mode() & 0o077 != 0 {
                 return Err(Error::InsecureKeyPermissions(path));
             }
 
@@ -159,23 +185,22 @@ impl SigningKeyProvider for FileKeyProvider {
 }
 
 #[cfg(unix)]
-fn key_io(path: &Path, source: std::io::Error) -> Error {
+fn key_io(path: &Path, source: impl Into<std::io::Error>) -> Error {
     Error::KeyIo {
         path: path.to_owned(),
-        source,
+        source: source.into(),
     }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::{mint, verify, Claims, Expectations};
+    use crate::{mint, verify, Claims, Expectations, TokenType};
     use aws_lc_rs::rand::SystemRandom;
     use std::{
-        fs::{FileTimes, OpenOptions},
+        fs::{self, FileTimes, OpenOptions},
         io::Write,
-        os::unix::fs::OpenOptionsExt,
-        path::PathBuf,
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
         time::{Duration, UNIX_EPOCH},
     };
     use uuid::Uuid;
@@ -185,7 +210,7 @@ mod tests {
     impl TestDirectory {
         fn new() -> Self {
             let path = std::env::temp_dir().join(format!("cv-token-{}", Uuid::new_v4()));
-            fs::create_dir(&path).unwrap();
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
             Self(path)
         }
     }
@@ -223,7 +248,7 @@ mod tests {
         let issuer = "https://example.internal/";
         let audience = "cloudverve";
         let claims = Claims::new(issuer, "user:alice@example.internal", audience);
-        let old_token = mint(&original, &claims).unwrap();
+        let old_token = mint(&original, &claims, TokenType::Access).unwrap();
 
         let newer = write_key(&dir.0.join("a-newer.pk8"), 0o600, 200);
         let rotated = FileKeyProvider::open(&dir.0).unwrap();
@@ -231,12 +256,13 @@ mod tests {
         let expected = Expectations {
             issuer,
             audience,
+            token_type: TokenType::Access,
             leeway: Duration::from_secs(60),
         };
         assert_eq!(rotated.current().unwrap().verification_key(), &newer);
         assert_eq!(keys.len(), 2);
         assert_eq!(verify(&keys, &old_token, &expected).unwrap(), claims);
-        let new_token = mint(&rotated, &claims).unwrap();
+        let new_token = mint(&rotated, &claims, TokenType::Access).unwrap();
         assert_eq!(verify(&[newer], &new_token, &expected).unwrap(), claims);
         assert!(verify(&[older], &new_token, &expected).is_err());
     }
@@ -251,12 +277,59 @@ mod tests {
             FileKeyProvider::open(&dir.0),
             Err(Error::InsecureKeyPermissions(path)) if path == insecure
         ));
-        fs::set_permissions(&insecure, fs::Permissions::from_mode(0o640)).unwrap();
-        assert!(matches!(
-            FileKeyProvider::open(&dir.0),
-            Err(Error::InsecureKeyPermissions(path)) if path == insecure
-        ));
+        for mode in [0o640, 0o620, 0o601] {
+            fs::set_permissions(&insecure, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(matches!(
+                FileKeyProvider::open(&dir.0),
+                Err(Error::InsecureKeyPermissions(path)) if path == insecure
+            ));
+        }
         fs::set_permissions(&insecure, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(FileKeyProvider::open(&dir.0).is_ok());
+    }
+
+    #[test]
+    fn symlink_key_rejected() {
+        let dir = TestDirectory::new();
+        let target = dir.0.join("key.der");
+        write_key(&target, 0o600, 100);
+        std::os::unix::fs::symlink(target, dir.0.join("key.pk8")).unwrap();
+        assert!(FileKeyProvider::open(&dir.0).is_err());
+    }
+
+    #[test]
+    fn symlink_directory_rejected_even_with_trailing_slash() {
+        let dir = TestDirectory::new();
+        let keys = dir.0.join("keys");
+        fs::DirBuilder::new().mode(0o700).create(&keys).unwrap();
+        write_key(&keys.join("key.pk8"), 0o600, 100);
+        let link = dir.0.join("link");
+        std::os::unix::fs::symlink(keys, &link).unwrap();
+        assert!(FileKeyProvider::open(link.join(".")).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fifo_key_rejected_without_blocking() {
+        let dir = TestDirectory::new();
+        let fifo = dir.0.join("pipe.pk8");
+        rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, rustix::fs::Mode::RUSR).unwrap();
+        let path = dir.0.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(FileKeyProvider::open(&path).is_err());
+        });
+        assert!(receive.recv_timeout(Duration::from_secs(5)).unwrap());
+    }
+
+    #[test]
+    fn group_writable_dir_rejected() {
+        let dir = TestDirectory::new();
+        write_key(&dir.0.join("key.pk8"), 0o600, 100);
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(matches!(
+            FileKeyProvider::open(&dir.0),
+            Err(Error::InsecureKeyDirectory(path)) if path == dir.0
+        ));
     }
 }

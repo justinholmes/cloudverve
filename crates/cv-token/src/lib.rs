@@ -7,9 +7,9 @@ mod jwt;
 mod keys;
 mod oidc;
 
-pub use jwt::{mint, verify, Claims, Expectations};
+pub use jwt::{mint, verify, Audience, Claims, Expectations, TokenType};
 pub use keys::{FileKeyProvider, SigningKey, SigningKeyProvider, VerificationKey};
-pub use oidc::{discovery_document, jwks};
+pub use oidc::{discovery_document, jwks, oauth_authorization_server_metadata};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -29,19 +29,25 @@ pub enum Error {
     IssuerMismatch,
     #[error("JWT audience does not match")]
     AudienceMismatch,
+    #[error("JWT token type does not match")]
+    TokenTypeMismatch,
     #[error("JWT has expired")]
     Expired,
     #[error("JWT is not yet valid")]
     NotYetValid,
     #[error("could not encode JWT")]
     Encode(#[from] serde_json::Error),
+    #[error("issuer must be an HTTPS URL without user information, query, or fragment")]
+    InvalidIssuer,
     #[error("invalid Ed25519 PKCS#8 signing key")]
     InvalidSigningKey,
     #[error("no signing keys found in {0}")]
     NoSigningKeys(PathBuf),
     #[error("invalid Ed25519 PKCS#8 key file: {0}")]
     InvalidKeyFile(PathBuf),
-    #[error("signing key is readable by group or others: {0}")]
+    #[error("signing-key directory has untrusted ownership or allows group or other writes: {0}")]
+    InsecureKeyDirectory(PathBuf),
+    #[error("signing key has untrusted ownership or grants group or other permissions: {0}")]
     InsecureKeyPermissions(PathBuf),
     #[error("Unix signing-key permissions are unavailable on this platform")]
     UnsupportedKeyPermissions,

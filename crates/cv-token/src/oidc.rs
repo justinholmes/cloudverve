@@ -2,21 +2,51 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde_json::{json, Value};
 use url::Url;
 
-use crate::VerificationKey;
+use crate::{Error, Result, VerificationKey};
 
-/// Returns the issuer metadata for federation and the client credentials grant.
-pub fn discovery_document(issuer: &Url) -> Value {
-    let base = issuer.as_str().trim_end_matches('/');
-    json!({
+/// Returns the workload identity metadata for `/.well-known/openid-configuration`.
+/// The issuer has no authorization endpoint because it serves non-interactive federation.
+pub fn discovery_document(issuer: &Url) -> Result<Value> {
+    let jwks_uri = endpoint(issuer, "jwks")?;
+    Ok(json!({
         "issuer": issuer.as_str(),
-        "token_endpoint": format!("{base}/v1/token"),
-        "jwks_uri": format!("{base}/v1/jwks"),
-        "grant_types_supported": ["client_credentials"],
-        "token_endpoint_auth_methods_supported": ["client_secret_post"],
+        "jwks_uri": jwks_uri.as_str(),
+        "response_types_supported": ["id_token"],
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["EdDSA"],
         "claims_supported": ["iss", "sub", "aud", "iat", "nbf", "exp", "jti"],
-    })
+        "scopes_supported": ["openid"],
+    }))
+}
+
+/// Returns OAuth authorization server metadata for the client credentials grant.
+pub fn oauth_authorization_server_metadata(issuer: &Url) -> Result<Value> {
+    let token_endpoint = endpoint(issuer, "token")?;
+    let jwks_uri = endpoint(issuer, "jwks")?;
+    Ok(json!({
+        "issuer": issuer.as_str(),
+        "token_endpoint": token_endpoint.as_str(),
+        "grant_types_supported": ["client_credentials"],
+        "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic"],
+        "jwks_uri": jwks_uri.as_str(),
+    }))
+}
+
+fn endpoint(issuer: &Url, resource: &str) -> Result<Url> {
+    if issuer.scheme() != "https"
+        || issuer.query().is_some()
+        || issuer.fragment().is_some()
+        || !issuer.username().is_empty()
+        || issuer.password().is_some()
+    {
+        return Err(Error::InvalidIssuer);
+    }
+    let mut url = issuer.clone();
+    url.path_segments_mut()
+        .map_err(|_| Error::InvalidIssuer)?
+        .pop_if_empty()
+        .extend(["v1", resource]);
+    Ok(url)
 }
 
 /// Publishes the Ed25519 verification keys in an RFC 8037 JWK Set.
@@ -74,22 +104,56 @@ mod tests {
                 "https://example.internal/control/",
                 "https://example.internal/control",
             ),
+            (
+                "https://example.internal:8443/control%2Ftenant/",
+                "https://example.internal:8443/control%2Ftenant",
+            ),
         ] {
             let issuer = Url::parse(issuer).unwrap();
-            let document = discovery_document(&issuer);
-            assert_eq!(document["issuer"], issuer.as_str());
-            assert_eq!(document["token_endpoint"], format!("{base}/v1/token"));
-            assert_eq!(document["jwks_uri"], format!("{base}/v1/jwks"));
             assert_eq!(
-                document["grant_types_supported"],
-                json!(["client_credentials"])
+                discovery_document(&issuer).unwrap(),
+                json!({
+                    "issuer": issuer.as_str(),
+                    "jwks_uri": format!("{base}/v1/jwks"),
+                    "response_types_supported": ["id_token"],
+                    "subject_types_supported": ["public"],
+                    "id_token_signing_alg_values_supported": ["EdDSA"],
+                    "claims_supported": ["iss", "sub", "aud", "iat", "nbf", "exp", "jti"],
+                    "scopes_supported": ["openid"],
+                })
             );
-            assert_eq!(document["subject_types_supported"], json!(["public"]));
             assert_eq!(
-                document["id_token_signing_alg_values_supported"],
-                json!(["EdDSA"])
+                oauth_authorization_server_metadata(&issuer).unwrap(),
+                json!({
+                    "issuer": issuer.as_str(),
+                    "token_endpoint": format!("{base}/v1/token"),
+                    "grant_types_supported": ["client_credentials"],
+                    "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic"],
+                    "jwks_uri": format!("{base}/v1/jwks"),
+                })
             );
-            assert!(document.get("authorization_endpoint").is_none());
+        }
+    }
+
+    #[test]
+    fn metadata_rejects_invalid_issuers() {
+        for issuer in [
+            "http://example.internal",
+            "https://example.internal/issuer?query",
+            "https://example.internal/issuer?",
+            "https://example.internal/issuer#fragment",
+            "https://example.internal/issuer#",
+            "https://user@example.internal/issuer",
+        ] {
+            let issuer = Url::parse(issuer).unwrap();
+            assert!(matches!(
+                discovery_document(&issuer),
+                Err(Error::InvalidIssuer)
+            ));
+            assert!(matches!(
+                oauth_authorization_server_metadata(&issuer),
+                Err(Error::InvalidIssuer)
+            ));
         }
     }
 }
