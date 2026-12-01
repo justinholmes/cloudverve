@@ -2,13 +2,14 @@ use std::{
     fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use openraft::type_config::alias::SnapshotMetaOf;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use tempfile::{NamedTempFile, TempPath};
+use tokio::sync::OwnedRwLockWriteGuard;
 
 use crate::{apply, KeyValue, LeaseId, Revision, WatchEvent};
 
@@ -25,7 +26,14 @@ const RECORD_LIMIT: usize = super::network::SNAPSHOT_CHUNK_BYTES;
 
 /// An immutable, checksummed snapshot file, shared by active outgoing transfers.
 #[derive(Clone)]
-pub struct SnapshotData(Arc<SnapshotFile>);
+pub struct SnapshotData {
+    file: Arc<SnapshotFile>,
+    handoff: Option<Arc<SnapshotHandoff>>,
+}
+
+struct SnapshotHandoff {
+    protocol: Mutex<Option<OwnedRwLockWriteGuard<()>>>,
+}
 
 struct SnapshotFile {
     path: TempPath,
@@ -36,7 +44,7 @@ struct SnapshotFile {
 impl SnapshotData {
     /// The encoded snapshot length, including its internal checksum.
     pub fn len(&self) -> u64 {
-        self.0.len
+        self.file.len
     }
 
     /// Whether the encoded snapshot is empty.
@@ -46,11 +54,28 @@ impl SnapshotData {
 
     /// SHA-256 of the entire encoded snapshot.
     pub fn digest(&self) -> [u8; HASH_BYTES] {
-        self.0.digest
+        self.file.digest
     }
 
     pub(super) fn path(&self) -> PathBuf {
-        self.0.path.to_path_buf()
+        self.file.path.to_path_buf()
+    }
+
+    pub(super) fn with_handoff(mut self, protocol: OwnedRwLockWriteGuard<()>) -> Self {
+        self.handoff = Some(Arc::new(SnapshotHandoff {
+            protocol: Mutex::new(Some(protocol)),
+        }));
+        self
+    }
+
+    pub(super) fn finish_handoff(&mut self) {
+        if let Some(handoff) = self.handoff.take() {
+            handoff
+                .protocol
+                .lock()
+                .expect("snapshot handoff lock poisoned")
+                .take();
+        }
     }
 
     pub(super) fn read(
@@ -58,7 +83,7 @@ impl SnapshotData {
         meta: &SnapshotMetaOf<TypeConfig>,
         visit: impl FnMut(Record) -> io::Result<()>,
     ) -> io::Result<StateMeta> {
-        read_records(&self.0.path, self.len(), meta, visit)
+        read_records(&self.file.path, self.len(), meta, visit)
     }
 
     pub(super) fn received(
@@ -84,11 +109,14 @@ impl SnapshotData {
     }
 
     fn new(temp: NamedTempFile, len: u64, digest: [u8; HASH_BYTES]) -> Self {
-        Self(Arc::new(SnapshotFile {
-            path: temp.into_temp_path(),
-            len,
-            digest,
-        }))
+        Self {
+            file: Arc::new(SnapshotFile {
+                path: temp.into_temp_path(),
+                len,
+                digest,
+            }),
+            handoff: None,
+        }
     }
 }
 

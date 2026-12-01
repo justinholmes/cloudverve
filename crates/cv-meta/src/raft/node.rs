@@ -12,7 +12,7 @@ use openraft::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{oneshot, RwLock, Semaphore},
+    sync::{oneshot, OwnedRwLockWriteGuard, RwLock, Semaphore},
     task::JoinHandle,
     time::{timeout, timeout_at, Instant},
 };
@@ -36,6 +36,7 @@ use super::{
     },
     server::{self, Connections},
     snapshot_incoming::{IncomingSnapshots, StageError, Transfer, TransferHeader, TransferKey},
+    state_machine::StateMeta,
     Command, RedbLogStore, RedbStateMachine, SnapshotData, TypeConfig,
 };
 
@@ -329,13 +330,13 @@ pub(super) struct Rpc {
 #[tonic::async_trait]
 impl MetaRpc for Rpc {
     async fn append_entries(&self, req: Request<Payload>) -> Result<Response<Payload>, Status> {
-        let _protocol = self.protocol.read().await;
-        let result: StreamAppendResult<TypeConfig> = self
-            .raft
-            .append_entries(decode_request(&req.into_inner().data)?)
-            .await
-            .map_err(raft_status)?
-            .map_err(Into::into);
+        let append = decode_request(&req.into_inner().data)?;
+        let result: StreamAppendResult<TypeConfig> = {
+            let _protocol = self.protocol.read().await;
+            self.raft.append_entries(append).await
+        }
+        .map_err(raft_status)?
+        .map_err(Into::into);
         encode(&result).map(Response::new)
     }
 
@@ -458,30 +459,11 @@ impl MetaRpc for Rpc {
             .await
             .map_err(snapshot_status)?;
 
-            let _protocol = protocol.write().await;
-            let committed = raft
-                .with_raft_state(|state| state.local_committed().copied())
-                .await
-                .map_err(raft_status)?;
-            if let (Some(last), Some(committed)) = (meta.last_log_id, committed) {
-                if last.index.cmp(&committed.index) != last.cmp(&committed) {
-                    return Err(Status::invalid_argument(
-                        "snapshot conflicts with committed logs",
-                    ));
-                }
-            }
-            if meta.last_log_id > committed {
-                raft.wait(Some(budget))
-                    .applied_index_at_least(
-                        committed.map(|log| log.index),
-                        "apply committed prefix before snapshot",
-                    )
-                    .await
-                    .map_err(raft_status)?;
-                state
-                    .check_snapshot_state(&metadata)
-                    .map_err(snapshot_status)?;
-            }
+            let handoff = snapshot_handoff(&raft, &state, &protocol, metadata, budget).await?;
+            // OpenRaft's public future waits for durability. Give the guard to the
+            // queued snapshot so the worker can release it on entry, or the core
+            // can release it by discarding an unnecessary snapshot.
+            let snapshot = snapshot.with_handoff(handoff);
             let installed = raft
                 .install_full_snapshot(vote, SnapshotOf::<TypeConfig, _> { meta, snapshot })
                 .await
@@ -494,6 +476,61 @@ impl MetaRpc for Rpc {
         let replies = stream::iter([Ok(resume)]).chain(stream::once(transfer));
         Ok(Response::new(replies.boxed()))
     }
+}
+
+async fn snapshot_handoff(
+    raft: &MetaRaft,
+    state: &RedbStateMachine,
+    protocol: &Arc<RwLock<()>>,
+    metadata: StateMeta,
+    budget: Duration,
+) -> Result<OwnedRwLockWriteGuard<()>, Status> {
+    let last = metadata.snapshot_meta().last_log_id;
+    let metadata = Arc::new(metadata);
+    timeout(budget, async {
+        loop {
+            let committed = raft
+                .with_raft_state(|state| state.local_committed().copied())
+                .await
+                .map_err(raft_status)?;
+            if let (Some(last), Some(committed)) = (last, committed) {
+                if last.index.cmp(&committed.index) != last.cmp(&committed) {
+                    return Err(Status::invalid_argument(
+                        "snapshot conflicts with committed logs",
+                    ));
+                }
+            }
+
+            // Drain the committed prefix and read redb before entering the gate.
+            // This also lets an earlier snapshot install finish while RPCs continue.
+            raft.wait(Some(budget))
+                .applied_index_at_least(
+                    committed.map(|log| log.index),
+                    "apply committed prefix before snapshot",
+                )
+                .await
+                .map_err(raft_status)?;
+            if last > committed {
+                let state = state.clone();
+                let metadata = Arc::clone(&metadata);
+                blocking(move || state.check_snapshot_state(&metadata))
+                    .await
+                    .map_err(snapshot_status)?;
+            }
+
+            let guard = Arc::clone(protocol).write_owned().await;
+            let current = raft
+                .with_raft_state(|state| state.local_committed().copied())
+                .await
+                .map_err(raft_status)?;
+            if current == committed {
+                return Ok(guard);
+            }
+            // An append advanced the prefix during preflight. Recheck off-lock.
+        }
+    })
+    .await
+    .map_err(|_| Status::deadline_exceeded("waiting to hand off snapshot"))?
 }
 
 async fn next_frame(input: &mut Streaming<SnapshotFrame>) -> Result<Option<Frame>, Status> {

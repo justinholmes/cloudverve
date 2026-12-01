@@ -242,6 +242,11 @@ impl RedbStateMachine {
     }
 
     #[cfg(test)]
+    pub(super) fn begin_test_write(&self) -> io::Result<redb::WriteTransaction> {
+        durable_write(&self.db)
+    }
+
+    #[cfg(test)]
     pub(super) fn apply_entries(
         &self,
         entries: Vec<EntryResponder<TypeConfig>>,
@@ -292,8 +297,13 @@ impl RaftStateMachine<TypeConfig> for RedbStateMachine {
     async fn install_snapshot(
         &mut self,
         meta: &SnapshotMetaOf<TypeConfig>,
-        snapshot: SnapshotData,
+        mut snapshot: SnapshotData,
     ) -> io::Result<()> {
+        // RaftCore has accepted the snapshot and queued this worker command.
+        // Release the RPC handoff gate before touching the state database.
+        // OpenRaft 0.10.2 orders the log purge after this durable transaction.
+        // Its engine may hold later heartbeat replies behind that purge.
+        snapshot.finish_handoff();
         let db = Arc::clone(&self.db);
         let current_snapshot = Arc::clone(&self.current_snapshot);
         let meta = meta.clone();

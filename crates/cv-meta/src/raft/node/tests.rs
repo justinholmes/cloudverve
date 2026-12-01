@@ -11,8 +11,10 @@ use std::{
 
 use futures::{stream, StreamExt};
 use openraft::{
-    async_runtime::watch::WatchReceiver, storage::RaftStateMachine, BasicNode, Config, Raft,
-    RaftSnapshotBuilder,
+    async_runtime::watch::WatchReceiver,
+    raft::{AppendEntriesRequest, StreamAppendResult},
+    storage::RaftStateMachine,
+    BasicNode, Config, Raft, RaftSnapshotBuilder,
 };
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -24,7 +26,7 @@ use tempfile::TempDir;
 use tokio::{
     io::DuplexStream,
     net::TcpListener,
-    sync::{oneshot, RwLock},
+    sync::{mpsc, oneshot, RwLock},
     time::{timeout, Instant},
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -43,7 +45,7 @@ use crate::{
             meta_rpc_client::MetaRpcClient, snapshot_frame::Frame, snapshot_reply::Reply,
             SnapshotChunk, SnapshotFrame,
         },
-        Command, RedbLogStore, RedbStateMachine,
+        Command, RedbLogStore, RedbStateMachine, TypeConfig,
     },
     raft_store::{
         default_http2_keepalive_interval_ms, default_http2_keepalive_timeout_ms,
@@ -678,6 +680,15 @@ fn serve_duplex(
     raft: &MetaRaft,
     state: &RedbStateMachine,
 ) -> (DuplexStream, oneshot::Sender<()>, ServerTask) {
+    serve_duplex_with_protocol(cfg, raft, state, Arc::new(RwLock::new(())))
+}
+
+fn serve_duplex_with_protocol(
+    cfg: &MetaConfig,
+    raft: &MetaRaft,
+    state: &RedbStateMachine,
+    protocol: Arc<RwLock<()>>,
+) -> (DuplexStream, oneshot::Sender<()>, ServerTask) {
     let staged = IncomingSnapshots::open(
         &cfg.data_dir,
         cfg.max_snapshot_bytes,
@@ -691,7 +702,7 @@ fn serve_duplex(
         rpc_timeout: Duration::from_millis(cfg.rpc_timeout_ms),
         max_command_bytes: cfg.max_command_bytes,
         staged: Arc::new(staged),
-        protocol: Arc::new(RwLock::new(())),
+        protocol,
     };
     let connections = Arc::new(Connections::new(cfg.max_connections));
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
@@ -965,6 +976,169 @@ async fn shutdown_force_closes_after_grace() {
         timeout(WAIT, watch.next()).await.unwrap(),
         Some(Err(MetaError::Unavailable(_)))
     ));
+}
+
+#[tokio::test]
+async fn heartbeats_served_during_snapshot_staging() {
+    let (root, mut cfg, source, mut source_state, network) = rpc_fixture().await;
+    bootstrap(&source, &cfg).await;
+    for index in 0..3 {
+        source
+            .client_write(Command::Put {
+                key: vec![index],
+                value: vec![index; crate::apply::MAX_VALUE_BYTES],
+                lease: None,
+            })
+            .await
+            .unwrap()
+            .data
+            .unwrap();
+    }
+    let snapshot = source_state
+        .get_snapshot_builder()
+        .await
+        .build_snapshot()
+        .await
+        .unwrap();
+    let vote = source
+        .with_raft_state(|state| *state.vote_ref())
+        .await
+        .unwrap();
+    let heartbeat = encode(&AppendEntriesRequest::<TypeConfig> {
+        vote,
+        prev_log_id: None,
+        entries: vec![],
+        leader_commit: None,
+    })
+    .unwrap();
+    // The property under test is that staging never delays a heartbeat long enough to
+    // trigger an election; a blocked gate would deadlock the chunk/heartbeat lockstep below.
+    let heartbeat_budget = Duration::from_millis(cfg.election_timeout_min_ms);
+
+    cfg.node_id = 2;
+    cfg.data_dir = root.path().join("follower");
+    let (follower, follower_state) =
+        raft_without_listener(&cfg.data_dir, cfg.node_id, network).await;
+    let protocol = Arc::new(RwLock::new(()));
+    let (io, stop, server) =
+        serve_duplex_with_protocol(&cfg, &follower, &follower_state, Arc::clone(&protocol));
+    let mut client = connect_duplex(io, &cfg).await;
+    check_heartbeat(&mut client, &heartbeat, heartbeat_budget, "before staging").await;
+
+    let (send, input) = mpsc::channel(1);
+    send.send(SnapshotFrame {
+        frame: Some(Frame::Header(snapshot_header(&vote, &snapshot).unwrap())),
+    })
+    .await
+    .unwrap();
+    let frames = stream::unfold(input, |mut input| async move {
+        input.recv().await.map(|frame| (frame, input))
+    });
+    let mut response = timeout(WAIT, client.install_snapshot(frames))
+        .await
+        .unwrap()
+        .unwrap()
+        .into_inner();
+    let first = timeout(WAIT, response.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.reply, Some(Reply::Offset(0)));
+    let path = fs::read_dir(cfg.data_dir.join("snapshots-incoming"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+
+    let bytes = fs::read(snapshot.snapshot.path()).unwrap();
+    assert!(bytes.len() > 4 * SNAPSHOT_CHUNK_BYTES);
+    let mut offset = 0;
+    for chunk in bytes.chunks(SNAPSHOT_CHUNK_BYTES) {
+        send.send(SnapshotFrame {
+            frame: Some(Frame::Chunk(SnapshotChunk {
+                offset,
+                data: chunk.to_vec(),
+            })),
+        })
+        .await
+        .unwrap();
+        offset += chunk.len() as u64;
+        timeout(WAIT, async {
+            while tokio::fs::metadata(&path).await.unwrap().len() < offset {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("snapshot chunk reached staging");
+        // The next chunk is held until this heartbeat is acknowledged.
+        check_heartbeat(&mut client, &heartbeat, heartbeat_budget, "during staging").await;
+    }
+
+    // Keep the redb rewrite blocked after OpenRaft accepts the snapshot.
+    let write = follower_state.begin_test_write().unwrap();
+    drop(send);
+    let last = snapshot.meta.last_log_id;
+    timeout(WAIT, async {
+        while follower
+            .with_raft_state(|state| state.snapshot_meta.last_log_id)
+            .await
+            .unwrap()
+            != last
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("OpenRaft accepted the staged snapshot");
+    // OpenRaft queues PurgeLog behind snapshot durability, which also holds
+    // later responses in its engine queue. Check our gate independently.
+    drop(
+        timeout(heartbeat_budget, protocol.read())
+            .await
+            .expect("protocol gate remained locked during the redb rewrite"),
+    );
+    assert!(
+        follower_state.get(&[2]).unwrap().is_none(),
+        "snapshot unexpectedly applied while the writer was held"
+    );
+    drop(write);
+
+    let installed = timeout(WAIT, response.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(installed.reply, Some(Reply::Installed(_))));
+    check_heartbeat(
+        &mut client,
+        &heartbeat,
+        heartbeat_budget,
+        "after installation",
+    )
+    .await;
+    assert_eq!(
+        follower_state.get(&[2]).unwrap().unwrap().value.len(),
+        crate::apply::MAX_VALUE_BYTES
+    );
+    finish_server(stop, server).await;
+    source.try_shutdown().await.unwrap();
+}
+
+async fn check_heartbeat(
+    client: &mut MetaRpcClient<Channel>,
+    heartbeat: &crate::raft::rpc::Payload,
+    budget: Duration,
+    phase: &str,
+) {
+    let reply = timeout(budget, client.append_entries(heartbeat.clone()))
+        .await
+        .unwrap_or_else(|error| panic!("follower heartbeat {phase} exceeded {budget:?}: {error}"))
+        .unwrap_or_else(|error| panic!("follower heartbeat {phase} failed: {error}"));
+    let result: StreamAppendResult<TypeConfig> =
+        crate::raft::decode(&reply.into_inner().data).unwrap();
+    assert_eq!(result, Ok(None), "follower heartbeat {phase} was rejected");
 }
 
 #[tokio::test]
