@@ -1,3 +1,8 @@
+use std::{
+    sync::{Arc, LazyLock},
+    thread::available_parallelism,
+};
+
 use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
@@ -6,19 +11,73 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cv_meta::{Compare, MetaStore, Op};
 use data_encoding::BASE32_NOPAD;
 use serde::{Deserialize, Serialize};
+use tokio::sync::{Semaphore, TryAcquireError};
 
 use crate::{member::canonical_email, Member, Principal, Provenance};
 
 use super::{
     account_key, invalid_argument, project_key, put, service_account_project, AccountRecord,
-    IamRepo, RepoError, Result,
+    IamError, IamRepo, Result,
 };
 
 const MAX_KEYS: usize = 10;
 const SECRET_LEN: usize = 40;
-// Argon2id at the same parameters, salt length, and output length as issued keys.
-const DUMMY_HASH: &str =
-    "$argon2id$v=19$m=19456,t=2,p=1$ZHVtbXktaWFtLXNhbHQhIQ$AK1jEPyT0LAT2CBThhUCQU4llHp826uRDYWYjOsCh3s";
+const MAX_QUEUED_HASHES: usize = 64;
+// The dummy record uses the same fields and Argon2id parameters as issued keys.
+const DUMMY_RECORD: &[u8] = concat!(
+    r#"{"email":"dummy@project.iam.cloudverve.internal","#,
+    r#""uid":"00000000-0000-4000-8000-000000000000","#,
+    r#""secret_hash":"$argon2id$v=19$m=19456,t=2,p=1$ZHVtbXktaWFtLXNhbHQhIQ$AK1jEPyT0LAT2CBThhUCQU4llHp826uRDYWYjOsCh3s"}"#,
+)
+.as_bytes();
+
+static HASH_ADMISSION: LazyLock<HashAdmission> = LazyLock::new(|| {
+    let max_concurrent_hashes = available_parallelism().map_or(2, |cpus| cpus.get().clamp(2, 8));
+    HashAdmission::new(max_concurrent_hashes, MAX_QUEUED_HASHES)
+});
+
+struct HashAdmission {
+    active: Arc<Semaphore>,
+    queued: Semaphore,
+}
+
+impl HashAdmission {
+    fn new(max_concurrent_hashes: usize, max_queued: usize) -> Self {
+        Self {
+            active: Arc::new(Semaphore::new(max_concurrent_hashes)),
+            queued: Semaphore::new(max_queued),
+        }
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        hash: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let active = match Arc::clone(&self.active).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(TryAcquireError::NoPermits) => {
+                let _queued = self.queued.try_acquire().map_err(|_| {
+                    IamError::ResourceExhausted("access-key hashing queue is full".into())
+                })?;
+                Arc::clone(&self.active)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| IamError::Internal)?
+            }
+            Err(TryAcquireError::Closed) => return Err(IamError::Internal),
+        };
+        tokio::task::spawn_blocking(move || {
+            // Keep the slot until hashing exits, including if the request is cancelled.
+            let _active = active;
+            hash()
+        })
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "access-key hashing task failed");
+            IamError::Internal
+        })?
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 struct AccessKeyRecord {
@@ -41,7 +100,7 @@ impl<S: MetaStore> IamRepo<S> {
         let id = format!("CVK{}", &encoded[..20]);
         let secret = URL_SAFE_NO_PAD.encode(random_bytes::<30>()?);
         let salt =
-            SaltString::encode_b64(&random_bytes::<16>()?).map_err(|_| RepoError::Credential)?;
+            SaltString::encode_b64(&random_bytes::<16>()?).map_err(|_| IamError::Internal)?;
         let secret_hash = hash_secret(secret.clone(), salt).await?;
         let record = AccessKeyRecord {
             email: email.clone(),
@@ -70,7 +129,7 @@ impl<S: MetaStore> IamRepo<S> {
             }
             (account, revision) = self.require_account(&email).await?;
             if account.account.uid != record.uid || self.store.get(&key).await?.is_some() {
-                return Err(RepoError::Aborted(
+                return Err(IamError::Aborted(
                     "service account changed or key ID collided".into(),
                 ));
             }
@@ -80,37 +139,40 @@ impl<S: MetaStore> IamRepo<S> {
 
     /// Authenticate an access key for its original, currently enabled account.
     ///
-    /// Uses a Tokio blocking task for constant-time hash comparison and verification.
+    /// Hits and misses decode a credential record and perform the same bounded Argon2id
+    /// work with constant-time digest comparison. The metadata lookup can still take
+    /// different amounts of time for a hit and a miss.
+    ///
+    /// Creation and verification share a process-wide limit of 2–8 hashing jobs based
+    /// on available parallelism. Up to 64 additional jobs can wait for a slot.
     pub async fn verify_access_key(&self, key_id: &str, secret: &str) -> Result<Principal> {
-        // Use one lookup and one Argon2id verification even for a missing or malformed ID.
-        let lookup = if valid_key_id(key_id) {
+        let valid_id = valid_key_id(key_id);
+        let lookup = if valid_id {
             key_id
         } else {
-            "invalid"
+            "cvk00000000000000000000"
         };
         let entry = self.store.get(&access_key(lookup)).await?;
-        let record: Option<AccessKeyRecord> = entry
-            .map(|entry| serde_json::from_slice(&entry.value))
-            .transpose()?;
-        let hash = record
+        let bytes = entry
             .as_ref()
-            .map_or(DUMMY_HASH, |record| &record.secret_hash);
+            .map_or(DUMMY_RECORD, |entry| entry.value.as_slice());
+        let record: AccessKeyRecord = serde_json::from_slice(bytes)?;
         let candidate: Option<[u8; SECRET_LEN]> = secret.as_bytes().try_into().ok();
-        let matches = verify_secret(hash.to_owned(), candidate.unwrap_or([0; SECRET_LEN])).await?;
+        let matches =
+            verify_secret(record.secret_hash, candidate.unwrap_or([0; SECRET_LEN])).await?;
 
-        let record = record
-            .filter(|_| matches && candidate.is_some() && lookup == key_id)
-            .ok_or(RepoError::Unauthenticated)?;
+        if !matches || candidate.is_none() || !valid_id || entry.is_none() {
+            return Err(IamError::Unauthenticated);
+        }
         let (account, _) = self
             .find_account(&record.email)
             .await?
-            .ok_or(RepoError::Unauthenticated)?;
+            .ok_or(IamError::Unauthenticated)?;
         // The account's key list reflects a revocation that happened during verification.
-        if account.account.uid != record.uid
-            || account.account.disabled
+        if !account.account.is_enabled_identity(&record.uid)
             || !account.key_ids.iter().any(|id| id == key_id)
         {
-            return Err(RepoError::Unauthenticated);
+            return Err(IamError::Unauthenticated);
         }
         Principal::new(
             Member::ServiceAccount {
@@ -120,7 +182,7 @@ impl<S: MetaStore> IamRepo<S> {
             vec![],
             Provenance::Native,
         )
-        .map_err(|_| RepoError::Credential)
+        .map_err(|_| IamError::Internal)
     }
 
     pub async fn delete_access_key(&self, key_id: &str) -> Result<()> {
@@ -128,7 +190,7 @@ impl<S: MetaStore> IamRepo<S> {
             return Err(invalid_argument("invalid access key ID"));
         }
         let key = access_key(key_id);
-        let missing = || RepoError::NotFound(format!("access key {key_id} not found"));
+        let missing = || IamError::NotFound(format!("access key {key_id} not found"));
         let entry = self.store.get(&key).await?.ok_or_else(missing)?;
         let record: AccessKeyRecord = serde_json::from_slice(&entry.value)?;
         let project = service_account_project(&record.email)?;
@@ -180,7 +242,7 @@ impl<S: MetaStore> IamRepo<S> {
 
 fn check_key_limit(account: &AccountRecord) -> Result<()> {
     if account.key_ids.len() >= MAX_KEYS {
-        return Err(RepoError::ResourceExhausted(
+        return Err(IamError::ResourceExhausted(
             "service account already has ten access keys".into(),
         ));
     }
@@ -207,26 +269,55 @@ pub(super) fn new_uid() -> Result<String> {
 
 fn random_bytes<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
-    aws_lc_rs::rand::fill(&mut bytes).map_err(|_| RepoError::Credential)?;
+    aws_lc_rs::rand::fill(&mut bytes).map_err(|_| IamError::Internal)?;
     Ok(bytes)
 }
 
 async fn hash_secret(secret: String, salt: SaltString) -> Result<String> {
-    tokio::task::spawn_blocking(move || {
-        Argon2::default()
-            .hash_password(secret.as_bytes(), &salt)
-            .map(|hashed| hashed.to_string())
-            .map_err(|_| RepoError::Credential)
-    })
-    .await
-    .map_err(|_| RepoError::Credential)?
+    HASH_ADMISSION
+        .run(move || {
+            Argon2::default()
+                .hash_password(secret.as_bytes(), &salt)
+                .map(|hashed| hashed.to_string())
+                .map_err(|_| IamError::Internal)
+        })
+        .await
 }
 
 async fn verify_secret(hash: String, secret: [u8; SECRET_LEN]) -> Result<bool> {
-    tokio::task::spawn_blocking(move || {
-        let hash = PasswordHash::new(&hash).map_err(|_| RepoError::Credential)?;
-        Ok(Argon2::default().verify_password(&secret, &hash).is_ok())
-    })
-    .await
-    .map_err(|_| RepoError::Credential)?
+    HASH_ADMISSION
+        .run(move || {
+            let hash = PasswordHash::new(&hash).map_err(|_| IamError::Internal)?;
+            Ok(Argon2::default().verify_password(&secret, &hash).is_ok())
+        })
+        .await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn hash_admission_rejects_when_saturated() {
+        let admission = HashAdmission::new(1, 1);
+        let active = Arc::clone(&admission.active).try_acquire_owned().unwrap();
+        let mut queued = std::pin::pin!(admission.run(|| Ok(42)));
+        let mut rejected = std::pin::pin!(admission.run(|| -> Result<()> {
+            panic!("a rejected job must not hash");
+        }));
+
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(queued.as_mut().poll(&mut context).is_pending());
+        assert!(matches!(
+            rejected.as_mut().poll(&mut context),
+            Poll::Ready(Err(IamError::ResourceExhausted(_)))
+        ));
+        drop(active);
+        assert_eq!(queued.await.unwrap(), 42);
+    }
 }

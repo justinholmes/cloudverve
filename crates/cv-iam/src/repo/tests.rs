@@ -1,11 +1,15 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use cv_meta::{MemStore, MetaStore};
+use cv_meta::{MemStore, MetaError, MetaStore};
 
-use crate::{test_permissions, Binding, IamRepo, Member, Policy, Provenance, RepoError};
+use crate::{
+    test_permissions, Binding, IamError, IamRepo, Member, Policy, Principal, Provenance, RepoError,
+};
 
 const PROJECT: &str = "sample-project";
 const RESOURCE: &str = "projects/sample-project";
 const ACCOUNT: &str = "worker@sample-project.iam.cloudverve.internal";
+const ACCOUNT_RESOURCE: &str =
+    "projects/sample-project/serviceAccounts/worker@sample-project.iam.cloudverve.internal";
 
 async fn project_repo() -> IamRepo<MemStore> {
     let repo = IamRepo::new(MemStore::new());
@@ -30,6 +34,19 @@ fn viewer_policy(etag: String, member: Member) -> Policy {
             members: vec![member],
         }],
     }
+}
+
+async fn claimed_account(repo: &IamRepo<MemStore>) -> Principal {
+    let account = repo.get_service_account(ACCOUNT).await.unwrap();
+    Principal::new(
+        Member::ServiceAccount {
+            email: account.email,
+            uid: Some(account.uid),
+        },
+        vec![],
+        Provenance::Native,
+    )
+    .unwrap()
 }
 
 #[tokio::test]
@@ -98,7 +115,7 @@ async fn recreated_service_account_does_not_inherit() {
     assert!(test_permissions(&old_principal, &[&policy], &wanted).is_empty());
     assert!(matches!(
         repo.set_iam_policy(RESOURCE, saved).await,
-        Err(RepoError::InvalidArgument(_))
+        Err(IamError::InvalidArgument(message)) if message == "invalid member"
     ));
     assert_eq!(
         repo.set_iam_policy(RESOURCE, policy.clone())
@@ -258,7 +275,7 @@ async fn unknown_account_rejected_but_explicit_tombstone_accepted() {
     assert!(matches!(
         repo.set_iam_policy(resource, viewer_policy(initial.etag.clone(), member))
             .await,
-        Err(RepoError::InvalidArgument(_))
+        Err(IamError::InvalidArgument(message)) if message == "invalid member"
     ));
     let tombstone: Member = format!("deleted:serviceAccount:{ACCOUNT}?uid=old")
         .parse()
@@ -294,6 +311,7 @@ async fn project_deletion_revokes_account_and_key_access() {
     .await
     .unwrap();
     let (key, secret) = repo.create_access_key(ACCOUNT).await.unwrap();
+    let claimed = repo.verify_access_key(&key, &secret).await.unwrap();
     repo.delete_project(PROJECT).await.unwrap();
     assert!(matches!(
         repo.get_iam_policy(RESOURCE).await,
@@ -307,6 +325,136 @@ async fn project_deletion_revokes_account_and_key_access() {
         repo.verify_access_key(&key, &secret).await,
         Err(RepoError::Unauthenticated)
     ));
+    assert!(matches!(
+        repo.resolve_live_principal(&claimed).await,
+        Err(IamError::Unauthenticated)
+    ));
     let policy = repo.get_iam_policy(related_resource).await.unwrap();
     assert!(matches!(policy.bindings[0].members[0], Member::Deleted(_)));
+}
+
+#[tokio::test]
+async fn recreated_account_does_not_inherit_resource_policy() {
+    let repo = account_repo().await;
+    let original = repo.get_service_account(ACCOUNT).await.unwrap();
+    let caller = Principal::new(
+        "user:alice@example.internal".parse().unwrap(),
+        vec![],
+        Provenance::Native,
+    )
+    .unwrap();
+    let mut policy = repo.get_iam_policy(ACCOUNT_RESOURCE).await.unwrap();
+    policy.bindings.push(Binding {
+        role: "roles/iam.serviceAccountTokenCreator".into(),
+        members: vec![caller.member().clone()],
+    });
+    let saved = repo.set_iam_policy(ACCOUNT_RESOURCE, policy).await.unwrap();
+    let wanted = ["iam.serviceAccounts.getAccessToken"];
+    let attached = repo.get_iam_policy(ACCOUNT_RESOURCE).await.unwrap();
+    assert!(test_permissions(&caller, &[&attached], &wanted).contains(wanted[0]));
+    let uid_key = format!("/iam/policies/serviceAccount/{}", original.uid).into_bytes();
+    let stored = repo.store.get(&uid_key).await.unwrap().unwrap();
+
+    // Records written before policies were scoped to UIDs have no proven target.
+    let legacy_key = format!("/iam/policies/{ACCOUNT_RESOURCE}").into_bytes();
+    repo.store
+        .put(legacy_key, stored.value, None)
+        .await
+        .unwrap();
+
+    repo.delete_service_account(ACCOUNT).await.unwrap();
+    assert!(repo.store.get(&uid_key).await.unwrap().is_none());
+    assert!(matches!(
+        repo.get_iam_policy(ACCOUNT_RESOURCE).await,
+        Err(IamError::NotFound(_))
+    ));
+    let replacement = repo
+        .create_service_account(PROJECT, "worker")
+        .await
+        .unwrap();
+    assert_ne!(replacement.uid, original.uid);
+    let attached = repo.get_iam_policy(ACCOUNT_RESOURCE).await.unwrap();
+    assert!(attached.bindings.is_empty());
+    assert!(test_permissions(&caller, &[&attached], &wanted).is_empty());
+    assert!(matches!(
+        repo.set_iam_policy(ACCOUNT_RESOURCE, saved).await,
+        Err(IamError::Aborted(_))
+    ));
+}
+
+#[tokio::test]
+async fn disabled_account_principal_rejected() {
+    let repo = account_repo().await;
+    let claimed = claimed_account(&repo).await;
+    assert_eq!(
+        repo.resolve_live_principal(&claimed).await.unwrap(),
+        claimed
+    );
+    repo.disable_service_account(ACCOUNT).await.unwrap();
+    assert!(matches!(
+        repo.resolve_live_principal(&claimed).await,
+        Err(IamError::Unauthenticated)
+    ));
+    repo.enable_service_account(ACCOUNT).await.unwrap();
+    assert_eq!(
+        repo.resolve_live_principal(&claimed).await.unwrap(),
+        claimed
+    );
+}
+
+#[tokio::test]
+async fn deleted_account_principal_rejected() {
+    let repo = account_repo().await;
+    let claimed = claimed_account(&repo).await;
+    repo.delete_service_account(ACCOUNT).await.unwrap();
+    assert!(matches!(
+        repo.resolve_live_principal(&claimed).await,
+        Err(IamError::Unauthenticated)
+    ));
+    repo.create_service_account(PROJECT, "worker")
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.resolve_live_principal(&claimed).await,
+        Err(IamError::Unauthenticated)
+    ));
+}
+
+#[tokio::test]
+async fn deleted_project_workload_identity_rejected() {
+    let repo = project_repo().await;
+    let claimed = Principal::new(
+        format!("principal://iam.cloudverve/workloadIdentity/{PROJECT}/builder")
+            .parse()
+            .unwrap(),
+        vec![],
+        Provenance::Federated {
+            issuer: "https://issuer.example.internal".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        repo.resolve_live_principal(&claimed).await.unwrap(),
+        claimed
+    );
+    repo.delete_project(PROJECT).await.unwrap();
+    assert!(matches!(
+        repo.resolve_live_principal(&claimed).await,
+        Err(IamError::Unauthenticated)
+    ));
+}
+
+#[test]
+fn backend_errors_hide_details() {
+    let unavailable = IamError::from(MetaError::NotLeader {
+        leader: Some("meta.example.internal:1234".into()),
+    });
+    let internal = IamError::from(MetaError::Storage("sensitive backend details".into()));
+    assert!(matches!(unavailable, IamError::Unavailable));
+    assert!(matches!(internal, IamError::Internal));
+    assert_eq!(
+        unavailable.to_string(),
+        "IAM storage is temporarily unavailable"
+    );
+    assert_eq!(internal.to_string(), "IAM operation failed");
 }

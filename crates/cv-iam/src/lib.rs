@@ -11,7 +11,7 @@ pub use eval::{test_permissions, Principal, PrincipalError, Provenance};
 pub use member::{Member, MemberParseError};
 pub use permission::{permission_registry, Permission, UnknownPermission};
 pub use policy::{Binding, Policy, PolicyError};
-pub use repo::{IamRepo, Project, RepoError, ServiceAccount};
+pub use repo::{IamError, IamRepo, Project, RepoError, ServiceAccount};
 pub use roles::{role, Role};
 
 #[cfg(test)]

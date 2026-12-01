@@ -2,16 +2,20 @@
 //!
 //! - `/iam/projects/{id}` stores a live project as JSON.
 //! - `/iam/project-tombstones/{id}` permanently reserves a deleted project ID.
-//! - `/iam/policies/{resource}` stores a JSON policy with UID-bearing service-account
-//!   members. Etags are derived from the key's modification revision.
+//! - `/iam/policies/{resource}` stores a JSON policy for a project or resource.
+//! - `/iam/policies/serviceAccount/{uid}` stores a service-account resource policy.
+//!   The resource email resolves to the current account UID on every get and set.
+//!   Older email-keyed service-account policies carry no target UID and are ignored.
+//!   In both layouts, service-account binding members carry UIDs and policy etags
+//!   come from the key's modification revision.
 //! - `/iam/service-accounts/{email}` stores the account and its active key IDs as JSON.
 //! - `/iam/access-keys/{key_id}` stores the owning email and UID and the Argon2id PHC
 //!   string as JSON. The account record and key records are updated together.
 //!
 //! Project deletion removes the live marker and reserves the ID in one transaction.
 //! Child records are retained and are inaccessible through the deleted project.
-//! Account deletion removes its key records in the same transaction. Existing policy
-//! bindings retain the old UID and are rendered as deleted on read.
+//! Account deletion removes its keys and resource policy in the same transaction.
+//! Bindings in other policies retain the old UID and render as deleted on read.
 
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 
@@ -22,7 +26,7 @@ use thiserror::Error;
 
 use crate::{
     member::{canonical_email, valid_project_id},
-    Member, Policy,
+    Member, Policy, Principal,
 };
 
 mod credentials;
@@ -45,8 +49,14 @@ pub struct ServiceAccount {
     pub disabled: bool,
 }
 
+impl ServiceAccount {
+    fn is_enabled_identity(&self, uid: &str) -> bool {
+        !self.disabled && self.uid == uid
+    }
+}
+
 #[derive(Debug, Error)]
-pub enum RepoError {
+pub enum IamError {
     #[error("{0}")]
     InvalidArgument(String),
     #[error("{0}")]
@@ -57,17 +67,35 @@ pub enum RepoError {
     Aborted(String),
     #[error("{0}")]
     ResourceExhausted(String),
-    #[error("invalid access key credentials")]
+    #[error("invalid credentials")]
     Unauthenticated,
-    #[error("invalid IAM metadata")]
-    Codec(#[from] serde_json::Error),
-    #[error("IAM credential processing failed")]
-    Credential,
-    #[error(transparent)]
-    Meta(#[from] MetaError),
+    #[error("IAM storage is temporarily unavailable")]
+    Unavailable,
+    #[error("IAM operation failed")]
+    Internal,
 }
 
-type Result<T> = std::result::Result<T, RepoError>;
+impl From<MetaError> for IamError {
+    fn from(error: MetaError) -> Self {
+        tracing::error!(%error, "IAM metadata operation failed");
+        match error {
+            MetaError::NotLeader { .. } | MetaError::Unavailable(_) => Self::Unavailable,
+            _ => Self::Internal,
+        }
+    }
+}
+
+impl From<serde_json::Error> for IamError {
+    fn from(error: serde_json::Error) -> Self {
+        tracing::error!(%error, "IAM metadata encoding or decoding failed");
+        Self::Internal
+    }
+}
+
+/// Compatibility name for repository errors.
+pub type RepoError = IamError;
+
+type Result<T> = std::result::Result<T, IamError>;
 
 #[derive(Deserialize, Serialize)]
 struct AccountRecord {
@@ -86,6 +114,31 @@ impl<S: MetaStore> IamRepo<S> {
         Self { store }
     }
 
+    /// Validate the current IAM identity behind trusted authentication claims.
+    ///
+    /// M2.5 must call this on every authenticated request before evaluating policies,
+    /// including requests authenticated by a previously issued token.
+    pub async fn resolve_live_principal(&self, claimed: &Principal) -> Result<Principal> {
+        let live = match claimed.member() {
+            Member::ServiceAccount {
+                email,
+                uid: Some(uid),
+            } => self
+                .find_account(email)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|(record, _)| record.account.is_enabled_identity(uid)),
+            Member::WorkloadIdentity { project, .. } => self.require_project(project).await.is_ok(),
+            Member::User(_) => true,
+            _ => false,
+        };
+        if !live {
+            return Err(IamError::Unauthenticated);
+        }
+        Ok(claimed.clone())
+    }
+
     pub async fn create_project(&self, id: &str) -> Result<Project> {
         check_project_id(id)?;
         let key = project_key(id);
@@ -102,7 +155,7 @@ impl<S: MetaStore> IamRepo<S> {
             )
             .await?;
         if !result.succeeded {
-            return Err(RepoError::AlreadyExists(format!(
+            return Err(IamError::AlreadyExists(format!(
                 "project ID {id} is reserved"
             )));
         }
@@ -144,7 +197,8 @@ impl<S: MetaStore> IamRepo<S> {
     /// Etags encode the big-endian modification revision as unpadded base64url.
     pub async fn get_iam_policy(&self, resource: &str) -> Result<Policy> {
         let project = resource_project(resource)?;
-        let entry = self.store.get(&policy_key(resource)).await?;
+        let (key, _) = self.policy_location(project, resource).await?;
+        let entry = self.store.get(&key).await?;
         self.require_project(project).await?;
         let Some(entry) = entry else {
             return Ok(Policy {
@@ -178,15 +232,18 @@ impl<S: MetaStore> IamRepo<S> {
     }
 
     /// Replace a policy using its current etag and resolve live service-account members.
+    ///
+    /// The API must check the caller's visibility of referenced service accounts before
+    /// calling this method. The repository checks account and project liveness.
     pub async fn set_iam_policy(&self, resource: &str, mut policy: Policy) -> Result<Policy> {
         let project = resource_project(resource)?;
         let revision = etag_revision(&policy.etag)?;
         policy.validate().map_err(invalid_argument)?;
         self.require_project(project).await?;
+        let (key, target_compare) = self.policy_location(project, resource).await?;
         let accounts = self.policy_accounts(&policy).await?;
-
-        let key = policy_key(resource);
         let mut compares = vec![Compare::ModRevision(key.clone(), revision)];
+        compares.extend(target_compare);
         let mut projects = HashSet::from([project]);
         for (email, entry) in &accounts {
             if let Some((_, revision)) = entry {
@@ -206,17 +263,12 @@ impl<S: MetaStore> IamRepo<S> {
             .flat_map(|binding| &mut binding.members)
         {
             if let Member::ServiceAccount { email, uid } = member {
-                let Some((account, _)) = &accounts[email.as_str()] else {
-                    return Err(RepoError::InvalidArgument(format!(
-                        "unknown service account {email}"
-                    )));
-                };
-                if uid.as_ref().is_some_and(|uid| *uid != account.account.uid) {
-                    return Err(RepoError::InvalidArgument(format!(
-                        "service account UID does not match {email}"
-                    )));
-                }
-                *uid = Some(account.account.uid.clone());
+                let account = accounts[email.as_str()]
+                    .as_ref()
+                    .map(|(record, _)| &record.account)
+                    .filter(|account| uid.as_ref().is_none_or(|uid| *uid == account.uid))
+                    .ok_or_else(|| invalid_argument("invalid member"))?;
+                *uid = Some(account.uid.clone());
             }
         }
         // An email-only member and a UID-bearing member may resolve to the same identity.
@@ -227,7 +279,7 @@ impl<S: MetaStore> IamRepo<S> {
             .txn(compares, vec![put(key, &policy)?], vec![])
             .await?;
         if !result.succeeded {
-            return Err(RepoError::Aborted(
+            return Err(IamError::Aborted(
                 "policy etag or referenced IAM state changed".into(),
             ));
         }
@@ -266,7 +318,7 @@ impl<S: MetaStore> IamRepo<S> {
             .await?;
         if !result.succeeded {
             self.require_project(project).await?;
-            return Err(RepoError::AlreadyExists(format!(
+            return Err(IamError::AlreadyExists(format!(
                 "service account {} already exists",
                 record.account.email
             )));
@@ -285,11 +337,14 @@ impl<S: MetaStore> IamRepo<S> {
         let project = service_account_project(&email)?;
         let (record, revision) = self.require_account(&email).await?;
         let key = account_key(&email);
-        let mut deletes = Vec::with_capacity(record.key_ids.len() + 1);
+        let mut deletes = Vec::with_capacity(record.key_ids.len() + 2);
         deletes.extend(record.key_ids.iter().map(|id| Op::Delete {
             key: credentials::access_key(id),
         }));
         deletes.push(Op::Delete { key: key.clone() });
+        deletes.push(Op::Delete {
+            key: service_account_policy_key(&record.account.uid),
+        });
         self.commit_account_change(project, key, revision, deletes)
             .await
     }
@@ -335,7 +390,7 @@ impl<S: MetaStore> IamRepo<S> {
             )
             .await?;
         if !result.succeeded {
-            return Err(RepoError::Aborted(
+            return Err(IamError::Aborted(
                 "service account or project changed".into(),
             ));
         }
@@ -368,7 +423,31 @@ impl<S: MetaStore> IamRepo<S> {
     async fn require_account(&self, email: &str) -> Result<(AccountRecord, Revision)> {
         self.find_account(email)
             .await?
-            .ok_or_else(|| RepoError::NotFound(format!("service account {email} not found")))
+            .ok_or_else(|| IamError::NotFound(format!("service account {email} not found")))
+    }
+
+    async fn policy_location(
+        &self,
+        project: &str,
+        resource: &str,
+    ) -> Result<(Vec<u8>, Option<Compare>)> {
+        let mut path = resource.split('/').skip(2);
+        if let (Some("serviceAccounts"), Some(email), None) =
+            (path.next(), path.next(), path.next())
+        {
+            let email = canonical_email(email).map_err(invalid_argument)?;
+            if service_account_project(&email)? != project {
+                return Err(IamError::NotFound(
+                    "service account resource not found".into(),
+                ));
+            }
+            let (target, revision) = self.require_account(&email).await?;
+            return Ok((
+                service_account_policy_key(&target.account.uid),
+                Some(Compare::ModRevision(account_key(&email), revision)),
+            ));
+        }
+        Ok((policy_key(resource), None))
     }
 
     async fn policy_accounts(
@@ -387,8 +466,8 @@ impl<S: MetaStore> IamRepo<S> {
     }
 }
 
-fn invalid_argument(error: impl ToString) -> RepoError {
-    RepoError::InvalidArgument(error.to_string())
+fn invalid_argument(error: impl ToString) -> IamError {
+    IamError::InvalidArgument(error.to_string())
 }
 
 fn check_project_id(id: &str) -> Result<()> {
@@ -428,8 +507,8 @@ fn service_account_project(email: &str) -> Result<&str> {
         .ok_or_else(|| invalid_argument("invalid service account email"))
 }
 
-fn project_not_found(id: &str) -> RepoError {
-    RepoError::NotFound(format!("project {id} not found"))
+fn project_not_found(id: &str) -> IamError {
+    IamError::NotFound(format!("project {id} not found"))
 }
 
 fn project_key(id: &str) -> Vec<u8> {
@@ -446,6 +525,10 @@ fn account_key(email: &str) -> Vec<u8> {
 
 fn policy_key(resource: &str) -> Vec<u8> {
     format!("/iam/policies/{resource}").into_bytes()
+}
+
+fn service_account_policy_key(uid: &str) -> Vec<u8> {
+    format!("/iam/policies/serviceAccount/{uid}").into_bytes()
 }
 
 fn etag(revision: Revision) -> String {
