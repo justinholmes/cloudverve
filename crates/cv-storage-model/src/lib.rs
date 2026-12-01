@@ -1,0 +1,41 @@
+//! DRBD 9 resource files and Linux NVMe target configuration.
+
+pub mod apply;
+pub mod drbd;
+pub mod nvmet;
+
+use std::{io, path::PathBuf};
+
+pub use apply::{apply, ApplyOperation, ApplyReport, SecretSource};
+pub use drbd::{DrbdNode, DrbdResource, DrbdVolume, OnNoQuorum, Protocol, Quorum};
+pub use nvmet::{
+    AdrFam, AnaState, HostNqn, Namespace, NvmetConfig, Port, SecretRef, Subsystem, TrType,
+};
+
+/// Validation and configfs reconciliation failures.
+#[derive(Debug, thiserror::Error)]
+pub enum StorageError {
+    #[error("invalid storage configuration: {0}")]
+    Invalid(&'static str),
+    #[error("shared configfs object cannot be changed: {0:?}")]
+    Shared(PathBuf),
+    #[error("DH-HMAC-CHAP secret is unavailable or invalid")]
+    Secret,
+    #[error("cannot {action} {path:?}: {source}")]
+    ConfigFs {
+        action: &'static str,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+fn valid_name(name: &str, max_len: usize) -> bool {
+    !name.is_empty()
+        && name.len() <= max_len
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+}
