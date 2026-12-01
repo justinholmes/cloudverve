@@ -1,0 +1,68 @@
+//! Revisioned metadata storage with transactions, leases, and watches.
+
+mod mem;
+mod types;
+
+use async_trait::async_trait;
+
+pub use mem::{Clock, ManualClock, MemStore, MemStoreOptions, SystemClock};
+pub use types::{
+    Compare, KeyValue, LeaseId, MetaError, Op, Revision, TxnResult, WatchBatch, WatchEvent,
+    WatchStream,
+};
+
+/// A strongly consistent metadata store.
+#[async_trait]
+pub trait MetaStore: Send + Sync {
+    /// Gets the current entry for an exact key.
+    async fn get(&self, key: &[u8]) -> Result<Option<KeyValue>, MetaError>;
+
+    /// Lists up to `limit` entries in byte order and returns the snapshot revision.
+    ///
+    /// To follow changes after the snapshot, start a watch at the returned revision plus one.
+    async fn range(
+        &self,
+        prefix: &[u8],
+        limit: usize,
+    ) -> Result<(Vec<KeyValue>, Revision), MetaError>;
+
+    /// Inserts or replaces a key, optionally attaching it to a lease.
+    async fn put(
+        &self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+        lease: Option<LeaseId>,
+    ) -> Result<Revision, MetaError>;
+
+    /// Deletes an exact key and returns the current revision unchanged if the key was absent.
+    async fn delete(&self, key: Vec<u8>) -> Result<Revision, MetaError>;
+
+    /// Evaluates all comparisons against one state and commits the selected branch's writes at one revision.
+    ///
+    /// An empty branch or a branch containing only deletes that find no keys returns the current revision unchanged.
+    /// An absent key compares equal to modification revision zero and fails every value comparison, including an empty value.
+    async fn txn(
+        &self,
+        compares: Vec<Compare>,
+        success: Vec<Op>,
+        failure: Vec<Op>,
+    ) -> Result<TxnResult, MetaError>;
+
+    /// Grants a lease with a lifetime of 1 through 3600 seconds.
+    ///
+    /// Expiry deletes attached keys atomically and leaves the revision unchanged when no keys are attached.
+    async fn lease_grant(&self, ttl_s: u32) -> Result<LeaseId, MetaError>;
+
+    /// Renews a lease using its original TTL and returns that TTL in seconds.
+    async fn lease_keepalive(&self, id: LeaseId) -> Result<u32, MetaError>;
+
+    /// Revokes a lease and atomically deletes its attached keys, advancing the revision only if keys were deleted.
+    async fn lease_revoke(&self, id: LeaseId) -> Result<(), MetaError>;
+
+    /// Replays and follows changes starting at inclusive revision `from`, yielding all prefix matches per revision in one batch.
+    ///
+    /// Resume after a processed batch from its revision plus one. On `Compacted` at startup or as a terminal
+    /// stream item, re-list the prefix and watch from the new snapshot revision plus one.
+    /// On store shutdown, the stream drains available batches before a terminal `Unavailable`, or delivers its pending `Compacted`.
+    async fn watch(&self, prefix: &[u8], from: Revision) -> Result<WatchStream, MetaError>;
+}
