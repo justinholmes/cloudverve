@@ -10,7 +10,7 @@ use std::{
 
 use crate::{
     nvmet::{Namespace, NvmetConfig, Port, SecretRef, Subsystem},
-    state::{OwnedSubsystem, State},
+    state::{Lifecycle, State, SubsystemRecord},
     StorageError,
 };
 
@@ -64,9 +64,9 @@ impl ApplyReport {
 /// I/O. The fence is recorded durably before access can be restored. All
 /// outgoing exports are detached before any replacement paths are promoted.
 ///
-/// Subsystem ownership requires a record of its creation. A crash between a
-/// new mkdir and its ownership write can leave an empty unowned directory,
-/// which is treated as a collision. Global ports and hosts can be shared.
+/// Creation and removal intents are durable before changing a subsystem.
+/// On retry, a creation intent authorizes recovery of its directory. Global
+/// ports and hosts can be shared.
 /// Their configuration cannot be changed while foreign exports depend on it.
 pub fn apply(
     root: &Path,
@@ -102,11 +102,26 @@ pub fn apply(
 
     let current = applier.list(Path::new("subsystems"))?;
     let mut owned = BTreeSet::new();
+    let mut removing = BTreeSet::new();
     let mut foreign = Vec::new();
+    let mut records_changed = false;
     for (nqn, entry) in current {
         if let Entry::Directory = entry {
-            if let Some(record) = state.subsystems.get(&nqn) {
-                if record.matches(&applier.subsystem_metadata(&nqn)?) {
+            if let Some(record) = state.subsystems.get_mut(&nqn) {
+                let meta = applier.subsystem_metadata(&nqn)?;
+                if record.lifecycle.owns(&meta) {
+                    if matches!(record.lifecycle, Lifecycle::Removing { .. })
+                        || !desired_subsystems.contains_key(nqn.as_str())
+                    {
+                        if !matches!(record.lifecycle, Lifecycle::Removing { .. }) {
+                            record.lifecycle = Lifecycle::removing(&meta);
+                            records_changed = true;
+                        }
+                        removing.insert(nqn.clone());
+                    } else if matches!(record.lifecycle, Lifecycle::Creating) {
+                        record.lifecycle = Lifecycle::owned(&meta);
+                        records_changed = true;
+                    }
                     owned.insert(nqn);
                     continue;
                 }
@@ -130,9 +145,7 @@ pub fn apply(
     state
         .subsystems
         .retain(|nqn, _| owned.contains(nqn) || desired_subsystems.contains_key(nqn.as_str()));
-    if state.subsystems.len() != recorded_count {
-        state.save()?;
-    }
+    records_changed |= state.subsystems.len() != recorded_count;
     let foreign_hosts = applier.foreign_hosts(&foreign)?;
     let reset_hosts = applier.hosts_to_reset(&desired_hosts, &foreign_hosts)?;
 
@@ -144,7 +157,8 @@ pub fn apply(
         let wanted = desired_subsystems.get(nqn.as_str()).copied();
         let minimum_generation = record.pending_generation.unwrap_or(record.generation);
         let generation = wanted.map_or(minimum_generation, |sub| sub.fence_generation);
-        let mut revoked = applier.revoked_hosts(nqn, wanted, &reset_hosts)?;
+        let retiring = removing.contains(nqn);
+        let mut revoked = applier.revoked_hosts(nqn, wanted.filter(|_| !retiring), &reset_hosts)?;
         let attr = Path::new("subsystems")
             .join(nqn)
             .join("attr_allow_any_host");
@@ -153,7 +167,7 @@ pub fn apply(
             || generation > record.generation
             || open
             || !revoked.is_empty()
-            || wanted.is_none()
+            || retiring
         {
             record.pending_generation = Some(generation);
             fences.push(AppliedFence {
@@ -166,9 +180,9 @@ pub fn apply(
             open_acls.push(attr);
         }
     }
-    if !fences.is_empty() {
-        // Record intent before any ACL unlink, including a change at the
-        // current generation. The link can be absent when the next run starts.
+    if records_changed || !fences.is_empty() {
+        // Record removal and fence intent before any ACL unlink. A removed
+        // link can already be absent when the next run starts.
         state.save()?;
     }
     for link in revoked_links {
@@ -184,16 +198,23 @@ pub fn apply(
     for path in ports.unlinks {
         applier.unlink(&path)?;
     }
-    let obsolete_namespaces = applier.disable_namespaces(&owned, &desired_subsystems, &fenced)?;
+    let obsolete_namespaces =
+        applier.disable_namespaces(&owned, &desired_subsystems, &fenced, &removing)?;
     for path in obsolete_namespaces.into_iter().chain(ports.obsolete_ana) {
         applier.rmdir(&path)?;
     }
-    for nqn in owned
-        .iter()
-        .filter(|nqn| !desired_subsystems.contains_key(nqn.as_str()))
-    {
+    for nqn in &removing {
         applier.rmdir(&Path::new("subsystems").join(nqn))?;
+        owned.remove(nqn);
         state.subsystems.remove(nqn);
+        if let Some(subsystem) = desired_subsystems.get(nqn.as_str()) {
+            // A newer desired configuration wants the same NQN again.
+            // Replace the retired ownership record with a fresh reservation.
+            state.subsystems.insert(
+                nqn.clone(),
+                SubsystemRecord::creating(subsystem.fence_generation),
+            );
+        }
     }
     if !fences.is_empty() {
         for fence in &fences {
@@ -405,11 +426,14 @@ impl Applier<'_> {
         owned_subsystems: &BTreeSet<String>,
         desired_subsystems: &BTreeMap<&str, &Subsystem>,
         fenced: &BTreeSet<&str>,
+        removing: &BTreeSet<String>,
     ) -> Result<Vec<PathBuf>, StorageError> {
         let mut obsolete = Vec::new();
         for nqn in owned_subsystems {
             let ns_dir = Path::new("subsystems").join(nqn).join("namespaces");
-            let subsystem = desired_subsystems.get(nqn.as_str());
+            let subsystem = desired_subsystems
+                .get(nqn.as_str())
+                .filter(|_| !removing.contains(nqn));
             for id in self.directories(&ns_dir)? {
                 let path = ns_dir.join(&id);
                 let ns = subsystem
@@ -511,14 +535,16 @@ impl Applier<'_> {
     ) -> Result<(), StorageError> {
         let dir = Path::new("subsystems").join(&subsystem.nqn);
         if !already_owned {
+            state.subsystems.insert(
+                subsystem.nqn.clone(),
+                SubsystemRecord::creating(subsystem.fence_generation),
+            );
+            state.save()?;
             if !self.mkdir(&dir)? {
                 return Err(StorageError::UnownedSubsystem(subsystem.nqn.clone()));
             }
             let meta = self.subsystem_metadata(&subsystem.nqn)?;
-            state.subsystems.insert(
-                subsystem.nqn.clone(),
-                OwnedSubsystem::new(&meta, subsystem.fence_generation),
-            );
+            state.subsystems.get_mut(&subsystem.nqn).unwrap().lifecycle = Lifecycle::owned(&meta);
             state.save()?;
         }
         self.set(&dir.join("attr_allow_any_host"), "0")?;

@@ -910,3 +910,127 @@ fn res_rejects_out_of_range_volume_and_minor() {
     resource.volumes[0].minor += 1;
     assert!(resource.render().is_empty());
 }
+
+#[test]
+fn crash_after_intent_before_mkdir_and_after_mkdir_both_converge() {
+    for mkdir_completed in [false, true] {
+        let target = Target::new();
+        let mut config = desired();
+        config.subsystems[0].hosts[0].dhchap_key = Some(SecretRef("compute-a-key".into()));
+        let dir = target.path().join(subsystem(SUBSYSTEM));
+        // Put an obstacle at the mkdir destination after the initial tree scan
+        // so the real applier persists its intent and then fails at mkdir.
+        let block_mkdir = |_: &SecretRef| {
+            fs::create_dir_all(dir.parent().unwrap()).unwrap();
+            fs::write(&dir, "").unwrap();
+            Some(KEY.into())
+        };
+        assert!(matches!(
+            apply(target.path(), target.state(), &config, &block_mkdir),
+            Err(StorageError::ConfigFs {
+                action: "create directory",
+                ..
+            })
+        ));
+        let state_path = target.state().join("nvmet-state");
+        let intent = fs::read_to_string(&state_path).unwrap();
+        assert!(intent.contains(&format!("{SUBSYSTEM}\tcreating\t-\t-\t0\t-\n")));
+        fs::remove_file(&dir).unwrap();
+        if mkdir_completed {
+            fs::create_dir(&dir).unwrap();
+        }
+
+        let secrets = |_: &SecretRef| Some(KEY.into());
+        let report = apply(target.path(), target.state(), &config, &secrets).unwrap();
+        assert_eq!(
+            report
+                .operations
+                .contains(&ApplyOperation::Mkdir(subsystem(SUBSYSTEM))),
+            !mkdir_completed
+        );
+        assert_link(
+            target.path(),
+            &Path::new("ports/1/subsystems").join(SUBSYSTEM),
+            &subsystem(SUBSYSTEM),
+        );
+        let state = fs::read_to_string(&state_path).unwrap();
+        assert!(state.contains(&format!("{SUBSYSTEM}\towned\t")));
+        assert!(apply(target.path(), target.state(), &config, &secrets)
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[test]
+fn interrupted_removal_converges_with_or_without_the_directory() {
+    for rmdir_completed in [false, true] {
+        let target = Target::new();
+        let config = desired();
+        apply(target.path(), target.state(), &config, &no_secrets).unwrap();
+        let dir = target.path().join(subsystem(SUBSYSTEM));
+        let obstacle = dir.join("block-rmdir");
+        fs::create_dir(&obstacle).unwrap();
+        let empty = NvmetConfig::default();
+        assert!(matches!(
+            apply(target.path(), target.state(), &empty, &no_secrets),
+            Err(StorageError::ConfigFs {
+                action: "remove directory",
+                ..
+            })
+        ));
+        let state_path = target.state().join("nvmet-state");
+        assert!(fs::read_to_string(&state_path)
+            .unwrap()
+            .contains(&format!("{SUBSYSTEM}\tremoving\t")));
+        assert!(target
+            .path()
+            .join("ports/1/subsystems")
+            .join(SUBSYSTEM)
+            .symlink_metadata()
+            .is_err());
+        fs::remove_dir(&obstacle).unwrap();
+        if rmdir_completed {
+            fs::remove_dir_all(&dir).unwrap();
+        }
+
+        apply(target.path(), target.state(), &empty, &no_secrets).unwrap();
+        assert!(!dir.exists());
+        assert!(!fs::read_to_string(&state_path).unwrap().contains(SUBSYSTEM));
+        assert!(apply(target.path(), target.state(), &empty, &no_secrets)
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[test]
+fn reads_round_one_ownership_records() {
+    let target = Target::new();
+    let config = desired();
+    apply(target.path(), target.state(), &config, &no_secrets).unwrap();
+    let meta = fs::metadata(target.path().join(subsystem(SUBSYSTEM))).unwrap();
+    let state_path = target.state().join("nvmet-state");
+    fs::write(
+        &state_path,
+        format!(
+            "cv-nvmet-state-v1\n{SUBSYSTEM}\t{}\t{}\t0\t-\n",
+            meta.dev(),
+            meta.ino()
+        ),
+    )
+    .unwrap();
+
+    assert!(apply(target.path(), target.state(), &config, &no_secrets)
+        .unwrap()
+        .is_empty());
+    apply(
+        target.path(),
+        target.state(),
+        &NvmetConfig::default(),
+        &no_secrets,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(&state_path).unwrap(),
+        "cv-nvmet-state-v2\n"
+    );
+}

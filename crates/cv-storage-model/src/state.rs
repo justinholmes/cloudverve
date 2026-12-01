@@ -10,34 +10,61 @@ use std::{
 
 use crate::{nvmet::valid_nqn, StorageError};
 
-const VERSION: &str = "cv-nvmet-state-v1";
+const VERSION: &str = "cv-nvmet-state-v2";
 
 #[derive(Clone, Copy)]
-pub(crate) struct OwnedSubsystem {
-    device: u64,
-    inode: u64,
+pub(crate) enum Lifecycle {
+    Creating,
+    Owned { device: u64, inode: u64 },
+    Removing { device: u64, inode: u64 },
+}
+
+impl Lifecycle {
+    pub fn owns(self, dir: &Metadata) -> bool {
+        dir.is_dir()
+            && match self {
+                Self::Creating => true,
+                Self::Owned { device, inode } | Self::Removing { device, inode } => {
+                    dir.dev() == device && dir.ino() == inode
+                }
+            }
+    }
+
+    pub fn owned(dir: &Metadata) -> Self {
+        Self::Owned {
+            device: dir.dev(),
+            inode: dir.ino(),
+        }
+    }
+
+    pub fn removing(dir: &Metadata) -> Self {
+        Self::Removing {
+            device: dir.dev(),
+            inode: dir.ino(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SubsystemRecord {
+    pub lifecycle: Lifecycle,
     pub generation: u64,
     pub pending_generation: Option<u64>,
 }
 
-impl OwnedSubsystem {
-    pub fn new(dir: &Metadata, generation: u64) -> Self {
+impl SubsystemRecord {
+    pub fn creating(generation: u64) -> Self {
         Self {
-            device: dir.dev(),
-            inode: dir.ino(),
+            lifecycle: Lifecycle::Creating,
             generation,
             pending_generation: None,
         }
-    }
-
-    pub fn matches(self, dir: &Metadata) -> bool {
-        dir.is_dir() && dir.dev() == self.device && dir.ino() == self.inode
     }
 }
 
 pub(crate) struct State {
     path: PathBuf,
-    pub subsystems: BTreeMap<String, OwnedSubsystem>,
+    pub subsystems: BTreeMap<String, SubsystemRecord>,
     _lock: File,
 }
 
@@ -104,11 +131,18 @@ impl State {
             .open(&temp)?;
         writeln!(file, "{VERSION}")?;
         for (nqn, record) in &self.subsystems {
+            let (status, device, inode) = match record.lifecycle {
+                Lifecycle::Creating => ("creating", "-".into(), "-".into()),
+                Lifecycle::Owned { device, inode } => {
+                    ("owned", device.to_string(), inode.to_string())
+                }
+                Lifecycle::Removing { device, inode } => {
+                    ("removing", device.to_string(), inode.to_string())
+                }
+            };
             writeln!(
                 file,
-                "{nqn}\t{}\t{}\t{}\t{}",
-                record.device,
-                record.inode,
+                "{nqn}\t{status}\t{device}\t{inode}\t{}\t{}",
                 record.generation,
                 record
                     .pending_generation
@@ -131,26 +165,49 @@ fn check_state_file(path: &Path) -> io::Result<()> {
     }
 }
 
-fn decode(contents: &str) -> io::Result<BTreeMap<String, OwnedSubsystem>> {
+fn decode(contents: &str) -> io::Result<BTreeMap<String, SubsystemRecord>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid nvmet state file");
     let mut lines = contents.lines();
-    if lines.next() != Some(VERSION) || !contents.ends_with('\n') {
+    let legacy = match lines.next() {
+        Some("cv-nvmet-state-v1") => true,
+        Some(VERSION) => false,
+        _ => return Err(invalid()),
+    };
+    if !contents.ends_with('\n') {
         return Err(invalid());
     }
     let mut records = BTreeMap::new();
     for line in lines {
         let fields: Vec<_> = line.split('\t').collect();
-        let [nqn, device, inode, generation, pending] = fields.as_slice() else {
-            return Err(invalid());
+        let (nqn, status, device, inode, generation, pending) = match *fields.as_slice() {
+            [nqn, device, inode, generation, pending] if legacy => {
+                (nqn, "owned", device, inode, generation, pending)
+            }
+            [nqn, status, device, inode, generation, pending] if !legacy => {
+                (nqn, status, device, inode, generation, pending)
+            }
+            _ => return Err(invalid()),
         };
         if !valid_nqn(nqn) {
             return Err(invalid());
         }
-        let record = OwnedSubsystem {
-            device: device.parse().map_err(|_| invalid())?,
-            inode: inode.parse().map_err(|_| invalid())?,
+        let lifecycle = match status {
+            "creating" if device == "-" && inode == "-" => Lifecycle::Creating,
+            "owned" | "removing" => {
+                let device = device.parse().map_err(|_| invalid())?;
+                let inode = inode.parse().map_err(|_| invalid())?;
+                if status == "owned" {
+                    Lifecycle::Owned { device, inode }
+                } else {
+                    Lifecycle::Removing { device, inode }
+                }
+            }
+            _ => return Err(invalid()),
+        };
+        let record = SubsystemRecord {
+            lifecycle,
             generation: generation.parse().map_err(|_| invalid())?,
-            pending_generation: match *pending {
+            pending_generation: match pending {
                 "-" => None,
                 value => Some(value.parse().map_err(|_| invalid())?),
             },
@@ -161,7 +218,7 @@ fn decode(contents: &str) -> io::Result<BTreeMap<String, OwnedSubsystem>> {
         {
             return Err(invalid());
         }
-        if records.insert((*nqn).to_owned(), record).is_some() {
+        if records.insert(nqn.to_owned(), record).is_some() {
             return Err(invalid());
         }
     }
