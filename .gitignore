@@ -1,0 +1,8 @@
+/target
+docs/superpowers/
+.superpowers/
+*.log
+.env
+.env.*
+.idea/
+.vscode/
