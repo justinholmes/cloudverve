@@ -86,7 +86,7 @@ fn canonical_deleted_member(value: &str) -> Result<String, MemberParseError> {
     Ok(format!("{kind}:{email}?uid={uid}"))
 }
 
-fn valid_project_id(project: &str) -> bool {
+pub(crate) fn valid_project_id(project: &str) -> bool {
     (6..=30).contains(&project.len())
         && project.as_bytes()[0].is_ascii_lowercase()
         && !project.ends_with('-')

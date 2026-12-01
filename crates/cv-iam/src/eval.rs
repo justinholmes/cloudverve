@@ -31,8 +31,8 @@ pub enum PrincipalError {
 
 impl Principal {
     /// Construct a principal from a verified identity and trusted group memberships.
-    /// Before authorizing a service account token, the caller must verify that its email and
-    /// UID still identify a live account in the repository.
+    /// Before evaluating policies for an authenticated request, validate current
+    /// identity state with [`IamRepo::resolve_live_principal`](crate::IamRepo::resolve_live_principal).
     pub fn new(
         member: Member,
         groups: Vec<String>,
@@ -72,6 +72,9 @@ impl Principal {
 }
 
 /// Return requested permissions granted by any of the supplied allow policies.
+///
+/// Call [`IamRepo::resolve_live_principal`](crate::IamRepo::resolve_live_principal) for
+/// every authenticated request before evaluating policies.
 pub fn test_permissions(
     principal: &Principal,
     policies: &[&Policy],
