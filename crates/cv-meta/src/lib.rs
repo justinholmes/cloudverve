@@ -1,7 +1,11 @@
 //! Revisioned metadata storage with transactions, leases, and watches.
 
+mod apply;
 mod mem;
 mod types;
+
+#[cfg(feature = "raft")]
+pub mod raft;
 
 use async_trait::async_trait;
 

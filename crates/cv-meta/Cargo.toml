@@ -5,11 +5,20 @@ edition.workspace = true
 license-file.workspace = true
 publish.workspace = true
 
+[features]
+default = ["raft"]
+raft = ["dep:openraft", "dep:postcard", "dep:redb", "dep:serde", "tokio/rt"]
+
 [dependencies]
 async-trait = "0.1"
 futures = "0.3"
+openraft = { version = "=0.10.2", features = ["serde", "type-alias"], optional = true }
+postcard = { version = "1", features = ["use-std"], optional = true }
+redb = { version = "5", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
 thiserror = "2"
 tokio = { version = "1", features = ["sync"] }
 
 [dev-dependencies]
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }
