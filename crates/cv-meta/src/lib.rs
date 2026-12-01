@@ -3,9 +3,18 @@
 mod apply;
 mod mem;
 mod types;
+mod watch;
 
 #[cfg(feature = "raft")]
 pub mod raft;
+#[cfg(feature = "raft")]
+mod raft_store;
+#[cfg(feature = "raft")]
+mod tls;
+#[cfg(feature = "raft")]
+pub use raft_store::{MetaConfig, RaftStore};
+#[cfg(feature = "raft")]
+pub use tls::TlsPaths;
 
 use async_trait::async_trait;
 

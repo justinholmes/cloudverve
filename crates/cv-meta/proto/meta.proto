@@ -1,0 +1,45 @@
+syntax = "proto3";
+
+package cloudverve.meta.v1;
+
+service MetaRpc {
+  rpc AppendEntries(Payload) returns (Payload);
+  rpc Vote(Payload) returns (Payload);
+  rpc PreVote(Payload) returns (Payload);
+  rpc InstallSnapshot(stream SnapshotFrame) returns (stream SnapshotReply);
+  rpc Forward(Payload) returns (Payload);
+  rpc ReadIndex(ReadIndexRequest) returns (Payload);
+}
+
+// Application and OpenRaft types use postcard encoding.
+message Payload {
+  bytes data = 1;
+}
+
+message ReadIndexRequest {}
+
+// The sender first sends a header and waits for the receiver's offset.
+message SnapshotFrame {
+  oneof frame {
+    SnapshotHeader header = 1;
+    SnapshotChunk chunk = 2;
+  }
+}
+
+message SnapshotHeader {
+  bytes vote = 1;
+  bytes metadata = 2;
+  uint64 size = 3;
+}
+
+message SnapshotChunk {
+  uint64 offset = 1;
+  bytes data = 2;
+}
+
+message SnapshotReply {
+  oneof reply {
+    uint64 offset = 1;
+    bytes installed = 2;
+  }
+}

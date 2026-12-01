@@ -68,8 +68,7 @@ pub(crate) fn txn(
     success: Vec<Op>,
     failure: Vec<Op>,
 ) -> Result<TxnResult, MetaError> {
-    compares.iter().try_for_each(validate_compare)?;
-    success.iter().chain(&failure).try_for_each(validate_op)?;
+    validate_txn(&compares, &success, &failure)?;
     let mut succeeded = true;
     for compare in compares {
         if !matches(storage, compare)? {
@@ -82,6 +81,15 @@ pub(crate) fn txn(
         succeeded,
         revision,
     })
+}
+
+pub(crate) fn validate_txn(
+    compares: &[Compare],
+    success: &[Op],
+    failure: &[Op],
+) -> Result<(), MetaError> {
+    compares.iter().try_for_each(validate_compare)?;
+    success.iter().chain(failure).try_for_each(validate_op)
 }
 
 fn matches(storage: &impl ApplyStorage, compare: Compare) -> Result<bool, MetaError> {
@@ -149,17 +157,22 @@ fn delete(
     }))
 }
 
+pub(crate) fn validate_ttl(ttl_s: u32) -> Result<(), MetaError> {
+    if !(1..=3600).contains(&ttl_s) {
+        return Err(MetaError::InvalidArgument(
+            "lease TTL must be within 1..=3600 seconds".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn lease_grant<S: ApplyStorage>(
     storage: &mut S,
     id: LeaseId,
     ttl_s: u32,
     deadline: impl FnOnce(u32) -> S::Deadline,
 ) -> Result<LeaseId, MetaError> {
-    if !(1..=3600).contains(&ttl_s) {
-        return Err(MetaError::InvalidArgument(
-            "lease TTL must be within 1..=3600 seconds".into(),
-        ));
-    }
+    validate_ttl(ttl_s)?;
     if storage.get_lease(id)?.is_some() {
         return Err(MetaError::InvalidArgument(format!(
             "lease {id} already exists"

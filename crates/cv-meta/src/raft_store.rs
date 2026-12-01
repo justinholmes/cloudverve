@@ -1,0 +1,442 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use async_trait::async_trait;
+use openraft::{async_runtime::watch::WatchReceiver, BasicNode};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    net::TcpListener,
+    time::{timeout, timeout_at, Instant},
+};
+
+use crate::{
+    apply::{validate_key, validate_prefix},
+    raft::{
+        network::{unavailable, Network, WriteFailure},
+        node::{self, Node},
+        Command, CommandResponse, CommandResult,
+    },
+    tls::TlsPaths,
+    Compare, KeyValue, LeaseId, MetaError, MetaStore, Op, Revision, TxnResult, WatchStream,
+};
+
+/// Configuration for a replicated metadata node.
+///
+/// When nested under `meta` in a `cv-config` settings struct, environment overrides
+/// use `CV_META__*`, for example `CV_META__RPC_TIMEOUT_MS` and `CV_META__TLS__CA`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetaConfig {
+    /// The stable Raft ID of this node.
+    pub node_id: u64,
+    /// Local address for the mTLS gRPC listener.
+    pub listen: SocketAddr,
+    /// Directory containing the node's durable Raft log and applied state.
+    pub data_dir: PathBuf,
+    /// Initial voters, mapped to advertised `host:port` addresses matching the node certificates.
+    #[serde(default, with = "peer_ids")]
+    pub peers: BTreeMap<u64, String>,
+    /// Certificate and private key files for this node.
+    pub tls: TlsPaths,
+    /// Log entries between snapshots. Defaults to 10,000.
+    #[serde(default = "snapshot_every")]
+    pub snapshot_every: u64,
+    /// Target retention for watch compaction. Defaults to 100,000 revisions.
+    ///
+    /// Until automatic compaction is enabled, a committed compact command advances the floor.
+    #[serde(default = "watch_history")]
+    pub watch_history: u64,
+    /// Lower bound of the randomized election timeout, in milliseconds. Defaults to 1,000.
+    #[serde(default = "election_timeout_min_ms")]
+    pub election_timeout_min_ms: u64,
+    /// Upper bound of the randomized election timeout, in milliseconds. Defaults to 2,000.
+    #[serde(default = "election_timeout_max_ms")]
+    pub election_timeout_max_ms: u64,
+    /// Heartbeat interval in milliseconds. Defaults to 250.
+    #[serde(default = "heartbeat_interval_ms")]
+    pub heartbeat_interval_ms: u64,
+    /// Timeout in milliseconds for peer RPCs and client operations. Defaults to 5,000.
+    #[serde(default = "rpc_timeout_ms")]
+    pub rpc_timeout_ms: u64,
+}
+
+fn snapshot_every() -> u64 {
+    10_000
+}
+
+fn watch_history() -> u64 {
+    100_000
+}
+
+fn election_timeout_min_ms() -> u64 {
+    1_000
+}
+
+fn election_timeout_max_ms() -> u64 {
+    2_000
+}
+
+fn heartbeat_interval_ms() -> u64 {
+    250
+}
+
+fn rpc_timeout_ms() -> u64 {
+    5_000
+}
+
+mod peer_ids {
+    use super::*;
+
+    pub(super) fn serialize<S: serde::Serializer>(
+        peers: &BTreeMap<u64, String>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(peers.iter().map(|(id, address)| (id.to_string(), address)))
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<u64, String>, D::Error> {
+        use serde::de::Error;
+
+        let mut peers = BTreeMap::new();
+        for (id, address) in BTreeMap::<String, String>::deserialize(deserializer)? {
+            let id = id.parse::<u64>().map_err(D::Error::custom)?;
+            if peers.insert(id, address).is_some() {
+                return Err(D::Error::custom(format!("duplicate Raft peer ID {id}")));
+            }
+        }
+        Ok(peers)
+    }
+}
+
+/// Replicated metadata backed by OpenRaft and redb.
+///
+/// Lease grants and renewals persist deadlines. Automatic expiry starts with the
+/// leader-side expiry scheduler. Until then, leases stay active until revoked or
+/// an explicit expiry command is committed.
+///
+/// A write whose submission or reply is interrupted can return
+/// [`MetaError::Unavailable`] with an unknown outcome. It may still commit.
+/// The store retries only before submission or after an explicit pre-append
+/// rejection. API-level idempotency IDs are planned for milestone M2.
+pub struct RaftStore {
+    node: Node,
+    node_id: u64,
+    peers: BTreeMap<u64, BasicNode>,
+}
+
+impl RaftStore {
+    /// Opens the node's durable state and starts listening. Initialize a new cluster once.
+    pub async fn start(config: MetaConfig) -> Result<Self, MetaError> {
+        let listener = TcpListener::bind(config.listen)
+            .await
+            .map_err(unavailable)?;
+        Self::start_with_listener(config, listener).await
+    }
+
+    pub(crate) async fn start_with_listener(
+        config: MetaConfig,
+        listener: TcpListener,
+    ) -> Result<Self, MetaError> {
+        if config.data_dir.as_os_str().is_empty() {
+            return Err(MetaError::InvalidArgument(
+                "Raft data directory is empty".into(),
+            ));
+        }
+        for address in config.peers.values() {
+            Network::validate_address(address)?;
+        }
+        let node = Node::start(&config, listener).await?;
+        let peers = config
+            .peers
+            .into_iter()
+            .map(|(id, address)| (id, BasicNode::new(address)))
+            .collect();
+        Ok(Self::from_node(node, peers))
+    }
+
+    pub(crate) fn from_node(node: Node, peers: BTreeMap<u64, BasicNode>) -> Self {
+        Self {
+            node_id: *node.raft.node_id(),
+            node,
+            peers,
+        }
+    }
+
+    /// Bootstraps a new cluster from the configured initial voter set, including this node.
+    pub async fn initialize(&self) -> Result<(), MetaError> {
+        if !self.peers.contains_key(&self.node_id) {
+            return Err(MetaError::InvalidArgument(
+                "initial voters must include the local Raft node".into(),
+            ));
+        }
+        timeout(
+            self.node.rpc_timeout,
+            self.node.raft.initialize(self.peers.clone()),
+        )
+        .await
+        .map_err(unavailable)?
+        .map_err(unavailable)
+    }
+
+    /// Returns the address bound by the gRPC listener.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.node.address
+    }
+
+    /// Stops accepting requests and waits for the Raft node to shut down.
+    pub async fn shutdown(mut self) -> Result<(), MetaError> {
+        self.node.shutdown().await
+    }
+
+    pub(crate) async fn propose(&self, command: Command) -> CommandResult {
+        self.propose_until(command, Instant::now() + self.node.rpc_timeout)
+            .await
+    }
+
+    async fn propose_until(&self, command: Command, until: Instant) -> CommandResult {
+        let mut metrics = self.node.raft.metrics();
+        let mut last_progress = None;
+        let mut attempted = BTreeSet::new();
+        let mut redirect = None;
+        let mut last_error = MetaError::NotLeader { leader: None };
+        while Instant::now() < until {
+            let (progress, known) = {
+                let current = metrics.borrow_and_update();
+                let known = current.current_leader.and_then(|id| {
+                    current
+                        .membership_config
+                        .get_node(&id)
+                        .map(|node| (id, node.addr.clone()))
+                });
+                let progress = (
+                    current.vote,
+                    current.last_leader_contact,
+                    current.last_quorum_acked,
+                    known.clone(),
+                );
+                (progress, known)
+            };
+            if last_progress.as_ref() != Some(&progress) {
+                // Prefer a newly observed leader over a redirect from an older attempt.
+                if let (Some((vote, _, _, previous_leader)), Some(known)) = (&last_progress, &known)
+                {
+                    if *vote != progress.0 || previous_leader.as_ref() != Some(known) {
+                        redirect = None;
+                    }
+                }
+                last_progress = Some(progress);
+                attempted.clear();
+            }
+
+            let target = redirect
+                .take()
+                .into_iter()
+                .chain(known)
+                .find(|target| attempted.insert(target.clone()));
+            let Some((id, address)) = target else {
+                match timeout_at(until, metrics.changed()).await {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(error)) => return Err(unavailable(error)),
+                    Err(_) => break,
+                }
+            };
+
+            let result = if id == self.node_id {
+                node::write(&self.node.raft, command.clone(), until).await
+            } else {
+                self.node.network.forward(&address, &command, until).await
+            };
+            match result {
+                Ok(result) => return result,
+                Err(WriteFailure::Rejected(forward)) => {
+                    let leader = forward.leader_node.map(|node| node.addr);
+                    redirect = forward.leader_id.zip(leader.clone());
+                    last_error = MetaError::NotLeader { leader };
+                }
+                Err(WriteFailure::NotSent(error)) => last_error = unavailable(error),
+                Err(WriteFailure::Unknown(error)) => {
+                    return Err(unavailable(format!("write outcome unknown: {error}")));
+                }
+            }
+        }
+        Err(last_error)
+    }
+
+    async fn read_barrier(&self) -> Result<(), MetaError> {
+        self.read_barrier_until(Instant::now() + self.node.rpc_timeout)
+            .await
+    }
+
+    async fn read_barrier_until(&self, until: Instant) -> Result<(), MetaError> {
+        let node = &self.node;
+        let mut metrics = node.raft.metrics();
+        let mut last_error = unavailable("waiting for the read barrier");
+        let result = timeout_at(until, async {
+            loop {
+                metrics.borrow_and_update();
+                let remaining = || until.saturating_duration_since(Instant::now());
+                let result = match node::read_index(&node.raft, remaining()).await {
+                    Ok(_) => return Ok(()),
+                    Err(MetaError::NotLeader {
+                        leader: Some(address),
+                    }) => node.network.read_index(&address, remaining()).await,
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(log_id) => {
+                        last_error =
+                            unavailable("waiting for the local state machine to apply ReadIndex");
+                        node.raft
+                            .wait(Some(remaining()))
+                            .applied_index_at_least(Some(log_id.index), "apply through ReadIndex")
+                            .await
+                            .map_err(unavailable)?;
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        // ReadIndex does not submit a mutation, so a failed read can be repeated.
+                        last_error = error;
+                        metrics.changed().await.map_err(unavailable)?;
+                    }
+                }
+            }
+        })
+        .await;
+        result.unwrap_or(Err(last_error))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn node(&self) -> &Node {
+        &self.node
+    }
+}
+
+#[async_trait]
+impl MetaStore for RaftStore {
+    async fn get(&self, key: &[u8]) -> Result<Option<KeyValue>, MetaError> {
+        validate_key(key)?;
+        self.read_barrier().await?;
+        self.node.state.get(key)
+    }
+
+    async fn range(
+        &self,
+        prefix: &[u8],
+        limit: usize,
+    ) -> Result<(Vec<KeyValue>, Revision), MetaError> {
+        validate_prefix(prefix)?;
+        self.read_barrier().await?;
+        self.node.state.range(prefix, limit)
+    }
+
+    async fn put(
+        &self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+        lease: Option<LeaseId>,
+    ) -> Result<Revision, MetaError> {
+        validate_key(&key)?;
+        crate::apply::validate_value(&value)?;
+        match self.propose(Command::Put { key, value, lease }).await? {
+            CommandResponse::Revision(revision) => Ok(revision),
+            response => Err(unexpected(response)),
+        }
+    }
+
+    async fn delete(&self, key: Vec<u8>) -> Result<Revision, MetaError> {
+        validate_key(&key)?;
+        match self.propose(Command::Delete { key }).await? {
+            CommandResponse::Revision(revision) => Ok(revision),
+            response => Err(unexpected(response)),
+        }
+    }
+
+    async fn txn(
+        &self,
+        compares: Vec<Compare>,
+        success: Vec<Op>,
+        failure: Vec<Op>,
+    ) -> Result<TxnResult, MetaError> {
+        crate::apply::validate_txn(&compares, &success, &failure)?;
+        match self
+            .propose(Command::Txn {
+                compares,
+                success,
+                failure,
+            })
+            .await?
+        {
+            CommandResponse::Txn(result) => Ok(result),
+            response => Err(unexpected(response)),
+        }
+    }
+
+    async fn lease_grant(&self, ttl_s: u32) -> Result<LeaseId, MetaError> {
+        crate::apply::validate_ttl(ttl_s)?;
+        let mut bytes = [0; size_of::<LeaseId>()];
+        rustls::crypto::aws_lc_rs::default_provider()
+            .secure_random
+            .fill(&mut bytes)
+            .map_err(|_| unavailable("could not generate lease ID"))?;
+        let id = LeaseId::from_le_bytes(bytes);
+        let deadline = lease_deadline(ttl_s)?;
+        match self
+            .propose(Command::LeaseGrant {
+                id,
+                ttl_s,
+                deadline,
+            })
+            .await?
+        {
+            CommandResponse::LeaseGranted(id) => Ok(id),
+            response => Err(unexpected(response)),
+        }
+    }
+
+    async fn lease_keepalive(&self, id: LeaseId) -> Result<u32, MetaError> {
+        let until = Instant::now() + self.node.rpc_timeout;
+        self.read_barrier_until(until).await?;
+        let ttl_s = self
+            .node
+            .state
+            .lease(id)?
+            .ok_or(MetaError::LeaseNotFound(id))?
+            .ttl_s;
+        let deadline = lease_deadline(ttl_s)?;
+        match self
+            .propose(Command::LeaseKeepalive { id, deadline })
+            .await?
+        {
+            CommandResponse::LeaseKeptAlive(ttl_s) => Ok(ttl_s),
+            response => Err(unexpected(response)),
+        }
+    }
+
+    async fn lease_revoke(&self, id: LeaseId) -> Result<(), MetaError> {
+        match self.propose(Command::LeaseRevoke { id }).await? {
+            CommandResponse::Done => Ok(()),
+            response => Err(unexpected(response)),
+        }
+    }
+
+    async fn watch(&self, prefix: &[u8], from: Revision) -> Result<WatchStream, MetaError> {
+        self.node.state.watch(prefix, from).await
+    }
+}
+
+fn lease_deadline(ttl_s: u32) -> Result<u64, MetaError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(unavailable)?;
+    u64::try_from(now.as_millis() + u128::from(ttl_s) * 1_000).map_err(unavailable)
+}
+
+fn unexpected(response: CommandResponse) -> MetaError {
+    unavailable(format!("unexpected Raft command response: {response:?}"))
+}

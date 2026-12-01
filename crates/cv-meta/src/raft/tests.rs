@@ -30,6 +30,15 @@ fn sync_redb_parent_directory() {
     sync_parent(&dir.path().join("store.redb")).unwrap();
 }
 
+#[test]
+fn durable_directory_helper_creates_nested_redb_stores() {
+    let root = TempDir::new().unwrap();
+    let data_dir = root.path().join("new/levels/meta");
+    super::create_dir_durable(&data_dir).unwrap();
+    drop(open(&data_dir).unwrap());
+    open(&data_dir).unwrap();
+}
+
 fn open(dir: &Path) -> io::Result<(RedbLogStore, RedbStateMachine)> {
     Ok((
         RedbLogStore::open(dir.join("log.redb"))?,
@@ -556,4 +565,40 @@ async fn apply_parity_with_memstore() {
         }
         assert!(watch.next().now_or_never().is_none());
     }
+}
+
+#[tokio::test]
+async fn persistent_watch_bounds_live_backlog_and_drains_replay() {
+    let dir = TempDir::new().unwrap();
+    let (_, mut state) = open(dir.path()).unwrap();
+    apply(&mut state, [entry(1, put(b"watched/a", b"first", None))]).await;
+    let mut slow = state.watch(b"watched/", 1).await.unwrap();
+    let mut unrelated = state.watch(b"other/", 2).await.unwrap();
+    let value = vec![0; 1024 * 1024];
+    for index in 2..=17 {
+        apply(&mut state, [entry(index, put(b"watched/a", &value, None))]).await;
+    }
+    let mut replay = state.watch(b"watched/", 16).await.unwrap();
+    apply(
+        &mut state,
+        [
+            entry(18, Command::Compact { floor: 16 }),
+            entry(19, put(b"other/a", b"live", None)),
+        ],
+    )
+    .await;
+    state.close_watches();
+
+    assert_eq!(
+        slow.next().await,
+        Some(Err(MetaError::Compacted { floor: 16 }))
+    );
+    assert_eq!(slow.next().await, None);
+    assert_eq!(replay.next().await.unwrap().unwrap().revision, 16);
+    assert_eq!(replay.next().await.unwrap().unwrap().revision, 17);
+    assert!(matches!(
+        replay.next().await,
+        Some(Err(MetaError::Unavailable(_)))
+    ));
+    assert_eq!(unrelated.next().await.unwrap().unwrap().revision, 18);
 }

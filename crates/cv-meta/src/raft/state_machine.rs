@@ -18,12 +18,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     apply::{self, ApplyStorage},
-    KeyValue, LeaseId, MetaError, Op, Revision, WatchBatch, WatchEvent,
+    watch::{event_key, event_size, WatchCursor, DEFAULT_WATCH_BUFFER_BYTES},
+    KeyValue, LeaseId, MetaError, Op, Revision, WatchBatch, WatchEvent, WatchStream,
 };
 
 use super::{
-    blocking, decode, durable_write, invalid_data, read_value, sync_parent, write_value, Command,
-    CommandResponse, CommandResult, Lease, TypeConfig,
+    blocking, decode, durable_write, invalid_data, read_value, sync_parent, watch::Watches,
+    write_value, Command, CommandResponse, CommandResult, Lease, TypeConfig,
 };
 
 const KV: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kv");
@@ -138,8 +139,10 @@ impl SnapshotPayload {
 }
 
 /// A persistent state machine for committed metadata commands.
+#[derive(Clone)]
 pub struct RedbStateMachine {
     db: Arc<Database>,
+    watches: Arc<Watches>,
     // The durable tables can rebuild a snapshot when OpenRaft recovers purged logs.
     current_snapshot: Arc<Mutex<Option<Snapshot>>>,
 }
@@ -161,6 +164,7 @@ impl RedbStateMachine {
         sync_parent(path)?;
         Ok(Self {
             db: Arc::new(db),
+            watches: Arc::default(),
             current_snapshot: Arc::default(),
         })
     }
@@ -193,6 +197,84 @@ impl RedbStateMachine {
         lease_rows(&txn.open_table(LEASES).map_err(storage_error)?).map_err(storage_error)
     }
 
+    pub(crate) fn lease(&self, id: LeaseId) -> Result<Option<Lease>, MetaError> {
+        let txn = self.db.begin_read().map_err(storage_error)?;
+        read_value(&txn.open_table(LEASES).map_err(storage_error)?, id).map_err(storage_error)
+    }
+
+    pub(crate) async fn watch(
+        &self,
+        prefix: &[u8],
+        from: Revision,
+    ) -> Result<WatchStream, MetaError> {
+        Watches::subscribe(self, &self.watches, prefix, from).await
+    }
+
+    pub(super) fn watch_start(&self, from: Revision) -> Result<Revision, MetaError> {
+        let txn = self.db.begin_read().map_err(storage_error)?;
+        let state = StateMeta::read(&txn.open_table(META).map_err(storage_error)?)
+            .map_err(storage_error)?;
+        if from < state.floor {
+            return Err(MetaError::Compacted { floor: state.floor });
+        }
+        Ok(state.revision)
+    }
+
+    pub(super) fn watch_next(
+        &self,
+        cursor: &mut WatchCursor,
+    ) -> Result<Option<WatchBatch>, MetaError> {
+        let txn = self.db.begin_read().map_err(storage_error)?;
+        let state = StateMeta::read(&txn.open_table(META).map_err(storage_error)?)
+            .map_err(storage_error)?;
+        let compacted = MetaError::Compacted { floor: state.floor };
+        if cursor.overflowed || cursor.next < state.floor {
+            return Err(compacted);
+        }
+
+        let table = txn.open_table(HISTORY).map_err(storage_error)?;
+        let mut batch: Option<WatchBatch> = None;
+        let mut bytes = size_of::<WatchBatch>();
+        for row in table.range((cursor.next, 0)..).map_err(storage_error)? {
+            let (key, value) = row.map_err(storage_error)?;
+            let (revision, _) = key.value();
+            if batch
+                .as_ref()
+                .is_some_and(|batch| batch.revision != revision)
+            {
+                break;
+            }
+            let event: WatchEvent = decode(value.value()).map_err(storage_error)?;
+            if !event_key(&event).starts_with(&cursor.prefix) {
+                continue;
+            }
+            bytes = bytes.saturating_add(event_size(&event));
+            if bytes > DEFAULT_WATCH_BUFFER_BYTES {
+                return Err(compacted);
+            }
+            batch
+                .get_or_insert_with(|| WatchBatch {
+                    revision,
+                    events: Vec::new(),
+                })
+                .events
+                .push(event);
+        }
+        if let Some(batch) = &batch {
+            cursor.next = batch.revision + 1;
+            if batch.revision > cursor.replay_through {
+                cursor.pending_bytes -= bytes;
+            }
+        } else {
+            cursor.next = cursor.next.max(state.revision + 1);
+        }
+        Ok(batch)
+    }
+
+    pub(crate) fn close_watches(&self) {
+        self.watches.close();
+    }
+
     /// Reads complete retained watch batches from the inclusive revision.
     pub fn watch_history(&self, from: Revision) -> Result<Vec<WatchBatch>, MetaError> {
         let txn = self.db.begin_read().map_err(storage_error)?;
@@ -216,7 +298,7 @@ impl RedbStateMachine {
         &self,
         entries: Vec<EntryResponder<TypeConfig>>,
     ) -> io::Result<Vec<PendingResponse>> {
-        apply_batch(&self.db, entries)
+        apply_batch(&self.db, &self.watches, entries)
     }
 }
 
@@ -241,7 +323,8 @@ impl RaftStateMachine<TypeConfig> for RedbStateMachine {
             return Ok(());
         }
         let db = Arc::clone(&self.db);
-        let responses = blocking(move || apply_batch(&db, entries)).await?;
+        let watches = Arc::clone(&self.watches);
+        let responses = blocking(move || apply_batch(&db, &watches, entries)).await?;
         for (responder, response) in responses {
             if let Some(responder) = responder {
                 responder.send(response);
@@ -266,6 +349,7 @@ impl RaftStateMachine<TypeConfig> for RedbStateMachine {
         let db = Arc::clone(&self.db);
         let current_snapshot = Arc::clone(&self.current_snapshot);
         let meta = meta.clone();
+        let watches = Arc::clone(&self.watches);
         blocking(move || {
             let bytes = snapshot
                 .strip_prefix(SNAPSHOT_HEADER)
@@ -305,14 +389,19 @@ impl RaftStateMachine<TypeConfig> for RedbStateMachine {
                     write_value(&mut leases, id, &lease)?;
                 }
                 let mut history = txn.open_table(HISTORY).map_err(io::Error::other)?;
-                for batch in payload.history {
-                    write_history(&mut history, batch.revision, batch.events)?;
+                for batch in &payload.history {
+                    write_history(&mut history, batch.revision, &batch.events)?;
                 }
                 let mut table = txn.open_table(META).map_err(io::Error::other)?;
                 write_value(&mut table, STATE, &payload.state)?;
             }
+            let mut subscriptions = watches.lock();
             txn.commit().map_err(io::Error::other)?;
+            subscriptions.observe(&payload.history, previous.revision);
             *current = Some(Snapshot { meta, snapshot });
+            drop(current);
+            drop(subscriptions);
+            watches.notify();
             Ok(())
         })
         .await
@@ -367,17 +456,28 @@ impl RaftSnapshotBuilder<TypeConfig> for RedbSnapshotBuilder {
 
 fn apply_batch(
     db: &Database,
+    watches: &Watches,
     entries: Vec<EntryResponder<TypeConfig>>,
 ) -> io::Result<Vec<PendingResponse>> {
     let txn = durable_write(db)?;
     let mut responses = Vec::with_capacity(entries.len());
+    // Serialize registration and cursor reads with commit and the live backlog update.
+    let mut subscriptions = watches.lock();
+    let mut batches = Vec::new();
+    let watch_batches = (!subscriptions.is_empty()).then_some(&mut batches);
+    let previous;
+    let changed;
     {
         let mut table = txn.open_table(META).map_err(io::Error::other)?;
+        let state = StateMeta::read(&table)?;
+        previous = state.revision;
+        let previous_floor = state.floor;
         let mut storage = ApplyTables {
             kv: txn.open_table(KV).map_err(io::Error::other)?,
             leases: txn.open_table(LEASES).map_err(io::Error::other)?,
             history: txn.open_table(HISTORY).map_err(io::Error::other)?,
-            state: StateMeta::read(&table)?,
+            state,
+            watch_batches,
         };
 
         for (entry, responder) in entries {
@@ -409,8 +509,14 @@ fn apply_batch(
             responses.push((responder, response));
         }
         write_value(&mut table, STATE, &storage.state)?;
+        changed = storage.state.revision != previous || storage.state.floor != previous_floor;
     }
     txn.commit().map_err(io::Error::other)?;
+    subscriptions.observe(&batches, previous);
+    drop(subscriptions);
+    if changed {
+        watches.notify();
+    }
     Ok(responses)
 }
 
@@ -419,6 +525,7 @@ struct ApplyTables<'a> {
     leases: Table<'a, LeaseId, &'static [u8]>,
     history: Table<'a, (Revision, u64), &'static [u8]>,
     state: StateMeta,
+    watch_batches: Option<&'a mut Vec<WatchBatch>>,
 }
 
 impl ApplyTables<'_> {
@@ -536,7 +643,11 @@ impl ApplyStorage for ApplyTables<'_> {
         revision: Revision,
         events: Vec<WatchEvent>,
     ) -> Result<(), MetaError> {
-        write_history(&mut self.history, revision, events).map_err(storage_error)
+        write_history(&mut self.history, revision, &events).map_err(storage_error)?;
+        if let Some(batches) = &mut self.watch_batches {
+            batches.push(WatchBatch { revision, events });
+        }
+        Ok(())
     }
 }
 
@@ -600,7 +711,7 @@ fn history_rows(
 fn write_history(
     table: &mut Table<'_, (Revision, u64), &'static [u8]>,
     revision: Revision,
-    events: Vec<WatchEvent>,
+    events: &[WatchEvent],
 ) -> io::Result<()> {
     for (position, event) in events.iter().enumerate() {
         write_value(table, (revision, position as u64), event)?;
