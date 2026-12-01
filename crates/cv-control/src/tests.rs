@@ -104,7 +104,7 @@ impl Fixture {
         token(&json_body(response).await)
     }
 
-    async fn account_token(&self, name: &str, role: Option<&str>) -> String {
+    async fn account_credentials(&self, name: &str, role: Option<&str>) -> (String, String) {
         let account = self
             .repo
             .create_service_account(ADMIN_PROJECT, name)
@@ -122,15 +122,41 @@ impl Fixture {
             });
             self.repo.set_iam_policy(&target, policy).await.unwrap();
         }
-        let (key, secret) = self.repo.create_access_key(&account.email).await.unwrap();
+        self.repo.create_access_key(&account.email).await.unwrap()
+    }
+
+    async fn account_token(&self, name: &str, role: Option<&str>) -> String {
+        let (key, secret) = self.account_credentials(name, role).await;
+        self.exchange(&key, &secret).await
+    }
+
+    async fn exchange(&self, key: &str, secret: &str) -> String {
         let response = self
             .app
             .clone()
-            .oneshot(token_request(&key, &secret, false))
+            .oneshot(token_request(key, secret, false))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         token(&json_body(response).await)
+    }
+
+    async fn issue_key(&self, bearer: &str, account: &str) -> (String, String) {
+        let path = format!("{}/keys", account_path(account));
+        let response = self
+            .request(
+                Method::POST,
+                &path,
+                Some(bearer),
+                Some(json!({"requestId": Uuid::new_v4()})),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = json_body(response).await;
+        (
+            body["keyId"].as_str().unwrap().into(),
+            body["secret"].as_str().unwrap().into(),
+        )
     }
 
     async fn request(
@@ -300,6 +326,7 @@ async fn token_exchange_then_authorized_call() {
     let email = format!("{ADMIN_ACCOUNT}@{ADMIN_PROJECT}.iam.cloudverve.internal");
     let account = fixture.repo.get_service_account(&email).await.unwrap();
     assert_eq!(claims.sub, format!("serviceAccount:{email}"));
+    assert_eq!(claims.cv_epoch, Some(0));
     assert_eq!(claims.uid.as_deref(), Some(account.uid.as_str()));
     assert_eq!(claims.exp - claims.iat, 3600);
     let project = format!("/v1/projects/{ADMIN_PROJECT}");
@@ -675,7 +702,8 @@ async fn init_admin_idempotent() {
         .verify_access_key(&another_key, &another_secret)
         .await
         .unwrap();
-    assert_eq!(initial, forced);
+    assert_eq!(initial.member(), forced.member());
+    assert_eq!(forced.credential_epoch(), initial.credential_epoch() + 1);
     assert_eq!(
         fixture
             .repo
@@ -1032,6 +1060,10 @@ fn member_for(account: &str) -> String {
     format!("serviceAccount:{account}@{ADMIN_PROJECT}.iam.cloudverve.internal")
 }
 
+fn account_path(name: &str) -> String {
+    format!("/v1/projects/{ADMIN_PROJECT}/serviceAccounts/{name}@{ADMIN_PROJECT}.iam.cloudverve.internal")
+}
+
 #[tokio::test]
 async fn project_owner_cannot_create_projects() {
     let fixture = Fixture::memory();
@@ -1144,6 +1176,15 @@ async fn org_policy_inherited() {
             .request(Method::GET, project, Some(&reader), None)
             .await
             .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let (key, secret) = fixture.issue_key(&admin, "org-reader").await;
+    let reader = fixture.exchange(&key, &secret).await;
+    assert_eq!(
+        fixture
+            .request(Method::GET, project, Some(&reader), None)
+            .await
+            .status(),
         StatusCode::OK
     );
     assert_eq!(
@@ -1159,7 +1200,11 @@ async fn org_policy_inherited() {
 async fn other_principal_cannot_poll_creation_operation() {
     let fixture = Fixture::memory();
     let admin = fixture.admin_token().await;
-    let creator = fixture.account_token("creator", None).await;
+    fixture
+        .repo
+        .create_service_account(ADMIN_PROJECT, "creator")
+        .await
+        .unwrap();
     let project_owner = fixture
         .account_token("project-owner", Some("roles/owner"))
         .await;
@@ -1170,6 +1215,8 @@ async fn other_principal_cannot_poll_creation_operation() {
     }));
     let response = set_org_policy(&fixture, &admin, delegated).await;
     assert_eq!(response.status(), StatusCode::OK);
+    let (key, secret) = fixture.issue_key(&admin, "creator").await;
+    let creator = fixture.exchange(&key, &secret).await;
     let created = fixture
         .submit("delegated-project", &creator, Uuid::new_v4())
         .await;
@@ -1449,18 +1496,11 @@ async fn bootstrap_secret_file_is_exclusive_and_removed_on_conflict() {
     .unwrap();
     let (additional_key, additional_secret) = read_credential(fs::read(&additional).unwrap());
     assert_ne!(additional_key, key);
-    assert_eq!(
-        fixture.repo.verify_access_key(&key, &secret).await.unwrap(),
-        original
-    );
-    assert_eq!(
-        fixture
-            .repo
-            .verify_access_key(&additional_key, &additional_secret)
-            .await
-            .unwrap(),
-        original
-    );
+    for (key, secret) in [(&key, &secret), (&additional_key, &additional_secret)] {
+        let retained = fixture.repo.verify_access_key(key, secret).await.unwrap();
+        assert_eq!(retained.member(), original.member());
+        assert_eq!(retained.credential_epoch(), original.credential_epoch() + 1);
+    }
 
     let conflicted = Fixture::memory();
     conflicted.repo.create_project(ADMIN_PROJECT).await.unwrap();
@@ -1598,4 +1638,426 @@ async fn legacy_project_creation_receipt_is_replayable_by_root_creator() {
             .status(),
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn project_owner_cannot_mint_keys_for_org_bound_sa() {
+    let fixture = Fixture::memory();
+    let admin = fixture.admin_token().await;
+    let owner = fixture
+        .account_token("project-owner", Some("roles/owner"))
+        .await;
+    fixture
+        .repo
+        .create_service_account(ADMIN_PROJECT, "org-owner")
+        .await
+        .unwrap();
+    let mut policy = org_policy(&fixture, &admin).await;
+    policy["bindings"].as_array_mut().unwrap().push(json!({
+        "role": "roles/owner", "members": [member_for("org-owner")],
+    }));
+    assert_eq!(
+        set_org_policy(&fixture, &admin, policy).await.status(),
+        StatusCode::OK
+    );
+    let (issued, _) = fixture.issue_key(&admin, "org-owner").await;
+    let account = account_path("org-owner");
+    let revoke = format!("{account}/keys/{issued}?requestId={}", Uuid::new_v4());
+    let delete = format!("{account}?requestId={}", Uuid::new_v4());
+    let request = json!({"requestId": Uuid::new_v4()});
+    for (method, path, body) in [
+        (
+            Method::POST,
+            format!("{account}/keys"),
+            Some(request.clone()),
+        ),
+        (Method::DELETE, revoke, None),
+        (
+            Method::PATCH,
+            account.clone(),
+            Some(json!({"requestId": Uuid::new_v4(), "disabled": true})),
+        ),
+        (
+            Method::PATCH,
+            account.clone(),
+            Some(json!({"requestId": Uuid::new_v4(), "disabled": false})),
+        ),
+        (Method::DELETE, delete, None),
+    ] {
+        assert_eq!(
+            fixture
+                .request(method, &path, Some(&owner), body)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    let response = fixture.request(Method::POST, &format!("{account}:testIamPermissions"), Some(&owner), Some(json!({
+        "permissions": [
+            "iam.serviceAccounts.get", "iam.serviceAccountKeys.create", "iam.serviceAccountKeys.delete",
+            "iam.serviceAccounts.actAs", "iam.serviceAccounts.getAccessToken", "iam.serviceAccounts.signJwt",
+            "iam.serviceAccounts.disable", "iam.serviceAccounts.enable", "iam.serviceAccounts.delete"
+        ]
+    }))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(response).await["permissions"],
+        json!(["iam.serviceAccounts.get"])
+    );
+}
+
+#[tokio::test]
+async fn project_owner_can_manage_ordinary_sa() {
+    let fixture = Fixture::memory();
+    fixture.bootstrap().await;
+    let owner = fixture
+        .account_token("project-owner", Some("roles/owner"))
+        .await;
+    fixture
+        .repo
+        .create_service_account(ADMIN_PROJECT, "ordinary")
+        .await
+        .unwrap();
+    let (key, _) = fixture.issue_key(&owner, "ordinary").await;
+    let account = account_path("ordinary");
+    let revoke = format!("{account}/keys/{key}?requestId={}", Uuid::new_v4());
+    assert_eq!(
+        fixture
+            .request(Method::DELETE, &revoke, Some(&owner), None)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    for disabled in [true, false] {
+        let response = fixture
+            .request(
+                Method::PATCH,
+                &account,
+                Some(&owner),
+                Some(json!({
+                    "requestId": Uuid::new_v4(), "disabled": disabled,
+                })),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_body(response).await["disabled"], disabled);
+    }
+    let delete = format!("{account}?requestId={}", Uuid::new_v4());
+    assert_eq!(
+        fixture
+            .request(Method::DELETE, &delete, Some(&owner), None)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+}
+
+#[tokio::test]
+async fn promotion_invalidates_prior_tokens_and_keys() {
+    let fixture = Fixture::memory();
+    let admin = fixture.admin_token().await;
+    let (mut key, mut secret) = fixture
+        .account_credentials("candidate", Some("roles/viewer"))
+        .await;
+    let mut previous_token = fixture.exchange(&key, &secret).await;
+    // An account already bound at the root must rotate again when it gains another role.
+    for (role, epoch) in [("roles/viewer", 1), (cv_iam::ORGANIZATION_ADMIN, 2)] {
+        let mut policy = org_policy(&fixture, &admin).await;
+        policy["bindings"].as_array_mut().unwrap().push(json!({
+            "role": role, "members": [member_for("candidate")],
+        }));
+        assert_eq!(
+            set_org_policy(&fixture, &admin, policy).await.status(),
+            StatusCode::OK
+        );
+        let exchange = fixture
+            .app
+            .clone()
+            .oneshot(token_request(&key, &secret, false))
+            .await
+            .unwrap();
+        assert_eq!(exchange.status(), StatusCode::UNAUTHORIZED);
+        let response = fixture
+            .request(
+                Method::GET,
+                &format!("/v1/projects/{ADMIN_PROJECT}"),
+                Some(&previous_token),
+                None,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            json_body(response).await["error"]["message"],
+            "Valid bearer token required"
+        );
+
+        (key, secret) = fixture.issue_key(&admin, "candidate").await;
+        assert_eq!(
+            fixture
+                .repo
+                .verify_access_key(&key, &secret)
+                .await
+                .unwrap()
+                .credential_epoch(),
+            epoch
+        );
+        previous_token = fixture.exchange(&key, &secret).await;
+    }
+    let policy = org_policy(&fixture, &previous_token).await;
+    assert!(policy["bindings"].as_array().unwrap().len() >= 2);
+}
+
+#[tokio::test]
+async fn rotation_invalidates_prior_tokens() {
+    let fixture = Fixture::memory();
+    let (key, secret) = fixture.bootstrap().await;
+    let previous_token = fixture.exchange(&key, &secret).await;
+    let mut output = Vec::new();
+    init_admin(
+        fixture.store.as_ref(),
+        &fixture.repo,
+        true,
+        true,
+        Destination::Writer(&mut output),
+    )
+    .await
+    .unwrap();
+    let rejected = fixture
+        .request(
+            Method::POST,
+            "/v1/organizations/root:getIamPolicy",
+            Some(&previous_token),
+            None,
+        )
+        .await;
+    assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        json_body(rejected).await["error"]["message"],
+        "Valid bearer token required"
+    );
+    // Keeping the key permits re-exchange, and that token carries the new epoch.
+    let retained = fixture.exchange(&key, &secret).await;
+    assert!(!org_policy(&fixture, &retained).await["bindings"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let (new_key, new_secret) = read_credential(output);
+    assert_eq!(
+        fixture
+            .repo
+            .verify_access_key(&new_key, &new_secret)
+            .await
+            .unwrap()
+            .credential_epoch(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn revoking_last_admin_key_rejected() {
+    let fixture = Fixture::memory();
+    let (key, secret) = fixture.bootstrap().await;
+    let admin = fixture.exchange(&key, &secret).await;
+    fixture
+        .repo
+        .create_service_account(ADMIN_PROJECT, "backup")
+        .await
+        .unwrap();
+    let mut policy = org_policy(&fixture, &admin).await;
+    policy["bindings"].as_array_mut().unwrap().push(json!({
+        "role": cv_iam::ORGANIZATION_ADMIN, "members": [member_for("backup")],
+    }));
+    assert_eq!(
+        set_org_policy(&fixture, &admin, policy).await.status(),
+        StatusCode::OK
+    );
+
+    let endpoint = format!(
+        "{}/keys/{key}?requestId={}",
+        account_path(ADMIN_ACCOUNT),
+        Uuid::new_v4()
+    );
+    let response = fixture
+        .request(Method::DELETE, &endpoint, Some(&admin), None)
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json_body(response).await["error"]["status"],
+        "FAILED_PRECONDITION"
+    );
+    assert!(matches!(
+        fixture.repo.delete_access_key(&key).await,
+        Err(cv_iam::IamError::FailedPrecondition(_))
+    ));
+    assert!(fixture.repo.verify_access_key(&key, &secret).await.is_ok());
+
+    fixture.issue_key(&admin, "backup").await;
+    assert_eq!(
+        fixture
+            .request(Method::DELETE, &endpoint, Some(&admin), None)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(matches!(
+        fixture.repo.verify_access_key(&key, &secret).await,
+        Err(cv_iam::IamError::Unauthenticated)
+    ));
+}
+
+#[tokio::test]
+async fn disabling_last_admin_rejected() {
+    let fixture = Fixture::memory();
+    let admin = fixture.admin_token().await;
+    const USER: &str = "user:org-operator@example.internal";
+    let mut policy = org_policy(&fixture, &admin).await;
+    policy["bindings"].as_array_mut().unwrap().push(json!({
+        "role": "roles/iam.serviceAccountAdmin", "members": [USER],
+    }));
+    assert_eq!(
+        set_org_policy(&fixture, &admin, policy).await.status(),
+        StatusCode::OK
+    );
+    let operator = cv_token::mint(
+        fixture.key.as_ref(),
+        &Claims::new(ISSUER, USER, AUDIENCE),
+        TokenType::Access,
+    )
+    .unwrap();
+    let response = fixture
+        .request(
+            Method::PATCH,
+            &account_path(ADMIN_ACCOUNT),
+            Some(&operator),
+            Some(json!({
+                "requestId": Uuid::new_v4(), "disabled": true,
+            })),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json_body(response).await["error"]["status"],
+        "FAILED_PRECONDITION"
+    );
+    assert!(!org_policy(&fixture, &admin).await["bindings"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn legacy_bootstrap_promotion_invalidates_prior_credentials() {
+    let fixture = Fixture::memory();
+    let project = LEGACY_CREATION_PARENT;
+    let resource = format!("projects/{project}");
+    fixture.repo.create_project(project).await.unwrap();
+    let account = fixture
+        .repo
+        .create_service_account(project, ADMIN_ACCOUNT)
+        .await
+        .unwrap();
+    let member = Member::ServiceAccount {
+        email: account.email.clone(),
+        uid: None,
+    };
+    let mut policy = fixture.repo.get_iam_policy(&resource).await.unwrap();
+    policy.bindings.push(Binding {
+        role: "roles/owner".into(),
+        members: vec![member.clone()],
+    });
+    fixture
+        .repo
+        .set_iam_policy(&resource, policy)
+        .await
+        .unwrap();
+    fixture
+        .store
+        .put(
+            b"/iam/bootstrap-owner".to_vec(),
+            serde_json::to_vec(&account).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+    let (legacy_key, legacy_secret) = fixture
+        .repo
+        .create_access_key(&account.email)
+        .await
+        .unwrap();
+    let mut claims = Claims::new(ISSUER, member.to_string(), AUDIENCE);
+    claims.uid = Some(account.uid);
+    let legacy = cv_token::mint(fixture.key.as_ref(), &claims, TokenType::Access).unwrap();
+    assert_eq!(
+        fixture
+            .request(Method::GET, &format!("/v1/{resource}"), Some(&legacy), None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    let mut output = Vec::new();
+    let keep = init_admin(
+        fixture.store.as_ref(),
+        &fixture.repo,
+        true,
+        true,
+        Destination::Writer(&mut output),
+    )
+    .await;
+    assert!(matches!(
+        keep.unwrap_err().downcast_ref::<cv_iam::IamError>(),
+        Some(cv_iam::IamError::FailedPrecondition(_))
+    ));
+    assert!(output.is_empty());
+    init_admin(
+        fixture.store.as_ref(),
+        &fixture.repo,
+        true,
+        false,
+        Destination::Writer(&mut output),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fixture
+            .request(Method::GET, &format!("/v1/{resource}"), Some(&legacy), None)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(matches!(
+        fixture
+            .repo
+            .verify_access_key(&legacy_key, &legacy_secret)
+            .await,
+        Err(cv_iam::IamError::Unauthenticated)
+    ));
+    let (key, secret) = read_credential(output);
+    let root_admin = fixture.exchange(&key, &secret).await;
+    org_policy(&fixture, &root_admin).await;
+}
+
+#[tokio::test]
+async fn root_policy_cannot_replace_last_admin_with_a_promoted_account() {
+    let fixture = Fixture::memory();
+    let admin = fixture.admin_token().await;
+    let (prior_key, prior_secret) = fixture.account_credentials("candidate", None).await;
+    let original = org_policy(&fixture, &admin).await;
+    let mut proposed = original.clone();
+    proposed["bindings"] = json!([{
+        "role": cv_iam::ORGANIZATION_ADMIN, "members": [member_for("candidate")],
+    }]);
+    let response = set_org_policy(&fixture, &admin, proposed).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json_body(response).await["error"]["status"],
+        "FAILED_PRECONDITION"
+    );
+    assert_eq!(org_policy(&fixture, &admin).await, original);
+    assert!(fixture
+        .repo
+        .verify_access_key(&prior_key, &prior_secret)
+        .await
+        .is_ok());
 }

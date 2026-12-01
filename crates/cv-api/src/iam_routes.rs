@@ -174,28 +174,7 @@ impl IamState {
             .policies
             .authorize_mutation(principal, resource, permission)
             .await?;
-        if let Some(fence) = fence? {
-            if matches!(
-                permission,
-                "iam.serviceAccountKeys.create" | "iam.serviceAccountKeys.delete"
-            ) {
-                let (root_caller, root_compares) =
-                    self.repo.root_credential_principal(&fence.email).await?;
-                compares.extend(root_compares);
-                if root_caller.is_some_and(|member| member.to_string() != principal.member) {
-                    compares.extend(
-                        self.policies
-                            .authorize_mutation(
-                                principal,
-                                ORGANIZATION_ROOT,
-                                "resourcemanager.organizations.setIamPolicy",
-                            )
-                            .await?,
-                    );
-                }
-            }
-            compares.push(fence.compare);
-        }
+        compares.extend(fence?.map(|fence| fence.compare));
         Ok(compares)
     }
 

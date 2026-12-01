@@ -8,7 +8,7 @@ use argon2::{
     Argon2,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use cv_meta::{Compare, MetaStore, Op, Revision};
+use cv_meta::{Compare, KeyValue, MetaStore, Op, Revision};
 use data_encoding::BASE32_NOPAD;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
@@ -19,9 +19,9 @@ use crate::{
 };
 
 use super::{
-    account_changed, account_key, account_mutation, invalid_argument, new_account, policy_key,
-    project_key, put, service_account_project, AccountRecord, IamError, IamMutation, IamRepo,
-    Result, ServiceAccount,
+    account_changed, account_key, account_mutation, invalid_argument, is_account, new_account,
+    organization_admins, policy_key, put, service_account_project, AccountRecord, IamError,
+    IamMutation, IamRepo, Result, ServiceAccount,
 };
 
 const MAX_KEYS: usize = 10;
@@ -225,6 +225,11 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         let mut ops = Vec::new();
         let root_key = policy_key(ORGANIZATION_ROOT);
         if compares.contains(&Compare::ModRevision(root_key.clone(), 0)) {
+            if keep_existing_keys {
+                return Err(IamError::FailedPrecondition(
+                    "Legacy bootstrap promotion requires revoking its existing keys".into(),
+                ));
+            }
             // Upgrade a cluster initialized before the organization policy existed.
             let legacy = self.policy_snapshot(&format!("projects/{project}")).await?;
             if !has_binding(&legacy.policy, "roles/owner", &member) {
@@ -235,10 +240,9 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         } else if !has_binding(&root.policy, ORGANIZATION_ADMIN, &member) {
             return Err(inactive_bootstrap_admin());
         }
+        account.advance_credential_epoch()?;
         if !keep_existing_keys {
-            ops.extend(account.key_ids.drain(..).map(|id| Op::Delete {
-                key: access_key(&id),
-            }));
+            ops.extend(account.revoke_all_keys());
         }
         let key = NewAccessKey::prepare(&account).await?;
         let plan = key.plan(project, &mut account, revision)?;
@@ -326,6 +330,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             vec![],
             Provenance::Native,
         )
+        .map(|principal| principal.with_credential_epoch(account.credential_epoch))
         .map_err(|_| IamError::Internal)
     }
 
@@ -335,91 +340,117 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         email: &str,
         key_id: &str,
     ) -> Result<IamMutation<()>> {
+        let email = canonical_email(email).map_err(invalid_argument)?;
+        let entry = self.require_access_key(key_id).await?;
+        let record = serde_json::from_slice::<AccessKeyRecord>(&entry.value)?;
+        if record.email != email {
+            return Err(key_not_found());
+        }
+        self.plan_key_revocation(key_id, &entry, &record).await
+    }
+
+    pub async fn delete_access_key(&self, key_id: &str) -> Result<()> {
+        let entry = self.require_access_key(key_id).await?;
+        let record = serde_json::from_slice::<AccessKeyRecord>(&entry.value)?;
+        loop {
+            let plan = self.plan_key_revocation(key_id, &entry, &record).await?;
+            match self.commit(plan, account_changed()).await {
+                Err(IamError::Aborted(_)) => {
+                    if self
+                        .store
+                        .get(&entry.key)
+                        .await?
+                        .is_none_or(|current| current.mod_revision != entry.mod_revision)
+                    {
+                        return Err(key_not_found());
+                    }
+                }
+                result => return result.map(|((), _)| ()),
+            }
+        }
+    }
+
+    async fn require_access_key(&self, key_id: &str) -> Result<KeyValue> {
         if !valid_key_id(key_id) {
             return Err(invalid_argument("invalid access key ID"));
         }
-        let email = canonical_email(email).map_err(invalid_argument)?;
-        let project = service_account_project(&email)?;
-        let (mut account, revision) = self.require_account(&email).await?;
-        let missing = || IamError::NotFound("access key not found".into());
+        self.store
+            .get(&access_key(key_id))
+            .await?
+            .ok_or_else(key_not_found)
+    }
+
+    async fn plan_key_revocation(
+        &self,
+        key_id: &str,
+        entry: &KeyValue,
+        record: &AccessKeyRecord,
+    ) -> Result<IamMutation<()>> {
+        let project = service_account_project(&record.email)?;
+        let (mut account, revision) = self
+            .find_account(&record.email)
+            .await?
+            .ok_or_else(key_not_found)?;
         let index = account
             .key_ids
             .iter()
             .position(|id| id == key_id)
-            .ok_or_else(missing)?;
-        let key = access_key(key_id);
-        let entry = self.store.get(&key).await?.ok_or_else(missing)?;
-        let record: AccessKeyRecord = serde_json::from_slice(&entry.value)?;
-        if record.uid != account.account.uid || record.email != email {
-            return Err(missing());
-        }
+            .filter(|_| account.account.uid == record.uid)
+            .ok_or_else(key_not_found)?;
         account.key_ids.remove(index);
-        let owner_key = account_key(&email);
+        let owner_key = account_key(&record.email);
         let mut plan = account_mutation(
             project,
             owner_key.clone(),
             revision,
-            vec![put(owner_key, &account)?, Op::Delete { key: key.clone() }],
+            vec![
+                put(owner_key, &account)?,
+                Op::Delete {
+                    key: entry.key.clone(),
+                },
+            ],
             (),
         );
         plan.compares
-            .push(Compare::ModRevision(key, entry.mod_revision));
+            .push(Compare::ModRevision(entry.key.clone(), entry.mod_revision));
+        let mut root = self.policy_snapshot(ORGANIZATION_ROOT).await?;
+        let owns_revoked_key = |member: &Member| is_account(member, &account.account);
+        if organization_admins(&root.policy).any(owns_revoked_key) {
+            if let Some(key) = self.active_access_key_precondition(&account).await? {
+                root.compares.push(key);
+            } else {
+                root.compares.extend(
+                    self.require_remaining_admin(&root.policy, owns_revoked_key)
+                        .await?,
+                );
+            }
+        }
+        plan.compares.extend(root.compares);
         Ok(plan)
     }
 
-    pub async fn delete_access_key(&self, key_id: &str) -> Result<()> {
-        if !valid_key_id(key_id) {
-            return Err(invalid_argument("invalid access key ID"));
+    pub(super) async fn active_access_key_precondition(
+        &self,
+        account: &AccountRecord,
+    ) -> Result<Option<Compare>> {
+        if account.account.disabled {
+            return Ok(None);
         }
-        let key = access_key(key_id);
-        let missing = || IamError::NotFound(format!("access key {key_id} not found"));
-        let entry = self.store.get(&key).await?.ok_or_else(missing)?;
-        let record: AccessKeyRecord = serde_json::from_slice(&entry.value)?;
-        let project = service_account_project(&record.email)?;
-        let owner_key = account_key(&record.email);
-
-        loop {
-            let (mut account, revision) = self
-                .find_account(&record.email)
-                .await?
-                .ok_or_else(missing)?;
-            let index = account
-                .key_ids
-                .iter()
-                .position(|id| id == key_id)
-                .ok_or_else(missing)?;
-            if account.account.uid != record.uid {
-                return Err(missing());
-            }
-            account.key_ids.remove(index);
-            let result = self
-                .store
-                .txn(
-                    vec![
-                        Compare::Exists(project_key(project)),
-                        Compare::ModRevision(owner_key.clone(), revision),
-                        Compare::ModRevision(key.clone(), entry.mod_revision),
-                    ],
-                    vec![
-                        put(owner_key.clone(), &account)?,
-                        Op::Delete { key: key.clone() },
-                    ],
-                    vec![],
-                )
-                .await?;
-            if result.succeeded {
-                return Ok(());
-            }
-            if self
-                .store
-                .get(&key)
-                .await?
-                .is_none_or(|current| current.mod_revision != entry.mod_revision)
-            {
-                return Err(missing());
+        for key_id in &account.key_ids {
+            let Some(entry) = self.store.get(&access_key(key_id)).await? else {
+                continue;
+            };
+            let record: AccessKeyRecord = serde_json::from_slice(&entry.value)?;
+            if record.uid == account.account.uid && record.email == account.account.email {
+                return Ok(Some(Compare::ModRevision(entry.key, entry.mod_revision)));
             }
         }
+        Ok(None)
     }
+}
+
+fn key_not_found() -> IamError {
+    IamError::NotFound("access key not found".into())
 }
 
 fn account_member(account: &ServiceAccount) -> Member {
@@ -432,10 +463,16 @@ fn account_member(account: &ServiceAccount) -> Member {
 fn bootstrap_root_policy(member: Member) -> Policy {
     Policy {
         version: Policy::VERSION,
-        bindings: vec![Binding {
-            role: ORGANIZATION_ADMIN.into(),
-            members: vec![member],
-        }],
+        bindings: vec![
+            Binding {
+                role: ORGANIZATION_ADMIN.into(),
+                members: vec![member.clone()],
+            },
+            Binding {
+                role: "roles/iam.serviceAccountKeyAdmin".into(),
+                members: vec![member],
+            },
+        ],
         etag: String::new(),
     }
 }

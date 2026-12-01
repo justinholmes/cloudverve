@@ -1,9 +1,12 @@
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use cv_api::{ApiError, AuthenticatedPrincipal, PolicyDecision, PolicySource, TokenVerifier};
+use cv_api::{
+    auth::invalid_bearer, ApiError, AuthenticatedPrincipal, PolicyDecision, PolicySource,
+    TokenVerifier,
+};
 use cv_iam::{
-    test_permissions, IamError, IamRepo, Member, PolicySnapshot, Principal, Provenance,
+    test_permissions, IamError, IamRepo, Member, Policy, PolicySnapshot, Principal, Provenance,
     ORGANIZATION_ROOT,
 };
 use cv_meta::{Compare, MetaStore};
@@ -33,9 +36,12 @@ fn claims_principal(claims: Claims) -> Option<Principal> {
             *uid = Some(claim_uid);
         }
         (Member::ServiceAccount { .. }, _) | (_, Some(_)) => return None,
+        _ if claims.cv_epoch.is_some() => return None,
         _ => {}
     }
+    // Tokens issued before epochs were introduced use the initial epoch.
     principal(member, &claims.iss)
+        .map(|principal| principal.with_credential_epoch(claims.cv_epoch.unwrap_or_default()))
 }
 
 #[async_trait]
@@ -56,6 +62,7 @@ impl TokenVerifier for IamAuth {
         let live = self.repo.resolve_live_principal(&principal).await.ok()?;
         Some(AuthenticatedPrincipal {
             member: live.member().to_string(),
+            credential_epoch: live.credential_epoch(),
         })
     }
 }
@@ -65,6 +72,29 @@ const CREATE_PROJECT: &str = "resourcemanager.projects.create";
 impl IamAuth {
     fn caller_principal(&self, caller: &AuthenticatedPrincipal) -> Option<Principal> {
         principal(caller.member.parse().ok()?, &self.tokens.issuer)
+            .map(|principal| principal.with_credential_epoch(caller.credential_epoch))
+    }
+
+    async fn account_scope(
+        &self,
+        target: &str,
+        wanted: &[&str],
+        root: &Policy,
+    ) -> Result<(bool, Option<Compare>), ApiError> {
+        if wanted
+            .iter()
+            .any(|permission| organization_managed_permission(permission))
+        {
+            if let Some((_, account)) = target.split_once("/serviceAccounts/") {
+                let email = account.split('/').next().unwrap_or_default();
+                let (privileged, compare) = self
+                    .repo
+                    .root_service_account_membership(email, root)
+                    .await?;
+                return Ok((privileged, Some(compare)));
+            }
+        }
+        Ok((false, None))
     }
 
     async fn snapshots(&self, target: &str) -> Result<Vec<PolicySnapshot>, ApiError> {
@@ -84,10 +114,25 @@ impl IamAuth {
     }
 }
 
+fn organization_managed_permission(permission: &str) -> bool {
+    matches!(
+        permission,
+        "iam.serviceAccountKeys.create"
+            | "iam.serviceAccountKeys.delete"
+            | "iam.serviceAccounts.actAs"
+            | "iam.serviceAccounts.getAccessToken"
+            | "iam.serviceAccounts.signJwt"
+            | "iam.serviceAccounts.disable"
+            | "iam.serviceAccounts.enable"
+            | "iam.serviceAccounts.delete"
+    )
+}
+
 fn grants(
     principal: &Principal,
     target: &str,
     snapshots: &[PolicySnapshot],
+    org_managed: bool,
     wanted: &[&str],
 ) -> BTreeSet<String> {
     let policies: Vec<_> = snapshots.iter().map(|snapshot| &snapshot.policy).collect();
@@ -100,7 +145,14 @@ fn grants(
                     && !permission.starts_with("resourcemanager.organizations."))
         })
         .collect();
-    test_permissions(principal, &policies, &wanted)
+    let mut granted = test_permissions(principal, &policies, &wanted);
+    if org_managed {
+        let root_grants = test_permissions(principal, &policies[..1], &wanted);
+        granted.retain(|permission| {
+            !organization_managed_permission(permission) || root_grants.contains(permission)
+        });
+    }
+    granted
 }
 
 #[async_trait]
@@ -117,6 +169,7 @@ impl PolicySource for IamAuth {
         {
             Ok(granted) if granted.contains(permission) => PolicyDecision::Allow,
             Ok(_) => PolicyDecision::Deny,
+            Err(ApiError::Unauthenticated(_)) => PolicyDecision::Unauthenticated,
             Err(_) => PolicyDecision::Unavailable,
         }
     }
@@ -129,6 +182,11 @@ impl PolicySource for IamAuth {
     ) -> Result<Vec<Compare>, ApiError> {
         let denied = || ApiError::PermissionDenied("Permission denied".into());
         let principal = self.caller_principal(caller).ok_or_else(denied)?;
+        let wanted = &[permission];
+        let policies = self.snapshots(target).await?;
+        let (org_managed, account_compare) = self
+            .account_scope(target, wanted, &policies[0].policy)
+            .await?;
         let mut compares = self
             .repo
             .live_principal_preconditions(&principal)
@@ -139,11 +197,11 @@ impl PolicySource for IamAuth {
                 }
                 error => error.into(),
             })?;
-        let policies = self.snapshots(target).await?;
-        if !grants(&principal, target, &policies, &[permission]).contains(permission) {
+        if !grants(&principal, target, &policies, org_managed, wanted).contains(permission) {
             return Err(denied());
         }
         compares.extend(policies.into_iter().flat_map(|snapshot| snapshot.compares));
+        compares.extend(account_compare);
         Ok(compares)
     }
 
@@ -153,15 +211,18 @@ impl PolicySource for IamAuth {
         target: &str,
         wanted: &[&str],
     ) -> Result<BTreeSet<String>, ApiError> {
-        let Some(principal) = self.caller_principal(caller) else {
-            return Ok(BTreeSet::new());
-        };
-        Ok(grants(
-            &principal,
-            target,
-            &self.snapshots(target).await?,
-            wanted,
-        ))
+        let principal = self.caller_principal(caller).ok_or_else(invalid_bearer)?;
+        let snapshots = self.snapshots(target).await?;
+        let (org_managed, _) = self
+            .account_scope(target, wanted, &snapshots[0].policy)
+            .await?;
+        // A request verified just before promotion must not use the new root policy
+        // with the old epoch. Read identity state after fetching the policy versions.
+        self.repo
+            .resolve_live_principal(&principal)
+            .await
+            .map_err(|_| invalid_bearer())?;
+        Ok(grants(&principal, target, &snapshots, org_managed, wanted))
     }
 }
 

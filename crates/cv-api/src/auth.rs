@@ -16,6 +16,7 @@ use crate::ApiError;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedPrincipal {
     pub member: String,
+    pub credential_epoch: u64,
 }
 
 #[async_trait]
@@ -68,6 +69,7 @@ pub trait PolicySource: Send + Sync {
                     granted.insert((*permission).to_owned());
                 }
                 PolicyDecision::Deny => {}
+                PolicyDecision::Unauthenticated => return Err(invalid_bearer()),
                 PolicyDecision::Unavailable => return Err(policy_unavailable()),
             }
         }
@@ -79,6 +81,7 @@ pub trait PolicySource: Send + Sync {
 pub enum PolicyDecision {
     Allow,
     Deny,
+    Unauthenticated,
     Unavailable,
 }
 
@@ -88,9 +91,8 @@ pub async fn authenticate(
     mut request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    let unauthenticated = || ApiError::Unauthenticated("Valid bearer token required".into());
-    let token = bearer_token(request.headers()).ok_or_else(unauthenticated)?;
-    let principal = verifier.verify(token).await.ok_or_else(unauthenticated)?;
+    let token = bearer_token(request.headers()).ok_or_else(invalid_bearer)?;
+    let principal = verifier.verify(token).await.ok_or_else(invalid_bearer)?;
     request.extensions_mut().insert(principal);
     Ok(next.run(request).await)
 }
@@ -127,8 +129,14 @@ fn permission_result(decision: PolicyDecision) -> Result<(), ApiError> {
     match decision {
         PolicyDecision::Allow => Ok(()),
         PolicyDecision::Deny => Err(ApiError::PermissionDenied("Permission denied".into())),
+        PolicyDecision::Unauthenticated => Err(invalid_bearer()),
         PolicyDecision::Unavailable => Err(policy_unavailable()),
     }
+}
+
+/// Fixed response for bearer credentials that cannot authenticate the request.
+pub fn invalid_bearer() -> ApiError {
+    ApiError::Unauthenticated("Valid bearer token required".into())
 }
 
 fn policy_unavailable() -> ApiError {

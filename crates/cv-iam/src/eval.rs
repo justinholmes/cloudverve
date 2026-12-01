@@ -17,6 +17,7 @@ pub struct Principal {
     member: Member,
     groups: Vec<String>,
     provenance: Provenance,
+    credential_epoch: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
@@ -55,7 +56,18 @@ impl Principal {
                 .filter_map(|group| canonical_email(group).ok())
                 .collect(),
             provenance,
+            credential_epoch: 0,
         })
+    }
+
+    /// Set the epoch supplied by verified service-account credentials.
+    pub fn with_credential_epoch(mut self, epoch: u64) -> Self {
+        self.credential_epoch = epoch;
+        self
+    }
+
+    pub fn credential_epoch(&self) -> u64 {
+        self.credential_epoch
     }
 
     pub fn member(&self) -> &Member {

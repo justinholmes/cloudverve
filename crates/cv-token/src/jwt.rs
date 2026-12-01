@@ -48,6 +48,8 @@ pub struct Claims {
     pub sub: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cv_epoch: Option<u64>,
     pub aud: Audience,
     pub iat: i64,
     pub nbf: i64,
@@ -67,6 +69,7 @@ impl Claims {
             iss: issuer.into(),
             sub: subject.into(),
             uid: None,
+            cv_epoch: None,
             aud: Audience::Single(audience.into()),
             iat: now,
             nbf: now,

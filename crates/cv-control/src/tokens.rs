@@ -177,6 +177,7 @@ async fn exchange_token(
         &tokens.audience,
     );
     claims.uid = Some(uid.clone());
+    claims.cv_epoch = Some(principal.credential_epoch());
     claims.exp = claims.iat + i64::from(tokens.ttl_secs);
     let access_token =
         cv_token::mint(tokens.keys.as_ref(), &claims, TokenType::Access).map_err(|error| {

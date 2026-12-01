@@ -74,8 +74,9 @@ node. Subsequent starts use the persisted Raft membership. For example,
 Start with `--init-admin --secret-file /run/cloudverve/admin-credential`.
 Bootstrap creates `organizations/root`, `projects/first-project`, and
 `admin@first-project.iam.cloudverve.internal` in one transaction. The account
-receives Organization Admin at the root and Owner on the first project. The
-credential file contains one line with the key ID and one-time secret. The
+receives Organization Admin and Service Account Key Admin at the root,
+which lets it provision keys for newly promoted accounts. It receives Owner
+on the first project. The credential file contains one line with the key ID and one-time secret. The
 server exclusively creates the file with mode `0600`, syncs the file and its
 parent directory before committing, and removes the file after a definitive
 failed commit. Use `--stdout` instead of `--secret-file` to explicitly print
@@ -84,9 +85,12 @@ the generated credential before commit.
 An existing bootstrap rejects initialization unless `--force-new-key` is
 given with an output destination. Rotation revokes all existing keys for the
 original enabled administrator in the same transaction. Pass
-`--keep-existing-keys` to retain them. For a Raft cluster initialized before
-organization policies, this rotation also installs the root grant when the
-original bootstrap identity is still an enabled project owner.
+`--keep-existing-keys` to retain them. Every forced rotation advances the
+credential epoch and invalidates previously issued tokens. For a Raft
+cluster initialized before organization policies, the first rotation
+installs the root grant when the original bootstrap identity is still an
+enabled project owner. That promotion revokes every existing key and
+requires omitting `--keep-existing-keys`.
 
 Send `POST /v1/token` with an `application/x-www-form-urlencoded` body and
 `grant_type=client_credentials`. Supply the key ID and secret as the HTTP Basic
@@ -124,12 +128,20 @@ replay and only the issuing response contains the one-time secret.
 Organization policies are inherited by projects and their resources.
 `roles/resourcemanager.organizationAdmin` grants root policy management and
 project creation and deletion. `roles/resourcemanager.projectCreator` grants
-project creation. Bind both roles at `organizations/root`. Managing keys for a
-different service account that holds either role also requires root policy
-write permission. Key revocation stops new token exchanges for that key.
-Already issued tokens remain subject to the token TTL and account liveness checks.
-Write transactions
-compare the policy revisions and caller liveness used for authorization.
+project creation. Bind both roles at `organizations/root`. For a service
+account in a root binding, managing keys, impersonating the account, and
+enabling, disabling or deleting it require the corresponding root permission.
+Adding an account to another root role advances its credential epoch and
+revokes its keys in the policy transaction. Issue a fresh key afterward.
+Root policy updates reject new `allAuthenticatedUsers` bindings.
+Group membership is unresolved by the control plane. The organization must
+retain a usable administrator, either a user or an enabled service account
+with an active key. Removing an individual key stops exchanges for that key.
+Tokens already issued for that key remain subject to the credential epoch,
+token TTL and account liveness checks.
+
+Write transactions compare the policy revisions and caller liveness used
+for authorization.
 A concurrent change to that state returns `409 ABORTED`. Project creation
 workers report `pending_age_seconds` and warn when work remains pending for
 at least 60 seconds.

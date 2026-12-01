@@ -8,7 +8,7 @@
 //!   Older email-keyed service-account policies carry no target UID and are ignored.
 //!   In both layouts, service-account binding members carry UIDs and policy etags
 //!   come from the key's modification revision.
-//! - `/iam/service-accounts/{email}` stores the account and its active key IDs as JSON.
+//! - `/iam/service-accounts/{email}` stores the account, credential epoch, and active key IDs as JSON.
 //! - `/iam/access-keys/{key_id}` stores the owning email and UID and the Argon2id PHC
 //!   string as JSON. The account record and key records are updated together.
 //!
@@ -117,6 +117,23 @@ struct AccountRecord {
     #[serde(flatten)]
     account: ServiceAccount,
     key_ids: Vec<String>,
+    #[serde(default)]
+    credential_epoch: u64,
+}
+
+impl AccountRecord {
+    fn advance_credential_epoch(&mut self) -> Result<()> {
+        self.credential_epoch = self.credential_epoch.checked_add(1).ok_or_else(|| {
+            IamError::FailedPrecondition("Service account credential epoch exhausted".into())
+        })?;
+        Ok(())
+    }
+
+    fn revoke_all_keys(&mut self) -> impl Iterator<Item = Op> + '_ {
+        self.key_ids.drain(..).map(|id| Op::Delete {
+            key: credentials::access_key(&id),
+        })
+    }
 }
 
 /// IAM writes and their result, for composition into a caller's atomic transaction.
@@ -163,36 +180,32 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
 
     /// Capture the account and home project versions that establish caller liveness.
     pub async fn live_principal_preconditions(&self, claimed: &Principal) -> Result<Vec<Compare>> {
-        self.identity_preconditions(claimed.member())
-            .await?
-            .ok_or(IamError::Unauthenticated)
-    }
-
-    async fn identity_preconditions(&self, member: &Member) -> Result<Option<Vec<Compare>>> {
-        match member {
+        match claimed.member() {
             Member::ServiceAccount {
                 email,
                 uid: Some(uid),
             } => {
-                let Some((account, revision)) = self.find_account(email).await? else {
-                    return Ok(None);
-                };
-                if !account.account.is_enabled_identity(uid) {
-                    return Ok(None);
+                let (account, revision) = self
+                    .find_account(email)
+                    .await?
+                    .ok_or(IamError::Unauthenticated)?;
+                if !account.account.is_enabled_identity(uid)
+                    || account.credential_epoch != claimed.credential_epoch()
+                {
+                    return Err(IamError::Unauthenticated);
                 }
-                let project = service_account_project(email)?;
-                Ok(Some(vec![
-                    Compare::ModRevision(account_key(email), revision),
-                    Compare::Exists(project_key(project)),
-                ]))
+                account_preconditions(email, revision)
             }
-            Member::WorkloadIdentity { project, .. } => Ok(self
-                .store
-                .get(&project_key(project))
-                .await?
-                .map(|entry| vec![Compare::ModRevision(entry.key, entry.mod_revision)])),
-            Member::User(_) => Ok(Some(vec![])),
-            _ => Ok(None),
+            Member::WorkloadIdentity { project, .. } => {
+                let entry = self
+                    .store
+                    .get(&project_key(project))
+                    .await?
+                    .ok_or(IamError::Unauthenticated)?;
+                Ok(vec![Compare::ModRevision(entry.key, entry.mod_revision)])
+            }
+            Member::User(_) => Ok(vec![]),
+            _ => Err(IamError::Unauthenticated),
         }
     }
 
@@ -352,12 +365,28 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         removes: impl Fn(&Member) -> bool,
     ) -> Result<Vec<Compare>> {
         for member in organization_admins(policy).filter(|member| !removes(member)) {
-            if let Some(compares) = self.identity_preconditions(member).await? {
-                return Ok(compares);
+            match member {
+                Member::User(_) => return Ok(vec![]),
+                Member::ServiceAccount {
+                    email,
+                    uid: Some(uid),
+                } => {
+                    let Some((account, revision)) = self.find_account(email).await? else {
+                        continue;
+                    };
+                    if account.account.is_enabled_identity(uid) {
+                        if let Some(key) = self.active_access_key_precondition(&account).await? {
+                            let mut compares = account_preconditions(email, revision)?;
+                            compares.push(key);
+                            return Ok(compares);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         Err(IamError::FailedPrecondition(
-            "The organization must retain an active administrator".into(),
+            "The organization must retain a usable administrator".into(),
         ))
     }
 
@@ -384,7 +413,18 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
     ) -> Result<IamMutation<Policy>> {
         let revision = etag_revision(&policy.etag)?;
         policy.validate().map_err(invalid_argument)?;
-        let (key, target_compare, project) = if resource == ORGANIZATION_ROOT {
+        let root = if resource == ORGANIZATION_ROOT {
+            let root = self.policy_snapshot(ORGANIZATION_ROOT).await?.policy;
+            if root.etag != policy.etag {
+                return Err(IamError::Aborted(
+                    "policy etag or referenced IAM state changed".into(),
+                ));
+            }
+            Some(root)
+        } else {
+            None
+        };
+        let (key, target_compare, project) = if root.is_some() {
             if organization_admins(&policy)
                 .any(|member| matches!(member, Member::AllAuthenticatedUsers | Member::Group(_)))
             {
@@ -406,7 +446,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             let (key, target_compare) = self.policy_location(project, resource).await?;
             (key, target_compare, Some(project))
         };
-        let accounts = self.policy_accounts(&policy).await?;
+        let mut accounts = self.policy_accounts(&policy).await?;
         let mut compares = vec![Compare::ModRevision(key.clone(), revision)];
         compares.extend(target_compare);
         let mut projects: HashSet<_> = project.into_iter().collect();
@@ -438,13 +478,41 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         }
         // An email-only member and a UID-bearing member may resolve to the same identity.
         policy.validate().map_err(invalid_argument)?;
-        if resource == ORGANIZATION_ROOT {
-            compares.extend(self.require_remaining_admin(&policy, |_| false).await?);
+        let mut ops = Vec::new();
+        if let Some(root) = root {
+            let previous = policy_memberships(&root);
+            let additions = policy_memberships(&policy);
+            let mut promoted = HashSet::new();
+            for (_, member) in additions.difference(&previous) {
+                match member {
+                    Member::ServiceAccount { email, .. } => {
+                        promoted.insert(email.as_str());
+                    }
+                    Member::AllAuthenticatedUsers => {
+                        return Err(invalid_argument(
+                            "new organization bindings require explicit identities",
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            compares.extend(self.require_remaining_admin(&policy, |member| {
+                matches!(member, Member::ServiceAccount { email, .. } if promoted.contains(email.as_str()))
+            }).await?);
+            for email in promoted {
+                let Some((account, _)) = accounts.get_mut(email).and_then(Option::as_mut) else {
+                    return Err(IamError::Internal);
+                };
+                account.advance_credential_epoch()?;
+                ops.extend(account.revoke_all_keys());
+                ops.push(put(account_key(email), account)?);
+            }
         }
         policy.etag.clear();
+        ops.push(put(key, &policy)?);
         Ok(IamMutation {
             compares,
-            ops: vec![put(key, &policy)?],
+            ops,
             result: policy,
         })
     }
@@ -519,28 +587,29 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         Ok(Compare::ModRevision(key, revision))
     }
 
-    /// Identify root-privileged service accounts before changing their credentials.
-    /// A project-level key grant cannot delegate a root administrator or creator.
-    pub async fn root_credential_principal(
+    /// Match a service account against the supplied root policy snapshot.
+    /// Group resolution is unavailable. An existing native wildcard matches service accounts.
+    pub async fn root_service_account_membership(
         &self,
         email: &str,
-    ) -> Result<(Option<Member>, Vec<Compare>)> {
+        policy: &Policy,
+    ) -> Result<(bool, Compare)> {
         let email = canonical_email(email).map_err(invalid_argument)?;
-        let mut root = self.policy_snapshot(ORGANIZATION_ROOT).await?;
-        let Some((record, revision)) = self.find_account(&email).await? else {
-            return Ok((None, root.compares));
-        };
-        root.compares
-            .push(Compare::ModRevision(account_key(&email), revision));
-        let member = Member::ServiceAccount {
-            email,
-            uid: Some(record.account.uid),
-        };
-        let privileged = root.policy.bindings.iter().any(|binding| {
-            matches!(binding.role.as_str(), ORGANIZATION_ADMIN | PROJECT_CREATOR)
-                && binding.members.contains(&member)
+        let account = self.find_account(&email).await?;
+        let revision = account.as_ref().map_or(0, |(_, revision)| *revision);
+        let privileged = account.is_some_and(|(account, _)| {
+            policy
+                .bindings
+                .iter()
+                .flat_map(|binding| &binding.members)
+                .any(|member| {
+                    is_account(member, &account.account) || *member == Member::AllAuthenticatedUsers
+                })
         });
-        Ok((privileged.then_some(member), root.compares))
+        Ok((
+            privileged,
+            Compare::ModRevision(account_key(&email), revision),
+        ))
     }
 
     pub async fn delete_service_account(&self, email: &str) -> Result<()> {
@@ -690,6 +759,26 @@ fn is_account(member: &Member, account: &ServiceAccount) -> bool {
         if *email == account.email && *uid == account.uid)
 }
 
+fn policy_memberships(policy: &Policy) -> HashSet<(&str, &Member)> {
+    policy
+        .bindings
+        .iter()
+        .flat_map(|binding| {
+            binding
+                .members
+                .iter()
+                .map(|member| (binding.role.as_str(), member))
+        })
+        .collect()
+}
+
+fn account_preconditions(email: &str, revision: Revision) -> Result<Vec<Compare>> {
+    Ok(vec![
+        Compare::ModRevision(account_key(email), revision),
+        Compare::Exists(project_key(service_account_project(email)?)),
+    ])
+}
+
 fn organization_admins(policy: &Policy) -> impl Iterator<Item = &Member> {
     policy
         .bindings
@@ -726,6 +815,7 @@ fn new_account(project: &str, name: &str) -> Result<AccountRecord> {
             disabled: false,
         },
         key_ids: vec![],
+        credential_epoch: 0,
     })
 }
 
