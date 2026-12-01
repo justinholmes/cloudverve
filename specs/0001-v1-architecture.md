@@ -14,10 +14,10 @@ v1 succeeds when an operator can stand up a region on commodity x86 servers with
 
 ## 2. Goals
 
-- **G1 · VMs.** Run Linux guests in Cloud Hypervisor, place them with zone and placement-group constraints, reattach them across control-plane restarts and live-migrate them for host maintenance. Guest access uses an identity-aware proxy (IAP) tunnel exclusively. Windows guests follow in the next phase.
+- **G1 · VMs.** Run Linux guests in Cloud Hypervisor, place them with zone and placement-group constraints, reattach them across control-plane restarts and live-migrate them for host maintenance. Guest access uses an identity-aware access tunnel exclusively. Windows guests follow in the next phase.
 - **G2 · Disks.** Provide replicated block volumes with zonal, regional and zone-redundant layouts, consumed by default over NVMe/TCP, with per-volume enforcement of provisioned IOPS and throughput.
 - **G3 · S3.** Run multi-tenant object storage on RustFS with project-scoped bucket namespaces and a project boundary enforced in the request path.
-- **G4 · Identity and keys.** Provide projects, IAM roles and bindings, service accounts and an OIDC provider. Build Cloud KMS, Secret Manager and customer-managed encryption key (CMEK) semantics on OpenBao.
+- **G4 · Identity and keys.** Provide projects, IAM roles and bindings, service accounts and an OIDC provider. Back KMS and Secrets with OpenBao and support customer-managed encryption keys (CMEK).
 - **G5 · Operability.** Support one-node-at-a-time rolling upgrades, drain-aware load balancing, published deployment profiles and a backup/restore drill.
 - **G6 · Implementation language.** Write all cloudverve-authored components in Rust.
 
@@ -134,13 +134,13 @@ If any of gates 2–4 fails, implement the affected capability through a co-loca
 
 ## 9. Identity, IAM and keys
 
-**IAM model.** Define projects, principals (users, service accounts and workload identities), predefined roles with service-qualified names and bindings at project or resource scope. The standalone `iam` crate (`cv-iam`) owns the model and evaluator and persists data through MetaStore.
+**IAM model.** Define projects, principals, predefined roles with service-qualified names and bindings at project or resource scope. Use the resource names, principals, permissions, roles and enum values in [spec 0003](0003-naming.md). The standalone `iam` crate (`cv-iam`) owns the model and evaluator and persists data through MetaStore.
 
 **Authentication.** The console uses OIDC login with an upstream identity provider. Clients exchange access keys for short-lived JWTs. Workloads obtain identity tokens from the metadata server. cloudverve is the OIDC issuer for RustFS STS and external federation and serves discovery and JWKS. Identity and the core API are detailed in a later spec (milestone M2).
 
-**Keys.** OpenBao backs a Cloud KMS facade with KeyRing, CryptoKey and CryptoKeyVersion resources, and backs Secret Manager. Support CMEK for LUKS disks, SSE-KMS buckets and secrets. Default to platform-managed per-project keys. Issue fabric and node certificates through OpenBao PKI and cache them on disk. Obtain service addresses and certificate authorities only from configuration.
+**Keys.** OpenBao backs KMS with the `key-rings`, `keys` and `versions` collections, and Secrets with the `secrets` and `versions` collections. Support CMEK for LUKS disks, SSE-KMS buckets and secrets. Default to platform-managed per-project keys. Issue fabric and node certificates through OpenBao PKI and cache them on disk. Obtain service addresses and certificate authorities only from configuration.
 
-**Post-quantum TLS.** Use hybrid `X25519MLKEM768` on every rustls endpoint and pass the `aws-lc-rs` provider explicitly. Key management, Secret Manager, PKI and the hybrid TLS provider are detailed in a later spec (milestone M3).
+**Post-quantum TLS.** Use hybrid `X25519MLKEM768` on every rustls endpoint and pass the `aws-lc-rs` provider explicitly. [Keys on OpenBao](0002-keys-on-openbao.md) details KMS, Secrets, PKI and the hybrid TLS provider for milestone M3.
 
 ## 10. Compute and networking
 
@@ -150,7 +150,7 @@ If any of gates 2–4 fails, implement the affected capability through a co-loca
 
 **Live migration.** Use pre-copy with `downtime_ms`, maintenance-event metadata and a drain orchestrator. Migrate only between hosts in the same CPU-compatibility pool. The destination reconnects through NVMe/TCP multipath for the disk handoff. Live migration and maintenance are detailed in a later spec (milestone M11).
 
-**IAP tunnel.** A WebSocket edge connects to an mTLS relay, which dials from the metadata address on the tenant bridge. Authorize with `compute.vms.tunnel` and audit access. The `cloudverve` CLI provides `auth login`, `compute start-tunnel` and `compute ssh`. Access is detailed in a later spec (milestone M8).
+**Access tunnel.** A WebSocket edge connects to an mTLS relay, which dials from the metadata address on the tenant bridge. Authorize with `compute:vms.tunnel` and audit access. The `cloudverve` CLI provides `auth login`, `compute start-tunnel` and `compute ssh`. Access is detailed in a later spec (milestone M8).
 
 **Networking.** Use VXLAN per project. Apply per-tenant bridge nftables with default-deny ingress, a tunnel allow rule and a metadata exception. Use per-tenant conntrack zones and bind metadata access and anti-spoofing to each VM's TAP interface and addresses. See [Decisions](#11-decisions) for IPAM, addressing, NAT and MTU. Networking is detailed in a later spec (milestone M5).
 
@@ -167,7 +167,7 @@ If any of gates 2–4 fails, implement the affected capability through a co-loca
    5. Load balancers, with BGP announcement after health checks pass.
    6. Compute nodes.
 
-   Use the provider console or IPMI for out-of-band recovery and document the procedure so recovery is independent of the IAP tunnel.
+   Use the provider console or IPMI for out-of-band recovery and document the procedure so recovery is independent of the access tunnel.
 4. **Tenant networking.** Inject static addresses through metadata and cloud-init to keep address assignment under IPAM control. Omit DHCP from tenant bridges. CIDRs within a project must be non-overlapping. For VXLAN, set MTU to underlay MTU minus 50 bytes. Send NAT egress through the node gateway and tenant DNS through a resolver on the metadata address.
 5. **Snapshot consistency.** Default to crash-consistent snapshots so they work without guest software. Add guest-quiesced snapshots in a later phase when a guest agent is present.
 6. **S3 service contract.** Support multipart upload, versioning, object lock, conditional writes and ranges as defined by the published RustFS compatibility matrix. Verify RustFS read-after-write and list-after-write consistency in the harness so the contract reflects engine behaviour.
@@ -177,7 +177,7 @@ If any of gates 2–4 fails, implement the affected capability through a co-loca
 10. **Disaster recovery.** Send MetaStore snapshots and OpenBao Raft snapshots hourly to an operator-configured off-site S3 target separate from the region's RustFS. Send volume backups there when policy requires it. Keep needed key versions with backups. Re-derive credentials from restored IAM and prevent reactivation of revoked credentials or destroyed key versions. The default control-plane RPO is 1 hour. Document the RTO measured in the restore drill. The separate target allows recovery after loss of the region's own object store.
 11. **RustFS durability.** Passing the durability gate is required to adopt the engine. The design assumes the engine will pass, so fallback work is limited to policy capabilities as described in [Object storage](#8-object-storage-s3).
 12. **CMEK disable and destroy.** After the DEK cache expires (within 15 minutes), block new attaches, VM starts and SSE-KMS decrypts for affected data. Running VMs retain unlocked disks until stop or detach, trading immediate interruption for workload continuity. Destroying a key version makes the data permanently unreadable after the scheduled destruction.
-13. **Cross-region sequencing.** Deliver the single-region core first, then add asynchronous region-to-region disk replication with RPO ≤ 2 minutes, consistency groups and failover, Secret Manager replication, and off-site backup restore into another region. This provides regional recovery without requiring active-active writes. Cross-region recovery is detailed in a later spec (milestone M13).
+13. **Cross-region sequencing.** Deliver the single-region core first, then add asynchronous region-to-region disk replication with RPO ≤ 2 minutes, consistency groups and failover, Secrets replication, and off-site backup restore into another region. This provides regional recovery without requiring active-active writes. Cross-region recovery is detailed in a later spec (milestone M13).
 14. **Production envelope.** Set overridable v1 targets of 50 compute hosts, 2,000 VMs, 5,000 volumes, 12 storage nodes, 100 million objects and 5,000 S3 requests per second. Run placement and MetaStore acceptance tests at target scale in simulation and run scaled-down acceptance tests on representative hardware, including a one-node outage. The deployment profiles, reference benchmark and envelope verification are detailed in a later spec (milestone M14).
 
 ## 12. Build vs adopt
@@ -201,7 +201,7 @@ cloudverve implements the cloud-facing API, console and CLI, MetaStore adapter, 
 | RustFS | Separate Rust service for the S3 data path, erasure coding and policy enforcement | [Apache-2.0](https://github.com/rustfs/rustfs/blob/main/LICENSE) |
 | OpenBao | Separate Go service for keys, secrets and PKI | [MPL-2.0](https://github.com/openbao/openbao/blob/main/LICENSE) |
 | rustls | Rust TLS library for platform endpoints | [Apache-2.0 OR ISC OR MIT](https://github.com/rustls/rustls#license) |
-| `aws-lc-rs` | Rust cryptography library configured as the rustls provider | [`ISC AND (Apache-2.0 OR ISC)`](https://github.com/aws/aws-lc-rs/blob/main/aws-lc-rs/Cargo.toml) |
+| `aws-lc-rs` | Rust cryptography library configured as the rustls provider | [`ISC AND (Apache-2.0 OR ISC)`](https://docs.rs/crate/aws-lc-rs/latest/source/Cargo.toml.orig) |
 
 ## 13. Repository and process
 
@@ -229,10 +229,14 @@ M3–M6 can partly overlap after M2, subject to their listed dependencies.
 | M5 | Tenant networking and metadata | M4 |
 | M6 | Block storage controller, `local` and `zonal` disks, and fault injection | M4 |
 | M7 | Compute, placement and automatic recovery | M5, M6 |
-| M8 | IAP tunnel, CLI and console for projects, IAM, VMs and disks | M7 |
+| M8 | Access tunnel, CLI and console for projects, IAM, VMs and disks | M7 |
 | M9 | S3 integration, isolation gate and console bucket browser | M2, M3, M4 |
 | M10 | L4 load balancer and storage drain | M4 |
 | M11 | Live migration and maintenance | M7 |
 | M12 | Regional and zone-redundant disks, backups and restore drill | M6, M9 |
 | M13 | Cross-region replication and recovery | M12 |
 | M14 | Production readiness, deployment and upgrade guides, benchmarks, envelope tests, security review and first tagged release | M0–M13 |
+
+## Revisions
+
+Revised to remove vendor references and adopt spec 0003 naming.
