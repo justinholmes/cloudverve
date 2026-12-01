@@ -2,6 +2,12 @@ use crate::{Revision, WatchBatch, WatchEvent};
 
 pub(crate) const DEFAULT_WATCH_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 
+/// The oldest inclusive revision to retain once the history window overflows.
+pub(crate) fn retention_floor(revision: Revision, history_revisions: u64) -> Option<Revision> {
+    let retained = history_revisions.max(1);
+    (revision > retained).then(|| revision - retained + 1)
+}
+
 pub(crate) struct WatchCursor {
     pub(crate) prefix: Vec<u8>,
     pub(crate) next: Revision,

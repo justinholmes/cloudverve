@@ -245,6 +245,16 @@ pub(crate) async fn write(
             .map_err(|error| WriteFailure::NotSent(error.to_string()))?;
     };
 
+    write_as_leader(raft, protocol, command, leader, until).await
+}
+
+pub(super) async fn write_as_leader(
+    raft: &MetaRaft,
+    protocol: &RwLock<()>,
+    command: Command,
+    leader: CommittedLeaderIdOf<TypeConfig>,
+    until: Instant,
+) -> WriteAttempt {
     let _protocol = timeout_at(until, protocol.read())
         .await
         .map_err(|_| WriteFailure::NotSent("proposal deadline elapsed before submission".into()))?;

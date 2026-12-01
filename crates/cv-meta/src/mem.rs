@@ -13,7 +13,9 @@ use tokio::sync::watch;
 
 use crate::{
     apply::{self, validate_key, validate_prefix, ApplyStorage, Lease},
-    watch::{batch_size, matching_events, WatchCursor, DEFAULT_WATCH_BUFFER_BYTES},
+    watch::{
+        batch_size, matching_events, retention_floor, WatchCursor, DEFAULT_WATCH_BUFFER_BYTES,
+    },
     Compare, KeyValue, LeaseId, MetaError, MetaStore, Op, Revision, TxnResult, WatchBatch,
     WatchEvent, WatchStream,
 };
@@ -253,9 +255,8 @@ impl State {
         let result = op(self);
         let revision = self.revision;
         if revision != previous {
-            let retained = self.options.history_revisions.max(1);
-            if revision > retained {
-                apply::compact(self, revision - retained + 1).expect("in-memory compaction");
+            if let Some(floor) = retention_floor(revision, self.options.history_revisions) {
+                apply::compact(self, floor).expect("in-memory compaction");
             }
             self.notify_revision(revision);
         }
@@ -867,6 +868,7 @@ mod tests {
         let first = store.put(b"a".to_vec(), vec![], None).await.unwrap();
         let mut old_watch = store.watch(b"", first).await.unwrap();
         let floor = store.put(b"b".to_vec(), vec![], None).await.unwrap();
+        assert!(store.watch(b"", 0).await.is_ok());
         let latest = store.put(b"c".to_vec(), vec![], None).await.unwrap();
         assert_eq!(
             next_item(&mut old_watch).await,
@@ -879,6 +881,7 @@ mod tests {
         let mut retained = store.watch(b"", floor).await.unwrap();
         assert_eq!(next_batch(&mut retained).await.revision, floor);
         assert_eq!(next_batch(&mut retained).await.revision, latest);
+        assert!(retained.next().now_or_never().is_none());
     }
 
     #[tokio::test]

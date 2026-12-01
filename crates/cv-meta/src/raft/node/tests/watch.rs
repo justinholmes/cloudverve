@@ -105,16 +105,21 @@ async fn watch_survives_leader_change() {
     let follower_id = id(follower);
     let old_leader_id = id(leader);
     let successor_id = id(successor);
-    // Keep the watched node a follower on both sides of the election.
+    // Keep one watched node a follower so the other can become leader.
     follower.node().raft.runtime_config().elect(false);
-    let mut watch = follower.watch(b"a/", 1).await.unwrap();
+    let mut watches = [
+        (follower_id, follower.watch(b"a/", 1).await.unwrap()),
+        (successor_id, successor.watch(b"a/", 1).await.unwrap()),
+    ];
     let before = write(leader, b"a/1", b"before").await;
-    assert_put(
-        watch_batch(follower_id, "watch before election", &mut watch).await,
-        before,
-        b"a/1",
-        b"before",
-    );
+    for (node, watch) in &mut watches {
+        assert_put(
+            watch_batch(*node, "watch before election", watch).await,
+            before,
+            b"a/1",
+            b"before",
+        );
+    }
     let queued = write(leader, b"a/2", b"queued").await;
     let replicated = successor.get(b"a/2").await.unwrap().unwrap();
     assert_eq!(replicated.mod_revision, queued);
@@ -128,23 +133,27 @@ async fn watch_survives_leader_change() {
     let last = write(leader, b"a/4", b"last").await;
     assert_eq!([queued, after, last], [before + 1, before + 2, before + 3]);
 
-    for (revision, key, value) in [
-        (queued, &b"a/2"[..], &b"queued"[..]),
-        (after, b"a/3", b"after"),
-        (last, b"a/4", b"last"),
-    ] {
-        assert_put(
-            watch_batch(follower_id, "continue watch through election", &mut watch).await,
-            revision,
-            key,
-            value,
-        );
+    for (node, watch) in &mut watches {
+        for (revision, key, value) in [
+            (queued, &b"a/2"[..], &b"queued"[..]),
+            (after, b"a/3", b"after"),
+            (last, b"a/4", b"last"),
+        ] {
+            assert_put(
+                watch_batch(*node, "continue watch through election", watch).await,
+                revision,
+                key,
+                value,
+            );
+        }
     }
     cluster.shutdown().await;
-    assert!(matches!(
-        timeout(WAIT, watch.next()).await.unwrap(),
-        Some(Err(MetaError::Unavailable(_)))
-    ));
+    for (_, mut watch) in watches {
+        assert!(matches!(
+            timeout(WAIT, watch.next()).await.unwrap(),
+            Some(Err(MetaError::Unavailable(_)))
+        ));
+    }
 }
 
 #[tokio::test]
@@ -216,11 +225,11 @@ async fn auto_compaction_keeps_watch_history_window() {
     })
     .await;
     let mut latest = 0;
-    for target in [WINDOW + 3, WINDOW + 6] {
+    for target in [WINDOW + 1, WINDOW + 6] {
         while latest < target {
             latest = write(&store, b"a/1", b"value").await;
         }
-        let floor = latest - WINDOW;
+        let floor = latest - WINDOW + 1;
         let state = &store.node().state;
         store
             .node()

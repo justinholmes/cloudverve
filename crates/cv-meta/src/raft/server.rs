@@ -178,9 +178,7 @@ where
     let result = tokio::select! {
         result = serve_until_stopped => result.map_err(unavailable),
         () = staged.expire_idle() => unreachable!("snapshot cleanup runs until shutdown"),
-        () = super::watch::compact_history(&raft, &machine, &protocol, &config) => {
-            unreachable!("watch compaction runs until shutdown")
-        }
+        () = super::watch::compact_history(&raft, &machine, &protocol, &config) => Ok(()),
     };
     connections.force_close();
     machine.close_watches();

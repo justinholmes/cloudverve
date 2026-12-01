@@ -12,12 +12,12 @@ use futures::{stream, StreamExt};
 use openraft::async_runtime::watch::WatchReceiver;
 use tokio::{
     sync::{watch, RwLock},
-    time::{sleep, Instant},
+    time::{timeout, Instant},
 };
 
 use crate::{
     apply::validate_prefix,
-    watch::{event_key, event_size, WatchCursor, DEFAULT_WATCH_BUFFER_BYTES},
+    watch::{event_key, event_size, retention_floor, WatchCursor, DEFAULT_WATCH_BUFFER_BYTES},
     MetaConfig, MetaError, Revision, WatchBatch, WatchEvent, WatchStream,
 };
 
@@ -36,30 +36,42 @@ pub(super) async fn compact_history(
 ) {
     let interval = Duration::from_millis(config.watch_compaction_interval_ms);
     let rpc_timeout = Duration::from_millis(config.rpc_timeout_ms);
-    let metrics = raft.metrics();
+    let mut metrics = raft.metrics();
+    let node_id = *raft.node_id();
     loop {
-        // Pace attempts from completion so a stalled write cannot produce catch-up ticks.
-        sleep(interval).await;
-        {
-            let current = metrics.borrow_watched();
-            if current.current_leader != Some(*raft.node_id())
-                || node::applied_leader(&current).is_none()
-            {
-                continue;
+        let leader = {
+            let current = metrics.borrow_and_update();
+            node::applied_leader(&current).filter(|_| current.current_leader == Some(node_id))
+        };
+        let Some(leader) = leader else {
+            if metrics.changed().await.is_err() {
+                return;
             }
+            continue;
+        };
+
+        // Wait a full interval under the same leadership, even for the first attempt.
+        let changed = metrics.wait_until(|current| {
+            current.current_leader != Some(node_id) || node::applied_leader(current) != Some(leader)
+        });
+        match timeout(interval, changed).await {
+            Ok(Ok(_)) => continue,
+            Ok(Err(_)) => return,
+            Err(_) => {}
         }
+
         let local = machine.clone();
         let Ok((floor, revision)) = blocking(move || local.watch_bounds()).await else {
             continue;
         };
-        let target = revision.saturating_sub(config.watch_history);
-        if target > floor {
-            // The local write path fences submission to the leader term. Re-read the
-            // applied floor at the next check even when this attempt has an unknown outcome.
-            let _ = node::write(
+        if let Some(target) = retention_floor(revision, config.watch_history).filter(|&r| r > floor)
+        {
+            // Keep the same term through submission, including time spent reading redb.
+            let _ = node::write_as_leader(
                 raft,
                 protocol,
                 Command::Compact { floor: target },
+                leader,
                 Instant::now() + rpc_timeout,
             )
             .await;
