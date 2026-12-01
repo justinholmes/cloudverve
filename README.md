@@ -4,7 +4,7 @@ cloudverve is a cloud infrastructure project. Version 1 focuses on virtual machi
 
 **Status** — pre-alpha.
 
-See [the project specifications](specs/) for the design.
+See [the project specifications](specs/) for the design and [the control-plane guide](crates/cv-control/README.md) for configuration and IAM API usage.
 
 ## Licence
 

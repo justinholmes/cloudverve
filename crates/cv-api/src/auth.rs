@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use async_trait::async_trait;
 use axum::{
@@ -33,6 +33,29 @@ pub trait PolicySource: Send + Sync {
         resource_name: &str,
         permission: &str,
     ) -> PolicyDecision;
+
+    /// Returns the requested permissions that effective policy grants.
+    async fn granted_permissions(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        resource_name: &str,
+        wanted: &[&str],
+    ) -> Result<BTreeSet<String>, ApiError> {
+        let mut granted = BTreeSet::new();
+        for permission in wanted {
+            match self
+                .has_permission(principal, resource_name, permission)
+                .await
+            {
+                PolicyDecision::Allow => {
+                    granted.insert((*permission).to_owned());
+                }
+                PolicyDecision::Deny => {}
+                PolicyDecision::Unavailable => return Err(policy_unavailable()),
+            }
+        }
+        Ok(granted)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,8 +105,10 @@ pub async fn authorize(
     {
         PolicyDecision::Allow => Ok(()),
         PolicyDecision::Deny => Err(ApiError::PermissionDenied("Permission denied".into())),
-        PolicyDecision::Unavailable => {
-            Err(ApiError::Unavailable("Policy service unavailable".into()))
-        }
+        PolicyDecision::Unavailable => Err(policy_unavailable()),
     }
+}
+
+fn policy_unavailable() -> ApiError {
+    ApiError::Unavailable("Policy service unavailable".into())
 }

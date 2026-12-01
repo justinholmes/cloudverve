@@ -47,6 +47,7 @@ static REGISTRY: LazyLock<BTreeSet<&'static str>> = LazyLock::new(|| {
         "resourcemanager.projects.list",
         "resourcemanager.projects.setIamPolicy",
         "resourcemanager.projects.update",
+        "longrunning.operations.get",
         "iam.roles.get",
         "iam.roles.list",
         "iam.serviceAccounts.actAs",

@@ -169,6 +169,25 @@ impl<S: MetaStore + ?Sized> Operations<S> {
         metadata: Option<Value>,
         update: OperationUpdate,
     ) -> Result<Operation, ApiError> {
+        let plan = self.plan_update(name, metadata, update).await?;
+        if plan.ops.is_empty() {
+            return Ok(plan.result);
+        }
+        self.store
+            .txn(plan.compares, plan.ops, vec![])
+            .await?
+            .succeeded
+            .then_some(plan.result)
+            .ok_or_else(|| ApiError::Aborted("Operation changed during update".into()))
+    }
+
+    /// Plan an operation transition to commit with its effects and the worker's lease fence.
+    pub async fn plan_update(
+        &self,
+        name: &str,
+        metadata: Option<Value>,
+        update: OperationUpdate,
+    ) -> Result<MutationPlan<Operation>, ApiError> {
         let key = operation_key(name)?;
         let (mut record, entry) = self.read(&key).await?;
         let (done, error, response) = match update {
@@ -183,8 +202,13 @@ impl<S: MetaStore + ?Sized> Operations<S> {
             response,
             metadata,
         };
+        let compares = vec![Compare::ModRevision(key.clone(), entry.mod_revision)];
         if operation == record.operation {
-            return Ok(operation);
+            return Ok(MutationPlan {
+                compares,
+                ops: vec![],
+                result: operation,
+            });
         }
         if record.operation.done {
             return Err(ApiError::Aborted("Operation is already complete".into()));
@@ -197,16 +221,11 @@ impl<S: MetaStore + ?Sized> Operations<S> {
             ops.push(index_put(expires, &key)?);
         }
         ops.push(put(key.clone(), record.encode()?));
-        self.store
-            .txn(
-                vec![Compare::ModRevision(key, entry.mod_revision)],
-                ops,
-                vec![],
-            )
-            .await?
-            .succeeded
-            .then_some(operation)
-            .ok_or_else(|| ApiError::Aborted("Operation changed during update".into()))
+        Ok(MutationPlan {
+            compares,
+            ops,
+            result: operation,
+        })
     }
 
     pub async fn get(&self, name: &str) -> Result<Operation, ApiError> {

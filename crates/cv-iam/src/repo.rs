@@ -17,7 +17,10 @@
 //! Account deletion removes its keys and resource policy in the same transaction.
 //! Bindings in other policies retain the old UID and render as deleted on read.
 
-use std::collections::{hash_map::Entry, HashMap, HashSet};
+use std::{
+    collections::{hash_map::Entry, HashMap, HashSet},
+    sync::Arc,
+};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cv_meta::{Compare, KeyValue, MetaError, MetaStore, Op, Revision};
@@ -26,7 +29,7 @@ use thiserror::Error;
 
 use crate::{
     member::{canonical_email, valid_project_id},
-    Member, Policy, Principal,
+    Binding, Member, Policy, Principal,
 };
 
 mod credentials;
@@ -104,13 +107,34 @@ struct AccountRecord {
     key_ids: Vec<String>,
 }
 
+/// IAM writes and their result, for composition into a caller's atomic transaction.
+pub struct IamMutation<T> {
+    pub compares: Vec<Compare>,
+    pub ops: Vec<Op>,
+    pub result: T,
+}
+
+impl IamMutation<Policy> {
+    /// The policy etag is derived from the revision that committed the plan.
+    pub fn policy_at_revision(mut policy: Policy, revision: Revision) -> Policy {
+        policy.etag = etag(revision);
+        policy
+    }
+}
+
 /// Repository for projects, policies, service accounts, and access keys.
-pub struct IamRepo<S: MetaStore> {
-    store: S,
+pub struct IamRepo<S: MetaStore + ?Sized> {
+    store: Arc<S>,
 }
 
 impl<S: MetaStore> IamRepo<S> {
     pub fn new(store: S) -> Self {
+        Self::from_shared(Arc::new(store))
+    }
+}
+
+impl<S: MetaStore + ?Sized> IamRepo<S> {
+    pub fn from_shared(store: Arc<S>) -> Self {
         Self { store }
     }
 
@@ -140,26 +164,47 @@ impl<S: MetaStore> IamRepo<S> {
     }
 
     pub async fn create_project(&self, id: &str) -> Result<Project> {
+        let plan = self.plan_create_project(id, None)?;
+        self.commit(plan, project_reserved(id))
+            .await
+            .map(|(project, _)| project)
+    }
+
+    /// Plan a project and its initial owner binding in the same transaction.
+    pub fn plan_create_project(
+        &self,
+        id: &str,
+        owner: Option<&Member>,
+    ) -> Result<IamMutation<Project>> {
         check_project_id(id)?;
         let key = project_key(id);
         let project = Project { id: id.into() };
-        let result = self
-            .store
-            .txn(
-                vec![
-                    Compare::Missing(key.clone()),
-                    Compare::Missing(tombstone_key(id)),
-                ],
-                vec![put(key, &project)?],
-                vec![],
-            )
-            .await?;
-        if !result.succeeded {
-            return Err(IamError::AlreadyExists(format!(
-                "project ID {id} is reserved"
-            )));
+        let mut ops = vec![put(key.clone(), &project)?];
+        if let Some(owner) = owner {
+            let mut policy = Policy {
+                version: Policy::VERSION,
+                bindings: vec![Binding {
+                    role: "roles/owner".into(),
+                    members: vec![owner.clone()],
+                }],
+                etag: String::new(),
+            };
+            policy.validate().map_err(invalid_argument)?;
+            ops.push(put(policy_key(&format!("projects/{id}")), &policy)?);
         }
-        Ok(project)
+        Ok(IamMutation {
+            compares: vec![Compare::Missing(key), Compare::Missing(tombstone_key(id))],
+            ops,
+            result: project,
+        })
+    }
+
+    /// A live project and its tombstone both reserve the identifier permanently.
+    pub async fn project_id_reserved(&self, id: &str) -> Result<bool> {
+        check_project_id(id)?;
+        // Check the live marker first so a concurrent deletion is observed by either read.
+        Ok(self.store.get(&project_key(id)).await?.is_some()
+            || self.store.get(&tombstone_key(id)).await?.is_some())
     }
 
     pub async fn get_project(&self, id: &str) -> Result<Project> {
@@ -169,27 +214,26 @@ impl<S: MetaStore> IamRepo<S> {
     }
 
     pub async fn delete_project(&self, id: &str) -> Result<()> {
+        self.commit(self.plan_delete_project(id)?, project_not_found(id))
+            .await
+            .map(|((), _)| ())
+    }
+
+    pub fn plan_delete_project(&self, id: &str) -> Result<IamMutation<()>> {
         check_project_id(id)?;
         let key = project_key(id);
-        let result = self
-            .store
-            .txn(
-                vec![Compare::Exists(key.clone())],
-                vec![
-                    Op::Delete { key },
-                    Op::Put {
-                        key: tombstone_key(id),
-                        value: vec![],
-                        lease: None,
-                    },
-                ],
-                vec![],
-            )
-            .await?;
-        if !result.succeeded {
-            return Err(project_not_found(id));
-        }
-        Ok(())
+        Ok(IamMutation {
+            compares: vec![Compare::Exists(key.clone())],
+            ops: vec![
+                Op::Delete { key },
+                Op::Put {
+                    key: tombstone_key(id),
+                    value: vec![],
+                    lease: None,
+                },
+            ],
+            result: (),
+        })
     }
 
     /// Get the policy or an empty policy with the revision-zero etag.
@@ -235,7 +279,23 @@ impl<S: MetaStore> IamRepo<S> {
     ///
     /// The API must check the caller's visibility of referenced service accounts before
     /// calling this method. The repository checks account and project liveness.
-    pub async fn set_iam_policy(&self, resource: &str, mut policy: Policy) -> Result<Policy> {
+    pub async fn set_iam_policy(&self, resource: &str, policy: Policy) -> Result<Policy> {
+        let plan = self.plan_set_iam_policy(resource, policy).await?;
+        let (policy, revision) = self
+            .commit(
+                plan,
+                IamError::Aborted("policy etag or referenced IAM state changed".into()),
+            )
+            .await?;
+        Ok(IamMutation::policy_at_revision(policy, revision))
+    }
+
+    /// Plan an etag-checked policy replacement and recheck referenced account revisions at commit.
+    pub async fn plan_set_iam_policy(
+        &self,
+        resource: &str,
+        mut policy: Policy,
+    ) -> Result<IamMutation<Policy>> {
         let project = resource_project(resource)?;
         let revision = etag_revision(&policy.etag)?;
         policy.validate().map_err(invalid_argument)?;
@@ -274,17 +334,11 @@ impl<S: MetaStore> IamRepo<S> {
         // An email-only member and a UID-bearing member may resolve to the same identity.
         policy.validate().map_err(invalid_argument)?;
         policy.etag.clear();
-        let result = self
-            .store
-            .txn(compares, vec![put(key, &policy)?], vec![])
-            .await?;
-        if !result.succeeded {
-            return Err(IamError::Aborted(
-                "policy etag or referenced IAM state changed".into(),
-            ));
-        }
-        policy.etag = etag(result.revision);
-        Ok(policy)
+        Ok(IamMutation {
+            compares,
+            ops: vec![put(key, &policy)?],
+            result: policy,
+        })
     }
 
     pub async fn create_service_account(
@@ -292,38 +346,49 @@ impl<S: MetaStore> IamRepo<S> {
         project: &str,
         name: &str,
     ) -> Result<ServiceAccount> {
-        check_project_id(project)?;
-        let email = canonical_email(&format!("{name}@{project}{SERVICE_ACCOUNT_DOMAIN_SUFFIX}"))
-            .map_err(invalid_argument)?;
-        let account = ServiceAccount {
-            email,
-            uid: credentials::new_uid()?,
-            disabled: false,
-        };
-        let key = account_key(&account.email);
-        let record = AccountRecord {
-            account,
-            key_ids: vec![],
-        };
-        let result = self
-            .store
-            .txn(
-                vec![
-                    Compare::Exists(project_key(project)),
-                    Compare::Missing(key.clone()),
-                ],
-                vec![put(key, &record)?],
-                vec![],
-            )
-            .await?;
-        if !result.succeeded {
-            self.require_project(project).await?;
-            return Err(IamError::AlreadyExists(format!(
-                "service account {} already exists",
-                record.account.email
-            )));
+        let plan = self.plan_create_service_account(project, name)?;
+        let email = plan.result.email.clone();
+        match self.commit(plan, account_exists(&email)).await {
+            Err(error @ IamError::AlreadyExists(_)) => {
+                self.require_project(project).await?;
+                Err(error)
+            }
+            result => result.map(|(account, _)| account),
         }
-        Ok(record.account)
+    }
+
+    pub fn plan_create_service_account(
+        &self,
+        project: &str,
+        name: &str,
+    ) -> Result<IamMutation<ServiceAccount>> {
+        let account = new_account(project, name)?;
+        let key = account_key(&account.account.email);
+        Ok(IamMutation {
+            compares: vec![
+                Compare::Exists(project_key(project)),
+                Compare::Missing(key.clone()),
+            ],
+            ops: vec![put(key, &account)?],
+            result: account.account,
+        })
+    }
+
+    pub async fn list_service_accounts(&self, project: &str) -> Result<Vec<ServiceAccount>> {
+        check_project_id(project)?;
+        self.require_project(project).await?;
+        let (entries, _) = self
+            .store
+            .range(b"/iam/service-accounts/", usize::MAX)
+            .await?;
+        let domain = format!("@{project}{SERVICE_ACCOUNT_DOMAIN_SUFFIX}");
+        let accounts = entries
+            .into_iter()
+            .filter(|entry| entry.key.ends_with(domain.as_bytes()))
+            .map(|entry| Ok(serde_json::from_slice::<AccountRecord>(&entry.value)?.account))
+            .collect::<Result<Vec<_>>>()?;
+        self.require_project(project).await?;
+        Ok(accounts)
     }
 
     pub async fn get_service_account(&self, email: &str) -> Result<ServiceAccount> {
@@ -332,7 +397,26 @@ impl<S: MetaStore> IamRepo<S> {
         Ok(record.account)
     }
 
+    /// Pin the account record before checking authorization for a resource-scoped action.
+    /// A delete and recreation changes the revision even when the email is reused.
+    pub async fn service_account_precondition(&self, email: &str) -> Result<Compare> {
+        let email = canonical_email(email).map_err(invalid_argument)?;
+        service_account_project(&email)?;
+        let key = account_key(&email);
+        let revision = self
+            .store
+            .get(&key)
+            .await?
+            .map_or(0, |entry| entry.mod_revision);
+        Ok(Compare::ModRevision(key, revision))
+    }
+
     pub async fn delete_service_account(&self, email: &str) -> Result<()> {
+        let plan = self.plan_delete_service_account(email).await?;
+        self.commit(plan, account_changed()).await.map(|((), _)| ())
+    }
+
+    pub async fn plan_delete_service_account(&self, email: &str) -> Result<IamMutation<()>> {
         let email = canonical_email(email).map_err(invalid_argument)?;
         let project = service_account_project(&email)?;
         let (record, revision) = self.require_account(&email).await?;
@@ -345,8 +429,7 @@ impl<S: MetaStore> IamRepo<S> {
         deletes.push(Op::Delete {
             key: service_account_policy_key(&record.account.uid),
         });
-        self.commit_account_change(project, key, revision, deletes)
-            .await
+        Ok(account_mutation(project, key, revision, deletes, ()))
     }
 
     pub async fn disable_service_account(&self, email: &str) -> Result<ServiceAccount> {
@@ -358,43 +441,41 @@ impl<S: MetaStore> IamRepo<S> {
     }
 
     async fn set_account_disabled(&self, email: &str, disabled: bool) -> Result<ServiceAccount> {
+        let plan = self.plan_set_account_disabled(email, disabled).await?;
+        self.commit(plan, account_changed())
+            .await
+            .map(|(account, _)| account)
+    }
+
+    pub async fn plan_set_account_disabled(
+        &self,
+        email: &str,
+        disabled: bool,
+    ) -> Result<IamMutation<ServiceAccount>> {
         let email = canonical_email(email).map_err(invalid_argument)?;
         let project = service_account_project(&email)?;
         let (mut record, revision) = self.require_account(&email).await?;
+        let key = account_key(&email);
+        let mut writes = Vec::new();
         if record.account.disabled != disabled {
             record.account.disabled = disabled;
-            let key = account_key(&email);
-            let write = put(key.clone(), &record)?;
-            self.commit_account_change(project, key, revision, vec![write])
-                .await?;
+            writes.push(put(key.clone(), &record)?);
         }
-        Ok(record.account)
+        Ok(account_mutation(
+            project,
+            key,
+            revision,
+            writes,
+            record.account,
+        ))
     }
 
-    async fn commit_account_change(
-        &self,
-        project: &str,
-        key: Vec<u8>,
-        revision: Revision,
-        writes: Vec<Op>,
-    ) -> Result<()> {
-        let result = self
-            .store
-            .txn(
-                vec![
-                    Compare::Exists(project_key(project)),
-                    Compare::ModRevision(key, revision),
-                ],
-                writes,
-                vec![],
-            )
-            .await?;
-        if !result.succeeded {
-            return Err(IamError::Aborted(
-                "service account or project changed".into(),
-            ));
-        }
-        Ok(())
+    async fn commit<T>(&self, plan: IamMutation<T>, conflict: IamError) -> Result<(T, Revision)> {
+        let committed = self.store.txn(plan.compares, plan.ops, vec![]).await?;
+        committed
+            .succeeded
+            .then_some((plan.result, committed.revision))
+            .ok_or(conflict)
     }
 
     async fn require_project(&self, id: &str) -> Result<KeyValue> {
@@ -464,6 +545,49 @@ impl<S: MetaStore> IamRepo<S> {
         }
         Ok(accounts)
     }
+}
+
+fn account_mutation<T>(
+    project: &str,
+    key: Vec<u8>,
+    revision: Revision,
+    ops: Vec<Op>,
+    result: T,
+) -> IamMutation<T> {
+    IamMutation {
+        compares: vec![
+            Compare::Exists(project_key(project)),
+            Compare::ModRevision(key, revision),
+        ],
+        ops,
+        result,
+    }
+}
+
+fn new_account(project: &str, name: &str) -> Result<AccountRecord> {
+    check_project_id(project)?;
+    let email = canonical_email(&format!("{name}@{project}{SERVICE_ACCOUNT_DOMAIN_SUFFIX}"))
+        .map_err(invalid_argument)?;
+    Ok(AccountRecord {
+        account: ServiceAccount {
+            email,
+            uid: credentials::new_uid()?,
+            disabled: false,
+        },
+        key_ids: vec![],
+    })
+}
+
+fn account_changed() -> IamError {
+    IamError::Aborted("service account or project changed".into())
+}
+
+fn account_exists(email: &str) -> IamError {
+    IamError::AlreadyExists(format!("service account {email} already exists"))
+}
+
+fn project_reserved(id: &str) -> IamError {
+    IamError::AlreadyExists(format!("project ID {id} is reserved"))
 }
 
 fn invalid_argument(error: impl ToString) -> IamError {

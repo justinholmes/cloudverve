@@ -1,0 +1,29 @@
+[package]
+name = "cv-control"
+version = "0.1.0"
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+axum = { version = "0.8", features = ["http2"] }
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+cv-api = { path = "../cv-api", features = ["iam"] }
+cv-config = { path = "../cv-config" }
+cv-iam = { path = "../cv-iam" }
+cv-meta = { path = "../cv-meta" }
+cv-token = { path = "../cv-token" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+url = "2"
+
+[dev-dependencies]
+aws-lc-rs = "1"
+tower = { version = "0.5", features = ["util"] }
+uuid = { version = "1", features = ["v4"] }
