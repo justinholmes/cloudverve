@@ -120,7 +120,7 @@ cloudverve implements the S3-compatible protocol through RustFS and uses S3 prot
 - The projection controller creates long-lived keys as RustFS service accounts and reconciles cloudverve IAM into RustFS roles and policies.
 - Every credential carries a project boundary policy limited to buckets whose stored ownership records identify the project, with named exceptions through explicit two-sided cross-project shares. RustFS intersects that boundary with role grants. Projection errors can under- or over-grant only within the applicable boundary.
 - Block public access by default for each project.
-- Enforce multipart permissions on the initiating writer's uploads and grant object readers read-only access to versions. [Resource-specific authorization](0003-naming.md#resource-specific-authorization)
+- Scope writer multipart permissions to uploads they initiated. Object administrators can list and abort any upload in their scope. Object readers have read-only access to versions. [Resource-specific authorization](0003-naming.md#resource-specific-authorization)
 
 **Encryption and accounting.** The S3-compatible API supports server-side encryption with KMS keys (SSE-KMS in S3-compatible terms). RustFS uses `vault_transit` with OpenBao and defaults to the platform-managed project key unless a CMEK is configured. Enforce hard quotas per bucket, track project totals through the controller, send the RustFS audit webhook to the cloudverve audit log and expose usage metrics.
 
