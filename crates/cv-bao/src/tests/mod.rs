@@ -65,7 +65,10 @@ fn test_client(addr: Url, method: AuthMethod) -> BaoClient {
         DEFAULT_MAX_RESPONSE_BYTES,
     )
     .unwrap();
-    BaoClient::with_transport(transport, method)
+    let mount = method.default_mount();
+    BaoClient {
+        inner: Arc::new(Session::new(transport, method, mount)),
+    }
 }
 
 async fn mock_tcp() -> TcpListener {
@@ -330,6 +333,67 @@ async fn approle_login_then_cert_login() {
     assert_eq!(app_logins.load(Ordering::SeqCst), 1);
     let cert_client = tls_client(&server, dir.path(), cert_method(dir.path()));
     cert_client.login().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn custom_auth_mounts_with_client_cert_resolver() {
+    use rustls::{
+        pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
+        sign::{CertifiedKey, SingleCertAndKey},
+    };
+
+    let tls = TestTls::new().await;
+    let cert_connections = Arc::clone(&tls.cert_connections);
+    let router = Router::new().fallback(move |request: Request| {
+        let cert_connections = Arc::clone(&cert_connections);
+        async move {
+            match request.uri().path() {
+                "/v1/sys/wrapping/lookup" => Json(json!({
+                    "data": {"creation_path": "auth/fabric/bootstrap/role/bootstrap/secret-id"}
+                })),
+                "/v1/sys/wrapping/unwrap" => Json(json!({
+                    "data": {"secret_id": "mock-unwrapped-value", "secret_id_num_uses": 1}
+                })),
+                "/v1/auth/fabric/bootstrap/login" => {
+                    assert_eq!(cert_connections.load(Ordering::SeqCst), 0);
+                    auth_response("mock-approle-session", 60, false)
+                }
+                "/v1/auth/fabric/cert/login" => {
+                    assert_eq!(cert_connections.load(Ordering::SeqCst), 1);
+                    auth_response("mock-cert-session", 60, false)
+                }
+                _ => panic!("unexpected request path"),
+            }
+        }
+    });
+    let (dir, server) = tls.serve(router);
+    let connect = |auth, mount| {
+        BaoClient::new_with_auth_mount(
+            BaoConfig {
+                addr: server.addr.clone(),
+                ca_pem: dir.path().join("ca.pem"),
+                timeout: Duration::from_secs(5),
+                auth,
+                max_response_bytes: None,
+            },
+            mount,
+        )
+        .unwrap()
+    };
+    connect(approle_method(dir.path(), None), "fabric/bootstrap")
+        .login()
+        .await
+        .unwrap();
+
+    let chain = vec![CertificateDer::from_pem_file(dir.path().join("client.pem")).unwrap()];
+    let der = PrivateKeyDer::from_pem_file(dir.path().join("client-key.pem")).unwrap();
+    let identity = CertifiedKey::from_der(chain, der, &aws_lc_rs::default_provider()).unwrap();
+    let resolver = Arc::new(SingleCertAndKey::from(identity));
+    connect(AuthMethod::CertResolver(resolver), "fabric/cert")
+        .login()
+        .await
+        .unwrap();
 }
 
 #[cfg(unix)]

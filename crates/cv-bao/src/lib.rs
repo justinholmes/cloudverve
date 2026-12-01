@@ -48,6 +48,12 @@ pub struct BaoClient {
 impl BaoClient {
     /// Builds a TLS 1.3 client using the configured CA. The first operation logs in.
     pub fn new(cfg: BaoConfig) -> Result<Self> {
+        let mount = cfg.auth.default_mount();
+        Self::new_with_auth_mount(cfg, mount)
+    }
+
+    /// Builds a client for an AppRole or cert auth method mounted at a custom path.
+    pub fn new_with_auth_mount(cfg: BaoConfig, mount: &str) -> Result<Self> {
         if cfg.addr.scheme() != "https"
             || !cfg.addr.has_host()
             || !cfg.addr.username().is_empty()
@@ -61,20 +67,15 @@ impl BaoClient {
         let builder = Transport::builder(cfg.timeout)
             .https_only(true)
             .tls_backend_preconfigured(auth::tls_config(&cfg.ca_pem, &cfg.auth)?);
-        Ok(Self::with_transport(
-            Transport::new(
-                cfg.addr,
-                builder,
-                cfg.max_response_bytes.unwrap_or(DEFAULT_MAX_RESPONSE_BYTES),
-            )?,
-            cfg.auth,
-        ))
-    }
-
-    fn with_transport(transport: Transport, method: AuthMethod) -> Self {
-        Self {
-            inner: Arc::new(Session::new(transport, method)),
-        }
+        let transport = Transport::new(
+            cfg.addr,
+            builder,
+            cfg.max_response_bytes.unwrap_or(DEFAULT_MAX_RESPONSE_BYTES),
+        )?;
+        transport.url(std::iter::once("auth").chain(mount.split('/')))?;
+        Ok(Self {
+            inner: Arc::new(Session::new(transport, cfg.auth, mount)),
+        })
     }
 
     /// Authenticates eagerly if the client has no usable token.

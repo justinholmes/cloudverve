@@ -6,6 +6,7 @@ use std::{
 
 use reqwest::Method;
 use rustls::{
+    client::{ResolvesClientCert, Resumption},
     crypto::aws_lc_rs,
     pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
     sign::{CertifiedKey, SingleCertAndKey},
@@ -37,8 +38,24 @@ pub enum AuthMethod {
         cert: PathBuf,
         key: PathBuf,
     },
+    /// Obtain the client identity from an in-memory resolver at each TLS handshake.
+    CertResolver(Arc<dyn ResolvesClientCert>),
     #[cfg(test)]
     TestToken(SecretString),
+}
+
+impl AuthMethod {
+    pub(crate) fn default_mount(&self) -> &'static str {
+        if self.is_cert() {
+            "cert"
+        } else {
+            "approle"
+        }
+    }
+
+    fn is_cert(&self) -> bool {
+        matches!(self, Self::Cert { .. } | Self::CertResolver(_))
+    }
 }
 
 pub(crate) fn tls_config(ca: &Path, auth: &AuthMethod) -> Result<ClientConfig> {
@@ -60,21 +77,27 @@ pub(crate) fn tls_config(ca: &Path, auth: &AuthMethod) -> Result<ClientConfig> {
         .map_err(|_| BaoError::Configuration("invalid TLS provider"))?
         .with_root_certificates(roots);
 
-    if let AuthMethod::Cert { cert, key } = auth {
-        let chain = certificates(cert)?;
-        let key = Zeroizing::new(
-            PrivateKeyDer::from_pem_file(key)
-                .map_err(|_| BaoError::Configuration("invalid client private key PEM"))?,
-        );
-        let key = aws_lc_rs::sign::any_supported_type(&key)
-            .map_err(|_| BaoError::Configuration("invalid client private key"))?;
-        let identity = CertifiedKey::new(chain, key);
-        identity
-            .keys_match()
-            .map_err(|_| BaoError::Configuration("client certificate and key do not match"))?;
-        Ok(builder.with_client_cert_resolver(Arc::new(SingleCertAndKey::from(identity))))
-    } else {
-        Ok(builder.with_no_client_auth())
+    match auth {
+        AuthMethod::Cert { cert, key } => {
+            let chain = certificates(cert)?;
+            let key = Zeroizing::new(
+                PrivateKeyDer::from_pem_file(key)
+                    .map_err(|_| BaoError::Configuration("invalid client private key PEM"))?,
+            );
+            let key = aws_lc_rs::sign::any_supported_type(&key)
+                .map_err(|_| BaoError::Configuration("invalid client private key"))?;
+            let identity = CertifiedKey::new(chain, key);
+            identity
+                .keys_match()
+                .map_err(|_| BaoError::Configuration("client certificate and key do not match"))?;
+            Ok(builder.with_client_cert_resolver(Arc::new(SingleCertAndKey::from(identity))))
+        }
+        AuthMethod::CertResolver(resolver) => {
+            let mut config = builder.with_client_cert_resolver(Arc::clone(resolver));
+            config.resumption = Resumption::disabled();
+            Ok(config)
+        }
+        _ => Ok(builder.with_no_client_auth()),
     }
 }
 
@@ -91,6 +114,7 @@ fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
 pub(crate) struct Session {
     pub transport: Transport,
     method: AuthMethod,
+    auth_mount: String,
     lease: Mutex<Option<Arc<Lease>>>,
 }
 
@@ -145,10 +169,11 @@ impl AuthLease {
 }
 
 impl Session {
-    pub fn new(transport: Transport, method: AuthMethod) -> Self {
+    pub fn new(transport: Transport, method: AuthMethod, auth_mount: &str) -> Self {
         Self {
             transport,
             method,
+            auth_mount: auth_mount.to_owned(),
             lease: Mutex::new(None),
         }
     }
@@ -165,7 +190,7 @@ impl Session {
         self: &Arc<Self>,
         rejected: &Arc<SecretString>,
     ) -> Result<Option<Arc<SecretString>>> {
-        if !matches!(self.method, AuthMethod::Cert { .. }) {
+        if !self.method.is_cert() {
             return Ok(None);
         }
 
@@ -207,9 +232,8 @@ impl Session {
                 )
                 .await
             }
-            AuthMethod::Cert { .. } => {
-                self.authenticate(["auth", "cert", "login"], &serde_json::json!({}))
-                    .await
+            AuthMethod::Cert { .. } | AuthMethod::CertResolver(_) => {
+                self.authenticate(&serde_json::json!({})).await
             }
             #[cfg(test)]
             AuthMethod::TestToken(token) => Ok(Lease {
@@ -250,13 +274,13 @@ impl Session {
             secret_id: &'a str,
         }
 
-        let creation_path = ["auth", "approle", "role", role_name, "secret-id"];
+        let creation_path = self.auth_path().chain(["role", role_name, "secret-id"]);
         let lookup_url = self
             .transport
-            .url(creation_path.into_iter().chain(["lookup"]))?;
+            .url(creation_path.clone().chain(["lookup"]))?;
         let wrapped = wrapping_token(secret_id_file).await?;
         let properties: WrappingProperties = self.wrapping_request("lookup", &wrapped).await?;
-        if properties.creation_path.expose_secret() != creation_path.join("/") {
+        if properties.creation_path.expose_secret() != creation_path.collect::<Vec<_>>().join("/") {
             return Err(BaoError::UnexpectedWrappingPath);
         }
         let unwrapped: Unwrapped = self.wrapping_request("unwrap", &wrapped).await?;
@@ -286,13 +310,10 @@ impl Session {
         if uses != Some(1) || unwrapped.secret_id_num_uses.is_some_and(|count| count != 1) {
             return Err(BaoError::SecretIdNotSingleUse);
         }
-        self.authenticate(
-            ["auth", "approle", "login"],
-            &Login {
-                role_id: role_id.expose_secret(),
-                secret_id,
-            },
-        )
+        self.authenticate(&Login {
+            role_id: role_id.expose_secret(),
+            secret_id,
+        })
         .await
     }
 
@@ -315,13 +336,17 @@ impl Session {
         data(&response)
     }
 
-    async fn authenticate(&self, path: [&str; 3], body: &impl Serialize) -> Result<Lease> {
+    fn auth_path(&self) -> impl Iterator<Item = &str> + Clone {
+        std::iter::once("auth").chain(self.auth_mount.split('/'))
+    }
+
+    async fn authenticate(&self, body: &impl Serialize) -> Result<Lease> {
         let started = Instant::now();
         let response = self
             .transport
             .request(
                 Method::POST,
-                self.transport.url(path)?,
+                self.transport.url(self.auth_path().chain(["login"]))?,
                 None,
                 Some(encode(body)?),
                 StatusHandling::Standard,
@@ -386,7 +411,7 @@ impl Session {
             match self.renew(lease).await {
                 Err(
                     BaoError::PermissionDenied | BaoError::Http(reqwest::StatusCode::BAD_REQUEST),
-                ) if matches!(self.method, AuthMethod::Cert { .. }) => self.login().await,
+                ) if self.method.is_cert() => self.login().await,
                 renewed => renewed,
             };
         match renewed {
