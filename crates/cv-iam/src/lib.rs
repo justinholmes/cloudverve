@@ -1,15 +1,17 @@
-//! IAM members, predefined roles, and allow policy evaluation.
+//! IAM members, predefined roles, allow policy evaluation, and persistence.
 
 pub mod eval;
 pub mod member;
 pub mod permission;
 pub mod policy;
+pub mod repo;
 pub mod roles;
 
 pub use eval::{test_permissions, Principal, PrincipalError, Provenance};
 pub use member::{Member, MemberParseError};
 pub use permission::{permission_registry, Permission, UnknownPermission};
 pub use policy::{Binding, Policy, PolicyError};
+pub use repo::{IamRepo, Project, RepoError, ServiceAccount};
 pub use roles::{role, Role};
 
 #[cfg(test)]
