@@ -530,6 +530,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cv-storage-model"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "cv-token"
 version = "0.1.0"
 dependencies = [
