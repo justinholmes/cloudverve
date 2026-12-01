@@ -10,6 +10,7 @@ pub type Revision = u64;
 pub type LeaseId = u64;
 
 /// A value and its metadata at a particular point in time.
+#[cfg_attr(feature = "raft", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyValue {
     /// The exact key bytes.
@@ -27,6 +28,7 @@ pub struct KeyValue {
 }
 
 /// A precondition evaluated against the state before a transaction's writes.
+#[cfg_attr(feature = "raft", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Compare {
     /// The key is present.
@@ -40,6 +42,7 @@ pub enum Compare {
 }
 
 /// A mutation in a transaction branch.
+#[cfg_attr(feature = "raft", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
     /// Inserts or replaces an entry.
@@ -64,6 +67,7 @@ pub enum Op {
 }
 
 /// The branch selected by a transaction and its apply revision.
+#[cfg_attr(feature = "raft", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TxnResult {
     /// Whether all comparisons passed and the success branch was selected.
@@ -73,6 +77,7 @@ pub struct TxnResult {
 }
 
 /// A revisioned change delivered by a watch.
+#[cfg_attr(feature = "raft", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchEvent {
     /// An entry was inserted or updated.
@@ -87,6 +92,7 @@ pub enum WatchEvent {
 }
 
 /// All events in one revision that match the watched prefix.
+#[cfg_attr(feature = "raft", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchBatch {
     /// The revision shared by all events in the batch.
@@ -99,6 +105,7 @@ pub struct WatchBatch {
 pub type WatchStream = Pin<Box<dyn Stream<Item = Result<WatchBatch, MetaError>> + Send>>;
 
 /// An error returned by a metadata store.
+#[cfg_attr(feature = "raft", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum MetaError {
     /// The operation requires the leader.

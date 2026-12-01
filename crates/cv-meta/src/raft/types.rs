@@ -1,0 +1,81 @@
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{Compare, LeaseId, MetaError, Op, Revision, TxnResult};
+
+/// A persisted lease with a proposer-assigned deadline in milliseconds since the Unix epoch.
+pub type Lease = crate::apply::Lease<u64>;
+
+/// A metadata operation to apply once it has been committed by Raft.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Command {
+    /// Evaluate the comparisons and apply the selected branch at one revision.
+    Txn {
+        compares: Vec<Compare>,
+        success: Vec<Op>,
+        failure: Vec<Op>,
+    },
+    /// Insert or replace one key.
+    Put {
+        key: Vec<u8>,
+        value: Vec<u8>,
+        lease: Option<LeaseId>,
+    },
+    /// Delete an exact key.
+    Delete { key: Vec<u8> },
+    /// Grant a lease with the given ID, original TTL, and deadline in epoch milliseconds.
+    ///
+    /// Proposers allocate fresh IDs so a pending expiry cannot remove a different lease.
+    LeaseGrant {
+        id: LeaseId,
+        ttl_s: u32,
+        deadline: u64,
+    },
+    /// Set the lease's new deadline in epoch milliseconds.
+    LeaseKeepalive { id: LeaseId, deadline: u64 },
+    /// Remove one lease and delete its attached keys.
+    LeaseRevoke { id: LeaseId },
+    /// Remove the listed leases and delete their attached keys at one revision.
+    LeaseExpire { ids: Vec<LeaseId> },
+    /// Advance the oldest retained watch revision.
+    Compact { floor: Revision },
+}
+
+impl fmt::Display for Command {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Txn { .. } => "Txn",
+            Self::Put { .. } => "Put",
+            Self::Delete { .. } => "Delete",
+            Self::LeaseGrant { .. } => "LeaseGrant",
+            Self::LeaseKeepalive { .. } => "LeaseKeepalive",
+            Self::LeaseRevoke { .. } => "LeaseRevoke",
+            Self::LeaseExpire { .. } => "LeaseExpire",
+            Self::Compact { .. } => "Compact",
+        })
+    }
+}
+
+/// The successful response to a committed metadata command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CommandResponse {
+    /// The current revision after a put or delete.
+    Revision(Revision),
+    /// The branch and current revision after a transaction.
+    Txn(TxnResult),
+    /// The ID of the newly granted lease.
+    LeaseGranted(LeaseId),
+    /// The renewed lease's TTL in seconds.
+    LeaseKeptAlive(u32),
+    /// A command or Raft entry with no response data.
+    Done,
+}
+
+/// An applied response or an application-level rejection of a committed command.
+pub type CommandResult = Result<CommandResponse, MetaError>;
+
+openraft::declare_raft_types!(
+    /// OpenRaft configuration for the metadata service.
+    pub TypeConfig: D = Command, R = CommandResult
+);

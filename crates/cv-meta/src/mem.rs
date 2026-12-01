@@ -13,12 +13,10 @@ use futures::{stream, StreamExt};
 use tokio::sync::watch;
 
 use crate::{
+    apply::{self, validate_key, validate_prefix, ApplyStorage, Lease},
     Compare, KeyValue, LeaseId, MetaError, MetaStore, Op, Revision, TxnResult, WatchBatch,
     WatchEvent, WatchStream,
 };
-
-const MAX_KEY_BYTES: usize = 4096;
-const MAX_VALUE_BYTES: usize = 1024 * 1024;
 
 /// A monotonic time source for evaluating lease deadlines.
 pub trait Clock: Send + Sync {
@@ -132,7 +130,18 @@ impl MemStore {
 
     /// Advances the watch floor up to the current revision and drops history strictly earlier than the floor.
     pub fn compact(&self, floor: Revision) {
-        self.with_state(|state, _| state.compact(floor));
+        self.with_state(|state, _| apply::compact(state, floor).expect("in-memory compaction"));
+    }
+
+    #[cfg(all(test, feature = "raft"))]
+    pub(crate) fn lease_state(&self) -> Vec<(LeaseId, u32, Instant)> {
+        self.with_state(|state, _| {
+            state
+                .leases
+                .iter()
+                .map(|(&id, lease)| (id, lease.ttl_s, lease.deadline))
+                .collect()
+        })
     }
 
     fn with_state<T>(&self, op: impl FnOnce(&mut State, Instant) -> T) -> T {
@@ -186,7 +195,7 @@ impl fmt::Debug for MemStore {
 struct State {
     options: MemStoreOptions,
     entries: BTreeMap<Vec<u8>, KeyValue>,
-    leases: BTreeMap<LeaseId, Lease>,
+    leases: BTreeMap<LeaseId, Lease<Instant>>,
     next_lease: LeaseId,
     revision: Revision,
     floor: Revision,
@@ -195,11 +204,6 @@ struct State {
     next_watch: u64,
     notifications: Vec<watch::Sender<()>>,
     closed: bool,
-}
-
-struct Lease {
-    ttl_s: u32,
-    deadline: Instant,
 }
 
 struct Watcher {
@@ -248,57 +252,6 @@ impl Drop for HistoryWatch {
 }
 
 impl State {
-    fn compact(&mut self, floor: Revision) {
-        let floor = floor.min(self.revision);
-        if floor <= self.floor {
-            return;
-        }
-        self.floor = floor;
-        while self
-            .history
-            .first_key_value()
-            .is_some_and(|(&revision, _)| revision < floor)
-        {
-            self.history.pop_first();
-        }
-        for watcher in self.watchers.values() {
-            if watcher.next < floor {
-                self.notifications.push(watcher.changed.clone());
-            }
-        }
-    }
-
-    fn publish(&mut self, revision: Revision, events: Vec<WatchEvent>) -> Revision {
-        if events.is_empty() {
-            return self.revision;
-        }
-        self.revision = revision;
-        let retained = self.options.history_revisions.max(1);
-        if revision > retained {
-            self.compact(revision - retained + 1);
-        }
-
-        // The live backlog is charged to each watcher, while shared history owns the events.
-        for watcher in self.watchers.values_mut() {
-            if watcher.overflowed || watcher.next < self.floor || watcher.next > revision {
-                continue;
-            }
-            let matching = matching_events(&events, &watcher.prefix);
-            let (_, bytes) = batch_size(matching);
-            if bytes == 0 {
-                if watcher.next == revision {
-                    watcher.next += 1;
-                }
-                continue;
-            }
-            watcher.pending_bytes = watcher.pending_bytes.saturating_add(bytes);
-            watcher.overflowed = watcher.pending_bytes > self.options.watch_buffer_bytes;
-            self.notifications.push(watcher.changed.clone());
-        }
-        self.history.insert(revision, events);
-        revision
-    }
-
     fn read_watch(&mut self, id: u64) -> Poll<Result<WatchBatch, MetaError>> {
         let watcher = self.watchers.get_mut(&id).expect("watch registered");
         let compacted = MetaError::Compacted { floor: self.floor };
@@ -336,30 +289,7 @@ impl State {
             .iter()
             .filter_map(|(&id, lease)| (lease.deadline <= now).then_some(id))
             .collect::<BTreeSet<_>>();
-        if !expired.is_empty() {
-            self.remove_leases(&expired);
-        }
-    }
-
-    fn remove_leases(&mut self, ids: &BTreeSet<LeaseId>) {
-        for id in ids {
-            self.leases.remove(id);
-        }
-
-        let revision = self.revision + 1;
-        let mut events = Vec::new();
-        self.entries.retain(|key, entry| {
-            if entry.lease.is_some_and(|id| ids.contains(&id)) {
-                events.push(WatchEvent::Delete {
-                    key: key.clone(),
-                    mod_revision: revision,
-                });
-                false
-            } else {
-                true
-            }
-        });
-        self.publish(revision, events);
+        apply::lease_expire(self, expired).expect("in-memory lease expiry");
     }
 
     fn prefix_entries<'a>(&'a self, prefix: &'a [u8]) -> impl Iterator<Item = &'a KeyValue> {
@@ -368,75 +298,110 @@ impl State {
             .map(|(_, entry)| entry)
             .take_while(move |entry| entry.key.starts_with(prefix))
     }
+}
 
-    fn matches(&self, compare: &Compare) -> bool {
-        match compare {
-            Compare::Exists(key) => self.entries.contains_key(key),
-            Compare::Missing(key) => !self.entries.contains_key(key),
-            Compare::ModRevision(key, revision) => {
-                self.entries.get(key).map_or(0, |entry| entry.mod_revision) == *revision
-            }
-            Compare::Value(key, value) => self
-                .entries
-                .get(key)
-                .is_some_and(|entry| entry.value == *value),
-        }
+impl ApplyStorage for State {
+    type Deadline = Instant;
+
+    fn get(&self, key: &[u8]) -> Result<Option<KeyValue>, MetaError> {
+        Ok(self.entries.get(key).cloned())
     }
 
-    fn apply(&mut self, ops: Vec<Op>) -> Result<Revision, MetaError> {
-        for op in &ops {
-            if let Op::Put {
-                lease: Some(id), ..
-            } = op
-            {
-                if !self.leases.contains_key(id) {
-                    return Err(MetaError::LeaseNotFound(*id));
-                }
-            }
-        }
-
-        let revision = self.revision + 1;
-        let mut events = Vec::new();
-        for op in ops {
-            match op {
-                Op::Put { key, value, lease } => {
-                    let (create_revision, version) =
-                        self.entries.get(&key).map_or((revision, 1), |entry| {
-                            (entry.create_revision, entry.version + 1)
-                        });
-                    let entry = KeyValue {
-                        key: key.clone(),
-                        value,
-                        create_revision,
-                        mod_revision: revision,
-                        version,
-                        lease,
-                    };
-                    events.push(WatchEvent::Put(entry.clone()));
-                    self.entries.insert(key, entry);
-                }
-                Op::Delete { key } => events.extend(self.delete(&key, revision)),
-                Op::DeletePrefix { prefix } => {
-                    let keys: Vec<_> = self
-                        .prefix_entries(&prefix)
-                        .map(|entry| entry.key.clone())
-                        .collect();
-                    for key in keys {
-                        events.extend(self.delete(&key, revision));
-                    }
-                }
-            }
-        }
-        Ok(self.publish(revision, events))
+    fn put(&mut self, entry: KeyValue) -> Result<(), MetaError> {
+        self.entries.insert(entry.key.clone(), entry);
+        Ok(())
     }
 
-    fn delete(&mut self, key: &[u8], revision: Revision) -> Option<WatchEvent> {
-        self.entries
-            .remove_entry(key)
-            .map(|(key, _)| WatchEvent::Delete {
-                key,
-                mod_revision: revision,
-            })
+    fn delete(&mut self, key: &[u8]) -> Result<bool, MetaError> {
+        Ok(self.entries.remove(key).is_some())
+    }
+
+    fn prefix_keys(&self, prefix: &[u8]) -> Result<Vec<Vec<u8>>, MetaError> {
+        Ok(self
+            .prefix_entries(prefix)
+            .map(|entry| entry.key.clone())
+            .collect())
+    }
+
+    fn leased_keys(&self, ids: &BTreeSet<LeaseId>) -> Result<Vec<Vec<u8>>, MetaError> {
+        Ok(self
+            .entries
+            .values()
+            .filter(|entry| entry.lease.is_some_and(|id| ids.contains(&id)))
+            .map(|entry| entry.key.clone())
+            .collect())
+    }
+
+    fn get_lease(&self, id: LeaseId) -> Result<Option<Lease<Instant>>, MetaError> {
+        Ok(self.leases.get(&id).copied())
+    }
+
+    fn put_lease(&mut self, id: LeaseId, lease: Lease<Instant>) -> Result<(), MetaError> {
+        self.leases.insert(id, lease);
+        Ok(())
+    }
+
+    fn delete_lease(&mut self, id: LeaseId) -> Result<bool, MetaError> {
+        Ok(self.leases.remove(&id).is_some())
+    }
+
+    fn revision(&self) -> Revision {
+        self.revision
+    }
+
+    fn set_revision(&mut self, revision: Revision) {
+        self.revision = revision;
+    }
+
+    fn floor(&self) -> Revision {
+        self.floor
+    }
+
+    fn history_revisions(&self) -> u64 {
+        self.options.history_revisions
+    }
+
+    fn compact_history(&mut self, floor: Revision) -> Result<(), MetaError> {
+        self.floor = floor;
+        while self
+            .history
+            .first_key_value()
+            .is_some_and(|(&revision, _)| revision < floor)
+        {
+            self.history.pop_first();
+        }
+        for watcher in self.watchers.values() {
+            if watcher.next < floor {
+                self.notifications.push(watcher.changed.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn write_history(
+        &mut self,
+        revision: Revision,
+        events: Vec<WatchEvent>,
+    ) -> Result<(), MetaError> {
+        // The live backlog is charged to each watcher, while shared history owns the events.
+        for watcher in self.watchers.values_mut() {
+            if watcher.overflowed || watcher.next < self.floor || watcher.next > revision {
+                continue;
+            }
+            let matching = matching_events(&events, &watcher.prefix);
+            let (_, bytes) = batch_size(matching);
+            if bytes == 0 {
+                if watcher.next == revision {
+                    watcher.next += 1;
+                }
+                continue;
+            }
+            watcher.pending_bytes = watcher.pending_bytes.saturating_add(bytes);
+            watcher.overflowed = watcher.pending_bytes > self.options.watch_buffer_bytes;
+            self.notifications.push(watcher.changed.clone());
+        }
+        self.history.insert(revision, events);
+        Ok(())
     }
 }
 
@@ -474,58 +439,12 @@ fn event_key(event: &WatchEvent) -> &[u8] {
     }
 }
 
-fn validate_prefix(prefix: &[u8]) -> Result<(), MetaError> {
-    if prefix.len() > MAX_KEY_BYTES {
-        return Err(MetaError::TooLarge);
-    }
-    Ok(())
-}
-
-fn validate_key(key: &[u8]) -> Result<(), MetaError> {
-    if key.is_empty() {
-        return Err(MetaError::InvalidArgument(
-            "key must contain at least one byte".into(),
-        ));
-    }
-    validate_prefix(key)
-}
-
-fn validate_value(value: &[u8]) -> Result<(), MetaError> {
-    if value.len() > MAX_VALUE_BYTES {
-        return Err(MetaError::TooLarge);
-    }
-    Ok(())
-}
-
-fn validate_compare(compare: &Compare) -> Result<(), MetaError> {
-    match compare {
-        Compare::Exists(key) | Compare::Missing(key) | Compare::ModRevision(key, _) => {
-            validate_key(key)
-        }
-        Compare::Value(key, value) => {
-            validate_key(key)?;
-            validate_value(value)
-        }
-    }
-}
-
-fn validate_op(op: &Op) -> Result<(), MetaError> {
-    match op {
-        Op::Put { key, value, .. } => {
-            validate_key(key)?;
-            validate_value(value)
-        }
-        Op::Delete { key } => validate_key(key),
-        Op::DeletePrefix { prefix } => validate_prefix(prefix),
-    }
-}
-
 #[async_trait]
 impl MetaStore for MemStore {
     async fn get(&self, key: &[u8]) -> Result<Option<KeyValue>, MetaError> {
         self.with_state(|state, _| {
             validate_key(key)?;
-            Ok(state.entries.get(key).cloned())
+            state.get(key)
         })
     }
 
@@ -566,57 +485,28 @@ impl MetaStore for MemStore {
         success: Vec<Op>,
         failure: Vec<Op>,
     ) -> Result<TxnResult, MetaError> {
-        self.with_state(|state, _| {
-            compares.iter().try_for_each(validate_compare)?;
-            success.iter().chain(&failure).try_for_each(validate_op)?;
-            let succeeded = compares.iter().all(|compare| state.matches(compare));
-            let revision = state.apply(if succeeded { success } else { failure })?;
-            Ok(TxnResult {
-                succeeded,
-                revision,
-            })
-        })
+        self.with_state(|state, _| apply::txn(state, compares, success, failure))
     }
 
     async fn lease_grant(&self, ttl_s: u32) -> Result<LeaseId, MetaError> {
         self.with_state(|state, now| {
-            if !(1..=3600).contains(&ttl_s) {
-                return Err(MetaError::InvalidArgument(
-                    "lease TTL must be within 1..=3600 seconds".into(),
-                ));
-            }
-            state.next_lease += 1;
-            let id = state.next_lease;
-            state.leases.insert(
-                id,
-                Lease {
-                    ttl_s,
-                    deadline: now + Duration::from_secs(ttl_s.into()),
-                },
-            );
+            let id = state.next_lease + 1;
+            let id = apply::lease_grant(state, id, ttl_s, |ttl_s| {
+                now + Duration::from_secs(ttl_s.into())
+            })?;
+            state.next_lease = id;
             Ok(id)
         })
     }
 
     async fn lease_keepalive(&self, id: LeaseId) -> Result<u32, MetaError> {
         self.with_state(|state, now| {
-            let lease = state
-                .leases
-                .get_mut(&id)
-                .ok_or(MetaError::LeaseNotFound(id))?;
-            lease.deadline = now + Duration::from_secs(lease.ttl_s.into());
-            Ok(lease.ttl_s)
+            apply::lease_keepalive(state, id, |ttl_s| now + Duration::from_secs(ttl_s.into()))
         })
     }
 
     async fn lease_revoke(&self, id: LeaseId) -> Result<(), MetaError> {
-        self.with_state(|state, _| {
-            if !state.leases.contains_key(&id) {
-                return Err(MetaError::LeaseNotFound(id));
-            }
-            state.remove_leases(&BTreeSet::from([id]));
-            Ok(())
-        })
+        self.with_state(|state, _| apply::lease_revoke(state, id))
     }
 
     async fn watch(&self, prefix: &[u8], from: Revision) -> Result<WatchStream, MetaError> {
