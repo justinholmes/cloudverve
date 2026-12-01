@@ -8,7 +8,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{valid_name, StorageError};
+use crate::StorageError;
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct NvmetConfig {
@@ -19,6 +19,10 @@ pub struct NvmetConfig {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Subsystem {
     pub nqn: String,
+    /// Increase to request a new fence, including when an old ACL link
+    /// is already absent. Generations may only increase for a live subsystem.
+    #[serde(default)]
+    pub fence_generation: u64,
     pub allow_any_host: bool,
     pub hosts: Vec<HostNqn>,
     pub namespaces: Vec<Namespace>,
@@ -115,21 +119,12 @@ impl Port {
 }
 
 impl NvmetConfig {
-    /// The owner tag must be the first colon-delimited segment after the NQN authority.
-    pub fn validate(&self, owner_tag: &str) -> Result<(), StorageError> {
-        if !valid_name(owner_tag, 223) {
-            return Err(StorageError::Invalid("invalid nvmet owner tag"));
-        }
+    pub fn validate(&self) -> Result<(), StorageError> {
         let mut subsystems = BTreeSet::new();
         let mut host_keys = BTreeMap::new();
         for subsystem in &self.subsystems {
-            if !valid_nqn(&subsystem.nqn)
-                || !owned(&subsystem.nqn, owner_tag)
-                || !subsystems.insert(subsystem.nqn.as_str())
-            {
-                return Err(StorageError::Invalid(
-                    "invalid, foreign, or duplicate subsystem NQN",
-                ));
+            if !valid_nqn(&subsystem.nqn) || !subsystems.insert(subsystem.nqn.as_str()) {
+                return Err(StorageError::Invalid("invalid or duplicate subsystem NQN"));
             }
             if subsystem.allow_any_host {
                 return Err(StorageError::Invalid(
@@ -168,6 +163,11 @@ impl NvmetConfig {
         }
         let mut ports = BTreeSet::new();
         for port in &self.ports {
+            if !port.ana_groups.contains_key(&1) {
+                return Err(StorageError::Invalid(
+                    "nvmet port requires ANA group 1 state",
+                ));
+            }
             if !ports.insert(port.id)
                 || port.trsvcid == 0
                 || (port.adrfam == AdrFam::Ipv4) != port.traddr.is_ipv4()
@@ -190,7 +190,7 @@ fn valid_group(id: u32) -> bool {
     (1..=128).contains(&id)
 }
 
-fn valid_nqn(nqn: &str) -> bool {
+pub(crate) fn valid_nqn(nqn: &str) -> bool {
     nqn.len() <= 223
         && nqn.split_once(':').is_some_and(|(authority, suffix)| {
             authority
@@ -201,11 +201,4 @@ fn valid_nqn(nqn: &str) -> bool {
         && nqn
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_.-:".contains(&byte))
-}
-
-pub(crate) fn owned(nqn: &str, owner_tag: &str) -> bool {
-    valid_nqn(nqn)
-        && nqn
-            .split_once(':')
-            .is_some_and(|(_, suffix)| suffix.split(':').next() == Some(owner_tag))
 }

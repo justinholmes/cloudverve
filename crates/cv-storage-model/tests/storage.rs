@@ -1,27 +1,55 @@
 use std::{
     fs,
-    os::unix::fs::symlink,
+    io::Read,
+    os::unix::fs::{symlink, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
 use cv_storage_model::{
-    apply, AdrFam, AnaState, ApplyOperation, DrbdNode, DrbdResource, DrbdVolume, HostNqn,
-    Namespace, NvmetConfig, OnNoQuorum, Port, Protocol, Quorum, SecretRef, StorageError, Subsystem,
-    TrType,
+    apply, AdrFam, AnaState, AppliedFence, ApplyOperation, DrbdNode, DrbdResource, DrbdVolume,
+    HostNqn, Namespace, NvmetConfig, OnNoQuorum, Port, Protocol, Quorum, SecretRef, StorageError,
+    Subsystem, TrType,
 };
 use serde::{
     de::value::{Error as DeserializeError, StrDeserializer},
     Deserialize,
 };
-use tempfile::tempdir;
+use tempfile::{tempdir, TempDir};
 
-const OWNER: &str = "cv";
 const SUBSYSTEM: &str = "nqn.2026-01.internal.example:cv:volume-a";
 const STALE: &str = "nqn.2026-01.internal.example:cv:stale";
 const FOREIGN: &str = "nqn.2026-01.internal.example:other-cv:cv:volume-a";
 const HOST: &str = "nqn.2026-01.internal.example:compute-a";
 const REVOKED: &str = "nqn.2026-01.internal.example:compute-b";
 const KEY: &str = "DHHC-1:00:example-test-value:";
+
+struct Target {
+    _temp: TempDir,
+    root: PathBuf,
+    state: PathBuf,
+}
+
+impl Target {
+    fn new() -> Self {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("nvmet");
+        fs::create_dir(&root).unwrap();
+        let state = temp.path().join("state");
+        Self {
+            _temp: temp,
+            root,
+            state,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.root
+    }
+
+    fn state(&self) -> &Path {
+        &self.state
+    }
+}
 
 fn resource() -> DrbdResource {
     DrbdResource {
@@ -115,6 +143,7 @@ fn desired() -> NvmetConfig {
     NvmetConfig {
         subsystems: vec![Subsystem {
             nqn: SUBSYSTEM.into(),
+            fence_generation: 0,
             allow_any_host: false,
             hosts: vec![HostNqn {
                 nqn: HOST.into(),
@@ -133,7 +162,7 @@ fn desired() -> NvmetConfig {
             adrfam: AdrFam::Ipv4,
             traddr: "192.0.2.10".parse().unwrap(),
             trsvcid: 4420,
-            ana_groups: [(2, AnaState::Optimized)].into(),
+            ana_groups: [(1, AnaState::Optimized), (2, AnaState::Optimized)].into(),
             subsystems: vec![SUBSYSTEM.into()],
         }],
     }
@@ -167,9 +196,9 @@ fn assert_attr(root: &Path, path: impl AsRef<Path>, expected: &str) {
 
 #[test]
 fn applier_creates_full_tree() {
-    let tmp = tempdir().unwrap();
+    let tmp = Target::new();
     let root = tmp.path();
-    let report = apply(root, &desired(), OWNER, &no_secrets).unwrap();
+    let report = apply(root, tmp.state(), &desired(), &no_secrets).unwrap();
 
     let subsys = subsystem(SUBSYSTEM);
     assert_attr(root, subsys.join("attr_allow_any_host"), "0");
@@ -196,11 +225,11 @@ fn applier_creates_full_tree() {
 
 #[test]
 fn applier_idempotent_second_run_noop() {
-    let tmp = tempdir().unwrap();
+    let tmp = Target::new();
     let mut desired = desired();
     desired.subsystems[0].hosts[0].dhchap_key = Some(SecretRef("compute-a-key".into()));
     let secrets = |_: &SecretRef| Some(KEY.into());
-    assert!(!apply(tmp.path(), &desired, OWNER, &secrets)
+    assert!(!apply(tmp.path(), tmp.state(), &desired, &secrets)
         .unwrap()
         .is_empty());
 
@@ -210,14 +239,14 @@ fn applier_idempotent_second_run_noop() {
         "optimized\n",
     )
     .unwrap();
-    assert!(apply(tmp.path(), &desired, OWNER, &secrets)
+    assert!(apply(tmp.path(), tmp.state(), &desired, &secrets)
         .unwrap()
         .is_empty());
 }
 
 #[test]
 fn applier_converges_after_partial_apply() {
-    let tmp = tempdir().unwrap();
+    let tmp = Target::new();
     let root = tmp.path();
     let mut old = desired();
     let mut stale = old.subsystems[0].clone();
@@ -225,7 +254,7 @@ fn applier_converges_after_partial_apply() {
     old.subsystems.push(stale);
     old.ports[0].subsystems.push(STALE.into());
     old.subsystems[0].namespaces[0].device_path = "/dev/drbd11".into();
-    apply(root, &old, OWNER, &no_secrets).unwrap();
+    apply(root, tmp.state(), &old, &no_secrets).unwrap();
 
     let current = subsystem(SUBSYSTEM);
     let stale = subsystem(STALE);
@@ -240,7 +269,7 @@ fn applier_converges_after_partial_apply() {
     fs::create_dir(root.join(current.join("namespaces/2"))).unwrap();
     fs::write(root.join(current.join("namespaces/2/enable")), "").unwrap();
 
-    let report = apply(root, &desired(), OWNER, &no_secrets).unwrap();
+    let report = apply(root, tmp.state(), &desired(), &no_secrets).unwrap();
     assert!(!root.join(stale).exists());
     assert!(!root.join(current.join("namespaces/2")).exists());
     assert_attr(
@@ -252,21 +281,21 @@ fn applier_converges_after_partial_apply() {
     assert!(report.operations.contains(&ApplyOperation::WriteAttr(
         current.join("namespaces/1/enable")
     )));
-    assert!(apply(root, &desired(), OWNER, &no_secrets)
+    assert!(apply(root, tmp.state(), &desired(), &no_secrets)
         .unwrap()
         .is_empty());
 }
 
 #[test]
 fn revoke_host_first() {
-    let tmp = tempdir().unwrap();
+    let tmp = Target::new();
     let root = tmp.path();
     let mut old = desired();
     old.subsystems[0].hosts.push(HostNqn {
         nqn: REVOKED.into(),
         dhchap_key: None,
     });
-    apply(root, &old, OWNER, &no_secrets).unwrap();
+    apply(root, tmp.state(), &old, &no_secrets).unwrap();
 
     let mut desired = desired();
     desired.subsystems[0].namespaces.clear();
@@ -276,15 +305,15 @@ fn revoke_host_first() {
     desired.ports[0].subsystems.clear();
     let dir = subsystem(SUBSYSTEM);
     let revoked = dir.join("allowed_hosts").join(REVOKED);
-    let report = apply(root, &desired, OWNER, &no_secrets).unwrap();
+    let report = apply(root, tmp.state(), &desired, &no_secrets).unwrap();
     assert_eq!(
         report.operations,
         [
             ApplyOperation::Unlink(revoked.clone()),
-            ApplyOperation::WriteAttr("ports/1/ana_groups/2/ana_state".into()),
             ApplyOperation::Unlink(Path::new("ports/1/subsystems").join(SUBSYSTEM)),
             ApplyOperation::WriteAttr(dir.join("namespaces/1/enable")),
             ApplyOperation::Rmdir(dir.join("namespaces/1")),
+            ApplyOperation::WriteAttr("ports/1/ana_groups/2/ana_state".into()),
         ]
     );
     assert!(root.join(revoked).symlink_metadata().is_err());
@@ -292,18 +321,18 @@ fn revoke_host_first() {
 
 #[test]
 fn ana_flip_primary_to_inaccessible() {
-    let tmp = tempdir().unwrap();
+    let tmp = Target::new();
     let mut old = desired();
     let mut standby = old.ports[0].clone();
     old.ports[0].id = 2;
     standby.traddr = "192.0.2.11".parse().unwrap();
     standby.ana_groups.insert(2, AnaState::Inaccessible);
     old.ports.push(standby);
-    apply(tmp.path(), &old, OWNER, &no_secrets).unwrap();
+    apply(tmp.path(), tmp.state(), &old, &no_secrets).unwrap();
 
     old.ports[0].ana_groups.insert(2, AnaState::Inaccessible);
     old.ports[1].ana_groups.insert(2, AnaState::Optimized);
-    let report = apply(tmp.path(), &old, OWNER, &no_secrets).unwrap();
+    let report = apply(tmp.path(), tmp.state(), &old, &no_secrets).unwrap();
     assert_eq!(
         report.operations,
         [
@@ -317,12 +346,18 @@ fn ana_flip_primary_to_inaccessible() {
 
 #[test]
 fn foreign_subsystem_untouched() {
-    let tmp = tempdir().unwrap();
+    let tmp = Target::new();
     let root = tmp.path();
     let mut foreign = desired();
     foreign.subsystems[0].nqn = FOREIGN.into();
     foreign.ports[0].subsystems = vec![FOREIGN.into()];
-    apply(root, &foreign, "other-cv", &no_secrets).unwrap();
+    apply(
+        root,
+        &tmp.state().with_file_name("foreign-state"),
+        &foreign,
+        &no_secrets,
+    )
+    .unwrap();
 
     // A kernel-style relative link may use a name that differs from its target.
     let links = root.join("ports/1/subsystems");
@@ -334,22 +369,24 @@ fn foreign_subsystem_untouched() {
     .unwrap();
 
     let mut desired = desired();
-    apply(root, &desired, OWNER, &no_secrets).unwrap();
+    apply(root, tmp.state(), &desired, &no_secrets).unwrap();
     desired.ports[0]
         .ana_groups
         .insert(2, AnaState::Inaccessible);
     assert!(matches!(
-        apply(root, &desired, OWNER, &no_secrets),
+        apply(root, tmp.state(), &desired, &no_secrets),
         Err(StorageError::Shared(_))
     ));
     desired.ports[0].ana_groups.insert(2, AnaState::Optimized);
     desired.subsystems[0].hosts[0].dhchap_key = Some(SecretRef("compute-a-key".into()));
     assert!(matches!(
-        apply(root, &desired, OWNER, &|_: &SecretRef| Some(KEY.into())),
+        apply(root, tmp.state(), &desired, &|_: &SecretRef| Some(
+            KEY.into()
+        )),
         Err(StorageError::Shared(_))
     ));
 
-    apply(root, &NvmetConfig::default(), OWNER, &no_secrets).unwrap();
+    apply(root, tmp.state(), &NvmetConfig::default(), &no_secrets).unwrap();
     let foreign = subsystem(FOREIGN);
     assert_link(
         root,
@@ -371,12 +408,12 @@ fn foreign_subsystem_untouched() {
 
 #[test]
 fn dhchap_secret_never_in_report_or_debug() {
-    let tmp = tempdir().unwrap();
+    let tmp = Target::new();
     let mut desired = desired();
     let reference = SecretRef("compute-a-key".into());
     desired.subsystems[0].hosts[0].dhchap_key = Some(reference.clone());
     let secrets = |requested: &SecretRef| (requested == &reference).then(|| KEY.into());
-    let report = apply(tmp.path(), &desired, OWNER, &secrets).unwrap();
+    let report = apply(tmp.path(), tmp.state(), &desired, &secrets).unwrap();
     assert_attr(
         tmp.path(),
         Path::new("hosts").join(HOST).join("dhchap_key"),
@@ -385,7 +422,7 @@ fn dhchap_secret_never_in_report_or_debug() {
     let debug = format!("{desired:?} {report:?}");
     assert!(!debug.contains(KEY));
     assert!(!debug.contains(&reference.0));
-    let error = apply(tmp.path(), &desired, OWNER, &|_: &SecretRef| {
+    let error = apply(tmp.path(), tmp.state(), &desired, &|_: &SecretRef| {
         Some(format!("{KEY}\n"))
     })
     .unwrap_err();
@@ -395,41 +432,48 @@ fn dhchap_secret_never_in_report_or_debug() {
 
 #[test]
 fn clears_a_host_key_before_restoring_its_grant() {
-    let tmp = tempdir().unwrap();
+    let tmp = Target::new();
     let mut keyed = desired();
     keyed.subsystems[0].hosts[0].dhchap_key = Some(SecretRef("compute-a-key".into()));
-    apply(tmp.path(), &keyed, OWNER, &|_: &SecretRef| Some(KEY.into())).unwrap();
+    apply(tmp.path(), tmp.state(), &keyed, &|_: &SecretRef| {
+        Some(KEY.into())
+    })
+    .unwrap();
 
-    let report = apply(tmp.path(), &desired(), OWNER, &no_secrets).unwrap();
+    let report = apply(tmp.path(), tmp.state(), &desired(), &no_secrets).unwrap();
     let grant = subsystem(SUBSYSTEM).join("allowed_hosts").join(HOST);
     let host = Path::new("hosts").join(HOST);
     assert_eq!(
         report.operations,
         [
             ApplyOperation::Unlink(grant.clone()),
+            ApplyOperation::Unlink(Path::new("ports/1/subsystems").join(SUBSYSTEM)),
+            ApplyOperation::WriteAttr(subsystem(SUBSYSTEM).join("namespaces/1/enable")),
             ApplyOperation::Rmdir(host.clone()),
             ApplyOperation::Mkdir(host.clone()),
             ApplyOperation::Link(grant.clone()),
+            ApplyOperation::WriteAttr(subsystem(SUBSYSTEM).join("namespaces/1/enable")),
+            ApplyOperation::Link(Path::new("ports/1/subsystems").join(SUBSYSTEM)),
         ]
     );
     assert!(!tmp.path().join(host.join("dhchap_key")).exists());
     assert_link(tmp.path(), &grant, &host);
-    assert!(apply(tmp.path(), &desired(), OWNER, &no_secrets)
+    assert!(apply(tmp.path(), tmp.state(), &desired(), &no_secrets)
         .unwrap()
         .is_empty());
 }
 
 #[test]
 fn revocation_survives_an_apply_interrupted_by_an_unavailable_key() {
-    let tmp = tempdir().unwrap();
+    let tmp = Target::new();
     let mut desired = desired();
-    apply(tmp.path(), &desired, OWNER, &no_secrets).unwrap();
+    apply(tmp.path(), tmp.state(), &desired, &no_secrets).unwrap();
     desired.subsystems[0].hosts = vec![HostNqn {
         nqn: REVOKED.into(),
         dhchap_key: Some(SecretRef("compute-b-key".into())),
     }];
     assert!(matches!(
-        apply(tmp.path(), &desired, OWNER, &no_secrets),
+        apply(tmp.path(), tmp.state(), &desired, &no_secrets),
         Err(StorageError::Secret)
     ));
 
@@ -445,30 +489,30 @@ fn revocation_survives_an_apply_interrupted_by_an_unavailable_key() {
         .symlink_metadata()
         .is_err());
     let secrets = |_: &SecretRef| Some(KEY.into());
-    apply(tmp.path(), &desired, OWNER, &secrets).unwrap();
+    apply(tmp.path(), tmp.state(), &desired, &secrets).unwrap();
     assert_link(
         tmp.path(),
         &allowed.join(REVOKED),
         &Path::new("hosts").join(REVOKED),
     );
-    assert!(apply(tmp.path(), &desired, OWNER, &secrets)
+    assert!(apply(tmp.path(), tmp.state(), &desired, &secrets)
         .unwrap()
         .is_empty());
 }
 
 #[test]
 fn rejects_invalid_nvmet_config_before_mutating_the_tree() {
-    let tmp = tempdir().unwrap();
+    let tmp = Target::new();
     let mut invalid = desired();
     invalid.subsystems[0].hosts[0].nqn = format!("{HOST}/../example.internal");
     assert!(matches!(
-        apply(tmp.path(), &invalid, OWNER, &no_secrets),
+        apply(tmp.path(), tmp.state(), &invalid, &no_secrets),
         Err(StorageError::Invalid(_))
     ));
     invalid.subsystems[0].hosts[0].nqn = HOST.into();
     invalid.subsystems[0].allow_any_host = true;
     assert!(matches!(
-        apply(tmp.path(), &invalid, OWNER, &no_secrets),
+        apply(tmp.path(), tmp.state(), &invalid, &no_secrets),
         Err(StorageError::Invalid(_))
     ));
     assert!(fs::read_dir(tmp.path()).unwrap().next().is_none());
@@ -476,13 +520,13 @@ fn rejects_invalid_nvmet_config_before_mutating_the_tree() {
 
 #[test]
 fn changes_port_address_offline_and_relinks_after_namespace_enable() {
-    let tmp = tempdir().unwrap();
+    let tmp = Target::new();
     let mut desired = desired();
-    apply(tmp.path(), &desired, OWNER, &no_secrets).unwrap();
+    apply(tmp.path(), tmp.state(), &desired, &no_secrets).unwrap();
     desired.ports[0].trsvcid += 1;
     desired.subsystems[0].namespaces[0].device_path = "/dev/drbd11".into();
 
-    let report = apply(tmp.path(), &desired, OWNER, &no_secrets).unwrap();
+    let report = apply(tmp.path(), tmp.state(), &desired, &no_secrets).unwrap();
     let link = Path::new("ports/1/subsystems").join(SUBSYSTEM);
     let ns = subsystem(SUBSYSTEM).join("namespaces/1");
     assert_eq!(
@@ -496,7 +540,373 @@ fn changes_port_address_offline_and_relinks_after_namespace_enable() {
             ApplyOperation::Link(link),
         ]
     );
-    assert!(apply(tmp.path(), &desired, OWNER, &no_secrets)
+    assert!(apply(tmp.path(), tmp.state(), &desired, &no_secrets)
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn revoke_tears_down_port_links_before_relink() {
+    let target = Target::new();
+    let mut config = desired();
+    let mut second = config.ports[0].clone();
+    second.id = 2;
+    second.traddr = "192.0.2.11".parse().unwrap();
+    config.ports.push(second);
+    apply(target.path(), target.state(), &config, &no_secrets).unwrap();
+
+    config.subsystems[0].fence_generation = 1;
+    config.subsystems[0].hosts[0].nqn = REVOKED.into();
+    let report = apply(target.path(), target.state(), &config, &no_secrets).unwrap();
+    let subsystem = subsystem(SUBSYSTEM);
+    let hosts = subsystem.join("allowed_hosts");
+    let enable = subsystem.join("namespaces/1/enable");
+    let first = Path::new("ports/1/subsystems").join(SUBSYSTEM);
+    let second = Path::new("ports/2/subsystems").join(SUBSYSTEM);
+    assert_eq!(
+        report.fences,
+        [AppliedFence {
+            nqn: SUBSYSTEM.into(),
+            generation: 1
+        }]
+    );
+    assert_eq!(
+        report.operations,
+        [
+            ApplyOperation::Unlink(hosts.join(HOST)),
+            ApplyOperation::Unlink(first.clone()),
+            ApplyOperation::Unlink(second.clone()),
+            ApplyOperation::WriteAttr(enable.clone()),
+            ApplyOperation::Mkdir(Path::new("hosts").join(REVOKED)),
+            ApplyOperation::Link(hosts.join(REVOKED)),
+            ApplyOperation::WriteAttr(enable),
+            ApplyOperation::Link(first),
+            ApplyOperation::Link(second),
+        ]
+    );
+}
+
+#[test]
+fn retry_after_crash_redoes_fence() {
+    let target = Target::new();
+    let mut config = desired();
+    apply(target.path(), target.state(), &config, &no_secrets).unwrap();
+    let old_grant = subsystem(SUBSYSTEM).join("allowed_hosts").join(HOST);
+    let export = Path::new("ports/1/subsystems").join(SUBSYSTEM);
+    fs::remove_file(target.path().join(old_grant)).unwrap();
+    assert_link(target.path(), &export, &subsystem(SUBSYSTEM));
+    config.subsystems[0].fence_generation = 5;
+    config.subsystems[0].hosts[0].nqn = REVOKED.into();
+    config.subsystems[0].hosts[0].dhchap_key = Some(SecretRef("compute-b-key".into()));
+
+    let secret = |_: &SecretRef| {
+        assert!(fs::read_to_string(target.state().join("nvmet-state"))
+            .unwrap()
+            .ends_with("\t5\t-\n"));
+        Some(KEY.into())
+    };
+    let report = apply(target.path(), target.state(), &config, &secret).unwrap();
+    assert_eq!(
+        report.operations.first(),
+        Some(&ApplyOperation::Unlink(export.clone()))
+    );
+    assert_eq!(
+        report.operations.last(),
+        Some(&ApplyOperation::Link(export))
+    );
+    assert_eq!(
+        report.fences,
+        [AppliedFence {
+            nqn: SUBSYSTEM.into(),
+            generation: 5
+        }]
+    );
+    assert!(apply(target.path(), target.state(), &config, &secret)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn interrupted_fence_rejects_an_older_generation() {
+    let target = Target::new();
+    let old = desired();
+    apply(target.path(), target.state(), &old, &no_secrets).unwrap();
+    let mut config = old.clone();
+    config.subsystems[0].fence_generation = 7;
+    config.subsystems[0].hosts.clear();
+    let old_grant = target
+        .path()
+        .join(subsystem(SUBSYSTEM))
+        .join("allowed_hosts")
+        .join(HOST);
+    let exports = target.path().join("ports/1/subsystems");
+    let saved = exports.with_file_name("saved-subsystems");
+    // Preserve the export on disk but make the detachment phase fail.
+    fs::rename(&exports, &saved).unwrap();
+    symlink(&saved, &exports).unwrap();
+    assert!(matches!(
+        apply(target.path(), target.state(), &config, &no_secrets),
+        Err(StorageError::ConfigFs { .. })
+    ));
+    assert!(old_grant.symlink_metadata().is_err());
+    assert!(fs::read_to_string(target.state().join("nvmet-state"))
+        .unwrap()
+        .ends_with("\t0\t7\n"));
+    fs::remove_file(&exports).unwrap();
+    fs::rename(&saved, &exports).unwrap();
+
+    assert!(matches!(
+        apply(target.path(), target.state(), &old, &no_secrets),
+        Err(StorageError::StaleFence(_))
+    ));
+    assert!(old_grant.symlink_metadata().is_err());
+    let report = apply(target.path(), target.state(), &config, &no_secrets).unwrap();
+    assert_eq!(
+        report.fences,
+        [AppliedFence {
+            nqn: SUBSYSTEM.into(),
+            generation: 7
+        }]
+    );
+    assert_eq!(
+        report.operations.first(),
+        Some(&ApplyOperation::Unlink(
+            Path::new("ports/1/subsystems").join(SUBSYSTEM)
+        ))
+    );
+}
+
+#[test]
+fn fence_generation_persisted_atomically() {
+    let target = Target::new();
+    let old = desired();
+    apply(target.path(), target.state(), &old, &no_secrets).unwrap();
+    let path = target.state().join("nvmet-state");
+    let temp = path.with_extension("tmp");
+    let mut old_handle = fs::File::open(&path).unwrap();
+    let previous = fs::read_to_string(&path).unwrap();
+    let export = Path::new("ports/1/subsystems").join(SUBSYSTEM);
+    let old_acl = subsystem(SUBSYSTEM).join("allowed_hosts").join(HOST);
+    let mut config = old.clone();
+    config.subsystems[0].fence_generation = 8;
+    config.subsystems[0].hosts.clear();
+
+    fs::create_dir(&temp).unwrap();
+    assert!(matches!(
+        apply(target.path(), target.state(), &config, &no_secrets),
+        Err(StorageError::State { .. })
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), previous);
+    assert!(target.path().join(&old_acl).symlink_metadata().is_ok());
+    assert_link(target.path(), &export, &subsystem(SUBSYSTEM));
+
+    fs::remove_dir(&temp).unwrap();
+    fs::write(&temp, "partial snapshot").unwrap();
+    apply(target.path(), target.state(), &config, &no_secrets).unwrap();
+    let mut old_snapshot = String::new();
+    old_handle.read_to_string(&mut old_snapshot).unwrap();
+    assert_eq!(old_snapshot, previous);
+    assert_ne!(
+        old_handle.metadata().unwrap().ino(),
+        fs::metadata(&path).unwrap().ino()
+    );
+    assert!(fs::read_to_string(&path).unwrap().ends_with("\t8\t-\n"));
+    assert!(!temp.exists());
+    assert!(matches!(
+        apply(target.path(), target.state(), &old, &no_secrets),
+        Err(StorageError::StaleFence(_))
+    ));
+    assert!(target.path().join(&old_acl).symlink_metadata().is_err());
+    assert!(apply(target.path(), target.state(), &config, &no_secrets)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn fence_generation_survives_an_empty_configfs_tree() {
+    let target = Target::new();
+    let mut config = desired();
+    config.subsystems[0].fence_generation = 3;
+    apply(target.path(), target.state(), &config, &no_secrets).unwrap();
+
+    fs::remove_dir_all(target.path()).unwrap();
+    fs::create_dir(target.path()).unwrap();
+    assert!(matches!(
+        apply(target.path(), target.state(), &desired(), &no_secrets),
+        Err(StorageError::StaleFence(_))
+    ));
+    assert!(fs::read_dir(target.path()).unwrap().next().is_none());
+    apply(target.path(), target.state(), &config, &no_secrets).unwrap();
+    assert_link(
+        target.path(),
+        &Path::new("ports/1/subsystems").join(SUBSYSTEM),
+        &subsystem(SUBSYSTEM),
+    );
+}
+
+#[test]
+fn lookalike_foreign_nqn_untouched() {
+    let target = Target::new();
+    let mut foreign = desired();
+    let nqn = "nqn.2026-01.foreign.example.internal:cv:volume-a";
+    foreign.subsystems[0].nqn = nqn.into();
+    foreign.ports[0].subsystems = vec![nqn.into()];
+    let foreign_state = target.state().with_file_name("foreign-state");
+    apply(target.path(), &foreign_state, &foreign, &no_secrets).unwrap();
+
+    assert!(apply(
+        target.path(),
+        target.state(),
+        &NvmetConfig::default(),
+        &no_secrets
+    )
+    .unwrap()
+    .is_empty());
+    assert!(
+        matches!(apply(target.path(), target.state(), &foreign, &no_secrets), Err(StorageError::UnownedSubsystem(name)) if name == nqn)
+    );
+    let dir = subsystem(nqn);
+    assert_link(
+        target.path(),
+        &dir.join("allowed_hosts").join(HOST),
+        &Path::new("hosts").join(HOST),
+    );
+    assert_link(
+        target.path(),
+        &Path::new("ports/1/subsystems").join(nqn),
+        &dir,
+    );
+    assert_attr(target.path(), dir.join("namespaces/1/enable"), "1");
+}
+
+#[test]
+fn no_dual_path_after_crash_midway() {
+    let target = Target::new();
+    let mut config = desired();
+    let mut second = config.ports[0].clone();
+    second.id = 2;
+    second.traddr = "192.0.2.11".parse().unwrap();
+    second.ana_groups.insert(2, AnaState::Inaccessible);
+    config.ports.push(second);
+    apply(target.path(), target.state(), &config, &no_secrets).unwrap();
+
+    config.ports.remove(0);
+    config.ports[0].ana_groups.insert(2, AnaState::Optimized);
+    config.subsystems[0].hosts[0].dhchap_key = Some(SecretRef("compute-a-key".into()));
+    assert!(matches!(
+        apply(target.path(), target.state(), &config, &no_secrets),
+        Err(StorageError::Secret)
+    ));
+    let outgoing = target.path().join("ports/1/subsystems").join(SUBSYSTEM);
+    assert!(outgoing.symlink_metadata().is_err());
+    assert_attr(
+        target.path(),
+        "ports/2/ana_groups/2/ana_state",
+        "inaccessible",
+    );
+
+    apply(target.path(), target.state(), &config, &|_: &SecretRef| {
+        Some(KEY.into())
+    })
+    .unwrap();
+    assert!(outgoing.symlink_metadata().is_err());
+    assert_attr(target.path(), "ports/2/ana_groups/2/ana_state", "optimized");
+    assert_link(
+        target.path(),
+        &Path::new("ports/2/subsystems").join(SUBSYSTEM),
+        &subsystem(SUBSYSTEM),
+    );
+}
+
+#[test]
+fn reused_port_ana_group1_reset() {
+    let target = Target::new();
+    let mut config = desired();
+    config.ports[0].ana_groups.insert(1, AnaState::Inaccessible);
+    apply(target.path(), target.state(), &config, &no_secrets).unwrap();
+    let group_1 = target.path().join("ports/1/ana_groups/1");
+    let before = fs::metadata(&group_1).unwrap().ino();
+
+    config.ports[0].ana_groups.remove(&1);
+    assert!(matches!(
+        apply(target.path(), target.state(), &config, &no_secrets),
+        Err(StorageError::Invalid(_))
+    ));
+    assert_attr(&group_1, "ana_state", "inaccessible");
+
+    let config = desired();
+    let report = apply(target.path(), target.state(), &config, &no_secrets).unwrap();
+    assert_eq!(
+        report.operations,
+        [ApplyOperation::WriteAttr(
+            "ports/1/ana_groups/1/ana_state".into()
+        )]
+    );
+    assert_eq!(before, fs::metadata(&group_1).unwrap().ino());
+    assert_attr(&group_1, "ana_state", "optimized");
+}
+
+#[test]
+fn restricts_existing_key_attribute_before_writing() {
+    let target = Target::new();
+    let mut config = desired();
+    apply(target.path(), target.state(), &config, &no_secrets).unwrap();
+    config.subsystems[0].hosts[0].dhchap_key = Some(SecretRef("compute-a-key".into()));
+    let attr = Path::new("hosts").join(HOST).join("dhchap_key");
+    let path = target.path().join(&attr);
+    fs::write(&path, "").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let key = |_: &SecretRef| Some(KEY.into());
+    let report = apply(target.path(), target.state(), &config, &key).unwrap();
+    assert_eq!(
+        report.operations,
+        [
+            ApplyOperation::ProtectAttr(attr.clone()),
+            ApplyOperation::WriteAttr(attr)
+        ]
+    );
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
+    assert_attr(target.path(), &path, KEY);
+    assert!(apply(target.path(), target.state(), &config, &key)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn refuses_to_write_key_to_a_symlink_attribute() {
+    let target = Target::new();
+    let mut config = desired();
+    apply(target.path(), target.state(), &config, &no_secrets).unwrap();
+    config.subsystems[0].hosts[0].dhchap_key = Some(SecretRef("compute-a-key".into()));
+    let attr = target.path().join("hosts").join(HOST).join("dhchap_key");
+    let outside = target.path().join("other-attribute");
+    fs::write(&outside, "original").unwrap();
+    symlink(&outside, &attr).unwrap();
+    let error = apply(target.path(), target.state(), &config, &|_: &SecretRef| {
+        Some(KEY.into())
+    })
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        StorageError::ConfigFs {
+            action: "restrict secret attribute",
+            ..
+        }
+    ));
+    assert_attr(target.path(), &outside, "original");
+    assert!(!format!("{error:?} {error}").contains(KEY));
+}
+
+#[test]
+fn res_rejects_out_of_range_volume_and_minor() {
+    let mut resource = resource();
+    resource.volumes[0].number = 65_534;
+    resource.volumes[0].minor = 1_048_575;
+    resource.validate().unwrap();
+    resource.volumes[0].number += 1;
+    assert!(resource.render().is_empty());
+    resource.volumes[0].number -= 1;
+    resource.volumes[0].minor += 1;
+    assert!(resource.render().is_empty());
 }

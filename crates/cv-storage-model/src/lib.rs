@@ -3,10 +3,11 @@
 pub mod apply;
 pub mod drbd;
 pub mod nvmet;
+mod state;
 
 use std::{io, path::PathBuf};
 
-pub use apply::{apply, ApplyOperation, ApplyReport, SecretSource};
+pub use apply::{apply, AppliedFence, ApplyOperation, ApplyReport, SecretSource};
 pub use drbd::{DrbdNode, DrbdResource, DrbdVolume, OnNoQuorum, Protocol, Quorum};
 pub use nvmet::{
     AdrFam, AnaState, HostNqn, Namespace, NvmetConfig, Port, SecretRef, Subsystem, TrType,
@@ -19,6 +20,16 @@ pub enum StorageError {
     Invalid(&'static str),
     #[error("shared configfs object cannot be changed: {0:?}")]
     Shared(PathBuf),
+    #[error("subsystem already exists without a matching ownership record: {0}")]
+    UnownedSubsystem(String),
+    #[error("fence generation regressed for {0}")]
+    StaleFence(String),
+    #[error("cannot access nvmet state at {path:?}: {source}")]
+    State {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("DH-HMAC-CHAP secret is unavailable or invalid")]
     Secret,
     #[error("cannot {action} {path:?}: {source}")]

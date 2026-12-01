@@ -82,6 +82,11 @@ impl DrbdResource {
         let mut minors = BTreeSet::new();
         let mut disks = BTreeSet::new();
         for volume in &self.volumes {
+            if volume.number == u16::MAX || volume.minor > 1_048_575 {
+                return Err(StorageError::Invalid(
+                    "DRBD volume number or minor exceeds its limit",
+                ));
+            }
             if !numbers.insert(volume.number) || !minors.insert(volume.minor) {
                 return Err(StorageError::Invalid(
                     "duplicate DRBD volume number or minor",
