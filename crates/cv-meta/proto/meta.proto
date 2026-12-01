@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package cloudverve.meta.v1;
 
+// Every request carries the intended recipient in the target-node-id gRPC metadata.
 service MetaRpc {
   rpc AppendEntries(Payload) returns (Payload);
   rpc Vote(Payload) returns (Payload);
@@ -9,6 +10,8 @@ service MetaRpc {
   rpc InstallSnapshot(stream SnapshotFrame) returns (stream SnapshotReply);
   rpc Forward(Payload) returns (Payload);
   rpc ReadIndex(ReadIndexRequest) returns (Payload);
+  rpc Admin(Payload) returns (Payload);
+  rpc Probe(ProbeRequest) returns (ProbeResponse);
 }
 
 // Application and OpenRaft types use postcard encoding.
@@ -17,6 +20,12 @@ message Payload {
 }
 
 message ReadIndexRequest {}
+
+message ProbeRequest {}
+
+message ProbeResponse {
+  uint64 node_id = 1;
+}
 
 // The sender first sends a header and waits for the receiver's offset.
 message SnapshotFrame {

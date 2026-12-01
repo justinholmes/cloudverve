@@ -1,39 +1,26 @@
-use std::{sync::Arc, time::Duration};
-
-use futures::StreamExt;
+use futures::{stream, StreamExt};
 use tempfile::TempDir;
-use tokio::{sync::RwLock, time::timeout};
+use tokio::{io::DuplexStream, time::timeout};
 
 use crate::{MetaError, MetaStore, Op, RaftStore, Revision, WatchBatch, WatchEvent};
 
 use super::{
-    bootstrap, id, put, rpc_fixture, serve_duplex_with_protocol, watch_batch, Cluster, Command,
-    MetaConfig, WAIT,
+    bootstrap, id, local_config, put, watch_batch, Certificates, Cluster, Command, MetaConfig, WAIT,
 };
 
 async fn single_node(configure: impl FnOnce(&mut MetaConfig)) -> (TempDir, RaftStore) {
-    let (root, mut cfg, raft, state, network) = rpc_fixture().await;
+    let root = tempfile::tempdir().unwrap();
+    let certs = Certificates::new(root.path(), "watch-ca");
+    let mut cfg = local_config(root.path(), &certs, 1);
     configure(&mut cfg);
-    let protocol = Arc::new(RwLock::new(()));
-    let (_client, stop, server) = serve_duplex_with_protocol(&cfg, &raft, &state, protocol.clone());
-    bootstrap(&raft, &cfg).await;
-    let store = RaftStore::from_node(
-        super::super::Node {
-            raft,
-            state,
-            network,
-            address: cfg.listen,
-            rpc_timeout: Duration::from_millis(cfg.rpc_timeout_ms),
-            max_command_bytes: cfg.max_command_bytes,
-            protocol,
-            lease_clock: Arc::default(),
-            stop: Some(stop),
-            server: Some(server),
-            lease_expiry: None,
-        },
-        Default::default(),
-    );
-    (root, store)
+    let node =
+        super::super::Node::start_with_incoming::<DuplexStream, _>(&cfg, cfg.listen, |_, _, _| {
+            Ok(stream::pending())
+        })
+        .await
+        .unwrap();
+    bootstrap(&node.raft, &cfg).await;
+    (root, RaftStore::from_node(node, Default::default()))
 }
 
 async fn write(store: &RaftStore, key: &[u8], value: &[u8]) -> Revision {

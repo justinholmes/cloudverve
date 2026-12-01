@@ -48,4 +48,5 @@ key = "node.key"
     assert_eq!(meta.max_snapshot_bytes, 1024 * 1024 * 1024);
     assert_eq!(meta.snapshot_transfer_ttl_ms, 600_000);
     assert_eq!(meta.shutdown_grace_ms, 5_000);
+    assert_eq!(meta.promotion_max_lag, 64);
 }

@@ -1,6 +1,6 @@
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{io, net::SocketAddr, sync::Arc, thread, time::Duration};
 
-use futures::{stream, StreamExt};
+use futures::{stream, Stream, StreamExt};
 use openraft::{
     async_runtime::watch::WatchReceiver,
     errors::{ClientWriteError, ForwardToLeader},
@@ -11,9 +11,10 @@ use openraft::{
     Config, LinearizerOption, Raft, RaftMetrics, SnapshotPolicy,
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     net::TcpListener,
+    runtime::{Builder, Handle},
     sync::{oneshot, OwnedRwLockWriteGuard, RwLock, Semaphore},
-    task::JoinHandle,
     time::{timeout, timeout_at, Instant},
 };
 use tokio_rustls::TlsAcceptor;
@@ -21,23 +22,23 @@ use tonic::{transport::server::TcpIncoming, Request, Response, Status, Streaming
 
 use crate::{
     apply::{MAX_KEY_BYTES, MAX_VALUE_BYTES},
-    tls, MetaConfig, MetaError,
+    tls, MetaConfig, MetaError, Revision, WatchStream,
 };
 
 use super::{
-    blocking, lease,
+    admin, blocking, lease,
     network::{
-        decode_request, encode, snapshot_id, unavailable, Network, ReadIndexResult, WriteAttempt,
-        WriteFailure, APPEND_OVERHEAD, SNAPSHOT_CHUNK_BYTES,
+        decode_request, encode, snapshot_id, unavailable, Network, WriteAttempt, WriteFailure,
+        APPEND_OVERHEAD, SNAPSHOT_CHUNK_BYTES,
     },
     rpc::{
         meta_rpc_server::MetaRpc, snapshot_frame::Frame, snapshot_reply::Reply, Payload,
-        ReadIndexRequest, SnapshotFrame, SnapshotReply,
+        ProbeRequest, ProbeResponse, ReadIndexRequest, SnapshotFrame, SnapshotReply,
     },
-    server::{self, Connections},
+    server::{self, Connection, Connections},
     snapshot_incoming::{IncomingSnapshots, StageError, Transfer, TransferHeader, TransferKey},
     state_machine::StateMeta,
-    Command, RedbLogStore, RedbStateMachine, SnapshotData, TypeConfig,
+    watch, Command, RedbLogStore, RedbStateMachine, SnapshotData, TypeConfig,
 };
 
 pub(crate) type MetaRaft = Raft<TypeConfig, RedbStateMachine>;
@@ -51,9 +52,12 @@ pub(crate) struct Node {
     pub(crate) max_command_bytes: usize,
     pub(crate) protocol: Arc<RwLock<()>>,
     pub(crate) lease_clock: Arc<lease::LeaderClock>,
+    pub(crate) admin: Arc<admin::Admin>,
     stop: Option<oneshot::Sender<()>>,
-    server: Option<JoinHandle<Result<(), MetaError>>>,
-    lease_expiry: Option<JoinHandle<()>>,
+    worker: Option<thread::JoinHandle<Result<(), MetaError>>>,
+    runtime: Handle,
+    #[cfg(debug_assertions)]
+    log: Option<RedbLogStore>,
 }
 
 impl Node {
@@ -61,6 +65,33 @@ impl Node {
         config: &MetaConfig,
         listener: TcpListener,
     ) -> Result<Self, MetaError> {
+        let address = listener.local_addr().map_err(unavailable)?;
+        let listener = listener.into_std().map_err(unavailable)?;
+        let handshake_limit = config.max_connections.min(32);
+        Self::start_with_incoming(config, address, move |server_tls, connections, timeout| {
+            let listener = TcpListener::from_std(listener).map_err(unavailable)?;
+            Ok(tcp_incoming(
+                listener,
+                server_tls,
+                connections,
+                timeout,
+                handshake_limit,
+            ))
+        })
+        .await
+    }
+
+    async fn start_with_incoming<T, I>(
+        config: &MetaConfig,
+        address: SocketAddr,
+        incoming: impl FnOnce(Arc<rustls::ServerConfig>, Arc<Connections<T>>, Duration) -> Result<I, MetaError>
+            + Send
+            + 'static,
+    ) -> Result<Self, MetaError>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        I: Stream<Item = io::Result<Connection<T>>> + Send + 'static,
+    {
         if config.rpc_timeout_ms == 0
             || config.watch_history == 0
             || config.watch_compaction_interval_ms == 0
@@ -76,6 +107,7 @@ impl Node {
             heartbeat_interval: config.heartbeat_interval_ms,
             install_snapshot_timeout: config.rpc_timeout_ms.max(config.snapshot_transfer_ttl_ms),
             max_payload_entries,
+            replication_lag_threshold: config.promotion_max_lag,
             snapshot_policy: SnapshotPolicy::LogsSinceLast(config.snapshot_every),
             snapshot_max_chunk_size: SNAPSHOT_CHUNK_BYTES as u64,
             enable_pre_vote: Some(true),
@@ -83,9 +115,62 @@ impl Node {
         }
         .validate()
         .map_err(|error| MetaError::InvalidArgument(error.to_string()))?;
-        let rpc_timeout = Duration::from_millis(config.rpc_timeout_ms);
-        let address = listener.local_addr().map_err(unavailable)?;
+        let (stop, stopped) = oneshot::channel();
+        let (ready, started) = oneshot::channel();
+        let config = config.clone();
+        // OpenRaft and tonic spawn workers whose join handles stay inside those crates.
+        // Own their runtime so shutdown also waits for their tasks and blocking storage I/O.
+        let worker = thread::Builder::new()
+            .name(format!("cv-meta-{}", config.node_id))
+            .spawn(move || {
+                let runtime = Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(unavailable)?;
+                let result = runtime.block_on(Self::run(
+                    config,
+                    raft_config,
+                    address,
+                    incoming,
+                    ready,
+                    stopped,
+                ));
+                drop(runtime);
+                result
+            })
+            .map_err(unavailable)?;
+        match started.await {
+            Ok(mut node) => {
+                node.stop = Some(stop);
+                node.worker = Some(worker);
+                Ok(node)
+            }
+            Err(error) => {
+                tokio::task::spawn_blocking(move || join_worker(worker))
+                    .await
+                    .map_err(unavailable)??;
+                Err(unavailable(error))
+            }
+        }
+    }
 
+    async fn run<T, I>(
+        config: MetaConfig,
+        raft_config: Config,
+        address: SocketAddr,
+        incoming: impl FnOnce(
+            Arc<rustls::ServerConfig>,
+            Arc<Connections<T>>,
+            Duration,
+        ) -> Result<I, MetaError>,
+        ready: oneshot::Sender<Self>,
+        stopped: oneshot::Receiver<()>,
+    ) -> Result<(), MetaError>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        I: Stream<Item = io::Result<Connection<T>>> + Send + 'static,
+    {
+        let rpc_timeout = Duration::from_millis(config.rpc_timeout_ms);
         let config_for_disk = config.clone();
         let (log, state, (server_tls, client_tls), staged) = blocking(move || {
             let cfg = config_for_disk;
@@ -104,6 +189,8 @@ impl Node {
         .await
         .map_err(|error| MetaError::Storage(error.to_string()))?;
 
+        let connections = Arc::new(Connections::new(config.max_connections));
+        let incoming = incoming(server_tls, Arc::clone(&connections), rpc_timeout)?;
         let connect_timeout =
             rpc_timeout.min(Duration::from_millis(config.election_timeout_min_ms));
         let network = Network::new(
@@ -112,6 +199,8 @@ impl Node {
             connect_timeout,
             config.max_rpc_message_bytes,
         );
+        #[cfg(debug_assertions)]
+        let log_for_shutdown = log.clone();
         let raft = Raft::new(
             config.node_id,
             Arc::new(raft_config),
@@ -124,6 +213,7 @@ impl Node {
 
         let protocol = Arc::new(RwLock::new(()));
         let lease_clock = Arc::new(lease::LeaderClock::default());
+        let admin = Arc::new(admin::Admin::new(network.clone()));
         let rpc = Rpc {
             raft: raft.clone(),
             machine: state.clone(),
@@ -132,41 +222,8 @@ impl Node {
             staged,
             protocol: Arc::clone(&protocol),
             lease_clock: Arc::clone(&lease_clock),
+            admin: Arc::clone(&admin),
         };
-        let acceptor = TlsAcceptor::from(server_tls);
-        let connections = Arc::new(Connections::new(config.max_connections));
-        let accepting = Arc::clone(&connections);
-        let incoming = TcpIncoming::from(listener)
-            .with_nodelay(Some(true))
-            .map(move |socket| {
-                let acceptor = acceptor.clone();
-                let accepting = Arc::clone(&accepting);
-                async move {
-                    let socket = socket?;
-                    let Some(permit) = accepting.permit() else {
-                        return Ok(None);
-                    };
-                    // The permit covers both the handshake and the established connection.
-                    let stream = timeout(rpc_timeout, acceptor.accept(socket))
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .filter(|stream| stream.get_ref().1.alpn_protocol() == Some(b"h2"))
-                        .map(|stream| accepting.wrap(stream, permit));
-                    Ok::<_, io::Error>(stream)
-                }
-            })
-            .buffer_unordered(config.max_connections.min(32))
-            .filter_map(|connection| async move { connection.transpose() });
-        let (stop, stopped) = oneshot::channel();
-        let server = tokio::spawn(server::run(
-            config.clone(),
-            rpc,
-            state.clone(),
-            connections,
-            incoming,
-            stopped,
-        ));
         let lease_expiry = tokio::spawn(lease::run(
             raft.clone(),
             state.clone(),
@@ -174,33 +231,127 @@ impl Node {
             Arc::clone(&lease_clock),
             rpc_timeout,
         ));
-
-        Ok(Self {
-            raft,
-            state,
+        let compaction = tokio::spawn({
+            let raft = raft.clone();
+            let state = state.clone();
+            let protocol = Arc::clone(&protocol);
+            let config = config.clone();
+            async move { watch::compact_history(&raft, &state, &protocol, &config).await }
+        });
+        let _ = ready.send(Self {
+            raft: raft.clone(),
+            state: state.clone(),
             network,
             address,
             rpc_timeout,
             max_command_bytes: config.max_command_bytes,
             protocol,
             lease_clock,
-            stop: Some(stop),
-            server: Some(server),
-            lease_expiry: Some(lease_expiry),
-        })
-    }
+            admin,
+            stop: None,
+            worker: None,
+            runtime: Handle::current(),
+            #[cfg(debug_assertions)]
+            log: Some(log_for_shutdown),
+        });
+        let server = tokio::spawn(server::run(
+            config,
+            rpc,
+            state,
+            connections,
+            incoming,
+            stopped,
+        ))
+        .await;
 
-    pub(crate) async fn shutdown(&mut self) -> Result<(), MetaError> {
-        self.stop.take();
-        if let Some(lease_expiry) = self.lease_expiry.take() {
-            lease_expiry.abort();
-            let _ = lease_expiry.await;
-        }
-        if let Some(server) = self.server.take() {
-            server.await.map_err(unavailable)??;
+        // Join the maintenance tasks before dropping the runtime, which also waits for
+        // any blocking redb work that was in flight when the tasks were cancelled.
+        lease_expiry.abort();
+        compaction.abort();
+        let (lease_result, compaction_result) = tokio::join!(lease_expiry, compaction);
+        match server {
+            Ok(result) => result,
+            Err(error) => {
+                raft.try_shutdown().await.map_err(unavailable)?;
+                Err(unavailable(error))
+            }
+        }?;
+        for result in [lease_result, compaction_result] {
+            if let Err(error) = result {
+                if !error.is_cancelled() {
+                    return Err(unavailable(error));
+                }
+            }
         }
         Ok(())
     }
+
+    pub(crate) async fn shutdown(mut self) -> Result<(), MetaError> {
+        self.stop.take();
+        if let Some(worker) = self.worker.take() {
+            return tokio::task::spawn_blocking(move || {
+                let result = join_worker(worker);
+                #[cfg(debug_assertions)]
+                if let Some(log) = &self.log {
+                    log.assert_database_unique();
+                    self.state.assert_database_unique();
+                }
+                drop(self);
+                result
+            })
+            .await
+            .map_err(unavailable)?;
+        }
+        self.state.close_watches();
+        self.raft.try_shutdown().await.map_err(unavailable)
+    }
+
+    pub(crate) async fn watch(
+        &self,
+        prefix: &[u8],
+        from: Revision,
+    ) -> Result<WatchStream, MetaError> {
+        watch::on_runtime(&self.runtime, &self.state, prefix, from).await
+    }
+}
+
+fn join_worker(worker: thread::JoinHandle<Result<(), MetaError>>) -> Result<(), MetaError> {
+    worker
+        .join()
+        .map_err(|_| unavailable("Raft node runtime panicked"))?
+}
+
+fn tcp_incoming(
+    listener: TcpListener,
+    server_tls: Arc<rustls::ServerConfig>,
+    connections: Arc<Connections<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>>,
+    rpc_timeout: Duration,
+    handshake_limit: usize,
+) -> impl Stream<Item = io::Result<Connection<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>>>
+{
+    let acceptor = TlsAcceptor::from(server_tls);
+    TcpIncoming::from(listener)
+        .with_nodelay(Some(true))
+        .map(move |socket| {
+            let acceptor = acceptor.clone();
+            let connections = Arc::clone(&connections);
+            async move {
+                let socket = socket?;
+                let Some(permit) = connections.permit() else {
+                    return Ok(None);
+                };
+                // The permit covers both the handshake and the established connection.
+                let stream = timeout(rpc_timeout, acceptor.accept(socket))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .filter(|stream| stream.get_ref().1.alpn_protocol() == Some(b"h2"))
+                    .map(|stream| connections.wrap(stream, permit));
+                Ok::<_, io::Error>(stream)
+            }
+        })
+        .buffer_unordered(handshake_limit)
+        .filter_map(|connection| async move { connection.transpose() })
 }
 
 fn validate_limits(config: &MetaConfig) -> Result<u64, MetaError> {
@@ -236,9 +387,6 @@ fn validate_limits(config: &MetaConfig) -> Result<u64, MetaError> {
 impl Drop for Node {
     fn drop(&mut self) {
         self.stop.take();
-        if let Some(lease_expiry) = &self.lease_expiry {
-            lease_expiry.abort();
-        }
     }
 }
 
@@ -253,22 +401,7 @@ pub(crate) async fn write(
     if let Err(error) = command.validate_client() {
         return Ok(Err(error));
     }
-    let mut metrics = raft.metrics();
-    let leader = loop {
-        {
-            let current = metrics.borrow_and_update();
-            if current.current_leader != Some(*raft.node_id()) {
-                return Err(WriteFailure::Rejected(leader_hint(&current)));
-            }
-            if let Some(leader) = applied_leader(&current) {
-                break leader;
-            }
-        }
-        timeout_at(until, metrics.changed())
-            .await
-            .map_err(|_| WriteFailure::NotSent("leader's first entry has not applied".into()))?
-            .map_err(|error| WriteFailure::NotSent(error.to_string()))?;
-    };
+    let leader = wait_for_applied_leader(raft, until).await?;
 
     write_as_leader(raft, protocol, leader, until, || {
         lease::stamp_deadline(state, lease_clock, leader, &mut command)?;
@@ -314,6 +447,28 @@ pub(super) async fn write_as_leader(
     .map_err(WriteFailure::unknown)?
 }
 
+pub(super) async fn wait_for_applied_leader(
+    raft: &MetaRaft,
+    until: Instant,
+) -> Result<CommittedLeaderIdOf<TypeConfig>, WriteFailure> {
+    let mut metrics = raft.metrics();
+    loop {
+        {
+            let current = metrics.borrow_and_update();
+            if current.current_leader != Some(*raft.node_id()) {
+                return Err(WriteFailure::Rejected(leader_hint(&current)));
+            }
+            if let Some(leader) = applied_leader(&current) {
+                return Ok(leader);
+            }
+        }
+        timeout_at(until, metrics.changed())
+            .await
+            .map_err(|_| WriteFailure::NotSent("leader's first entry has not applied".into()))?
+            .map_err(|error| WriteFailure::NotSent(error.to_string()))?;
+    }
+}
+
 fn write_failure(error: ClientWriteError<TypeConfig>) -> WriteFailure {
     match error {
         ClientWriteError::ForwardToLeader(forward) => WriteFailure::Rejected(forward),
@@ -333,7 +488,7 @@ pub(super) fn applied_leader(
         .map(|_| leader)
 }
 
-fn leader_hint(metrics: &RaftMetrics<TypeConfig>) -> ForwardToLeader<TypeConfig> {
+pub(super) fn leader_hint(metrics: &RaftMetrics<TypeConfig>) -> ForwardToLeader<TypeConfig> {
     metrics
         .current_leader
         .and_then(|id| {
@@ -345,33 +500,32 @@ fn leader_hint(metrics: &RaftMetrics<TypeConfig>) -> ForwardToLeader<TypeConfig>
         .unwrap_or_else(ForwardToLeader::empty)
 }
 
-pub(crate) async fn read_index(raft: &MetaRaft, budget: Duration) -> ReadIndexResult {
+pub(crate) async fn read_index(
+    raft: &MetaRaft,
+    budget: Duration,
+) -> Result<openraft::type_config::alias::LogIdOf<TypeConfig>, WriteFailure> {
     let option = LinearizerOption::from(ReadPolicy::ReadIndex).with_wait_timeout(budget);
     let read = timeout(budget, raft.ensure_linearizable(option))
         .await
-        .map_err(unavailable)?
+        .map_err(|error| WriteFailure::NotSent(error.to_string()))?
         .map_err(|error| {
-            error
-                .forward_to_leader()
-                .map_or_else(|| unavailable(error.to_string()), not_leader)
+            error.forward_to_leader().map_or_else(
+                || WriteFailure::NotSent(error.to_string()),
+                |forward| WriteFailure::Rejected(forward.clone()),
+            )
         })?;
     Ok(*read.log_id())
-}
-
-fn not_leader(forward: &ForwardToLeader<TypeConfig>) -> MetaError {
-    MetaError::NotLeader {
-        leader: forward.leader_node.as_ref().map(|node| node.addr.clone()),
-    }
 }
 
 pub(super) struct Rpc {
     pub(super) raft: MetaRaft,
     pub(super) staged: Arc<IncomingSnapshots>,
-    pub(super) protocol: Arc<RwLock<()>>,
+    protocol: Arc<RwLock<()>>,
     machine: RedbStateMachine,
     rpc_timeout: Duration,
     max_command_bytes: usize,
     lease_clock: Arc<lease::LeaderClock>,
+    admin: Arc<admin::Admin>,
 }
 
 #[tonic::async_trait]
@@ -428,7 +582,27 @@ impl MetaRpc for Rpc {
     }
 
     async fn read_index(&self, _: Request<ReadIndexRequest>) -> Result<Response<Payload>, Status> {
-        encode(&read_index(&self.raft, self.rpc_timeout).await).map(Response::new)
+        let result = read_index(&self.raft, self.rpc_timeout)
+            .await
+            .map_err(WriteFailure::into_meta_error);
+        encode(&result).map(Response::new)
+    }
+
+    async fn admin(&self, req: Request<Payload>) -> Result<Response<Payload>, Status> {
+        self.admin
+            .serve(
+                &self.raft,
+                &self.protocol,
+                self.max_command_bytes,
+                Instant::now() + self.rpc_timeout,
+                req.into_inner(),
+            )
+            .await
+    }
+
+    async fn probe(&self, _: Request<ProbeRequest>) -> Result<Response<ProbeResponse>, Status> {
+        let node_id = *self.raft.node_id();
+        Ok(Response::new(ProbeResponse { node_id }))
     }
 
     type InstallSnapshotStream = futures::stream::BoxStream<'static, Result<SnapshotReply, Status>>;

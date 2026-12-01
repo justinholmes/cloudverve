@@ -38,7 +38,7 @@ use tonic::{
 use crate::{
     raft::{
         network::{
-            rpc_client, send_snapshot, snapshot_header, snapshot_id, WriteAttempt,
+            rpc_client, send_snapshot, snapshot_header, snapshot_id, targeted, WriteAttempt,
             SNAPSHOT_CHUNK_BYTES,
         },
         rpc::{
@@ -60,6 +60,7 @@ use super::{
     applied_leader, encode, server, Connections, IncomingSnapshots, MetaRaft, Network, Rpc,
 };
 
+mod admin;
 mod lease;
 mod watch;
 
@@ -153,6 +154,7 @@ fn config(
         http2_keepalive_interval_ms: default_http2_keepalive_interval_ms(),
         http2_keepalive_timeout_ms: default_http2_keepalive_timeout_ms(),
         shutdown_grace_ms: default_shutdown_grace_ms(),
+        promotion_max_lag: crate::raft::admin::default_promotion_max_lag(),
     }
 }
 
@@ -629,6 +631,7 @@ async fn write_waits_for_initial_election_and_applies_once() {
         super::Node {
             raft,
             state,
+            admin: Arc::new(crate::raft::admin::Admin::new(network.clone())),
             network,
             address: std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
             rpc_timeout: WAIT,
@@ -636,8 +639,10 @@ async fn write_waits_for_initial_election_and_applies_once() {
             protocol: Arc::new(RwLock::new(())),
             lease_clock: Arc::default(),
             stop: None,
-            server: None,
-            lease_expiry: None,
+            worker: None,
+            runtime: tokio::runtime::Handle::current(),
+            #[cfg(debug_assertions)]
+            log: None,
         },
         BTreeMap::from([(1, BasicNode::default())]),
     );
@@ -714,6 +719,12 @@ fn serve_duplex_with_protocol(
         staged: Arc::new(staged),
         protocol,
         lease_clock: Arc::default(),
+        admin: Arc::new(crate::raft::admin::Admin::new(Network::new(
+            tls::configs(&cfg.tls).unwrap().1,
+            WAIT,
+            WAIT,
+            cfg.max_rpc_message_bytes,
+        ))),
     };
     let connections = Arc::new(Connections::new(cfg.max_connections));
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
@@ -781,6 +792,7 @@ async fn oversized_rpc_frame_rejected_without_allocation() {
     let request = || {
         http::Request::post("http://test.invalid/cloudverve.meta.v1.MetaRpc/Forward")
             .header("content-type", "application/grpc")
+            .header("target-node-id", cfg.node_id.to_string())
             .header("te", "trailers")
             .body(())
             .unwrap()
@@ -834,6 +846,7 @@ async fn oversized_command_rejected_before_append() {
         super::Node {
             raft: raft.clone(),
             state: state.clone(),
+            admin: Arc::new(crate::raft::admin::Admin::new(network.clone())),
             network,
             address: cfg.listen,
             rpc_timeout: WAIT,
@@ -841,8 +854,10 @@ async fn oversized_command_rejected_before_append() {
             protocol: Arc::new(RwLock::new(())),
             lease_clock: Arc::default(),
             stop: None,
-            server: None,
-            lease_expiry: None,
+            worker: None,
+            runtime: tokio::runtime::Handle::current(),
+            #[cfg(debug_assertions)]
+            log: None,
         },
         BTreeMap::from([(cfg.node_id, BasicNode::new("localhost:1234"))]),
     );
@@ -856,7 +871,7 @@ async fn oversized_command_rejected_before_append() {
         failure: vec![],
     };
     let reply = client
-        .forward(encode(&command).unwrap())
+        .forward(targeted(encode(&command).unwrap(), cfg.node_id))
         .await
         .unwrap()
         .into_inner();
@@ -914,8 +929,9 @@ async fn malformed_snapshot_rejected_raft_keeps_running() {
             }),
         ];
         let mut reply = client
-            .install_snapshot(stream::iter(
-                frames.map(|frame| SnapshotFrame { frame: Some(frame) }),
+            .install_snapshot(targeted(
+                stream::iter(frames.map(|frame| SnapshotFrame { frame: Some(frame) })),
+                cfg.node_id,
             ))
             .await
             .unwrap()
@@ -969,7 +985,11 @@ async fn shutdown_force_closes_after_grace() {
         frame: Some(Frame::Header(header)),
     }])
     .chain(stream::pending());
-    let mut response = client.install_snapshot(input).await.unwrap().into_inner();
+    let mut response = client
+        .install_snapshot(targeted(input, cfg.node_id))
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(
         response.message().await.unwrap().unwrap().reply,
         Some(Reply::Offset(0))
@@ -989,6 +1009,77 @@ async fn shutdown_force_closes_after_grace() {
         timeout(WAIT, watch.next()).await.unwrap(),
         Some(Err(MetaError::Unavailable(_)))
     ));
+}
+
+#[tokio::test]
+async fn shutdown_releases_storage_for_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let certs = Certificates::new(root.path(), "reopen-ca");
+    let cfg = local_config(root.path(), &certs, 1);
+    let peers = BTreeMap::from([(1, BasicNode::new(&cfg.peers[&1]))]);
+    let mut stopped_watch: Option<crate::WatchStream> = None;
+    for round in 0..=20 {
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let node = check(
+            1,
+            &format!("open storage on round {round}"),
+            super::Node::start_with_incoming(&cfg, cfg.listen, move |_, connections, _| {
+                let connection = connections.wrap(server_io, connections.permit().unwrap());
+                Ok(stream::iter([Ok(connection)]).chain(stream::pending()))
+            })
+            .await,
+        );
+        if let Some(mut watch) = stopped_watch.take() {
+            // Keep the prior subscriber alive through reopening the database.
+            loop {
+                let item = watch.next().await.expect("watch sends a terminal error");
+                if let Err(error) = item {
+                    assert!(matches!(error, MetaError::Unavailable(_)));
+                    assert!(watch.next().await.is_none());
+                    break;
+                }
+            }
+        }
+        let store = RaftStore::from_node(node, peers.clone());
+        let mut client = connect_duplex(client_io, &cfg).await;
+        if round == 0 {
+            store.initialize().await.unwrap();
+        } else {
+            store.node().raft.trigger().elect(true).await.unwrap();
+        }
+        store
+            .node()
+            .raft
+            .wait(Some(WAIT))
+            .metrics(
+                |metrics| metrics.current_leader == Some(1) && applied_leader(metrics).is_some(),
+                "single node ready after open",
+            )
+            .await
+            .unwrap();
+        client
+            .read_index(targeted(crate::raft::rpc::ReadIndexRequest {}, cfg.node_id))
+            .await
+            .unwrap();
+        if round > 0 {
+            assert_eq!(
+                store.get(b"key").await.unwrap().unwrap().value,
+                vec![(round - 1) as u8]
+            );
+        }
+        assert_eq!(
+            store
+                .put(b"key".to_vec(), vec![round as u8], None)
+                .await
+                .unwrap(),
+            round + 1
+        );
+        let mut watch = store.watch(b"key", 1).await.unwrap();
+        assert!(watch.next().await.unwrap().is_ok());
+        store.node().raft.trigger().snapshot().await.unwrap();
+        timeout(WAIT, store.shutdown()).await.unwrap().unwrap();
+        stopped_watch = Some(watch);
+    }
 }
 
 #[tokio::test]
@@ -1047,7 +1138,7 @@ async fn heartbeats_served_during_snapshot_staging() {
     let frames = stream::unfold(input, |mut input| async move {
         input.recv().await.map(|frame| (frame, input))
     });
-    let mut response = timeout(WAIT, client.install_snapshot(frames))
+    let mut response = timeout(WAIT, client.install_snapshot(targeted(frames, cfg.node_id)))
         .await
         .unwrap()
         .unwrap()
@@ -1145,10 +1236,13 @@ async fn check_heartbeat(
     budget: Duration,
     phase: &str,
 ) {
-    let reply = timeout(budget, client.append_entries(heartbeat.clone()))
-        .await
-        .unwrap_or_else(|error| panic!("follower heartbeat {phase} exceeded {budget:?}: {error}"))
-        .unwrap_or_else(|error| panic!("follower heartbeat {phase} failed: {error}"));
+    let reply = timeout(
+        budget,
+        client.append_entries(targeted(heartbeat.clone(), 2)),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("follower heartbeat {phase} exceeded {budget:?}: {error}"))
+    .unwrap_or_else(|error| panic!("follower heartbeat {phase} failed: {error}"));
     let result: StreamAppendResult<TypeConfig> =
         crate::raft::decode(&reply.into_inner().data).unwrap();
     assert_eq!(result, Ok(None), "follower heartbeat {phase} was rejected");
@@ -1208,7 +1302,10 @@ async fn snapshot_resume_roundtrip() {
     let mut client = connect_duplex(client_io, &cfg).await;
     let mut watch = target_state.watch(key, 1).await.unwrap();
     let response = client
-        .forward(encode(&Command::Delete { key: key.to_vec() }).unwrap())
+        .forward(targeted(
+            encode(&Command::Delete { key: key.to_vec() }).unwrap(),
+            cfg.node_id,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -1227,7 +1324,11 @@ async fn snapshot_resume_roundtrip() {
         [Frame::Header(header.clone()), Frame::Chunk(chunk)]
             .map(|frame| SnapshotFrame { frame: Some(frame) }),
     );
-    let mut first = client.install_snapshot(input).await.unwrap().into_inner();
+    let mut first = client
+        .install_snapshot(targeted(input, cfg.node_id))
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(
         first.message().await.unwrap().unwrap().reply,
         Some(Reply::Offset(0))
@@ -1240,7 +1341,11 @@ async fn snapshot_resume_roundtrip() {
     let input = stream::iter([SnapshotFrame {
         frame: Some(Frame::Header(header)),
     }]);
-    let mut resume = client.install_snapshot(input).await.unwrap().into_inner();
+    let mut resume = client
+        .install_snapshot(targeted(input, cfg.node_id))
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(
         resume.message().await.unwrap().unwrap().reply,
         Some(Reply::Offset(super::SNAPSHOT_CHUNK_BYTES as u64))
@@ -1250,7 +1355,7 @@ async fn snapshot_resume_roundtrip() {
         tonic::Code::FailedPrecondition
     );
 
-    send_snapshot(&mut client, vote, snapshot, budget)
+    send_snapshot(&mut client, cfg.node_id, vote, snapshot, budget)
         .await
         .unwrap();
     assert_eq!(target_state.get(key).unwrap().unwrap().value, value);

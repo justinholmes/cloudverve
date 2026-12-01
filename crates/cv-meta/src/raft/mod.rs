@@ -1,5 +1,6 @@
 //! Persistent OpenRaft storage for the metadata service.
 
+pub(crate) mod admin;
 pub(crate) mod lease;
 mod log_store;
 pub(crate) mod network;
@@ -24,6 +25,7 @@ use std::{
 use redb::{Database, Durability, Key, ReadableTable, Table, WriteTransaction};
 use serde::{de::DeserializeOwned, Serialize};
 
+pub use admin::{ClusterMember, ClusterStatus};
 pub use log_store::RedbLogStore;
 pub use snapshot::SnapshotData;
 pub use state_machine::{RedbSnapshotBuilder, RedbStateMachine};
