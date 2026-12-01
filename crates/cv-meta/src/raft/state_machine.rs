@@ -22,7 +22,7 @@ use crate::{
 };
 
 use super::{
-    blocking, decode, durable_write, invalid_data, read_value, write_value, Command,
+    blocking, decode, durable_write, invalid_data, read_value, sync_parent, write_value, Command,
     CommandResponse, CommandResult, Lease, TypeConfig,
 };
 
@@ -140,7 +140,6 @@ impl SnapshotPayload {
 /// A persistent state machine for committed metadata commands.
 pub struct RedbStateMachine {
     db: Arc<Database>,
-    history_revisions: u64,
     // The durable tables can rebuild a snapshot when OpenRaft recovers purged logs.
     current_snapshot: Arc<Mutex<Option<Snapshot>>>,
 }
@@ -148,27 +147,20 @@ pub struct RedbStateMachine {
 impl RedbStateMachine {
     /// Opens or creates the state database at the given file path.
     ///
-    /// Watch history retains up to `history_revisions` revisions, with a minimum window of one.
-    pub fn open(path: impl AsRef<Path>, history_revisions: u64) -> io::Result<Self> {
+    /// The retention setting is accepted for caller compatibility. The committed log sets
+    /// the compaction floor through `Command::Compact`.
+    pub fn open(path: impl AsRef<Path>, _history_revisions: u64) -> io::Result<Self> {
+        let path = path.as_ref();
         let db = Database::create(path).map_err(io::Error::other)?;
         let txn = durable_write(&db)?;
         txn.open_table(KV).map_err(io::Error::other)?;
         txn.open_table(LEASES).map_err(io::Error::other)?;
-        {
-            let mut table = txn.open_table(META).map_err(io::Error::other)?;
-            let mut state = StateMeta::read(&table)?;
-            let mut history = txn.open_table(HISTORY).map_err(io::Error::other)?;
-            let floor = apply::retention_floor(state.revision, history_revisions);
-            if floor > state.floor {
-                trim_history(&mut history, floor)?;
-                state.floor = floor;
-                write_value(&mut table, STATE, &state)?;
-            }
-        }
+        txn.open_table(META).map_err(io::Error::other)?;
+        txn.open_table(HISTORY).map_err(io::Error::other)?;
         txn.commit().map_err(io::Error::other)?;
+        sync_parent(path)?;
         Ok(Self {
             db: Arc::new(db),
-            history_revisions,
             current_snapshot: Arc::default(),
         })
     }
@@ -224,7 +216,7 @@ impl RedbStateMachine {
         &self,
         entries: Vec<EntryResponder<TypeConfig>>,
     ) -> io::Result<Vec<PendingResponse>> {
-        apply_batch(&self.db, self.history_revisions, entries)
+        apply_batch(&self.db, entries)
     }
 }
 
@@ -249,8 +241,7 @@ impl RaftStateMachine<TypeConfig> for RedbStateMachine {
             return Ok(());
         }
         let db = Arc::clone(&self.db);
-        let history_revisions = self.history_revisions;
-        let responses = blocking(move || apply_batch(&db, history_revisions, entries)).await?;
+        let responses = blocking(move || apply_batch(&db, entries)).await?;
         for (responder, response) in responses {
             if let Some(responder) = responder {
                 responder.send(response);
@@ -275,12 +266,11 @@ impl RaftStateMachine<TypeConfig> for RedbStateMachine {
         let db = Arc::clone(&self.db);
         let current_snapshot = Arc::clone(&self.current_snapshot);
         let meta = meta.clone();
-        let history_revisions = self.history_revisions;
         blocking(move || {
             let bytes = snapshot
                 .strip_prefix(SNAPSHOT_HEADER)
                 .ok_or_else(|| invalid_data("unsupported metadata snapshot header"))?;
-            let mut payload: SnapshotPayload = decode(bytes)?;
+            let payload: SnapshotPayload = decode(bytes)?;
             payload.validate(&meta)?;
             let mut current = current_snapshot
                 .lock()
@@ -302,16 +292,6 @@ impl RaftStateMachine<TypeConfig> for RedbStateMachine {
                     "snapshot would move the metadata revision backwards",
                 ));
             }
-            let floor = apply::retention_floor(payload.state.revision, history_revisions)
-                .max(previous.floor);
-            let snapshot = if floor > payload.state.floor {
-                payload.state.floor = floor;
-                payload.history.retain(|batch| batch.revision >= floor);
-                payload.encode()?
-            } else {
-                snapshot
-            };
-
             txn.delete_table(KV).map_err(io::Error::other)?;
             txn.delete_table(LEASES).map_err(io::Error::other)?;
             txn.delete_table(HISTORY).map_err(io::Error::other)?;
@@ -387,7 +367,6 @@ impl RaftSnapshotBuilder<TypeConfig> for RedbSnapshotBuilder {
 
 fn apply_batch(
     db: &Database,
-    history_revisions: u64,
     entries: Vec<EntryResponder<TypeConfig>>,
 ) -> io::Result<Vec<PendingResponse>> {
     let txn = durable_write(db)?;
@@ -399,7 +378,6 @@ fn apply_batch(
             leases: txn.open_table(LEASES).map_err(io::Error::other)?,
             history: txn.open_table(HISTORY).map_err(io::Error::other)?,
             state: StateMeta::read(&table)?,
-            history_revisions,
         };
 
         for (entry, responder) in entries {
@@ -441,7 +419,6 @@ struct ApplyTables<'a> {
     leases: Table<'a, LeaseId, &'static [u8]>,
     history: Table<'a, (Revision, u64), &'static [u8]>,
     state: StateMeta,
-    history_revisions: u64,
 }
 
 impl ApplyTables<'_> {
@@ -546,10 +523,6 @@ impl ApplyStorage for ApplyTables<'_> {
 
     fn floor(&self) -> Revision {
         self.state.floor
-    }
-
-    fn history_revisions(&self) -> u64 {
-        self.history_revisions
     }
 
     fn compact_history(&mut self, floor: Revision) -> Result<(), MetaError> {

@@ -1,4 +1,7 @@
-use std::{io, path::Path, time::Duration};
+use std::{env, io, path::Path, process, time::Duration};
+
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
 
 use futures::{stream, FutureExt, StreamExt};
 use openraft::{
@@ -10,14 +13,22 @@ use openraft::{
         TypeConfigExt,
     },
     vote::RaftLeaderId,
-    RaftSnapshotBuilder, StorageError, StorageHelper,
+    RaftLogReader, RaftSnapshotBuilder, StorageError, StorageHelper,
 };
 use tempfile::TempDir;
 
-use super::{Command, CommandResponse, Lease, RedbLogStore, RedbStateMachine, TypeConfig};
+use super::{
+    sync_parent, Command, CommandResponse, Lease, RedbLogStore, RedbStateMachine, TypeConfig,
+};
 use crate::{Clock, Compare, ManualClock, MemStore, MemStoreOptions, MetaError, MetaStore, Op};
 
 const HISTORY_REVISIONS: u64 = 8;
+
+#[test]
+fn sync_redb_parent_directory() {
+    let dir = TempDir::new().unwrap();
+    sync_parent(&dir.path().join("store.redb")).unwrap();
+}
 
 fn open(dir: &Path) -> io::Result<(RedbLogStore, RedbStateMachine)> {
     Ok((
@@ -124,11 +135,136 @@ async fn crash_after_append_before_apply_recovers() {
 }
 
 #[tokio::test]
+async fn abrupt_exit_recovers_vote_committed_purge() {
+    const CHILD_DIR: &str = "CV_META_ABRUPT_EXIT_TEST_DIR";
+    let vote = VoteOf::<TypeConfig>::new_committed(1, 1);
+    let entries = [
+        EntryOf::<TypeConfig>::new_blank(log_id(0)),
+        entry(1, put(b"key", b"purged", None)),
+        entry(2, put(b"key", b"committed", None)),
+        entry(3, put(b"key", b"uncommitted", None)),
+    ];
+    if let Some(dir) = env::var_os(CHILD_DIR) {
+        let mut log = RedbLogStore::open(Path::new(&dir).join("log.redb")).unwrap();
+        log.save_vote(&vote).await.unwrap();
+        let (tx, rx) = TypeConfig::oneshot();
+        log.append(entries, IOFlushed::signal(tx)).await.unwrap();
+        rx.await.unwrap().unwrap();
+        log.save_committed(Some(log_id(2))).await.unwrap();
+        log.purge(log_id(1)).await.unwrap();
+        process::abort();
+    }
+
+    let dir = TempDir::new().unwrap();
+    let output = process::Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "raft::tests::abrupt_exit_recovers_vote_committed_purge",
+        ])
+        .env(CHILD_DIR, dir.path())
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    #[cfg(unix)]
+    assert_eq!(
+        output.status.signal(),
+        Some(6),
+        "expected SIGABRT: {output:?}"
+    );
+    #[cfg(not(unix))]
+    assert!(!output.status.success(), "{output:?}");
+
+    let mut log = RedbLogStore::open(dir.path().join("log.redb")).unwrap();
+    assert_eq!(log.read_vote().await.unwrap(), Some(vote));
+    assert_eq!(log.read_committed().await.unwrap(), Some(log_id(2)));
+    let log_state = log.get_log_state().await.unwrap();
+    assert_eq!(log_state.last_purged_log_id, Some(log_id(1)));
+    assert_eq!(log_state.last_log_id, Some(log_id(3)));
+    assert_eq!(log.try_get_log_entries(..).await.unwrap(), entries[2..]);
+}
+
+#[tokio::test]
+async fn identical_logs_identical_history_regardless_of_config() {
+    let dir = TempDir::new().unwrap();
+    let first = dir.path().join("first.redb");
+    let second = dir.path().join("second.redb");
+    let mut a = RedbStateMachine::open(&first, 1).unwrap();
+    let mut b = RedbStateMachine::open(&second, 10).unwrap();
+    let entries = [
+        entry(1, put(b"a", b"first", None)),
+        entry(2, put(b"a", b"second", None)),
+        entry(3, put(b"a", b"third", None)),
+    ];
+    apply(&mut a, entries.clone()).await;
+    apply(&mut b, entries).await;
+    let history = a.watch_history(0).unwrap();
+    assert_eq!(history.len(), 3);
+    assert_eq!(b.watch_history(0).unwrap(), history);
+
+    let compact = entry(4, Command::Compact { floor: 2 });
+    apply(&mut a, [compact.clone()]).await;
+    apply(&mut b, [compact]).await;
+    drop((a, b));
+
+    let a = RedbStateMachine::open(&first, 10).unwrap();
+    let b = RedbStateMachine::open(&second, 1).unwrap();
+    for state in [&a, &b] {
+        assert_eq!(
+            state.watch_history(1),
+            Err(MetaError::Compacted { floor: 2 })
+        );
+        assert_eq!(state.watch_history(2).unwrap(), history[1..]);
+    }
+}
+
+#[tokio::test]
+async fn stale_keepalive_does_not_shorten_lease() {
+    let dir = TempDir::new().unwrap();
+    let (_, mut state) = open(dir.path()).unwrap();
+    apply(
+        &mut state,
+        [
+            entry(
+                1,
+                Command::LeaseGrant {
+                    id: 1,
+                    ttl_s: 3,
+                    deadline: 3_000,
+                },
+            ),
+            entry(
+                2,
+                Command::LeaseKeepalive {
+                    id: 1,
+                    deadline: 5_000,
+                },
+            ),
+            entry(
+                3,
+                Command::LeaseKeepalive {
+                    id: 1,
+                    deadline: 4_000,
+                },
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(
+        state.leases().unwrap()[&1],
+        Lease {
+            ttl_s: 3,
+            deadline: 5_000
+        }
+    );
+}
+
+#[tokio::test]
 async fn snapshot_roundtrip_restores_kv_leases_revision() {
     let source = TempDir::new().unwrap();
     let target = TempDir::new().unwrap();
     let (_, mut source) = open(source.path()).unwrap();
-    let (_, mut state) = open(target.path()).unwrap();
+    let target_db = target.path().join("state.redb");
+    let mut state = RedbStateMachine::open(&target_db, 1).unwrap();
     apply(
         &mut source,
         [
@@ -142,14 +278,15 @@ async fn snapshot_roundtrip_restores_kv_leases_revision() {
             ),
             entry(2, put(b"a", b"first", Some(1))),
             entry(3, put(b"a", b"second", Some(1))),
+            entry(4, put(b"b", b"third", None)),
             entry(
-                4,
+                5,
                 Command::LeaseKeepalive {
                     id: 1,
                     deadline: 20,
                 },
             ),
-            entry(5, Command::Compact { floor: 2 }),
+            entry(6, Command::Compact { floor: 2 }),
         ],
     )
     .await;
@@ -160,7 +297,7 @@ async fn snapshot_roundtrip_restores_kv_leases_revision() {
     let expected_applied = source.applied_state().await.unwrap();
     apply(
         &mut source,
-        [entry(6, Command::LeaseExpire { ids: vec![1] })],
+        [entry(7, Command::LeaseExpire { ids: vec![1] })],
     )
     .await;
     let newest = source
@@ -188,9 +325,16 @@ async fn snapshot_roundtrip_restores_kv_leases_revision() {
                 },
             ),
             entry(2, put(b"stale", b"remove me", Some(99))),
+            entry(3, put(b"stale", b"second", Some(99))),
+            entry(4, put(b"stale", b"third", Some(99))),
+            entry(5, Command::Compact { floor: 3 }),
         ],
     )
     .await;
+    assert_eq!(
+        state.watch_history(2),
+        Err(MetaError::Compacted { floor: 3 })
+    );
     let stale = state.range(b"", usize::MAX).unwrap();
     let mut corrupt = snapshot.snapshot.to_vec();
     corrupt.push(0);
@@ -201,16 +345,15 @@ async fn snapshot_roundtrip_restores_kv_leases_revision() {
     assert_eq!(state.range(b"", usize::MAX).unwrap(), stale);
 
     state
-        .install_snapshot(&snapshot.meta, snapshot.snapshot)
+        .install_snapshot(&snapshot.meta, snapshot.snapshot.clone())
         .await
         .unwrap();
-    assert_eq!(
-        state.get_current_snapshot().await.unwrap().unwrap().meta,
-        snapshot.meta
-    );
+    let installed = state.get_current_snapshot().await.unwrap().unwrap();
+    assert_eq!(installed.meta, snapshot.meta);
+    assert_eq!(installed.snapshot, snapshot.snapshot);
     drop(state);
 
-    let (_, mut state) = open(target.path()).unwrap();
+    let mut state = RedbStateMachine::open(&target_db, 1).unwrap();
     assert_eq!(state.range(b"", usize::MAX).unwrap(), expected_range);
     assert_eq!(state.leases().unwrap(), expected_leases);
     assert_eq!(state.watch_history(2).unwrap(), expected_history);
@@ -269,7 +412,9 @@ async fn apply_parity_with_memstore() {
     let mut rng = Random(0xc0ffee);
     let mut now = 0;
     let mut next_lease = 1;
-    for index in 1..=320 {
+    let mut index = 1;
+    let mut previous_revision = 0;
+    for step in 1..=320 {
         let key = vec![b'a' + rng.next(2) as u8, rng.next(4) as u8];
         let value = vec![rng.next(3) as u8];
         let leases = state.leases().unwrap();
@@ -316,7 +461,7 @@ async fn apply_parity_with_memstore() {
                 (Command::LeaseExpire { ids }, Ok(CommandResponse::Done))
             }
             4 => {
-                let floor = rng.next(index + 1);
+                let floor = rng.next(step + 1);
                 mem.compact(floor);
                 (Command::Compact { floor }, Ok(CommandResponse::Done))
             }
@@ -329,7 +474,7 @@ async fn apply_parity_with_memstore() {
                 let compares = vec![match rng.next(4) {
                     0 => Compare::Exists(key.clone()),
                     1 => Compare::Missing(key.clone()),
-                    2 => Compare::ModRevision(key.clone(), rng.next(index + 1)),
+                    2 => Compare::ModRevision(key.clone(), rng.next(step + 1)),
                     _ => Compare::Value(key.clone(), value.clone()),
                 }];
                 let success = vec![
@@ -362,10 +507,21 @@ async fn apply_parity_with_memstore() {
             }
         };
 
-        let mut responses = state
-            .apply_entries(vec![(entry(index, command), None)])
-            .unwrap();
-        assert_eq!(responses.pop().unwrap().1, expected, "log index {index}");
+        let mut entries = vec![(entry(index, command), None)];
+        index += 1;
+        let revision = mem.range(b"", 0).await.unwrap().1;
+        // The leader commits the compaction that MemStore applies locally.
+        if revision > previous_revision && revision > HISTORY_REVISIONS {
+            let floor = revision - HISTORY_REVISIONS + 1;
+            entries.push((entry(index, Command::Compact { floor }), None));
+            index += 1;
+        }
+        previous_revision = revision;
+        let mut responses = state.apply_entries(entries).unwrap().into_iter();
+        assert_eq!(responses.next().unwrap().1, expected, "step {step}");
+        for (_, response) in responses {
+            assert_eq!(response, Ok(CommandResponse::Done));
+        }
         for (prefix, limit) in [(&b""[..], usize::MAX), (&b"a"[..], 2), (&b"b"[..], 1)] {
             assert_eq!(state.range(prefix, limit), mem.range(prefix, limit).await);
         }
@@ -393,7 +549,7 @@ async fn apply_parity_with_memstore() {
                 );
                 (floor, mem.watch(b"", floor).await.unwrap())
             }
-            Err(err) => panic!("watch failed at log index {index}: {err}"),
+            Err(err) => panic!("watch failed at step {step}: {err}"),
         };
         for batch in state.watch_history(from).unwrap() {
             assert_eq!(watch.next().now_or_never(), Some(Some(Ok(batch))));

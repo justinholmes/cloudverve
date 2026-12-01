@@ -18,7 +18,7 @@ pub struct Lease<Deadline> {
 }
 
 pub(crate) trait ApplyStorage {
-    type Deadline;
+    type Deadline: Ord;
 
     fn get(&self, key: &[u8]) -> Result<Option<KeyValue>, MetaError>;
     fn put(&mut self, entry: KeyValue) -> Result<(), MetaError>;
@@ -33,22 +33,12 @@ pub(crate) trait ApplyStorage {
     fn revision(&self) -> Revision;
     fn set_revision(&mut self, revision: Revision);
     fn floor(&self) -> Revision;
-    fn history_revisions(&self) -> u64;
     fn compact_history(&mut self, floor: Revision) -> Result<(), MetaError>;
     fn write_history(
         &mut self,
         revision: Revision,
         events: Vec<WatchEvent>,
     ) -> Result<(), MetaError>;
-}
-
-pub(crate) fn retention_floor(revision: Revision, history_revisions: u64) -> Revision {
-    let retained = history_revisions.max(1);
-    if revision > retained {
-        revision - retained + 1
-    } else {
-        0
-    }
 }
 
 pub(crate) fn compact(storage: &mut impl ApplyStorage, floor: Revision) -> Result<(), MetaError> {
@@ -68,10 +58,6 @@ fn publish(
         return Ok(storage.revision());
     }
     storage.set_revision(revision);
-    compact(
-        storage,
-        retention_floor(revision, storage.history_revisions()),
-    )?;
     storage.write_history(revision, events)?;
     Ok(revision)
 }
@@ -195,8 +181,8 @@ pub(crate) fn lease_keepalive<S: ApplyStorage>(
     deadline: impl FnOnce(u32) -> S::Deadline,
 ) -> Result<u32, MetaError> {
     let mut lease = storage.get_lease(id)?.ok_or(MetaError::LeaseNotFound(id))?;
-    lease.deadline = deadline(lease.ttl_s);
     let ttl_s = lease.ttl_s;
+    lease.deadline = lease.deadline.max(deadline(ttl_s));
     storage.put_lease(id, lease)?;
     Ok(ttl_s)
 }

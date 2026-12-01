@@ -14,7 +14,7 @@ use openraft::{
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 use serde::{de::DeserializeOwned, Serialize};
 
-use super::{blocking, decode, durable_write, read_value, write_value, TypeConfig};
+use super::{blocking, decode, durable_write, read_value, sync_parent, write_value, TypeConfig};
 
 const ENTRIES: TableDefinition<u64, &[u8]> = TableDefinition::new("entries");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("log_meta");
@@ -31,11 +31,13 @@ pub struct RedbLogStore {
 impl RedbLogStore {
     /// Opens or creates the log database at the given file path.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
         let db = Database::create(path).map_err(io::Error::other)?;
         let txn = durable_write(&db)?;
         txn.open_table(ENTRIES).map_err(io::Error::other)?;
         txn.open_table(META).map_err(io::Error::other)?;
         txn.commit().map_err(io::Error::other)?;
+        sync_parent(path)?;
         Ok(Self { db: Arc::new(db) })
     }
 

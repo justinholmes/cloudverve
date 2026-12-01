@@ -4,7 +4,7 @@ mod log_store;
 mod state_machine;
 mod types;
 
-use std::io;
+use std::{fs::File, io, path::Path};
 
 use redb::{Database, Durability, Key, ReadableTable, Table, WriteTransaction};
 use serde::{de::DeserializeOwned, Serialize};
@@ -15,6 +15,14 @@ pub use types::{Command, CommandResponse, CommandResult, Lease, TypeConfig};
 
 #[cfg(test)]
 mod tests;
+
+fn sync_parent(path: &Path) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    File::open(dir)?.sync_all()
+}
 
 fn durable_write(db: &Database) -> io::Result<WriteTransaction> {
     let mut txn = db.begin_write().map_err(io::Error::other)?;

@@ -32,7 +32,9 @@ pub enum Command {
         ttl_s: u32,
         deadline: u64,
     },
-    /// Set the lease's new deadline in epoch milliseconds.
+    /// Renew a lease to the greater of its current and proposed deadlines in epoch milliseconds.
+    ///
+    /// A leader change that resets deadlines requires a separate command.
     LeaseKeepalive { id: LeaseId, deadline: u64 },
     /// Remove one lease and delete its attached keys.
     LeaseRevoke { id: LeaseId },

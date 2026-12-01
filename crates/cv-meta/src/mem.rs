@@ -148,8 +148,8 @@ impl MemStore {
         let (result, notifications) = {
             let mut state = self.state.lock().expect("metadata store poisoned");
             let now = self.clock.now();
-            state.expire(now);
-            let result = op(&mut state, now);
+            state.apply_locally(|state| state.expire(now));
+            let result = state.apply_locally(|state| op(state, now));
             (result, mem::take(&mut state.notifications))
         };
         notify_watchers(notifications);
@@ -252,6 +252,41 @@ impl Drop for HistoryWatch {
 }
 
 impl State {
+    fn apply_locally<T>(&mut self, op: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = self.revision;
+        let result = op(self);
+        let revision = self.revision;
+        if revision != previous {
+            let retained = self.options.history_revisions.max(1);
+            if revision > retained {
+                apply::compact(self, revision - retained + 1).expect("in-memory compaction");
+            }
+            self.notify_revision(revision);
+        }
+        result
+    }
+
+    fn notify_revision(&mut self, revision: Revision) {
+        let events = &self.history[&revision];
+        // The live backlog is charged to each watcher, while shared history owns the events.
+        for watcher in self.watchers.values_mut() {
+            if watcher.overflowed || watcher.next < self.floor || watcher.next > revision {
+                continue;
+            }
+            let matching = matching_events(events, &watcher.prefix);
+            let (_, bytes) = batch_size(matching);
+            if bytes == 0 {
+                if watcher.next == revision {
+                    watcher.next += 1;
+                }
+                continue;
+            }
+            watcher.pending_bytes = watcher.pending_bytes.saturating_add(bytes);
+            watcher.overflowed = watcher.pending_bytes > self.options.watch_buffer_bytes;
+            self.notifications.push(watcher.changed.clone());
+        }
+    }
+
     fn read_watch(&mut self, id: u64) -> Poll<Result<WatchBatch, MetaError>> {
         let watcher = self.watchers.get_mut(&id).expect("watch registered");
         let compacted = MetaError::Compacted { floor: self.floor };
@@ -357,10 +392,6 @@ impl ApplyStorage for State {
         self.floor
     }
 
-    fn history_revisions(&self) -> u64 {
-        self.options.history_revisions
-    }
-
     fn compact_history(&mut self, floor: Revision) -> Result<(), MetaError> {
         self.floor = floor;
         while self
@@ -383,23 +414,6 @@ impl ApplyStorage for State {
         revision: Revision,
         events: Vec<WatchEvent>,
     ) -> Result<(), MetaError> {
-        // The live backlog is charged to each watcher, while shared history owns the events.
-        for watcher in self.watchers.values_mut() {
-            if watcher.overflowed || watcher.next < self.floor || watcher.next > revision {
-                continue;
-            }
-            let matching = matching_events(&events, &watcher.prefix);
-            let (_, bytes) = batch_size(matching);
-            if bytes == 0 {
-                if watcher.next == revision {
-                    watcher.next += 1;
-                }
-                continue;
-            }
-            watcher.pending_bytes = watcher.pending_bytes.saturating_add(bytes);
-            watcher.overflowed = watcher.pending_bytes > self.options.watch_buffer_bytes;
-            self.notifications.push(watcher.changed.clone());
-        }
         self.history.insert(revision, events);
         Ok(())
     }
