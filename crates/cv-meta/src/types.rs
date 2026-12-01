@@ -33,7 +33,7 @@ pub enum Compare {
     Exists(Vec<u8>),
     /// The key is absent.
     Missing(Vec<u8>),
-    /// The key is present at the given modification revision.
+    /// The modification revision matches, with zero used for an absent key.
     ModRevision(Vec<u8>, Revision),
     /// The key is present with the given value.
     Value(Vec<u8>, Vec<u8>),
@@ -68,7 +68,7 @@ pub enum Op {
 pub struct TxnResult {
     /// Whether all comparisons passed and the success branch was selected.
     pub succeeded: bool,
-    /// The revision assigned to the transaction.
+    /// The revision after the transaction, which stays unchanged for a branch with no writes.
     pub revision: Revision,
 }
 
@@ -86,8 +86,17 @@ pub enum WatchEvent {
     },
 }
 
-/// A stream of prefix changes or watch failures.
-pub type WatchStream = Pin<Box<dyn Stream<Item = Result<WatchEvent, MetaError>> + Send>>;
+/// All events in one revision that match the watched prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchBatch {
+    /// The revision shared by all events in the batch.
+    pub revision: Revision,
+    /// The matching events in apply order.
+    pub events: Vec<WatchEvent>,
+}
+
+/// A stream of complete revision batches or a terminal watch failure.
+pub type WatchStream = Pin<Box<dyn Stream<Item = Result<WatchBatch, MetaError>> + Send>>;
 
 /// An error returned by a metadata store.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -98,8 +107,8 @@ pub enum MetaError {
         /// The known leader address, if available.
         leader: Option<String>,
     },
-    /// The requested watch revision is earlier than retained history.
-    #[error("watch revision has been compacted (floor: {floor})")]
+    /// Watch history is unavailable at the requested revision or the watch exceeded its buffer.
+    #[error("watch must re-list (history floor: {floor})")]
     Compacted {
         /// The earliest revision accepted for a new watch.
         floor: Revision,

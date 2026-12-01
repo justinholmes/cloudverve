@@ -1,24 +1,24 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     fmt,
+    mem::size_of,
     ops::Bound::{Included, Unbounded},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
+    task::Poll,
     time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
 use futures::{stream, StreamExt};
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio::sync::watch;
 
 use crate::{
-    Compare, KeyValue, LeaseId, MetaError, MetaStore, Op, Revision, TxnResult, WatchEvent,
-    WatchStream,
+    Compare, KeyValue, LeaseId, MetaError, MetaStore, Op, Revision, TxnResult, WatchBatch,
+    WatchEvent, WatchStream,
 };
 
 const MAX_KEY_BYTES: usize = 4096;
 const MAX_VALUE_BYTES: usize = 1024 * 1024;
-const WATCH_HISTORY: Revision = 100_000;
 
 /// A monotonic time source for evaluating lease deadlines.
 pub trait Clock: Send + Sync {
@@ -77,7 +77,25 @@ impl Clock for ManualClock {
 /// A single-node, in-memory metadata store with revisioned watch history.
 pub struct MemStore {
     clock: Box<dyn Clock>,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
+}
+
+/// Retention and delivery limits for in-memory watches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemStoreOptions {
+    /// Maximum bytes of unread live batches or a single replay batch, including event metadata.
+    pub watch_buffer_bytes: usize,
+    /// Number of recent revisions to retain, with a minimum of one for live delivery.
+    pub history_revisions: u64,
+}
+
+impl Default for MemStoreOptions {
+    fn default() -> Self {
+        Self {
+            watch_buffer_bytes: 16 * 1024 * 1024,
+            history_revisions: 100_000,
+        }
+    }
 }
 
 impl MemStore {
@@ -88,9 +106,22 @@ impl MemStore {
 
     /// Creates an empty store using the supplied clock.
     pub fn with_clock(clock: impl Clock + 'static) -> Self {
+        Self::with_clock_and_options(clock, MemStoreOptions::default())
+    }
+
+    /// Creates an empty store using the system clock and the supplied watch limits.
+    pub fn with_options(options: MemStoreOptions) -> Self {
+        Self::with_clock_and_options(SystemClock, options)
+    }
+
+    /// Creates an empty store using the supplied clock and watch limits.
+    pub fn with_clock_and_options(clock: impl Clock + 'static, options: MemStoreOptions) -> Self {
         Self {
             clock: Box::new(clock),
-            state: Mutex::new(State::default()),
+            state: Arc::new(Mutex::new(State {
+                options,
+                ..State::default()
+            })),
         }
     }
 
@@ -99,7 +130,7 @@ impl MemStore {
         self.with_state(|_, _| {});
     }
 
-    /// Advances the watch floor and drops history strictly earlier than it.
+    /// Advances the watch floor up to the current revision and drops history strictly earlier than the floor.
     pub fn compact(&self, floor: Revision) {
         self.with_state(|state, _| state.compact(floor));
     }
@@ -126,13 +157,15 @@ impl fmt::Debug for MemStore {
 
 #[derive(Default)]
 struct State {
+    options: MemStoreOptions,
     entries: BTreeMap<Vec<u8>, KeyValue>,
     leases: BTreeMap<LeaseId, Lease>,
     next_lease: LeaseId,
     revision: Revision,
     floor: Revision,
-    history: VecDeque<WatchEvent>,
-    watchers: Vec<Watcher>,
+    history: BTreeMap<Revision, Vec<WatchEvent>>,
+    watchers: BTreeMap<u64, Watcher>,
+    next_watch: u64,
 }
 
 struct Lease {
@@ -142,44 +175,123 @@ struct Lease {
 
 struct Watcher {
     prefix: Vec<u8>,
-    from: Revision,
-    sender: mpsc::UnboundedSender<WatchEvent>,
+    next: Revision,
+    replay_through: Revision,
+    pending_bytes: usize,
+    overflowed: bool,
+    changed: watch::Sender<()>,
+}
+
+struct HistoryWatch {
+    state: Weak<Mutex<State>>,
+    id: u64,
+    changed: watch::Receiver<()>,
+}
+
+impl HistoryWatch {
+    async fn next(&mut self) -> Option<Result<WatchBatch, MetaError>> {
+        loop {
+            {
+                let state = self.state.upgrade()?;
+                let mut state = state.lock().expect("metadata store poisoned");
+                if let Poll::Ready(batch) = state.read_watch(self.id) {
+                    return Some(batch);
+                }
+            }
+            self.changed.changed().await.ok()?;
+        }
+    }
+}
+
+impl Drop for HistoryWatch {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.upgrade() {
+            state
+                .lock()
+                .expect("metadata store poisoned")
+                .watchers
+                .remove(&self.id);
+        }
+    }
 }
 
 impl State {
     fn compact(&mut self, floor: Revision) {
-        self.floor = self.floor.max(floor);
+        let floor = floor.min(self.revision);
+        if floor <= self.floor {
+            return;
+        }
+        self.floor = floor;
         while self
             .history
-            .front()
-            .is_some_and(|event| event_revision(event) < self.floor)
+            .first_key_value()
+            .is_some_and(|(&revision, _)| revision < floor)
         {
-            self.history.pop_front();
+            self.history.pop_first();
+        }
+        for watcher in self.watchers.values() {
+            if watcher.next < floor {
+                watcher.changed.send_replace(());
+            }
         }
     }
 
-    fn next_revision(&mut self) -> Revision {
-        self.revision += 1;
-        if self.revision > WATCH_HISTORY {
-            self.compact(self.revision - WATCH_HISTORY + 1);
+    fn publish(&mut self, revision: Revision, events: Vec<WatchEvent>) -> Revision {
+        if events.is_empty() {
+            return self.revision;
         }
-        self.revision
-    }
+        self.revision = revision;
+        let retained = self.options.history_revisions.max(1);
+        if revision > retained {
+            self.compact(revision - retained + 1);
+        }
 
-    fn publish(&mut self, events: Vec<WatchEvent>) {
-        self.watchers.retain(|watcher| !watcher.sender.is_closed());
-        for event in events {
-            let revision = event_revision(&event);
-            for watcher in &self.watchers {
-                if revision >= watcher.from && event_key(&event).starts_with(&watcher.prefix) {
-                    // A dropped receiver no longer needs its queued events.
-                    let _ = watcher.sender.send(event.clone());
+        // The live backlog is charged to each watcher, while shared history owns the events.
+        for watcher in self.watchers.values_mut() {
+            if watcher.overflowed || watcher.next < self.floor || watcher.next > revision {
+                continue;
+            }
+            let matching = matching_events(&events, &watcher.prefix);
+            let (_, bytes) = batch_size(matching);
+            if bytes == 0 {
+                if watcher.next == revision {
+                    watcher.next += 1;
                 }
+                continue;
             }
-            if revision >= self.floor {
-                self.history.push_back(event);
-            }
+            watcher.pending_bytes = watcher.pending_bytes.saturating_add(bytes);
+            watcher.overflowed = watcher.pending_bytes > self.options.watch_buffer_bytes;
+            watcher.changed.send_replace(());
         }
+        self.history.insert(revision, events);
+        revision
+    }
+
+    fn read_watch(&mut self, id: u64) -> Poll<Result<WatchBatch, MetaError>> {
+        let watcher = self.watchers.get_mut(&id).expect("watch registered");
+        let compacted = MetaError::Compacted { floor: self.floor };
+        if watcher.overflowed || watcher.next < self.floor {
+            return Poll::Ready(Err(compacted));
+        }
+        for (&revision, events) in self.history.range(watcher.next..) {
+            watcher.next = revision + 1;
+            let matching = matching_events(events, &watcher.prefix);
+            let (count, bytes) = batch_size(matching.clone());
+            if count == 0 {
+                continue;
+            }
+            if bytes > self.options.watch_buffer_bytes {
+                return Poll::Ready(Err(compacted));
+            }
+            if revision > watcher.replay_through {
+                watcher.pending_bytes -= bytes;
+            }
+            let mut events = Vec::with_capacity(count);
+            events.extend(matching.cloned());
+            return Poll::Ready(Ok(WatchBatch { revision, events }));
+        }
+        watcher.next = watcher.next.max(self.revision + 1);
+        Poll::Pending
     }
 
     fn expire(&mut self, now: Instant) {
@@ -198,7 +310,7 @@ impl State {
             self.leases.remove(id);
         }
 
-        let revision = self.next_revision();
+        let revision = self.revision + 1;
         let mut events = Vec::new();
         self.entries.retain(|key, entry| {
             if entry.lease.is_some_and(|id| ids.contains(&id)) {
@@ -211,7 +323,7 @@ impl State {
                 true
             }
         });
-        self.publish(events);
+        self.publish(revision, events);
     }
 
     fn prefix_entries<'a>(&'a self, prefix: &'a [u8]) -> impl Iterator<Item = &'a KeyValue> {
@@ -225,10 +337,9 @@ impl State {
         match compare {
             Compare::Exists(key) => self.entries.contains_key(key),
             Compare::Missing(key) => !self.entries.contains_key(key),
-            Compare::ModRevision(key, revision) => self
-                .entries
-                .get(key)
-                .is_some_and(|entry| entry.mod_revision == *revision),
+            Compare::ModRevision(key, revision) => {
+                self.entries.get(key).map_or(0, |entry| entry.mod_revision) == *revision
+            }
             Compare::Value(key, value) => self
                 .entries
                 .get(key)
@@ -248,7 +359,7 @@ impl State {
             }
         }
 
-        let revision = self.next_revision();
+        let revision = self.revision + 1;
         let mut events = Vec::new();
         for op in ops {
             match op {
@@ -280,8 +391,7 @@ impl State {
                 }
             }
         }
-        self.publish(events);
-        Ok(revision)
+        Ok(self.publish(revision, events))
     }
 
     fn delete(&mut self, key: &[u8], revision: Revision) -> Option<WatchEvent> {
@@ -294,11 +404,31 @@ impl State {
     }
 }
 
-fn event_revision(event: &WatchEvent) -> Revision {
-    match event {
-        WatchEvent::Put(entry) => entry.mod_revision,
-        WatchEvent::Delete { mod_revision, .. } => *mod_revision,
+fn matching_events<'a>(
+    events: &'a [WatchEvent],
+    prefix: &'a [u8],
+) -> impl Iterator<Item = &'a WatchEvent> + Clone {
+    events
+        .iter()
+        .filter(move |event| event_key(event).starts_with(prefix))
+}
+
+fn batch_size<'a>(events: impl Iterator<Item = &'a WatchEvent>) -> (usize, usize) {
+    let mut count = 0;
+    let mut bytes = size_of::<WatchBatch>();
+    for event in events {
+        count += 1;
+        let value_bytes = match event {
+            WatchEvent::Put(entry) => entry.value.len(),
+            WatchEvent::Delete { .. } => 0,
+        };
+        bytes =
+            bytes.saturating_add(size_of::<WatchEvent>() + event_key(event).len() + value_bytes);
     }
+    if count == 0 {
+        return (0, 0);
+    }
+    (count, bytes)
 }
 
 fn event_key(event: &WatchEvent) -> &[u8] {
@@ -454,32 +584,40 @@ impl MetaStore for MemStore {
     }
 
     async fn watch(&self, prefix: &[u8], from: Revision) -> Result<WatchStream, MetaError> {
-        self.with_state(|state, _| {
+        let subscription = self.with_state(|state, _| {
             validate_prefix(prefix)?;
             if from < state.floor {
                 return Err(MetaError::Compacted { floor: state.floor });
             }
 
-            // Snapshot and register under the same lock used by publishers.
-            let replay: Vec<_> = state
-                .history
-                .iter()
-                .filter(|event| {
-                    event_revision(event) >= from && event_key(event).starts_with(prefix)
-                })
-                .cloned()
-                .collect();
-            // Queue live events during replay and let slow consumers catch up without dropping events.
-            let (sender, receiver) = mpsc::unbounded_channel();
-            state.watchers.retain(|watcher| !watcher.sender.is_closed());
-            state.watchers.push(Watcher {
-                prefix: prefix.to_vec(),
-                from,
-                sender,
-            });
-            let events = stream::iter(replay).chain(UnboundedReceiverStream::new(receiver));
-            Ok(Box::pin(events.map(Ok)) as WatchStream)
-        })
+            // Assign the replay boundary and register for live writes under the same lock.
+            let (changed, receiver) = watch::channel(());
+            let id = state.next_watch;
+            state.next_watch += 1;
+            state.watchers.insert(
+                id,
+                Watcher {
+                    prefix: prefix.to_vec(),
+                    next: from.max(1),
+                    replay_through: state.revision,
+                    pending_bytes: 0,
+                    overflowed: false,
+                    changed,
+                },
+            );
+            Ok(HistoryWatch {
+                state: Arc::downgrade(&self.state),
+                id,
+                changed: receiver,
+            })
+        })?;
+        let batches = stream::unfold(Some(subscription), |subscription| async {
+            let mut subscription = subscription?;
+            let batch = subscription.next().await?;
+            let subscription = batch.is_ok().then_some(subscription);
+            Some((batch, subscription))
+        });
+        Ok(Box::pin(batches.fuse()))
     }
 }
 
@@ -491,7 +629,8 @@ mod tests {
     use tokio::{sync::Barrier, time::timeout};
 
     use crate::{
-        Compare, ManualClock, MemStore, MetaError, MetaStore, Op, WatchEvent, WatchStream,
+        Compare, ManualClock, MemStore, MemStoreOptions, MetaError, MetaStore, Op, WatchBatch,
+        WatchEvent, WatchStream,
     };
 
     fn put_op(key: &[u8], value: &[u8], lease: Option<u64>) -> Op {
@@ -503,11 +642,22 @@ mod tests {
     }
 
     async fn next_event(watch: &mut WatchStream) -> WatchEvent {
+        let batch = next_batch(watch).await;
+        let [event] = <[_; 1]>::try_from(batch.events).expect("expected one event");
+        event
+    }
+
+    async fn next_batch(watch: &mut WatchStream) -> WatchBatch {
+        next_item(watch)
+            .await
+            .expect("watch closed")
+            .expect("watch failed")
+    }
+
+    async fn next_item(watch: &mut WatchStream) -> Option<Result<WatchBatch, MetaError>> {
         timeout(Duration::from_secs(5), watch.next())
             .await
             .expect("watch event timed out")
-            .expect("watch closed")
-            .expect("watch failed")
     }
 
     #[tokio::test]
@@ -618,15 +768,19 @@ mod tests {
             store.lease_keepalive(lease).await,
             Err(MetaError::LeaseNotFound(lease))
         );
-        for key in [b"a", b"b"] {
-            assert_eq!(
-                next_event(&mut watch).await,
-                WatchEvent::Delete {
-                    key: key.to_vec(),
-                    mod_revision: last + 1,
-                }
-            );
-        }
+        assert_eq!(
+            next_batch(&mut watch).await,
+            WatchBatch {
+                revision: last + 1,
+                events: [b"a", b"b"]
+                    .map(|key| WatchEvent::Delete {
+                        key: key.to_vec(),
+                        mod_revision: last + 1,
+                    })
+                    .to_vec(),
+            }
+        );
+        assert!(watch.next().now_or_never().is_none());
     }
 
     #[tokio::test]
@@ -664,14 +818,243 @@ mod tests {
             matches!(store.watch(b"", old).await, Err(MetaError::Compacted { floor: actual }) if actual == floor)
         );
         let (_, listed_at) = store.range(b"", 10).await.unwrap();
-        let mut watch = store.watch(b"", listed_at).await.unwrap();
-        let live = store.put(b"c".to_vec(), vec![], None).await.unwrap();
-        for revision in [floor, live] {
+        let intervening = store.put(b"c".to_vec(), vec![], None).await.unwrap();
+        let mut watch = store.watch(b"", listed_at + 1).await.unwrap();
+        let live = store.put(b"d".to_vec(), vec![], None).await.unwrap();
+        for revision in [intervening, live] {
             assert!(
                 matches!(next_event(&mut watch).await, WatchEvent::Put(entry)
                 if entry.mod_revision == revision)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn compact_future_floor_clamped_relist_recovers() {
+        let store = MemStore::new();
+        let old = store.put(b"a".to_vec(), vec![], None).await.unwrap();
+        let latest = store.put(b"b".to_vec(), vec![], None).await.unwrap();
+        let mut stale = store.watch(b"", old).await.unwrap();
+        store.compact(u64::MAX);
+        assert!(matches!(
+            store.watch(b"", old).await,
+            Err(MetaError::Compacted { floor }) if floor == latest
+        ));
+        assert_eq!(
+            next_item(&mut stale).await,
+            Some(Err(MetaError::Compacted { floor: latest }))
+        );
+        assert_eq!(next_item(&mut stale).await, None);
+        let (_, listed_at) = store.range(b"", 10).await.unwrap();
+        let written = store.put(b"c".to_vec(), vec![], None).await.unwrap();
+        let mut watch = store.watch(b"", listed_at + 1).await.unwrap();
+        assert!(matches!(
+            next_event(&mut watch).await,
+            WatchEvent::Put(entry) if entry.mod_revision == written
+        ));
+    }
+
+    #[tokio::test]
+    async fn stalled_watcher_terminated_with_compacted() {
+        let store = MemStore::with_options(MemStoreOptions {
+            watch_buffer_bytes: 1536,
+            ..MemStoreOptions::default()
+        });
+        let mut stalled = store.watch(b"p/", 1).await.unwrap();
+        let mut caught_up = store.watch(b"p/", 1).await.unwrap();
+        store
+            .put(b"other".to_vec(), vec![0; 2048], None)
+            .await
+            .unwrap();
+        for n in 0..3 {
+            let revision = store
+                .put(b"p/a".to_vec(), vec![n; 1024], None)
+                .await
+                .unwrap();
+            assert_eq!(next_batch(&mut caught_up).await.revision, revision);
+        }
+        assert_eq!(
+            next_item(&mut stalled).await,
+            Some(Err(MetaError::Compacted { floor: 0 }))
+        );
+        assert_eq!(next_item(&mut stalled).await, None);
+        assert_eq!(next_item(&mut stalled).await, None);
+
+        // Historical bytes are shared and streamed one complete batch at a time.
+        let mut replay = store.watch(b"p/", 1).await.unwrap();
+        for revision in 2..=4 {
+            assert_eq!(next_batch(&mut replay).await.revision, revision);
+        }
+        assert!(replay.next().now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn history_window_auto_compacts() {
+        let store = MemStore::with_options(MemStoreOptions {
+            history_revisions: 2,
+            ..MemStoreOptions::default()
+        });
+        let first = store.put(b"a".to_vec(), vec![], None).await.unwrap();
+        let mut old_watch = store.watch(b"", first).await.unwrap();
+        let floor = store.put(b"b".to_vec(), vec![], None).await.unwrap();
+        let latest = store.put(b"c".to_vec(), vec![], None).await.unwrap();
+        assert_eq!(
+            next_item(&mut old_watch).await,
+            Some(Err(MetaError::Compacted { floor }))
+        );
+        assert_eq!(next_item(&mut old_watch).await, None);
+        assert!(
+            matches!(store.watch(b"", first).await, Err(MetaError::Compacted { floor: actual }) if actual == floor)
+        );
+        let mut retained = store.watch(b"", floor).await.unwrap();
+        assert_eq!(next_batch(&mut retained).await.revision, floor);
+        assert_eq!(next_batch(&mut retained).await.revision, latest);
+    }
+
+    #[tokio::test]
+    async fn oversized_watch_batch_terminates_without_splitting() {
+        let store = MemStore::with_options(MemStoreOptions {
+            watch_buffer_bytes: 1536,
+            ..MemStoreOptions::default()
+        });
+        let mut live = store.watch(b"p/", 1).await.unwrap();
+        let value = vec![0; 1024];
+        let ops = vec![put_op(b"p/a", &value, None), put_op(b"p/b", &value, None)];
+        let revision = store.txn(vec![], ops, vec![]).await.unwrap().revision;
+        let mut replay = store.watch(b"p/", revision).await.unwrap();
+        for watch in [&mut live, &mut replay] {
+            assert_eq!(
+                next_item(watch).await,
+                Some(Err(MetaError::Compacted { floor: 0 }))
+            );
+            assert_eq!(next_item(watch).await, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_batches_include_only_matching_events_and_can_resume() {
+        let store = MemStore::new();
+        let mut watch = store.watch(b"p/", 1).await.unwrap();
+        let written = store
+            .txn(
+                vec![],
+                vec![
+                    put_op(b"p/a", b"", None),
+                    put_op(b"other", b"", None),
+                    put_op(b"p/b", b"", None),
+                ],
+                vec![],
+            )
+            .await
+            .unwrap()
+            .revision;
+        let batch = next_batch(&mut watch).await;
+        assert_eq!(batch.revision, written);
+        assert!(
+            matches!(batch.events.as_slice(), [WatchEvent::Put(a), WatchEvent::Put(b)]
+            if a.key == b"p/a" && b.key == b"p/b")
+        );
+        drop(watch);
+        let later = store.put(b"p/c".to_vec(), vec![], None).await.unwrap();
+        let mut resumed = store.watch(b"p/", batch.revision + 1).await.unwrap();
+        assert_eq!(next_batch(&mut resumed).await.revision, later);
+        assert!(resumed.next().now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn live_write_wakes_a_pending_watch() {
+        let store = MemStore::new();
+        let mut watch = store.watch(b"p/", 1).await.unwrap();
+        let (waiting, reader_ready) = tokio::sync::oneshot::channel();
+        let reader = tokio::spawn(async move {
+            let mut next = std::pin::pin!(watch.next());
+            assert!(futures::poll!(&mut next).is_pending());
+            waiting.send(()).unwrap();
+            next.await
+        });
+        reader_ready.await.unwrap();
+        let revision = store.put(b"p/a".to_vec(), vec![], None).await.unwrap();
+        let batch = timeout(Duration::from_secs(5), reader)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.revision, revision);
+    }
+
+    #[tokio::test]
+    async fn empty_transaction_branches_preserve_revision() {
+        let store = MemStore::new();
+        let revision = store.put(b"seed".to_vec(), vec![], None).await.unwrap();
+        let write = vec![put_op(b"a", b"", None)];
+        let empty_success = store.txn(vec![], vec![], write.clone()).await.unwrap();
+        let empty_failure = store
+            .txn(vec![Compare::Exists(b"a".to_vec())], write, vec![])
+            .await
+            .unwrap();
+        assert!(empty_success.succeeded);
+        assert!(!empty_failure.succeeded);
+        assert_eq!(empty_success.revision, revision);
+        assert_eq!(empty_failure.revision, revision);
+        assert_eq!(store.get(b"a").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn absent_deletes_return_current_revision() {
+        let store = MemStore::new();
+        let revision = store.put(b"seed".to_vec(), vec![], None).await.unwrap();
+        let mut watch = store.watch(b"", revision + 1).await.unwrap();
+        assert_eq!(store.delete(b"absent".to_vec()).await.unwrap(), revision);
+        let txn = store
+            .txn(
+                vec![],
+                vec![Op::DeletePrefix {
+                    prefix: b"absent/".to_vec(),
+                }],
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(txn.revision, revision);
+        assert!(watch.next().now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn unattached_lease_expiry_preserves_revision() {
+        let clock = ManualClock::new();
+        let store = MemStore::with_clock(clock.clone());
+        let revision = store.put(b"seed".to_vec(), vec![], None).await.unwrap();
+        let lease = store.lease_grant(1).await.unwrap();
+        clock.advance(Duration::from_secs(1));
+        store.tick();
+        assert_eq!(
+            store.lease_keepalive(lease).await,
+            Err(MetaError::LeaseNotFound(lease))
+        );
+        assert_eq!(store.range(b"", 10).await.unwrap().1, revision);
+    }
+
+    #[tokio::test]
+    async fn absent_key_has_zero_mod_revision_and_no_value() {
+        let store = MemStore::new();
+        let key = b"absent".to_vec();
+        let zero = store
+            .txn(vec![Compare::ModRevision(key.clone(), 0)], vec![], vec![])
+            .await
+            .unwrap();
+        let empty = store
+            .txn(vec![Compare::Value(key.clone(), vec![])], vec![], vec![])
+            .await
+            .unwrap();
+        assert!(zero.succeeded);
+        assert!(!empty.succeeded);
+        store.put(key.clone(), vec![], None).await.unwrap();
+        let present = store
+            .txn(vec![Compare::Value(key, vec![])], vec![], vec![])
+            .await
+            .unwrap();
+        assert!(present.succeeded);
     }
 
     #[tokio::test]
@@ -750,16 +1133,19 @@ mod tests {
             (vec![], result.revision)
         );
         assert!(store.get(b"q/a").await.unwrap().is_some());
-        for key in [b"p/a", b"p/b"] {
-            assert_eq!(
-                next_event(&mut watch).await,
-                WatchEvent::Delete {
+        let batch = WatchBatch {
+            revision: result.revision,
+            events: [b"p/a", b"p/b"]
+                .map(|key| WatchEvent::Delete {
                     key: key.to_vec(),
                     mod_revision: result.revision,
-                }
-            );
-        }
+                })
+                .to_vec(),
+        };
+        assert_eq!(next_batch(&mut watch).await, batch);
         assert!(watch.next().now_or_never().is_none());
+        let mut replay = store.watch(b"p/", result.revision).await.unwrap();
+        assert_eq!(next_batch(&mut replay).await, batch);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
