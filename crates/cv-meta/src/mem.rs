@@ -1,7 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt,
-    mem::{self, size_of},
+    fmt, mem,
     ops::Bound::{Included, Unbounded},
     sync::{Arc, Mutex, PoisonError},
     task::Poll,
@@ -14,6 +13,7 @@ use tokio::sync::watch;
 
 use crate::{
     apply::{self, validate_key, validate_prefix, ApplyStorage, Lease},
+    watch::{batch_size, matching_events, WatchCursor, DEFAULT_WATCH_BUFFER_BYTES},
     Compare, KeyValue, LeaseId, MetaError, MetaStore, Op, Revision, TxnResult, WatchBatch,
     WatchEvent, WatchStream,
 };
@@ -90,7 +90,7 @@ pub struct MemStoreOptions {
 impl Default for MemStoreOptions {
     fn default() -> Self {
         Self {
-            watch_buffer_bytes: 16 * 1024 * 1024,
+            watch_buffer_bytes: DEFAULT_WATCH_BUFFER_BYTES,
             history_revisions: 100_000,
         }
     }
@@ -207,11 +207,7 @@ struct State {
 }
 
 struct Watcher {
-    prefix: Vec<u8>,
-    next: Revision,
-    replay_through: Revision,
-    pending_bytes: usize,
-    overflowed: bool,
+    cursor: WatchCursor,
     changed: watch::Sender<()>,
 }
 
@@ -270,25 +266,18 @@ impl State {
         let events = &self.history[&revision];
         // The live backlog is charged to each watcher, while shared history owns the events.
         for watcher in self.watchers.values_mut() {
-            if watcher.overflowed || watcher.next < self.floor || watcher.next > revision {
-                continue;
+            if watcher.cursor.next >= self.floor
+                && watcher
+                    .cursor
+                    .observe(revision, events, self.options.watch_buffer_bytes)
+            {
+                self.notifications.push(watcher.changed.clone());
             }
-            let matching = matching_events(events, &watcher.prefix);
-            let (_, bytes) = batch_size(matching);
-            if bytes == 0 {
-                if watcher.next == revision {
-                    watcher.next += 1;
-                }
-                continue;
-            }
-            watcher.pending_bytes = watcher.pending_bytes.saturating_add(bytes);
-            watcher.overflowed = watcher.pending_bytes > self.options.watch_buffer_bytes;
-            self.notifications.push(watcher.changed.clone());
         }
     }
 
     fn read_watch(&mut self, id: u64) -> Poll<Result<WatchBatch, MetaError>> {
-        let watcher = self.watchers.get_mut(&id).expect("watch registered");
+        let watcher = &mut self.watchers.get_mut(&id).expect("watch registered").cursor;
         let compacted = MetaError::Compacted { floor: self.floor };
         if watcher.overflowed || watcher.next < self.floor {
             return Poll::Ready(Err(compacted));
@@ -402,7 +391,7 @@ impl ApplyStorage for State {
             self.history.pop_first();
         }
         for watcher in self.watchers.values() {
-            if watcher.next < floor {
+            if watcher.cursor.next < floor {
                 self.notifications.push(watcher.changed.clone());
             }
         }
@@ -416,40 +405,6 @@ impl ApplyStorage for State {
     ) -> Result<(), MetaError> {
         self.history.insert(revision, events);
         Ok(())
-    }
-}
-
-fn matching_events<'a>(
-    events: &'a [WatchEvent],
-    prefix: &'a [u8],
-) -> impl Iterator<Item = &'a WatchEvent> + Clone {
-    events
-        .iter()
-        .filter(move |event| event_key(event).starts_with(prefix))
-}
-
-fn batch_size<'a>(events: impl Iterator<Item = &'a WatchEvent>) -> (usize, usize) {
-    let mut count = 0;
-    let mut bytes = size_of::<WatchBatch>();
-    for event in events {
-        count += 1;
-        let value_bytes = match event {
-            WatchEvent::Put(entry) => entry.value.len(),
-            WatchEvent::Delete { .. } => 0,
-        };
-        bytes =
-            bytes.saturating_add(size_of::<WatchEvent>() + event_key(event).len() + value_bytes);
-    }
-    if count == 0 {
-        return (0, 0);
-    }
-    (count, bytes)
-}
-
-fn event_key(event: &WatchEvent) -> &[u8] {
-    match event {
-        WatchEvent::Put(entry) => &entry.key,
-        WatchEvent::Delete { key, .. } => key,
     }
 }
 
@@ -537,11 +492,7 @@ impl MetaStore for MemStore {
             state.watchers.insert(
                 id,
                 Watcher {
-                    prefix: prefix.to_vec(),
-                    next: from.max(1),
-                    replay_through: state.revision,
-                    pending_bytes: 0,
-                    overflowed: false,
+                    cursor: WatchCursor::new(prefix, from, state.revision),
                     changed,
                 },
             );

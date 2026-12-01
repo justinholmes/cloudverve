@@ -1,20 +1,61 @@
 //! Persistent OpenRaft storage for the metadata service.
 
 mod log_store;
+pub(crate) mod network;
+pub(crate) mod node;
+mod server;
+mod snapshot;
+mod snapshot_incoming;
 mod state_machine;
 mod types;
+mod watch;
 
-use std::{fs::File, io, path::Path};
+mod rpc {
+    tonic::include_proto!("cloudverve.meta.v1");
+}
+
+use std::{
+    fs::{self, File},
+    io,
+    path::Path,
+};
 
 use redb::{Database, Durability, Key, ReadableTable, Table, WriteTransaction};
 use serde::{de::DeserializeOwned, Serialize};
 
 pub use log_store::RedbLogStore;
-pub use state_machine::{RedbSnapshotBuilder, RedbStateMachine, SnapshotData};
+pub use snapshot::SnapshotData;
+pub use state_machine::{RedbSnapshotBuilder, RedbStateMachine};
 pub use types::{Command, CommandResponse, CommandResult, Lease, TypeConfig};
 
 #[cfg(test)]
 mod tests;
+
+fn create_dir_durable(path: &Path) -> io::Result<()> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => return Ok(()),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                path.display().to_string(),
+            ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    if let Some(parent) = path.parent() {
+        create_dir_durable(parent)?;
+    }
+    match fs::create_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
+        Err(error) => return Err(error),
+    }
+    sync_parent(path)
+}
 
 fn sync_parent(path: &Path) -> io::Result<()> {
     let dir = path
