@@ -151,8 +151,8 @@ async fn periodic_sweeper_removes_an_expired_operation() {
         )
         .await
         .unwrap();
-    let key = format!("/api/{}", operation.name).into_bytes();
-    let revision = store.get(&key).await.unwrap().unwrap().mod_revision;
+    let (mut entries, revision) = store.range(b"/api/operations/", 1).await.unwrap();
+    let key = entries.pop().unwrap().key;
     let mut watch = store.watch(&key, revision + 1).await.unwrap();
     let sweeper = Sweeper::new(store.clone());
     let worker = tokio::spawn(async move { sweeper.run(10).await });

@@ -106,7 +106,7 @@ async fn error_body_shape() {
 #[tokio::test]
 async fn missing_token_401() {
     let app = app(Arc::new(MemStore::new()), PolicyDecision::Allow);
-    let path = format!("/v1/operations/{}", Uuid::new_v4());
+    let path = format!("/v1/{TARGET}/operations/{}", Uuid::new_v4());
     for authorization in [
         None,
         Some("Basic credentials"),
@@ -140,26 +140,37 @@ async fn missing_token_401() {
 }
 
 #[tokio::test]
-async fn operation_denial_and_missing_share_404() {
+async fn operation_lookup_outage_and_denial_independent_of_existence() {
     let store = Arc::new(MemStore::new());
     let existing = Operations::new(store.clone())
-        .create(TARGET, None)
+        .create(&format!("{TARGET}/buckets/example-bucket"), None)
         .await
         .unwrap();
-    let app = app(store, PolicyDecision::Deny);
     let token = format!("Bearer {TOKEN}");
-    let mut bodies = Vec::new();
-    for name in [existing.name, format!("operations/{}", Uuid::new_v4())] {
-        let response = app
-            .clone()
-            .oneshot(get(&format!("/v1/{name}"), Some(&token)))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        bodies.push(response_json(response).await);
+    let missing_name = format!("{TARGET}/operations/{}", Uuid::new_v4());
+    for (decision, status, body) in [
+        (
+            PolicyDecision::Unavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": {"code": 503, "status": "UNAVAILABLE", "message": "Policy service unavailable"}}),
+        ),
+        (
+            PolicyDecision::Deny,
+            StatusCode::FORBIDDEN,
+            json!({"error": {"code": 403, "status": "PERMISSION_DENIED", "message": "Permission denied"}}),
+        ),
+    ] {
+        let app = app(store.clone(), decision);
+        for name in [&existing.name, &missing_name] {
+            let response = app
+                .clone()
+                .oneshot(get(&format!("/v1/{name}"), Some(&token)))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{decision:?} for {name}");
+            assert_eq!(response_json(response).await, body);
+        }
     }
-    assert_eq!(bodies[0]["error"]["status"], "NOT_FOUND");
-    assert_eq!(bodies[0], bodies[1]);
 }
 
 #[tokio::test]
@@ -171,7 +182,8 @@ async fn operation_lifecycle() {
         .await
         .unwrap();
     assert!(!operation.done);
-    assert!(Uuid::parse_str(operation.name.strip_prefix("operations/").unwrap()).is_ok());
+    let prefix = format!("{TARGET}/operations/");
+    assert!(Uuid::parse_str(operation.name.strip_prefix(&prefix).unwrap()).is_ok());
     let header = format!("bEaReR   {TOKEN}");
     let path = format!("/v1/{}", operation.name);
     let app = app(store, PolicyDecision::Allow);
@@ -210,7 +222,7 @@ async fn operation_lifecycle() {
             "name": operation.name, "done": true, "response": {"value": 42}
         })
     );
-    let missing = format!("/v1/operations/{}", Uuid::new_v4());
+    let missing = format!("/v1/{TARGET}/operations/{}", Uuid::new_v4());
     assert_eq!(
         app.oneshot(get(&missing, Some(&header)))
             .await
@@ -251,7 +263,7 @@ async fn malformed_bearer_headers_never_reach_verifier() {
         verifier.clone(),
         Arc::new(ExamplePolicies(PolicyDecision::Allow)),
     ));
-    let path = format!("/v1/operations/{}", Uuid::new_v4());
+    let path = format!("/v1/{TARGET}/operations/{}", Uuid::new_v4());
     for header in [
         b"Bearer\txyz".as_slice(),
         b"Bearer \txyz",
@@ -291,32 +303,11 @@ async fn malformed_bearer_headers_never_reach_verifier() {
 }
 
 #[tokio::test]
-async fn policy_outage_is_sanitized() {
-    let store = Arc::new(MemStore::new());
-    let operation = Operations::new(store.clone())
-        .create(TARGET, None)
-        .await
-        .unwrap();
-    let response = app(store, PolicyDecision::Unavailable)
-        .oneshot(get(
-            &format!("/v1/{}", operation.name),
-            Some(&format!("Bearer {TOKEN}")),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        response_json(response).await,
-        json!({"error": {"code": 503, "status": "UNAVAILABLE", "message": "Policy service unavailable"}})
-    );
-}
-
-#[tokio::test]
 async fn method_not_allowed_keeps_json_and_allow() {
     let app = app(Arc::new(MemStore::new()), PolicyDecision::Allow);
     for path in [
         "/healthz".to_string(),
-        format!("/v1/operations/{}", Uuid::new_v4()),
+        format!("/v1/{TARGET}/operations/{}", Uuid::new_v4()),
     ] {
         let request = Request::post(path).body(Body::empty()).unwrap();
         let response = app.clone().oneshot(request).await.unwrap();

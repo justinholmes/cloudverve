@@ -10,11 +10,11 @@ use cv_meta::MetaStore;
 use uuid::Uuid;
 
 use crate::{
-    auth::authenticate, authorize, ApiError, AuthenticatedPrincipal, Operation, Operations,
-    PolicySource, TokenVerifier,
+    auth::authenticate, authorize, operations::valid_project_id, ApiError, AuthenticatedPrincipal,
+    Operation, Operations, PolicySource, TokenVerifier,
 };
 
-/// Permission checked on the operation's target resource.
+/// Permission checked on the operation's parent project.
 pub const GET_OPERATION_PERMISSION: &str = "longrunning.operations.get";
 
 pub struct ApiState<S: ?Sized> {
@@ -50,7 +50,10 @@ impl<S: MetaStore + ?Sized> ApiState<S> {
 /// Builds the public health endpoint and the authenticated operation route.
 pub fn router<S: MetaStore + ?Sized + 'static>(state: ApiState<S>) -> Router {
     Router::new()
-        .route("/v1/operations/{name}", get(get_operation::<S>))
+        .route(
+            "/v1/projects/{project}/operations/{name}",
+            get(get_operation::<S>),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.verifier.clone(),
             authenticate,
@@ -66,30 +69,29 @@ pub fn router<S: MetaStore + ?Sized + 'static>(state: ApiState<S>) -> Router {
 async fn get_operation<S: MetaStore + ?Sized>(
     State(state): State<ApiState<S>>,
     Extension(principal): Extension<AuthenticatedPrincipal>,
-    path: Result<Path<Uuid>, PathRejection>,
+    path: Result<Path<(String, Uuid)>, PathRejection>,
 ) -> Result<Json<Operation>, ApiError> {
-    let Path(id) = path.map_err(|_| ApiError::InvalidArgument("Invalid operation name".into()))?;
-    let name = format!("operations/{id}");
-    let (operation, target) = state
-        .operations
-        .get_with_target(&name)
-        .await
-        .map_err(|error| match error {
-            ApiError::Unavailable(_) => error,
-            _ => crate::operations::not_found(),
-        })?;
-    let target = target.ok_or_else(crate::operations::not_found)?;
+    let invalid_name = || ApiError::InvalidArgument("Invalid operation name".into());
+    let Path((project, id)) = path.map_err(|_| invalid_name())?;
+    if !valid_project_id(&project) {
+        return Err(invalid_name());
+    }
+    let target = format!("projects/{project}");
     authorize(
         &principal,
         &target,
         GET_OPERATION_PERMISSION,
         state.policies.as_ref(),
     )
-    .await
-    .map_err(|error| match error {
-        // Missing operations and denied targets have the same public response.
-        ApiError::PermissionDenied(_) => crate::operations::not_found(),
-        error => error,
-    })?;
+    .await?;
+    let name = format!("{target}/operations/{id}");
+    let operation = state
+        .operations
+        .get(&name)
+        .await
+        .map_err(|error| match error {
+            ApiError::Unavailable(_) => error,
+            _ => crate::operations::not_found(),
+        })?;
     Ok(Json(operation))
 }

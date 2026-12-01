@@ -172,6 +172,38 @@ async fn failed_plan_compare_leaves_no_replay_or_partial_write() {
 }
 
 #[tokio::test]
+async fn undecodable_result_not_committed() {
+    let store = Arc::new(MemStore::new());
+    let idempotency = Idempotency::new(store.clone());
+    let request = request(Uuid::new_v4(), json!({}));
+    let scope = scope();
+    let error = idempotency
+        .execute(&scope, &request, || {
+            Ok(MutationPlan {
+                ops: mutation(42).ops,
+                ..result(f64::NAN)
+            })
+        })
+        .await
+        .unwrap_err();
+    let response = error.into_response();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = to_bytes(response.into_body(), 1024).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"]["status"],
+        "INTERNAL"
+    );
+    assert!(store.range(b"", 10).await.unwrap().0.is_empty());
+    assert_eq!(
+        idempotency
+            .execute(&scope, &request, || Ok(mutation(42)))
+            .await
+            .unwrap(),
+        42
+    );
+}
+
+#[tokio::test]
 async fn crash_safe_replay() {
     let store = Arc::new(ObservedStore {
         inner: MemStore::new(),

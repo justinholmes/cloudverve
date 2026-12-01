@@ -105,9 +105,10 @@ impl<S: MetaStore + ?Sized> Idempotency<S> {
         Self { store }
     }
 
-    /// Commits the mutation and its replay result together. Authenticate and
-    /// authorize before building the scope from the verified member. Planning
-    /// may run in multiple contenders and must be free of side effects.
+    /// Commits the mutation and its replay result together after validating the
+    /// result can be decoded. Authenticate and authorize before building the scope
+    /// from the verified member. Planning may run in multiple contenders and must
+    /// be free of side effects.
     pub async fn execute<T: Serialize + DeserializeOwned>(
         &self,
         scope: &IdemScope,
@@ -161,10 +162,13 @@ impl<S: MetaStore + ?Sized> Idempotency<S> {
         }
         let expires_at = deadline(SystemTime::now(), REPLAY_WINDOW)?;
         retain_for_replay(&mut plan, &request.target, expires_at)?;
+        let encoded_result = serde_json::value::to_raw_value(&plan.result)
+            .map_err(|_| ApiError::Internal("Cannot encode mutation result".into()))?;
+        let result = decode_result(encoded_result.as_ref())?;
         let record = Record {
             hash: request.hash,
             expires_at,
-            result: &plan.result,
+            result: encoded_result.as_ref(),
         };
         let value = serde_json::to_vec(&record)
             .map_err(|_| ApiError::Internal("Cannot encode mutation result".into()))?;
@@ -172,7 +176,7 @@ impl<S: MetaStore + ?Sized> Idempotency<S> {
         plan.ops.push(index_put(expires_at, &key)?);
         plan.ops.push(put(key.clone(), value));
         let failure = match self.store.txn(plan.compares, plan.ops, vec![]).await {
-            Ok(committed) if committed.succeeded => return Ok(plan.result),
+            Ok(committed) if committed.succeeded => return Ok(result),
             Ok(_) => conflict,
             Err(error) => error.into(),
         };
@@ -196,9 +200,7 @@ impl<S: MetaStore + ?Sized> Idempotency<S> {
                         "Request ID already used for a different request".into(),
                     ));
                 }
-                return serde_json::from_str(record.result.get())
-                    .map(Some)
-                    .map_err(|_| ApiError::Internal("Invalid stored mutation result".into()));
+                return decode_result(record.result).map(Some);
             }
             let index = index_key(record.expires_at, key)?;
             let cleared = self
@@ -220,6 +222,11 @@ impl<S: MetaStore + ?Sized> Idempotency<S> {
             "Idempotency record changed during expiry".into(),
         ))
     }
+}
+
+fn decode_result<T: DeserializeOwned>(result: &RawValue) -> Result<T, ApiError> {
+    serde_json::from_str(result.get())
+        .map_err(|_| ApiError::Internal("Cannot decode mutation result".into()))
 }
 
 fn touches_reserved_key(op: &Op) -> bool {

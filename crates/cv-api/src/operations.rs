@@ -1,4 +1,4 @@
-//! Long-running operations are stored under `/api/operations/{uuid}`.
+//! Project operations are stored under `/api/operations/{project}/{uuid}`.
 
 use std::{
     collections::BTreeSet,
@@ -97,8 +97,8 @@ impl<S: MetaStore + ?Sized> Operations<S> {
         Self { store, retention }
     }
 
-    /// Plans a pending operation for the canonical target resource. Pass this plan to
-    /// `Idempotency::execute` so the operation is durable before any worker starts.
+    /// Plans a pending operation under the canonical target's parent project.
+    /// Pass this plan to `Idempotency::execute` so the operation is durable before any worker starts.
     ///
     /// The pending record is the durable outbox for the work. Workers must resume
     /// pending operations after restart and deduplicate external effects downstream
@@ -108,13 +108,11 @@ impl<S: MetaStore + ?Sized> Operations<S> {
         target: &str,
         metadata: Option<Value>,
     ) -> Result<MutationPlan<Operation>, ApiError> {
-        if target.is_empty() {
-            return Err(ApiError::InvalidArgument(
-                "Operation target required".into(),
-            ));
-        }
+        let project = target_project(target).ok_or_else(|| {
+            ApiError::InvalidArgument("Operation target must belong to a project".into())
+        })?;
         let operation = Operation {
-            name: format!("operations/{}", Uuid::new_v4()),
+            name: format!("projects/{project}/operations/{}", Uuid::new_v4()),
             done: false,
             error: None,
             response: None,
@@ -257,10 +255,15 @@ pub(crate) fn retain_for_replay<T>(
             .any(|compare| matches!(compare, Compare::Missing(expected) if expected == key));
         let reference = plan.compares.iter().any(|compare| matches!(compare, Compare::Value(expected, contents) if expected == key && contents == value))
             && plan.compares.iter().any(|compare| matches!(compare, Compare::ModRevision(expected, _) if expected == key));
+        let parent_matches = project_operation(&record.operation.name)
+            .map_or(reference, |(project, _)| {
+                Some(project) == target_project(target)
+            });
         if lease.is_some()
             || !seen.insert(key.clone())
             || operation_key(&record.operation.name)? != *key
             || record.target.as_deref() != Some(target)
+            || !parent_matches
             || !(reference || create && !record.operation.done && record.expires_at_ms.is_none())
         {
             return Err(ApiError::InvalidArgument(
@@ -290,8 +293,35 @@ pub(crate) fn not_found() -> ApiError {
 }
 
 fn operation_key(name: &str) -> Result<Vec<u8>, ApiError> {
+    if let Some((project, id)) = project_operation(name) {
+        return Ok(format!("/api/operations/{project}/{id}").into_bytes());
+    }
+    // Keep existing operation records readable by workers using the original name.
     name.strip_prefix("operations/")
         .and_then(|id| Uuid::parse_str(id).ok())
         .map(|id| format!("/api/operations/{id}").into_bytes())
         .ok_or_else(|| ApiError::InvalidArgument("Invalid operation name".into()))
+}
+
+fn project_operation(name: &str) -> Option<(&str, Uuid)> {
+    let (project, id) = name.strip_prefix("projects/")?.split_once("/operations/")?;
+    if !valid_project_id(project) {
+        return None;
+    }
+    Some((project, Uuid::parse_str(id).ok()?))
+}
+
+fn target_project(target: &str) -> Option<&str> {
+    let project = target.strip_prefix("projects/")?.split('/').next()?;
+    valid_project_id(project).then_some(project)
+}
+
+pub(crate) fn valid_project_id(project: &str) -> bool {
+    let bytes = project.as_bytes();
+    (6..=30).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
 }
