@@ -206,7 +206,7 @@ cloudverve implements the cloud-facing API, console and CLI, MetaStore adapter, 
 - **Workspace.** Use focused Cargo crates. `cv-config` handles shared configuration, `cv-meta` handles MetaStore, `cv-iam` handles IAM and `cv-api` serves the API. `cv-compute` handles VM operations, `cv-storage` contains the controller and storage agent, and `cv-s3` integrates RustFS. `cv-net` handles networking, `cv-lb` handles load balancing, `cv-kms` provides the OpenBao facade and `cv-cli` provides the CLI. `cv-node` is the node-agent binary that composes crates by role. `cv-control` is the control-plane binary.
 - **Configuration.** Use a TOML file with `CV_*` environment overrides. Use reserved example domains and RFC 5737 documentation addresses in examples.
 - **CI and publication checks.** Run formatting, Clippy, tests and dependency licence and advisory audits. Deny GPL in the Cargo dependency tree. Run gitleaks and an out-of-repository denylist check. Run the S3 isolation gate in CI and the storage fault-injection suite on representative hardware.
-- **Contributions.** Use CLA Assistant with an individual CLA. Maintain `SECURITY.md` and use `NOTICE` for bundled Apache-2.0 components.
+- **Contributions.** Maintain `SECURITY.md` and use `NOTICE` for bundled Apache-2.0 components.
 - **Delivery.** Work from a spec and implementation plan for each milestone. Write later implementation plans as their prerequisites near completion. Track each milestone in an epic, break work into linked child issues and mark dependencies between them. Review issues and commits for environment-specific details before publication. Each milestone delivers working, tested software.
 
 ## 14. Implementation choices

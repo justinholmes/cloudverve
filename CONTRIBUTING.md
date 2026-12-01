@@ -1,6 +1,6 @@
 # Contributing
 
-Start with a [specification](specs/), turn it into an implementation plan, then break the plan into ordered issues. Every pull request must reference an issue. Sign the contributor licence agreement through CLA Assistant on your first pull request.
+Start with a [specification](specs/), turn it into an implementation plan, then break the plan into ordered issues. Every pull request must reference an issue.
 
 Formatting, Clippy and tests must pass before a pull request can merge.
 
