@@ -51,7 +51,7 @@ use crate::{
         default_http2_keepalive_interval_ms, default_http2_keepalive_timeout_ms,
         default_max_command_bytes, default_max_concurrent_streams, default_max_connections,
         default_max_rpc_message_bytes, default_max_snapshot_bytes, default_shutdown_grace_ms,
-        default_snapshot_transfer_ttl_ms,
+        default_snapshot_transfer_ttl_ms, default_watch_compaction_interval_ms,
     },
     tls, Compare, MetaConfig, MetaError, MetaStore, Op, RaftStore, TlsPaths, WatchEvent,
 };
@@ -59,6 +59,8 @@ use crate::{
 use super::{
     applied_leader, encode, server, Connections, IncomingSnapshots, MetaRaft, Network, Rpc,
 };
+
+mod watch;
 
 const WAIT: Duration = Duration::from_secs(45);
 const RPC_TIMEOUT_MS: u64 = 15_000;
@@ -136,6 +138,7 @@ fn config(
         tls: certs.node(root, &format!("node-{node_id}")),
         snapshot_every: 10_000,
         watch_history: 100_000,
+        watch_compaction_interval_ms: default_watch_compaction_interval_ms(),
         election_timeout_min_ms: 3_000,
         election_timeout_max_ms: 6_000,
         heartbeat_interval_ms: 250,

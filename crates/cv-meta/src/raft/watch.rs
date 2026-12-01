@@ -5,18 +5,79 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, MutexGuard, PoisonError,
     },
+    time::Duration,
 };
 
 use futures::{stream, StreamExt};
-use tokio::sync::watch;
+use openraft::async_runtime::watch::WatchReceiver;
+use tokio::{
+    sync::{watch, RwLock},
+    time::{timeout, Instant},
+};
 
 use crate::{
     apply::validate_prefix,
-    watch::{event_key, event_size, WatchCursor, DEFAULT_WATCH_BUFFER_BYTES},
-    MetaError, Revision, WatchBatch, WatchEvent, WatchStream,
+    watch::{event_key, event_size, retention_floor, WatchCursor, DEFAULT_WATCH_BUFFER_BYTES},
+    MetaConfig, MetaError, Revision, WatchBatch, WatchEvent, WatchStream,
 };
 
-use super::state_machine::RedbStateMachine;
+use super::{
+    blocking,
+    node::{self, MetaRaft},
+    state_machine::RedbStateMachine,
+    Command,
+};
+
+pub(super) async fn compact_history(
+    raft: &MetaRaft,
+    machine: &RedbStateMachine,
+    protocol: &RwLock<()>,
+    config: &MetaConfig,
+) {
+    let interval = Duration::from_millis(config.watch_compaction_interval_ms);
+    let rpc_timeout = Duration::from_millis(config.rpc_timeout_ms);
+    let mut metrics = raft.metrics();
+    let node_id = *raft.node_id();
+    loop {
+        let leader = {
+            let current = metrics.borrow_and_update();
+            node::applied_leader(&current).filter(|_| current.current_leader == Some(node_id))
+        };
+        let Some(leader) = leader else {
+            if metrics.changed().await.is_err() {
+                return;
+            }
+            continue;
+        };
+
+        // Wait a full interval under the same leadership, even for the first attempt.
+        let changed = metrics.wait_until(|current| {
+            current.current_leader != Some(node_id) || node::applied_leader(current) != Some(leader)
+        });
+        match timeout(interval, changed).await {
+            Ok(Ok(_)) => continue,
+            Ok(Err(_)) => return,
+            Err(_) => {}
+        }
+
+        let local = machine.clone();
+        let Ok((floor, revision)) = blocking(move || local.watch_bounds()).await else {
+            continue;
+        };
+        if let Some(target) = retention_floor(revision, config.watch_history).filter(|&r| r > floor)
+        {
+            // Keep the same term through submission, including time spent reading redb.
+            let _ = node::write_as_leader(
+                raft,
+                protocol,
+                Command::Compact { floor: target },
+                leader,
+                Instant::now() + rpc_timeout,
+            )
+            .await;
+        }
+    }
+}
 
 pub(super) struct Watches {
     subscriptions: Mutex<Subscriptions>,

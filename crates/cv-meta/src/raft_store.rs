@@ -45,11 +45,14 @@ pub struct MetaConfig {
     /// Log entries between snapshots. Defaults to 10,000.
     #[serde(default = "snapshot_every")]
     pub snapshot_every: u64,
-    /// Target retention for watch compaction. Defaults to 100,000 revisions.
-    ///
-    /// Until automatic compaction is enabled, a committed compact command advances the floor.
+    /// Number of revisions retained through the revision used to compute an automatic
+    /// compaction floor. Defaults to 100,000.
     #[serde(default = "watch_history")]
     pub watch_history: u64,
+    /// Minimum wait before a leader's first automatic compaction proposal and between
+    /// subsequent proposals, in milliseconds. Defaults to 1,000.
+    #[serde(default = "default_watch_compaction_interval_ms")]
+    pub watch_compaction_interval_ms: u64,
     /// Lower bound of the randomized election timeout, in milliseconds. Defaults to 1,000.
     #[serde(default = "election_timeout_min_ms")]
     pub election_timeout_min_ms: u64,
@@ -99,6 +102,10 @@ fn snapshot_every() -> u64 {
 
 fn watch_history() -> u64 {
     100_000
+}
+
+pub(crate) const fn default_watch_compaction_interval_ms() -> u64 {
+    1_000
 }
 
 fn election_timeout_min_ms() -> u64 {
