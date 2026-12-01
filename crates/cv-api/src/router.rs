@@ -14,7 +14,7 @@ use crate::{
     PolicySource, TokenVerifier,
 };
 
-/// Permission checked on the canonical operation resource name.
+/// Permission checked on the operation's target resource.
 pub const GET_OPERATION_PERMISSION: &str = "longrunning.operations.get";
 
 pub struct ApiState<S: ?Sized> {
@@ -56,6 +56,9 @@ pub fn router<S: MetaStore + ?Sized + 'static>(state: ApiState<S>) -> Router {
             authenticate,
         ))
         .route("/healthz", get(|| async { "ok" }))
+        .method_not_allowed_fallback(|| async {
+            ApiError::MethodNotAllowed("Method not allowed".into())
+        })
         .fallback(|| async { ApiError::NotFound("Route not found".into()) })
         .with_state(state)
 }
@@ -67,12 +70,26 @@ async fn get_operation<S: MetaStore + ?Sized>(
 ) -> Result<Json<Operation>, ApiError> {
     let Path(id) = path.map_err(|_| ApiError::InvalidArgument("Invalid operation name".into()))?;
     let name = format!("operations/{id}");
+    let (operation, target) = state
+        .operations
+        .get_with_target(&name)
+        .await
+        .map_err(|error| match error {
+            ApiError::Unavailable(_) => error,
+            _ => crate::operations::not_found(),
+        })?;
+    let target = target.ok_or_else(crate::operations::not_found)?;
     authorize(
         &principal,
-        &name,
+        &target,
         GET_OPERATION_PERMISSION,
         state.policies.as_ref(),
     )
-    .await?;
-    Ok(Json(state.operations.get(&name).await?))
+    .await
+    .map_err(|error| match error {
+        // Missing operations and denied targets have the same public response.
+        ApiError::PermissionDenied(_) => crate::operations::not_found(),
+        error => error,
+    })?;
+    Ok(Json(operation))
 }

@@ -1,13 +1,22 @@
 //! Long-running operations are stored under `/api/operations/{uuid}`.
 
-use std::sync::Arc;
+use std::{
+    collections::BTreeSet,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use cv_meta::{Compare, KeyValue, MetaStore, Op};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::{ApiError, ErrorDetail};
+use crate::{
+    expiry::{deadline, index_key, index_put, put, unix_ms, OPERATION_PREFIX},
+    ApiError, ErrorDetail, MutationPlan,
+};
+
+const DEFAULT_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// A long-running mutation and its current state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,25 +50,69 @@ pub enum OperationUpdate {
     Failed(ApiError),
 }
 
+#[derive(Serialize, Deserialize)]
+struct OperationRecord {
+    #[serde(flatten)]
+    operation: Operation,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    replay_until_ms: u64,
+    #[serde(default)]
+    expires_at_ms: Option<u64>,
+}
+
+impl OperationRecord {
+    fn decode(value: &[u8]) -> Result<Self, ApiError> {
+        serde_json::from_slice(value)
+            .map_err(|_| ApiError::Internal("Invalid stored operation".into()))
+    }
+
+    fn encode(&self) -> Result<Vec<u8>, ApiError> {
+        serde_json::to_vec(self).map_err(|_| ApiError::Internal("Cannot encode operation".into()))
+    }
+}
+
 pub struct Operations<S: ?Sized> {
     store: Arc<S>,
+    retention: Duration,
 }
 
 impl<S: ?Sized> Clone for Operations<S> {
     fn clone(&self) -> Self {
         Self {
             store: self.store.clone(),
+            retention: self.retention,
         }
     }
 }
 
 impl<S: MetaStore + ?Sized> Operations<S> {
     pub fn new(store: Arc<S>) -> Self {
-        Self { store }
+        Self::with_retention(store, DEFAULT_RETENTION)
     }
 
-    /// Creates a pending operation with a generated name.
-    pub async fn create(&self, metadata: Option<Value>) -> Result<Operation, ApiError> {
+    /// Configures how long a terminal operation stays available, subject to its replay deadlines.
+    pub fn with_retention(store: Arc<S>, retention: Duration) -> Self {
+        Self { store, retention }
+    }
+
+    /// Plans a pending operation for the canonical target resource. Pass this plan to
+    /// `Idempotency::execute` so the operation is durable before any worker starts.
+    ///
+    /// The pending record is the durable outbox for the work. Workers must resume
+    /// pending operations after restart and deduplicate external effects downstream
+    /// using the operation name and, for multi-step work, a stable step ID.
+    pub fn plan_create(
+        &self,
+        target: &str,
+        metadata: Option<Value>,
+    ) -> Result<MutationPlan<Operation>, ApiError> {
+        if target.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "Operation target required".into(),
+            ));
+        }
         let operation = Operation {
             name: format!("operations/{}", Uuid::new_v4()),
             done: false,
@@ -68,13 +121,50 @@ impl<S: MetaStore + ?Sized> Operations<S> {
             metadata,
         };
         let key = operation_key(&operation.name)?;
-        self.write(Compare::Missing(key.clone()), key, &operation)
-            .await?
-            .then_some(operation)
+        let record = OperationRecord {
+            operation: operation.clone(),
+            target: Some(target.into()),
+            replay_until_ms: 0,
+            expires_at_ms: None,
+        };
+        Ok(MutationPlan {
+            compares: vec![Compare::Missing(key.clone())],
+            ops: vec![put(key, record.encode()?)],
+            result: operation,
+        })
+    }
+
+    /// Plans a replay result pointing to an existing operation. The operation's
+    /// revision and retention are updated atomically with the new replay record.
+    pub async fn plan_reference(&self, name: &str) -> Result<MutationPlan<Operation>, ApiError> {
+        let key = operation_key(name)?;
+        let (record, entry) = self.read(&key).await?;
+        Ok(MutationPlan {
+            compares: vec![
+                Compare::ModRevision(key.clone(), entry.mod_revision),
+                Compare::Value(key.clone(), entry.value.clone()),
+            ],
+            ops: vec![put(key, entry.value)],
+            result: record.operation,
+        })
+    }
+
+    /// Creates a standalone pending operation.
+    pub async fn create(
+        &self,
+        target: &str,
+        metadata: Option<Value>,
+    ) -> Result<Operation, ApiError> {
+        let plan = self.plan_create(target, metadata)?;
+        let committed = self.store.txn(plan.compares, plan.ops, vec![]).await?;
+        committed
+            .succeeded
+            .then_some(plan.result)
             .ok_or_else(|| ApiError::AlreadyExists("Operation already exists".into()))
     }
 
-    /// Replaces metadata and advances the operation. A completed update can be retried.
+    /// Advances the operation and indexes retention when it becomes terminal.
+    /// Pending operations remain durable for worker recovery.
     pub async fn update(
         &self,
         name: &str,
@@ -82,73 +172,121 @@ impl<S: MetaStore + ?Sized> Operations<S> {
         update: OperationUpdate,
     ) -> Result<Operation, ApiError> {
         let key = operation_key(name)?;
-        let (current, entry) = self.read(&key).await?;
+        let (mut record, entry) = self.read(&key).await?;
         let (done, error, response) = match update {
             OperationUpdate::Pending => (false, None, None),
             OperationUpdate::Succeeded(response) => (true, None, Some(response)),
             OperationUpdate::Failed(error) => (true, Some(error.detail()), None),
         };
         let operation = Operation {
-            name: current.name.clone(),
+            name: record.operation.name.clone(),
             done,
             error,
             response,
             metadata,
         };
-        if operation == current {
-            return Ok(current);
+        if operation == record.operation {
+            return Ok(operation);
         }
-        if current.done {
+        if record.operation.done {
             return Err(ApiError::Aborted("Operation is already complete".into()));
         }
-        self.write(
-            Compare::ModRevision(key.clone(), entry.mod_revision),
-            key,
-            &operation,
-        )
-        .await?
-        .then_some(operation)
-        .ok_or_else(|| ApiError::Aborted("Operation changed during update".into()))
+        record.operation = operation.clone();
+        let mut ops = Vec::new();
+        if done {
+            let expires = deadline(SystemTime::now(), self.retention)?.max(record.replay_until_ms);
+            record.expires_at_ms = Some(expires);
+            ops.push(index_put(expires, &key)?);
+        }
+        ops.push(put(key.clone(), record.encode()?));
+        self.store
+            .txn(
+                vec![Compare::ModRevision(key, entry.mod_revision)],
+                ops,
+                vec![],
+            )
+            .await?
+            .succeeded
+            .then_some(operation)
+            .ok_or_else(|| ApiError::Aborted("Operation changed during update".into()))
     }
 
     pub async fn get(&self, name: &str) -> Result<Operation, ApiError> {
-        let (operation, _) = self.read(&operation_key(name)?).await?;
+        let (operation, _) = self.get_with_target(name).await?;
         Ok(operation)
     }
 
-    async fn read(&self, key: &[u8]) -> Result<(Operation, KeyValue), ApiError> {
-        let entry = self
-            .store
-            .get(key)
-            .await?
-            .ok_or_else(|| ApiError::NotFound("Operation not found".into()))?;
-        let operation = serde_json::from_slice(&entry.value)
-            .map_err(|_| ApiError::Internal("Invalid stored operation".into()))?;
-        Ok((operation, entry))
+    pub async fn get_with_target(
+        &self,
+        name: &str,
+    ) -> Result<(Operation, Option<String>), ApiError> {
+        let (record, _) = self.read(&operation_key(name)?).await?;
+        Ok((record.operation, record.target))
     }
 
-    async fn write(
-        &self,
-        compare: Compare,
-        key: Vec<u8>,
-        operation: &Operation,
-    ) -> Result<bool, ApiError> {
-        let value = serde_json::to_vec(operation)
-            .map_err(|_| ApiError::Internal("Cannot encode operation".into()))?;
-        let result = self
-            .store
-            .txn(
-                vec![compare],
-                vec![Op::Put {
-                    key,
-                    value,
-                    lease: None,
-                }],
-                vec![],
-            )
-            .await?;
-        Ok(result.succeeded)
+    async fn read(&self, key: &[u8]) -> Result<(OperationRecord, KeyValue), ApiError> {
+        let entry = self.store.get(key).await?.ok_or_else(not_found)?;
+        let record = OperationRecord::decode(&entry.value)?;
+        if let Some(expires) = record.expires_at_ms {
+            if expires <= unix_ms(SystemTime::now())? {
+                return Err(not_found());
+            }
+        }
+        Ok((record, entry))
     }
+}
+
+pub(crate) fn retain_for_replay<T>(
+    plan: &mut MutationPlan<T>,
+    target: &str,
+    replay_until_ms: u64,
+) -> Result<(), ApiError> {
+    let mut seen = BTreeSet::new();
+    let mut indexes = Vec::new();
+    for op in &mut plan.ops {
+        let Op::Put { key, value, lease } = op else {
+            continue;
+        };
+        if !key.starts_with(OPERATION_PREFIX) {
+            continue;
+        }
+        let record = OperationRecord::decode(value)?;
+        let create = plan
+            .compares
+            .iter()
+            .any(|compare| matches!(compare, Compare::Missing(expected) if expected == key));
+        let reference = plan.compares.iter().any(|compare| matches!(compare, Compare::Value(expected, contents) if expected == key && contents == value))
+            && plan.compares.iter().any(|compare| matches!(compare, Compare::ModRevision(expected, _) if expected == key));
+        if lease.is_some()
+            || !seen.insert(key.clone())
+            || operation_key(&record.operation.name)? != *key
+            || record.target.as_deref() != Some(target)
+            || !(reference || create && !record.operation.done && record.expires_at_ms.is_none())
+        {
+            return Err(ApiError::InvalidArgument(
+                "Invalid operation mutation plan".into(),
+            ));
+        }
+        let mut record = record;
+        record.replay_until_ms = record.replay_until_ms.max(replay_until_ms);
+        if let Some(previous) = record.expires_at_ms {
+            let expires = previous.max(replay_until_ms);
+            if expires != previous {
+                indexes.push(Op::Delete {
+                    key: index_key(previous, key)?,
+                });
+            }
+            indexes.push(index_put(expires, key)?);
+            record.expires_at_ms = Some(expires);
+        }
+        *value = record.encode()?;
+    }
+    plan.ops.extend(indexes);
+    Ok(())
+}
+
+pub(crate) fn not_found() -> ApiError {
+    ApiError::NotFound("Operation not found".into())
 }
 
 fn operation_key(name: &str) -> Result<Vec<u8>, ApiError> {

@@ -9,13 +9,14 @@ publish.workspace = true
 async-trait = "0.1"
 axum = { version = "0.8", features = ["http2"] }
 cv-meta = { path = "../cv-meta", default-features = false }
-futures = "0.3"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "time"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
+futures = "0.3"
 tokio = { version = "1", features = ["macros", "sync"] }
 tower = { version = "0.5", features = ["util"] }

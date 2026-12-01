@@ -25,12 +25,21 @@ pub trait TokenVerifier: Send + Sync {
 #[async_trait]
 pub trait PolicySource: Send + Sync {
     /// Evaluates effective policy for the requested resource and permission.
+    /// Map missing resources and lookup errors to `Deny`, and infrastructure
+    /// outages to `Unavailable`.
     async fn has_permission(
         &self,
         principal: &AuthenticatedPrincipal,
         resource_name: &str,
         permission: &str,
-    ) -> Result<bool, ApiError>;
+    ) -> PolicyDecision;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyDecision {
+    Allow,
+    Deny,
+    Unavailable,
 }
 
 /// Verifies the bearer token and installs the principal as a request extension.
@@ -50,16 +59,17 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     let mut headers = headers.get_all(AUTHORIZATION).iter();
     let (scheme, token) = headers.next()?.to_str().ok()?.split_once(' ')?;
     let token = token.trim_start_matches(' ');
+    let credentials = token.trim_end_matches('=');
     (headers.next().is_none()
         && scheme.eq_ignore_ascii_case("bearer")
-        && !token.is_empty()
-        && !token
+        && !credentials.is_empty()
+        && credentials
             .bytes()
-            .any(|byte| byte.is_ascii_whitespace() || byte == b','))
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/".contains(&byte)))
     .then_some(token)
 }
 
-/// Checks permission before the caller looks up the resource.
+/// Checks permission before the caller reveals the resource.
 pub async fn authorize(
     principal: &AuthenticatedPrincipal,
     resource_name: &str,
@@ -70,10 +80,10 @@ pub async fn authorize(
         .has_permission(principal, resource_name, permission)
         .await
     {
-        Ok(true) => Ok(()),
-        Ok(false) | Err(ApiError::NotFound(_) | ApiError::PermissionDenied(_)) => {
-            Err(ApiError::PermissionDenied("Permission denied".into()))
+        PolicyDecision::Allow => Ok(()),
+        PolicyDecision::Deny => Err(ApiError::PermissionDenied("Permission denied".into())),
+        PolicyDecision::Unavailable => {
+            Err(ApiError::Unavailable("Policy service unavailable".into()))
         }
-        Err(error) => Err(error),
     }
 }
