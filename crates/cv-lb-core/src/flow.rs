@@ -45,10 +45,11 @@ struct Pin {
 }
 
 /// Tracks flow affinity until close, idle expiry, capacity eviction, or backend
-/// failure. Supply nondecreasing timestamps from a monotonic clock.
+/// failure. Timestamps earlier than the latest observed time are clamped to it.
 pub struct FlowTable {
     idle_timeout: Duration,
     max_entries: usize,
+    last_observed: Option<Instant>,
     flows: BTreeMap<FlowKey, Pin>,
     // The sequence orders activity when multiple packets share an instant.
     lru: BTreeMap<Activity, FlowKey>,
@@ -60,6 +61,7 @@ impl FlowTable {
         Self {
             idle_timeout,
             max_entries,
+            last_observed: None,
             flows: BTreeMap::new(),
             lru: BTreeMap::new(),
             sequence: 0,
@@ -83,7 +85,8 @@ impl FlowTable {
         table: &MaglevTable,
         backends: &'a [Backend],
     ) -> Option<&'a str> {
-        self.expire(now);
+        let now = self.observe_time(now);
+        self.expire_at(now);
 
         if let Some(pin) = self.take_pin(&key) {
             if let Some((index, backend)) = find_backend(backends, pin.index, &pin.id) {
@@ -115,6 +118,17 @@ impl FlowTable {
 
     /// Removes pins idle for at least the configured timeout and returns their count.
     pub fn expire(&mut self, now: Instant) -> usize {
+        let now = self.observe_time(now);
+        self.expire_at(now)
+    }
+
+    fn observe_time(&mut self, now: Instant) -> Instant {
+        let now = now.max(self.last_observed.unwrap_or(now));
+        self.last_observed = Some(now);
+        now
+    }
+
+    fn expire_at(&mut self, now: Instant) -> usize {
         let mut count = 0;
         while let Some((&(last_seen, _), _)) = self.lru.first_key_value() {
             if now.saturating_duration_since(last_seen) < self.idle_timeout {
@@ -285,6 +299,36 @@ mod tests {
             flows.assign(key, refreshed + Duration::from_secs(5), &after, &backends),
             Some(backends[other].id.as_str())
         );
+    }
+
+    #[test]
+    fn backward_time_does_not_expire_or_evict_fresh_pin() {
+        let mut backends = backends();
+        backends[1].state = BackendState::Down;
+        let before = MaglevTable::build(&backends, 101).unwrap();
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut flows = FlowTable::new(Duration::from_secs(20), 2);
+        let older = flow(1000);
+        let fresh = flow(1001);
+
+        flows.assign(older, at(5), &before, &backends);
+        assert_eq!(flows.expire(at(10)), 0);
+        flows.assign(fresh, at(1), &before, &backends);
+        assert_eq!(flows.expire(at(21)), 0);
+
+        backends[0].state = BackendState::Draining;
+        backends[1].state = BackendState::Active;
+        let after = MaglevTable::build(&backends, 101).unwrap();
+        flows.assign(flow(1002), at(22), &after, &backends);
+        assert_eq!(flows.expire(at(29)), 0);
+        assert_eq!(
+            flows.assign(fresh, at(2), &after, &backends),
+            Some(backends[0].id.as_str())
+        );
+        assert_eq!(flows.expire(at(30)), 0);
+        assert_eq!(flows.expire(at(48)), 1);
+        assert_eq!(flows.expire(at(49)), 1);
     }
 
     #[test]

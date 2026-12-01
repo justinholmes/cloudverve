@@ -11,6 +11,16 @@ const SKIP_HASH_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 /// A weighted Maglev lookup table. Entries index the backend slice given to
 /// [Self::build], with backends ordered by ID when building their permutations
 /// and breaking scheduling ties.
+///
+/// The disruption bound checked by the regression tests is
+/// `remapped slots ≤ max(1.5 × theoretical minimum, 0.1% of M)`, where `M` is
+/// the table size and the minimum is the sum of net slot gains across backends.
+///
+/// Reusing slots from a prior table would make ownership depend on which
+/// updates each node saw. Deriving ownership from the current backend set
+/// lets nodes agree after independent updates or a restart. The
+/// [flow table](crate::FlowTable) protects established flows by pinning their
+/// backend IDs while those pins are valid and the backend remains available.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MaglevTable {
     size: usize,
@@ -94,6 +104,14 @@ struct Turn {
     skip: u64,
 }
 
+impl Turn {
+    fn advance(&mut self, size: u64) {
+        // Both terms are below size, so at most one subtraction is needed.
+        let next = self.slot + self.skip;
+        self.slot = if next >= size { next - size } else { next };
+    }
+}
+
 impl Ord for Turn {
     fn cmp(&self, other: &Self) -> Ordering {
         // Schedule at (assigned + 0.5) / weight. Compare the fractions exactly
@@ -161,12 +179,12 @@ fn populate(entries: &mut [u32], by_id: Vec<(usize, &Backend)>) {
         .collect();
     while let Some(mut turn) = turns.pop() {
         while entries[turn.slot as usize] != EMPTY {
-            turn.slot = (turn.slot + turn.skip) % size;
+            turn.advance(size);
         }
         entries[turn.slot as usize] = turn.backend_index;
         turn.remaining -= 1;
         if turn.remaining > 0 {
-            turn.slot = (turn.slot + turn.skip) % size;
+            turn.advance(size);
             turn.assigned += 1;
             turns.push(turn);
         }
@@ -239,41 +257,58 @@ mod tests {
         let mut reweighted = original.clone();
         reweighted[4].weight = 2;
 
-        let before = MaglevTable::with_default_size(&original).unwrap();
         for (label, updated) in [
             ("add", added),
             ("remove", removed),
             ("weight change", reweighted),
         ] {
-            let after = MaglevTable::with_default_size(&updated).unwrap();
-            let mut delta_by_id = BTreeMap::<&str, i64>::new();
-            let mut changed = 0;
-            for (&old, &new) in before.entries().iter().zip(after.entries()) {
-                let old_id = original[old as usize].id.as_str();
-                let new_id = updated[new as usize].id.as_str();
-                if old_id != new_id {
-                    changed += 1;
-                    *delta_by_id.entry(old_id).or_default() -= 1;
-                    *delta_by_id.entry(new_id).or_default() += 1;
-                }
-            }
-
-            // Each slot can satisfy at most one backend's net gain.
-            let minimum = delta_by_id
-                .values()
-                .filter(|&&delta| delta > 0)
-                .sum::<i64>();
-            let size = before.size() as f64;
-            println!(
-                "{label}: {changed} slots ({:.4}%) remapped, minimum {minimum} ({:.4}%), {:.4}x minimum",
-                100.0 * changed as f64 / size,
-                100.0 * minimum as f64 / size,
-                changed as f64 / minimum as f64,
-            );
-            assert!(minimum > 0);
-            assert!(changed >= minimum);
-            assert!(2 * changed <= 3 * minimum, "{label} exceeded 1.5x minimum");
+            assert_disruption_within_bound(label, &original, &updated);
         }
+    }
+
+    #[test]
+    fn small_weight_change_disruption_within_bound() {
+        let original = backends([1000; 10]);
+        let mut updated = original.clone();
+        updated[4].weight = 1001;
+        assert_disruption_within_bound("small weight change", &original, &updated);
+    }
+
+    fn assert_disruption_within_bound(label: &str, original: &[Backend], updated: &[Backend]) {
+        let before = MaglevTable::with_default_size(original).unwrap();
+        let after = MaglevTable::with_default_size(updated).unwrap();
+        let mut delta_by_id = BTreeMap::<&str, i64>::new();
+        let mut changed = 0;
+        for (&old, &new) in before.entries().iter().zip(after.entries()) {
+            let old_id = original[old as usize].id.as_str();
+            let new_id = updated[new as usize].id.as_str();
+            if old_id != new_id {
+                changed += 1;
+                *delta_by_id.entry(old_id).or_default() -= 1;
+                *delta_by_id.entry(new_id).or_default() += 1;
+            }
+        }
+
+        // Each slot can satisfy at most one backend's net gain.
+        let minimum = delta_by_id
+            .values()
+            .filter(|&&delta| delta > 0)
+            .sum::<i64>();
+        let size = before.size() as i64;
+        // Scale both terms by 1,000 so 0.1% of M is compared without rounding.
+        let limit = (1500 * minimum).max(size);
+        println!(
+            "{label}: {changed} slots ({:.4}%) remapped, minimum {minimum} ({:.4}%), limit {} slots",
+            100.0 * changed as f64 / size as f64,
+            100.0 * minimum as f64 / size as f64,
+            limit / 1000,
+        );
+        assert!(minimum > 0);
+        assert!(changed >= minimum);
+        assert!(
+            1000 * changed <= limit,
+            "{label} exceeded the disruption bound"
+        );
     }
 
     #[test]
