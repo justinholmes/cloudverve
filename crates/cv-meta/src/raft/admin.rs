@@ -1,0 +1,544 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use openraft::{
+    errors::{ChangeMembershipError, ClientWriteError, PreconditionFailed, RaftError},
+    impls::ChangeMembers,
+    membership::{RaftMembership, RaftMembershipEdit},
+    raft::Precondition,
+    type_config::alias::{CommittedLeaderIdOf, LogIdOf},
+    BasicNode, Membership, RaftMetrics,
+};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    sync::{Mutex, RwLock},
+    time::{timeout_at, Instant},
+};
+use tonic::{Response, Status};
+
+use crate::{MetaError, RaftStore};
+
+use super::{
+    network::{
+        decode_request, encode, public_address, unavailable, Network, PeerAddress, WriteAttempt,
+        WriteFailure, APPEND_OVERHEAD, SNAPSHOT_CHUNK_BYTES,
+    },
+    node::{self, MetaRaft},
+    rpc::Payload,
+    TypeConfig,
+};
+
+/// The leader's view of the committed cluster membership and its local Raft progress.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterStatus {
+    /// ID of the leader, if known.
+    pub leader: Option<u64>,
+    /// Voters and learners, keyed by Raft node ID.
+    pub members: BTreeMap<u64, ClusterMember>,
+    /// Index of the last applied Raft entry, if any.
+    pub applied: Option<u64>,
+    /// Index of the last Raft entry covered by a completed snapshot, if any.
+    pub snapshot_index: Option<u64>,
+    /// Current Raft term.
+    pub term: u64,
+}
+
+/// The advertised address and role of a member.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterMember {
+    /// Normalized mTLS `host:port` address. Empty if an older entry has no usable endpoint.
+    pub addr: String,
+    /// True for a voter in any active voter set during joint consensus.
+    pub voter: bool,
+}
+
+pub(crate) const fn default_promotion_max_lag() -> u64 {
+    64
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) enum AdminRequest {
+    AddLearner { id: u64, addr: String },
+    Promote(BTreeSet<u64>),
+    Remove(u64),
+    Status,
+    UpdateAddress { id: u64, addr: String },
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) enum AdminResponse {
+    Changed,
+    Status(ClusterStatus),
+}
+
+impl RaftStore {
+    /// Adds a learner with a durable advertised address and starts log replication.
+    /// Repeating an add with the same ID and address succeeds.
+    pub async fn add_learner(&self, id: u64, addr: impl Into<String>) -> Result<(), MetaError> {
+        self.change(AdminRequest::AddLearner {
+            id,
+            addr: addr.into(),
+        })
+        .await
+    }
+
+    /// Promotes the given learners while retaining the current voters.
+    /// Each learner must have matched a leader log index within `MetaConfig::promotion_max_lag`.
+    /// The leader completes any interrupted joint configuration before processing a mutation.
+    pub async fn promote(&self, ids: impl IntoIterator<Item = u64>) -> Result<(), MetaError> {
+        self.change(AdminRequest::Promote(ids.into_iter().collect()))
+            .await
+    }
+
+    /// Removes a voter or learner, including its address. At least one voter must remain.
+    /// Removing an absent ID succeeds.
+    pub async fn remove(&self, id: u64) -> Result<(), MetaError> {
+        self.change(AdminRequest::Remove(id)).await
+    }
+
+    /// Updates a member's advertised address after verifying its Raft ID at the new endpoint.
+    pub async fn update_address(&self, id: u64, addr: impl Into<String>) -> Result<(), MetaError> {
+        self.change(AdminRequest::UpdateAddress {
+            id,
+            addr: addr.into(),
+        })
+        .await
+    }
+
+    /// Requests the current cluster status from the leader.
+    pub async fn status(&self) -> Result<ClusterStatus, MetaError> {
+        match self.admin(AdminRequest::Status).await? {
+            AdminResponse::Status(status) => Ok(status),
+            AdminResponse::Changed => Err(unavailable("unexpected admin status response")),
+        }
+    }
+
+    async fn change(&self, request: AdminRequest) -> Result<(), MetaError> {
+        match self.admin(request).await? {
+            AdminResponse::Changed => Ok(()),
+            AdminResponse::Status(_) => Err(unavailable("unexpected membership change response")),
+        }
+    }
+
+    async fn admin(&self, request: AdminRequest) -> Result<AdminResponse, MetaError> {
+        let request = &request;
+        let n = &self.node;
+        check_size(request, n.max_command_bytes)?;
+        let until = Instant::now() + n.rpc_timeout;
+        self.route_to_leader(until, "admin request", |id, address| async move {
+            if id == *n.raft.node_id() {
+                n.admin
+                    .execute(&n.raft, &n.protocol, n.max_command_bytes, until, request)
+                    .await
+            } else {
+                n.network
+                    .forward_request(id, &address, request, until, async |client, request| {
+                        client.admin(request).await
+                    })
+                    .await
+            }
+        })
+        .await
+    }
+}
+
+pub(crate) struct Admin {
+    mutation: Mutex<()>,
+    network: Network,
+}
+
+impl Admin {
+    pub(super) fn new(network: Network) -> Self {
+        Self {
+            mutation: Mutex::new(()),
+            network,
+        }
+    }
+
+    pub(super) async fn serve(
+        &self,
+        raft: &MetaRaft,
+        protocol: &RwLock<()>,
+        max_command_bytes: usize,
+        until: Instant,
+        payload: Payload,
+    ) -> Result<Response<Payload>, Status> {
+        let result = if payload.data.len() > max_command_bytes {
+            Ok(Err(MetaError::TooLarge))
+        } else {
+            let request = decode_request(&payload.data)?;
+            self.execute(raft, protocol, max_command_bytes, until, &request)
+                .await
+        };
+        encode(&result).map(Response::new)
+    }
+
+    async fn execute(
+        &self,
+        raft: &MetaRaft,
+        protocol: &RwLock<()>,
+        max_command_bytes: usize,
+        until: Instant,
+        request: &AdminRequest,
+    ) -> WriteAttempt<AdminResponse> {
+        let status = matches!(request, AdminRequest::Status);
+        let _mutation = if status {
+            None
+        } else {
+            Some(timeout_at(until, self.mutation.lock()).await.map_err(|_| {
+                WriteFailure::NotSent(
+                    "deadline elapsed waiting for another membership change".into(),
+                )
+            })?)
+        };
+        let leader = node::wait_for_applied_leader(raft, until).await?;
+        let mut metrics = observe(raft, leader, until, !status, 0).await?;
+        if status {
+            return Ok(Ok(AdminResponse::Status(status_from(&metrics))));
+        }
+        let change = MembershipChange {
+            raft,
+            protocol,
+            leader,
+            until,
+            max_membership_bytes: max_command_bytes.min(SNAPSHOT_CHUNK_BYTES - APPEND_OVERHEAD),
+        };
+        if let Some(edit) = finish_joint(metrics.membership_config.membership()) {
+            let applied = match change.submit(&metrics, edit, false).await? {
+                Ok(log_id) => log_id.index,
+                Err(error) => return Ok(Err(error)),
+            };
+            metrics = observe(raft, leader, until, true, applied).await?;
+        }
+
+        let edit = match membership_edit(request, &metrics, raft.config().replication_lag_threshold)
+        {
+            Ok(Some(edit)) => edit,
+            Ok(None) => return Ok(Ok(AdminResponse::Changed)),
+            Err(error) => return Ok(Err(error)),
+        };
+        if let ChangeMembers::SetNodes(nodes) = &edit {
+            // The edit preserves the exact address checked against the current membership.
+            for (&id, member) in nodes {
+                if let Err(error) = self.network.probe(id, &member.addr, until).await {
+                    return Ok(Err(error));
+                }
+            }
+        }
+        change
+            .submit(&metrics, edit, matches!(request, AdminRequest::Promote(_)))
+            .await
+            .map(|result| result.map(|_| AdminResponse::Changed))
+    }
+}
+
+async fn observe(
+    raft: &MetaRaft,
+    leader: CommittedLeaderIdOf<TypeConfig>,
+    until: Instant,
+    settled: bool,
+    minimum_index: u64,
+) -> Result<RaftMetrics<TypeConfig>, WriteFailure> {
+    let remaining = || until.saturating_duration_since(Instant::now());
+    let applied = node::read_index(raft, remaining()).await?;
+    let minimum_index = minimum_index.max(applied.index);
+    // A retried mutation can return success without appending when the desired
+    // membership is already committed. Observe that state after a fresh ReadIndex.
+    let leads = |metrics: &RaftMetrics<TypeConfig>| {
+        metrics.current_leader == Some(*raft.node_id())
+            && node::applied_leader(metrics) == Some(leader)
+    };
+    let metrics = raft
+        .wait(Some(remaining()))
+        .metrics(
+            |metrics| {
+                !leads(metrics)
+                    || (metrics
+                        .last_applied
+                        .is_some_and(|log| log.index >= minimum_index)
+                        && (!settled
+                            || metrics.membership_config.log_id()
+                                == metrics.committed_membership_config.log_id()))
+            },
+            "apply through admin ReadIndex and wait for pending membership",
+        )
+        .await
+        .map_err(|error| WriteFailure::NotSent(error.to_string()))?;
+    if !leads(&metrics) {
+        return Err(WriteFailure::Rejected(node::leader_hint(&metrics)));
+    }
+    Ok(metrics)
+}
+
+fn finish_joint(membership: &Membership<u64, BasicNode>) -> Option<ChangeMembers<u64, BasicNode>> {
+    let configs = membership.get_joint_config();
+    // OpenRaft appends the target voter set last. retain=false drops any outgoing voters
+    // while preserving learners that were already outside the voter sets.
+    (configs.len() > 1).then(|| ChangeMembers::ReplaceAllVoters(configs.last().unwrap().clone()))
+}
+
+struct MembershipChange<'a> {
+    raft: &'a MetaRaft,
+    protocol: &'a RwLock<()>,
+    leader: CommittedLeaderIdOf<TypeConfig>,
+    until: Instant,
+    max_membership_bytes: usize,
+}
+
+impl MembershipChange<'_> {
+    async fn submit(
+        &self,
+        metrics: &RaftMetrics<TypeConfig>,
+        edit: ChangeMembers<u64, BasicNode>,
+        guard_tip: bool,
+    ) -> WriteAttempt<LogIdOf<TypeConfig>> {
+        let Self {
+            raft,
+            protocol,
+            leader,
+            until,
+            max_membership_bytes,
+        } = *self;
+        let effective = metrics.membership_config.membership();
+        let target = match edit.clone().apply(effective, false) {
+            Ok(target) => target,
+            Err(error) => return Ok(Err(MetaError::InvalidArgument(error.to_string()))),
+        };
+        // Both log entry forms must fit AppendEntries and the snapshot metadata header.
+        if let Err(error) = check_size(&target, max_membership_bytes).and_then(|()| {
+            if effective.supports_direct_transition_to(&target) {
+                Ok(())
+            } else {
+                check_size(&effective.joint_with(&target), max_membership_bytes)
+            }
+        }) {
+            return Ok(Err(error));
+        }
+
+        let mut preconditions = vec![
+            Precondition::CommittedLeaderId {
+                committed_leader_id: leader,
+            },
+            Precondition::LastMembershipLogId {
+                last_membership_log_id: *metrics.membership_config.log_id(),
+            },
+        ];
+        if guard_tip {
+            // Bind the lag check to the log tip of this leader. OpenRaft rebinds the
+            // membership guard and drops this log-tip guard for the uniform step.
+            preconditions.push(Precondition::LastLogId {
+                last_log_id: metrics
+                    .last_log_index
+                    .map(|index| LogIdOf::<TypeConfig>::new(leader, index)),
+            });
+        }
+        let _gate = timeout_at(until, protocol.read()).await.map_err(|_| {
+            WriteFailure::NotSent("admin deadline elapsed before submission".into())
+        })?;
+        if until <= Instant::now() {
+            return Err(WriteFailure::NotSent(
+                "admin deadline elapsed before submission".into(),
+            ));
+        }
+        match timeout_at(until, raft.change_membership_if(edit, false, preconditions))
+            .await
+            .map_err(WriteFailure::unknown)?
+        {
+            Ok(response) => Ok(Ok(response.log_id)),
+            Err(RaftError::APIError(ClientWriteError::ChangeMembershipError(
+                ChangeMembershipError::EmptyMembership(error),
+            ))) => Ok(Err(MetaError::InvalidArgument(error.to_string()))),
+            Err(RaftError::APIError(ClientWriteError::PreconditionFailed(
+                error @ PreconditionFailed::LastLogIdMismatch { .. },
+            ))) => Err(WriteFailure::NotSent(error.to_string())),
+            // An error after submission could occur after a joint configuration was committed.
+            Err(error) => Err(WriteFailure::unknown(error)),
+        }
+    }
+}
+
+fn membership_edit(
+    request: &AdminRequest,
+    metrics: &RaftMetrics<TypeConfig>,
+    max_lag: u64,
+) -> Result<Option<ChangeMembers<u64, BasicNode>>, MetaError> {
+    let membership = metrics.membership_config.membership();
+    let configs = membership.get_joint_config();
+    let target = configs
+        .last()
+        .ok_or_else(|| unavailable("cluster is not initialized"))?;
+    let edit = match request {
+        AdminRequest::AddLearner { id, addr } => {
+            let addr = unique_address(membership, *id, addr)?;
+            if let Some(node) = membership.get_node(id) {
+                return if node.addr == addr {
+                    Ok(None)
+                } else {
+                    Err(MetaError::InvalidArgument(format!(
+                        "Raft node {id} already has an address; use update_address to change it"
+                    )))
+                };
+            }
+            ChangeMembers::AddNodes(BTreeMap::from([(*id, BasicNode::new(addr))]))
+        }
+        AdminRequest::UpdateAddress { id, addr } => {
+            let current = membership.get_node(id).ok_or_else(|| {
+                MetaError::InvalidArgument(format!("Raft node {id} is not a member"))
+            })?;
+            let addr = unique_address(membership, *id, addr)?;
+            if current.addr == addr {
+                return Ok(None);
+            }
+            ChangeMembers::SetNodes(BTreeMap::from([(*id, BasicNode::new(addr))]))
+        }
+        AdminRequest::Promote(ids) => {
+            if ids.is_empty() {
+                return Err(MetaError::InvalidArgument(
+                    "promotion requires at least one node ID".into(),
+                ));
+            }
+            let tip = metrics.last_log_index.unwrap_or_default();
+            for id in ids.difference(target) {
+                if membership.get_node(id).is_none() {
+                    return Err(MetaError::InvalidArgument(format!(
+                        "Raft learner {id} is not a member"
+                    )));
+                }
+                let matched = metrics
+                    .replication
+                    .as_ref()
+                    .and_then(|peers| peers.get(id))
+                    .and_then(Option::as_ref);
+                if matched.is_none_or(|log| tip.saturating_sub(log.index) > max_lag) {
+                    let matched = matched.map(|log| log.index);
+                    return Err(MetaError::InvalidArgument(format!(
+                        "Raft learner {id} is not caught up (matched index {matched:?}, leader log index {tip}, maximum lag {max_lag})"
+                    )));
+                }
+            }
+            if configs.len() == 1 && ids.is_subset(target) {
+                return Ok(None);
+            }
+            ChangeMembers::AddVoterIds(ids.clone())
+        }
+        AdminRequest::Remove(id) => {
+            if membership.get_node(id).is_none() {
+                return Ok(None);
+            }
+            let ids = BTreeSet::from([*id]);
+            if configs.iter().any(|voters| voters.contains(id)) {
+                if target == &ids {
+                    return Err(MetaError::InvalidArgument(format!(
+                        "cannot remove the last Raft voter {id}"
+                    )));
+                }
+                ChangeMembers::Batch(vec![
+                    ChangeMembers::RemoveVoters(ids.clone()),
+                    ChangeMembers::RemoveNodes(ids),
+                ])
+            } else {
+                ChangeMembers::RemoveNodes(ids)
+            }
+        }
+        AdminRequest::Status => return Ok(None),
+    };
+    Ok(Some(edit))
+}
+
+fn status_from(metrics: &RaftMetrics<TypeConfig>) -> ClusterStatus {
+    let membership = metrics.committed_membership_config.membership();
+    let voters: BTreeSet<_> = membership.voter_ids().collect();
+    ClusterStatus {
+        leader: metrics.current_leader,
+        members: membership
+            .nodes()
+            .map(|(&id, node)| {
+                (
+                    id,
+                    ClusterMember {
+                        addr: public_address(&node.addr).unwrap_or_default(),
+                        voter: voters.contains(&id),
+                    },
+                )
+            })
+            .collect(),
+        applied: metrics.last_applied.map(|log| log.index),
+        snapshot_index: metrics.snapshot.map(|log| log.index),
+        term: metrics.current_term,
+    }
+}
+
+fn unique_address(
+    membership: &Membership<u64, BasicNode>,
+    id: u64,
+    addr: &str,
+) -> Result<String, MetaError> {
+    let key = PeerAddress::parse(addr)?.duplicate_key();
+    if let Some((&other, _)) = membership.nodes().find(|(other, node)| {
+        **other != id
+            && PeerAddress::from_persisted(&node.addr)
+                .is_some_and(|address| address.duplicate_key() == key)
+    }) {
+        return Err(MetaError::InvalidArgument(format!(
+            "duplicate Raft peer endpoint {key} already belongs to node {other}"
+        )));
+    }
+    Ok(addr.to_owned())
+}
+
+fn check_size(value: &impl Serialize, limit: usize) -> Result<(), MetaError> {
+    if postcard::experimental::serialized_size(value).map_err(unavailable)? > limit {
+        return Err(MetaError::TooLarge);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use openraft::{type_config::alias::StoredMembershipOf, vote::RaftLeaderId};
+
+    use super::*;
+
+    #[test]
+    fn promotion_checks_lag_and_can_finish_the_committed_joint_config() {
+        let mut metrics = RaftMetrics::<TypeConfig>::new_initial(1);
+        let leader = metrics.vote.leader_id().to_committed();
+        let log_id = |index| LogIdOf::<TypeConfig>::new(leader, index);
+        let membership = Membership::new(
+            vec![BTreeSet::from([1])],
+            BTreeMap::from([
+                (1, BasicNode::new("voter.invalid:1234")),
+                (2, BasicNode::new("learner-a.invalid:1234")),
+                (3, BasicNode::new("learner-b.invalid:1234")),
+            ]),
+        )
+        .unwrap();
+        metrics.membership_config = Arc::new(StoredMembershipOf::<TypeConfig>::new(
+            Some(log_id(7)),
+            membership.clone(),
+        ));
+        metrics.last_log_index = Some(10);
+        metrics.replication = Some(BTreeMap::from([
+            (2, Some(log_id(9))),
+            (3, Some(log_id(10))),
+        ]));
+        let promote = AdminRequest::Promote(BTreeSet::from([2, 3]));
+
+        assert!(matches!(
+            membership_edit(&promote, &metrics, 0),
+            Err(MetaError::InvalidArgument(message)) if message.contains("learner 2 is not caught up")
+        ));
+        let edit = membership_edit(&promote, &metrics, 1).unwrap().unwrap();
+        let target = edit.apply(&membership, false).unwrap();
+        assert_eq!(target.get_joint_config(), &[BTreeSet::from([1, 2, 3])]);
+        assert!(!membership.supports_direct_transition_to(&target));
+
+        let joint = membership.joint_with(&target);
+        assert_eq!(
+            finish_joint(&joint).unwrap().apply(&joint, false).unwrap(),
+            target
+        );
+        assert!(finish_joint(&target).is_none());
+    }
+}

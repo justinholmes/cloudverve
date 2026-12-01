@@ -13,13 +13,19 @@ use tokio::{
     sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore},
     time::timeout,
 };
-use tonic::transport::{server::Connected, Server};
+use tonic::{
+    service::interceptor::InterceptedService,
+    transport::{server::Connected, Server},
+};
 
 use crate::{MetaConfig, MetaError};
 
 use super::{
-    network::unavailable, node::Rpc, rpc::meta_rpc_server::MetaRpcServer,
-    snapshot_incoming::IncomingSnapshots, RedbStateMachine,
+    network::{unavailable, verify_target},
+    node::Rpc,
+    rpc::meta_rpc_server::MetaRpcServer,
+    snapshot_incoming::IncomingSnapshots,
+    RedbStateMachine,
 };
 
 type ConnectionIo<T> = Mutex<Option<(T, OwnedSemaphorePermit)>>;
@@ -142,43 +148,56 @@ where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let raft = rpc.raft.clone();
+    let node_id = *raft.node_id();
     let staged: Arc<IncomingSnapshots> = Arc::clone(&rpc.staged);
-    let protocol = Arc::clone(&rpc.protocol);
     let service = MetaRpcServer::new(rpc)
         .max_decoding_message_size(config.max_rpc_message_bytes)
         .max_encoding_message_size(config.max_rpc_message_bytes);
+    let service = InterceptedService::new(service, move |request| {
+        verify_target(&request, node_id)?;
+        Ok(request)
+    });
     let (start_drain, drain) = oneshot::channel();
-    let serve = Server::builder()
-        .timeout(Duration::from_millis(config.rpc_timeout_ms))
-        .concurrency_limit_per_connection(config.max_concurrent_streams as usize)
-        .max_concurrent_streams(config.max_concurrent_streams)
-        .http2_keepalive_interval(Some(Duration::from_millis(
-            config.http2_keepalive_interval_ms,
-        )))
-        .http2_keepalive_timeout(Some(Duration::from_millis(
-            config.http2_keepalive_timeout_ms,
-        )))
-        .add_service(service)
-        .serve_with_incoming_shutdown(incoming, async {
-            let _ = drain.await;
-        });
-    tokio::pin!(serve);
+    let grace = Duration::from_millis(config.shutdown_grace_ms);
+    let mut serve = tokio::spawn(async move {
+        Server::builder()
+            .timeout(Duration::from_millis(config.rpc_timeout_ms))
+            .concurrency_limit_per_connection(config.max_concurrent_streams as usize)
+            .max_concurrent_streams(config.max_concurrent_streams)
+            .http2_keepalive_interval(Some(Duration::from_millis(
+                config.http2_keepalive_interval_ms,
+            )))
+            .http2_keepalive_timeout(Some(Duration::from_millis(
+                config.http2_keepalive_timeout_ms,
+            )))
+            .add_service(service)
+            .serve_with_incoming_shutdown(incoming, async {
+                let _ = drain.await;
+            })
+            .await
+    });
     let serve_until_stopped = async {
         tokio::select! {
             result = &mut serve => result,
             _ = stopped => {
                 let _ = start_drain.send(());
-                match timeout(Duration::from_millis(config.shutdown_grace_ms), &mut serve).await {
+                match timeout(grace, &mut serve).await {
                     Ok(result) => result,
-                    Err(_) => Ok(()),
+                    Err(_) => {
+                        connections.force_close();
+                        serve.abort();
+                        match serve.await {
+                            Err(error) if error.is_cancelled() => Ok(Ok(())),
+                            result => result,
+                        }
+                    }
                 }
             }
         }
     };
     let result = tokio::select! {
-        result = serve_until_stopped => result.map_err(unavailable),
+        result = serve_until_stopped => result.map_err(unavailable).and_then(|result| result.map_err(unavailable)),
         () = staged.expire_idle() => unreachable!("snapshot cleanup runs until shutdown"),
-        () = super::watch::compact_history(&raft, &machine, &protocol, &config) => Ok(()),
     };
     connections.force_close();
     machine.close_watches();

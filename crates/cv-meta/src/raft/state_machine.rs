@@ -81,6 +81,15 @@ pub struct RedbStateMachine {
 }
 
 impl RedbStateMachine {
+    #[cfg(debug_assertions)]
+    pub(super) fn assert_database_unique(&self) {
+        debug_assert_eq!(
+            Arc::strong_count(&self.db),
+            1,
+            "state database still shared after shutdown"
+        );
+    }
+
     /// Opens or creates the state database at the given file path.
     ///
     /// The retention setting is accepted for caller compatibility. The committed log sets

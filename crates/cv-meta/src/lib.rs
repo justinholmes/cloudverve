@@ -12,6 +12,8 @@ mod raft_store;
 #[cfg(feature = "raft")]
 mod tls;
 #[cfg(feature = "raft")]
+pub use raft::{ClusterMember, ClusterStatus};
+#[cfg(feature = "raft")]
 pub use raft_store::{MetaConfig, RaftStore};
 #[cfg(feature = "raft")]
 pub use tls::TlsPaths;
@@ -76,6 +78,6 @@ pub trait MetaStore: Send + Sync {
     ///
     /// Resume after a processed batch from its revision plus one. On `Compacted` at startup or as a terminal
     /// stream item, re-list the prefix and watch from the new snapshot revision plus one.
-    /// On store shutdown, the stream drains available batches before a terminal `Unavailable`, or delivers its pending `Compacted`.
+    /// On store shutdown, the stream can drain buffered batches before a terminal `Unavailable` or `Compacted`.
     async fn watch(&self, prefix: &[u8], from: Revision) -> Result<WatchStream, MetaError>;
 }

@@ -29,6 +29,15 @@ pub struct RedbLogStore {
 }
 
 impl RedbLogStore {
+    #[cfg(debug_assertions)]
+    pub(super) fn assert_database_unique(&self) {
+        debug_assert_eq!(
+            Arc::strong_count(&self.db),
+            1,
+            "log database still shared after shutdown"
+        );
+    }
+
     /// Opens or creates the log database at the given file path.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();

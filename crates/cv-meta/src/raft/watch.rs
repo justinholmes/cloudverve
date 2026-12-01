@@ -11,7 +11,8 @@ use std::{
 use futures::{stream, StreamExt};
 use openraft::async_runtime::watch::WatchReceiver;
 use tokio::{
-    sync::{watch, RwLock},
+    runtime::Handle,
+    sync::{mpsc, oneshot, watch, RwLock},
     time::{timeout, Instant},
 };
 
@@ -74,6 +75,57 @@ pub(super) async fn compact_history(
                 .await;
         }
     }
+}
+
+/// Keep storage access on the node's runtime, including while the caller holds an idle stream.
+pub(super) async fn on_runtime(
+    runtime: &Handle,
+    machine: &RedbStateMachine,
+    prefix: &[u8],
+    from: Revision,
+) -> Result<WatchStream, MetaError> {
+    let (ready, started) = oneshot::channel();
+    let (request, mut requests) = mpsc::channel::<oneshot::Sender<_>>(1);
+    let machine = machine.clone();
+    let prefix = prefix.to_vec();
+    runtime.spawn(async move {
+        let mut watch = match machine.watch(&prefix, from).await {
+            Ok(watch) => watch,
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
+            }
+        };
+        drop(machine);
+        if ready.send(Ok(())).is_err() {
+            return;
+        }
+        // Advance the cursor only when the caller polls for the next batch. An idle
+        // watch must still report compaction of revisions it has yet to read.
+        while let Some(mut reply) = requests.recv().await {
+            let item = tokio::select! {
+                _ = reply.closed() => return,
+                item = watch.next() => item,
+            };
+            let Some(item) = item else { return };
+            let finished = item.is_err();
+            if reply.send(item).is_err() || finished {
+                return;
+            }
+        }
+    });
+    started.await.map_err(super::network::unavailable)??;
+    let batches = stream::unfold(Some(request), |request| async {
+        let request = request?;
+        let (reply, item) = oneshot::channel();
+        let _ = request.send(reply).await;
+        let item = item
+            .await
+            .unwrap_or_else(|_| Err(MetaError::Unavailable("store closed".into())));
+        let request = item.is_ok().then_some(request);
+        Some((item, request))
+    });
+    Ok(Box::pin(batches.fuse()))
 }
 
 pub(super) struct Watches {

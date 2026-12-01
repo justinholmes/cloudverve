@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
     net::SocketAddr,
     path::PathBuf,
 };
@@ -15,7 +16,8 @@ use tokio::{
 use crate::{
     apply::{validate_key, validate_prefix},
     raft::{
-        network::{unavailable, Network, WriteFailure},
+        admin::default_promotion_max_lag,
+        network::{public_address, unavailable, PeerAddress, WriteAttempt, WriteFailure},
         node::{self, Node},
         Command, CommandResponse, CommandResult,
     },
@@ -36,7 +38,8 @@ pub struct MetaConfig {
     pub listen: SocketAddr,
     /// Directory containing the node's durable Raft log and applied state.
     pub data_dir: PathBuf,
-    /// Initial voters, mapped to advertised `host:port` addresses matching the node certificates.
+    /// Initial voters, mapped to advertised `host:port` or `https://host:port` endpoints.
+    /// Each host must match its node certificate, and endpoints must be distinct.
     #[serde(default, with = "peer_ids")]
     pub peers: BTreeMap<u64, String>,
     /// Certificate and private key files for this node.
@@ -93,6 +96,9 @@ pub struct MetaConfig {
     /// Graceful shutdown budget in milliseconds. Defaults to five seconds.
     #[serde(default = "default_shutdown_grace_ms")]
     pub shutdown_grace_ms: u64,
+    /// Maximum number of log entries a learner may lag behind at promotion. Defaults to 64.
+    #[serde(default = "default_promotion_max_lag")]
+    pub promotion_max_lag: u64,
 }
 
 fn snapshot_every() -> u64 {
@@ -194,8 +200,10 @@ mod peer_ids {
 /// [`MetaError::Unavailable`] with an unknown outcome. It may still commit.
 /// The store retries only before submission or after an explicit pre-append
 /// rejection. API-level idempotency IDs are planned for milestone M2.
+/// Peer RPCs check the recipient node ID over mTLS. Binding certificates to Raft node IDs
+/// is tracked in M4 (#5).
 pub struct RaftStore {
-    node: Node,
+    pub(crate) node: Node,
     node_id: u64,
     peers: BTreeMap<u64, BasicNode>,
 }
@@ -218,15 +226,18 @@ impl RaftStore {
                 "Raft data directory is empty".into(),
             ));
         }
-        for address in config.peers.values() {
-            Network::validate_address(address)?;
+        let mut peers = BTreeMap::new();
+        let mut endpoints = BTreeSet::new();
+        for (&id, address) in &config.peers {
+            let key = PeerAddress::parse(address)?.duplicate_key();
+            if !endpoints.insert(key.clone()) {
+                return Err(MetaError::InvalidArgument(format!(
+                    "duplicate Raft peer endpoint {key}"
+                )));
+            }
+            peers.insert(id, BasicNode::new(address));
         }
         let node = Node::start(&config, listener).await?;
-        let peers = config
-            .peers
-            .into_iter()
-            .map(|(id, address)| (id, BasicNode::new(address)))
-            .collect();
         Ok(Self::from_node(node, peers))
     }
 
@@ -259,8 +270,8 @@ impl RaftStore {
         self.node.address
     }
 
-    /// Stops accepting requests and waits for the Raft node to shut down.
-    pub async fn shutdown(mut self) -> Result<(), MetaError> {
+    /// Stops the Raft node and releases its storage before returning.
+    pub async fn shutdown(self) -> Result<(), MetaError> {
         self.node.shutdown().await
     }
 
@@ -272,6 +283,37 @@ impl RaftStore {
     async fn propose_until(&self, command: Command, until: Instant) -> CommandResult {
         command.validate_client()?;
         crate::raft::network::check_command_size(&command, self.node.max_command_bytes)?;
+        let command = &command;
+        self.route_to_leader(until, "write", |id, address| async move {
+            if id == self.node_id {
+                node::write(
+                    &self.node.raft,
+                    &self.node.state,
+                    &self.node.protocol,
+                    &self.node.lease_clock,
+                    command.clone(),
+                    until,
+                )
+                .await
+            } else {
+                self.node
+                    .network
+                    .forward(id, &address, command, until)
+                    .await
+            }
+        })
+        .await
+    }
+
+    pub(crate) async fn route_to_leader<T, Fut>(
+        &self,
+        until: Instant,
+        operation: &str,
+        mut attempt: impl FnMut(u64, String) -> Fut,
+    ) -> Result<T, MetaError>
+    where
+        Fut: Future<Output = WriteAttempt<T>>,
+    {
         let mut metrics = self.node.raft.metrics();
         let mut last_progress = None;
         let mut attempted = BTreeSet::new();
@@ -319,29 +361,18 @@ impl RaftStore {
                 }
             };
 
-            let result = if id == self.node_id {
-                node::write(
-                    &self.node.raft,
-                    &self.node.state,
-                    &self.node.protocol,
-                    &self.node.lease_clock,
-                    command.clone(),
-                    until,
-                )
-                .await
-            } else {
-                self.node.network.forward(&address, &command, until).await
-            };
+            let result = attempt(id, address).await;
             match result {
                 Ok(result) => return result,
                 Err(WriteFailure::Rejected(forward)) => {
-                    let leader = forward.leader_node.map(|node| node.addr);
-                    redirect = forward.leader_id.zip(leader.clone());
+                    let address = forward.leader_node.map(|node| node.addr);
+                    let leader = address.as_deref().and_then(public_address);
+                    redirect = forward.leader_id.zip(address);
                     last_error = MetaError::NotLeader { leader };
                 }
                 Err(WriteFailure::NotSent(error)) => last_error = unavailable(error),
                 Err(WriteFailure::Unknown(error)) => {
-                    return Err(unavailable(format!("write outcome unknown: {error}")));
+                    return Err(unavailable(format!("{operation} outcome unknown: {error}")));
                 }
             }
         }
@@ -363,10 +394,15 @@ impl RaftStore {
                 let remaining = || until.saturating_duration_since(Instant::now());
                 let result = match node::read_index(&node.raft, remaining()).await {
                     Ok(_) => return Ok(()),
-                    Err(MetaError::NotLeader {
-                        leader: Some(address),
-                    }) => node.network.read_index(&address, remaining()).await,
-                    Err(error) => Err(error),
+                    Err(WriteFailure::Rejected(forward)) => {
+                        match (forward.leader_id, forward.leader_node) {
+                            (Some(id), Some(peer)) => {
+                                node.network.read_index(id, &peer.addr, remaining()).await
+                            }
+                            _ => Err(MetaError::NotLeader { leader: None }),
+                        }
+                    }
+                    Err(error) => Err(error.into_meta_error()),
                 };
                 match result {
                     Ok(log_id) => {
@@ -498,7 +534,7 @@ impl MetaStore for RaftStore {
     }
 
     async fn watch(&self, prefix: &[u8], from: Revision) -> Result<WatchStream, MetaError> {
-        self.node.state.watch(prefix, from).await
+        self.node.watch(prefix, from).await
     }
 }
 

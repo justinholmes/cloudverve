@@ -58,11 +58,14 @@ async fn forward_rejects_scheduler_commands() {
         Command::Compact { floor: u64::MAX },
     ] {
         let payload = super::encode(&command).unwrap();
-        let response = timeout(WAIT, client.forward(payload))
-            .await
-            .unwrap()
-            .unwrap()
-            .into_inner();
+        let response = timeout(
+            WAIT,
+            client.forward(super::targeted(payload, config.node_id)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .into_inner();
         let result: crate::raft::network::WriteAttempt =
             crate::raft::decode(&response.data).unwrap();
         assert!(
@@ -116,11 +119,14 @@ async fn forward_stamps_grant_and_keepalive_deadlines() {
         ),
     ] {
         let payload = super::encode(&command).unwrap();
-        let response = timeout(WAIT, client.forward(payload))
-            .await
-            .unwrap()
-            .unwrap()
-            .into_inner();
+        let response = timeout(
+            WAIT,
+            client.forward(super::targeted(payload, config.node_id)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .into_inner();
         let result: crate::raft::network::WriteAttempt =
             crate::raft::decode(&response.data).unwrap();
         assert_eq!(result.unwrap().unwrap(), expected);
