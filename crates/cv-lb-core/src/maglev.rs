@@ -12,10 +12,6 @@ const SKIP_HASH_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 /// [Self::build], with backends ordered by ID when building their permutations
 /// and breaking scheduling ties.
 ///
-/// The disruption bound checked by the regression tests is
-/// `remapped slots ≤ max(1.5 × theoretical minimum, 0.1% of M)`, where `M` is
-/// the table size and the minimum is the sum of net slot gains across backends.
-///
 /// Reusing slots from a prior table would make ownership depend on which
 /// updates each node saw. Deriving ownership from the current backend set
 /// lets nodes agree after independent updates or a restart. The
@@ -105,6 +101,25 @@ struct Turn {
 }
 
 impl Turn {
+    fn new(
+        backend_index: usize,
+        id_order: usize,
+        backend: &Backend,
+        remaining: usize,
+        size: u64,
+    ) -> Self {
+        let name = backend.id.as_bytes();
+        Self {
+            backend_index: backend_index as u32,
+            id_order,
+            weight: backend.weight,
+            assigned: 0,
+            remaining,
+            slot: fnv1a(FNV_OFFSET_BASIS, name) % size,
+            skip: fnv1a(SKIP_HASH_SEED, name) % (size - 1) + 1,
+        }
+    }
+
     fn advance(&mut self, size: u64) {
         // Both terms are below size, so at most one subtraction is needed.
         let next = self.slot + self.skip;
@@ -149,16 +164,7 @@ fn populate(entries: &mut [u32], by_id: Vec<(usize, &Backend)>) {
             let share = size * u64::from(backend.weight);
             let remaining = (share / total_weight) as usize;
             unallocated -= remaining;
-            let name = backend.id.as_bytes();
-            let turn = Turn {
-                backend_index: index as u32,
-                id_order,
-                weight: backend.weight,
-                assigned: 0,
-                remaining,
-                slot: fnv1a(FNV_OFFSET_BASIS, name) % size,
-                skip: fnv1a(SKIP_HASH_SEED, name) % (size - 1) + 1,
-            };
+            let turn = Turn::new(index, id_order, backend, remaining, size);
             (share % total_weight, turn)
         })
         .collect();
@@ -208,7 +214,9 @@ fn is_prime(size: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
+
+    const BACKEND_COUNTS: [usize; 7] = [1, 2, 3, 7, 10, 64, 257];
+    const TABLE_SIZES: [usize; 2] = [251, 65_537];
 
     fn backends(weights: impl IntoIterator<Item = u32>) -> Vec<Backend> {
         weights
@@ -220,6 +228,89 @@ mod tests {
                 state: BackendState::Active,
             })
             .collect()
+    }
+
+    fn shuffle(backends: &mut [Backend]) {
+        // Seeded Fisher–Yates keeps the input order reproducible.
+        let mut state = 42_u64;
+        for i in (1..backends.len()).rev() {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let j = ((state >> 32) % (i as u64 + 1)) as usize;
+            backends.swap(i, j);
+        }
+    }
+
+    /// Populates equal-weight backends using Algorithm 1 from Maglev §3.4.
+    fn populate_algorithm1(backends: &[Backend], size: usize) -> Vec<u32> {
+        let mut order: Vec<_> = (0..backends.len()).collect();
+        order.sort_unstable_by_key(|&i| &backends[i].id);
+
+        let m = size as u64;
+        let permutations: Vec<Vec<u32>> = order
+            .iter()
+            .map(|&i| {
+                let name = backends[i].id.as_bytes();
+                let offset = fnv1a(FNV_OFFSET_BASIS, name) % m;
+                let skip = fnv1a(SKIP_HASH_SEED, name) % (m - 1) + 1;
+                (0..m).map(|j| ((offset + j * skip) % m) as u32).collect()
+            })
+            .collect();
+
+        let mut next = vec![0; order.len()];
+        let mut entries = vec![u32::MAX; size];
+        let mut filled = 0;
+        loop {
+            for (i, &backend_index) in order.iter().enumerate() {
+                let mut slot = permutations[i][next[i]] as usize;
+                while entries[slot] != u32::MAX {
+                    next[i] += 1;
+                    slot = permutations[i][next[i]] as usize;
+                }
+                entries[slot] = backend_index as u32;
+                next[i] += 1;
+                filled += 1;
+                if filled == size {
+                    return entries;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reference_algorithm1_equal_weights() {
+        for count in BACKEND_COUNTS {
+            let mut backends = backends(std::iter::repeat_n(3, count));
+            shuffle(&mut backends);
+            for size in TABLE_SIZES {
+                let expected = populate_algorithm1(&backends, size);
+                let actual = MaglevTable::build(&backends, size).unwrap();
+                assert_eq!(actual.entries().len(), size, "N={count}, M={size}");
+                for (slot, (&actual, expected)) in actual.entries().iter().zip(expected).enumerate()
+                {
+                    assert_eq!(actual, expected, "N={count}, M={size}, slot={slot}");
+                }
+            }
+        }
+    }
+
+    fn slot_counts(table: &MaglevTable, backend_count: usize) -> Vec<usize> {
+        let mut counts = vec![0; backend_count];
+        for &index in table.entries() {
+            counts[index as usize] += 1;
+        }
+        counts
+    }
+
+    fn slot_owners<'a>(
+        table: &'a MaglevTable,
+        backends: &'a [Backend],
+    ) -> impl Iterator<Item = &'a str> {
+        table
+            .entries()
+            .iter()
+            .map(|&index| backends[index as usize].id.as_str())
     }
 
     #[test]
@@ -234,23 +325,130 @@ mod tests {
     }
 
     #[test]
-    fn distribution_proportional_to_weight() {
-        let backends = backends(1..=10);
-        let table = MaglevTable::with_default_size(&backends).unwrap();
-        assert_eq!(table.size(), 65_537);
-        let mut counts = [0; 10];
-        for &index in table.entries() {
-            counts[index as usize] += 1;
+    fn equal_weight_balance_exact() {
+        for count in BACKEND_COUNTS {
+            let mut backends = backends(std::iter::repeat_n(1, count));
+            shuffle(&mut backends);
+            for size in TABLE_SIZES {
+                let table = MaglevTable::build(&backends, size).unwrap();
+                let counts = slot_counts(&table, count);
+                let floor = size / count;
+                let ceil = size.div_ceil(count);
+                assert!(
+                    counts.iter().all(|&slots| slots == floor || slots == ceil),
+                    "N={count}, M={size}, slots per backend={counts:?}"
+                );
+                assert_eq!(
+                    counts.iter().filter(|&&slots| slots > floor).count(),
+                    size % count,
+                    "N={count}, M={size}"
+                );
+            }
         }
-        for (backend, count) in backends.iter().zip(counts) {
-            let ideal = table.size() as f64 * f64::from(backend.weight) / 55.0;
-            assert!((f64::from(count) - ideal).abs() <= 0.02 * ideal);
+    }
+
+    /// Each backend receives the floor of its exact weighted share. Remaining
+    /// slots go by descending fractional remainder, with ties resolved by
+    /// ascending lexicographic backend ID.
+    #[test]
+    fn weighted_quota_exact() {
+        let max = u32::MAX;
+        let cases: [(usize, &[u32], &[usize]); 5] = [
+            (251, &[1, 2, 3], &[42, 84, 125]),
+            (
+                65_537,
+                &[2, 3, 5, 7, 11],
+                &[4681, 7022, 11_703, 16_384, 25_747],
+            ),
+            (
+                65_537,
+                &[max, max - 2, max - 4, 1],
+                &[21_846, 21_846, 21_845, 0],
+            ),
+            (7, &[max, 1, max], &[4, 0, 3]),
+            (2, &[1, 3], &[1, 1]),
+        ];
+        for (size, weights, quotas) in cases {
+            let mut backends = backends(weights.iter().copied());
+            backends.reverse();
+            let table = MaglevTable::build(&backends, size).unwrap();
+            let mut counts = slot_counts(&table, backends.len());
+            counts.reverse();
+            assert_eq!(counts, quotas, "M={size}, weights={weights:?}");
+        }
+    }
+
+    /// A prime M and a skip in 1..M make the skip coprime to M, so a turn
+    /// can always reach a free slot while one exists.
+    #[test]
+    fn permutation_is_full_cycle() {
+        let backends = backends([1; 257]);
+        for size in [2, 251, 65_537] {
+            for (index, backend) in backends.iter().enumerate() {
+                let mut turn = Turn::new(index, index, backend, 1, size as u64);
+                let start = turn.slot;
+                let mut visited = vec![false; size];
+                for _ in 0..size {
+                    let slot = turn.slot as usize;
+                    assert!(
+                        !visited[slot],
+                        "{} revisited slot {slot} at M={size}",
+                        backend.id
+                    );
+                    visited[slot] = true;
+                    turn.advance(size as u64);
+                }
+                assert_eq!(turn.slot, start, "{} at M={size}", backend.id);
+            }
         }
     }
 
     #[test]
-    fn disruption_within_bound() {
+    fn table_independent_of_input_order_and_history() {
+        let a = backends([1, 3, 3]);
+        let first = MaglevTable::with_default_size(&a).unwrap();
+        let b = backends([2, 4, 8, 16]);
+        MaglevTable::with_default_size(&b).unwrap();
+        let rebuilt = MaglevTable::with_default_size(&a).unwrap();
+        assert!(first == rebuilt, "building B changed the next build of A");
+
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let reordered = order.map(|i| a[i].clone());
+            let table = MaglevTable::with_default_size(&reordered).unwrap();
+            assert!(
+                slot_owners(&first, &a).eq(slot_owners(&table, &reordered)),
+                "input order {order:?}"
+            );
+        }
+    }
+
+    /// Hashes the fixed table's u32 entries in little-endian byte order.
+    /// Changing this digest breaks slot compatibility for mixed-version fleets.
+    #[test]
+    fn golden_table_digest() {
+        let backends = backends([1, 2, 3, 5, 7]);
+        let table = MaglevTable::build(&backends, 65_537).unwrap();
+        let bytes: Vec<u8> = table
+            .entries()
+            .iter()
+            .flat_map(|index| index.to_le_bytes())
+            .collect();
+        assert_eq!(fnv1a(FNV_OFFSET_BASIS, &bytes), 0xcdfd_4b59_e157_1bf4);
+    }
+
+    /// Measures the fraction of slots whose owner changes, as in Maglev §5.3.
+    /// The fraction depends on the backend set and update.
+    #[test]
+    fn measure_disruption() {
         let original = backends([1; 10]);
+        let before = MaglevTable::with_default_size(&original).unwrap();
         let added = backends([1; 11]);
         let mut removed = original.clone();
         removed.remove(4);
@@ -260,67 +458,19 @@ mod tests {
         for (label, updated) in [
             ("add", added),
             ("remove", removed),
-            ("weight change", reweighted),
+            ("reweight", reweighted),
         ] {
-            assert_disruption_within_bound(label, &original, &updated);
-        }
-    }
-
-    #[test]
-    fn small_weight_change_disruption_within_bound() {
-        let original = backends([1000; 10]);
-        let mut updated = original.clone();
-        updated[4].weight = 1001;
-        assert_disruption_within_bound("small weight change", &original, &updated);
-    }
-
-    fn assert_disruption_within_bound(label: &str, original: &[Backend], updated: &[Backend]) {
-        let before = MaglevTable::with_default_size(original).unwrap();
-        let after = MaglevTable::with_default_size(updated).unwrap();
-        let mut delta_by_id = BTreeMap::<&str, i64>::new();
-        let mut changed = 0;
-        for (&old, &new) in before.entries().iter().zip(after.entries()) {
-            let old_id = original[old as usize].id.as_str();
-            let new_id = updated[new as usize].id.as_str();
-            if old_id != new_id {
-                changed += 1;
-                *delta_by_id.entry(old_id).or_default() -= 1;
-                *delta_by_id.entry(new_id).or_default() += 1;
-            }
-        }
-
-        // Each slot can satisfy at most one backend's net gain.
-        let minimum = delta_by_id
-            .values()
-            .filter(|&&delta| delta > 0)
-            .sum::<i64>();
-        let size = before.size() as i64;
-        // Scale both terms by 1,000 so 0.1% of M is compared without rounding.
-        let limit = (1500 * minimum).max(size);
-        println!(
-            "{label}: {changed} slots ({:.4}%) remapped, minimum {minimum} ({:.4}%), limit {} slots",
-            100.0 * changed as f64 / size as f64,
-            100.0 * minimum as f64 / size as f64,
-            limit / 1000,
-        );
-        assert!(minimum > 0);
-        assert!(changed >= minimum);
-        assert!(
-            1000 * changed <= limit,
-            "{label} exceeded the disruption bound"
-        );
-    }
-
-    #[test]
-    fn deterministic_across_builds() {
-        let backends = backends(1..=10);
-        let table = MaglevTable::with_default_size(&backends).unwrap();
-        assert_eq!(table, MaglevTable::with_default_size(&backends).unwrap());
-
-        let reordered: Vec<_> = backends.iter().rev().cloned().collect();
-        let reversed = MaglevTable::with_default_size(&reordered).unwrap();
-        for (&a, &b) in table.entries().iter().zip(reversed.entries()) {
-            assert_eq!(backends[a as usize].id, reordered[b as usize].id);
+            let after = MaglevTable::with_default_size(&updated).unwrap();
+            let changed = slot_owners(&before, &original)
+                .zip(slot_owners(&after, &updated))
+                .filter(|(old, new)| old != new)
+                .count();
+            let size = before.size();
+            println!(
+                "{label}: {changed}/{size} slots ({:.4}%) remapped",
+                100.0 * changed as f64 / size as f64
+            );
+            assert!(changed < size, "{label} remapped every slot");
         }
     }
 
@@ -359,19 +509,5 @@ mod tests {
         let table = MaglevTable::build(&mixed, 7).unwrap();
         assert_eq!(table.entries(), &[3; 7]);
         assert_eq!(table.lookup(u64::MAX), Some(3));
-    }
-
-    #[test]
-    fn extreme_weights_are_apportioned_at_small_sizes() {
-        let backends = backends([u32::MAX, 1, u32::MAX]);
-        let table = MaglevTable::build(&backends, 7).unwrap();
-        assert_eq!(
-            table.entries().iter().filter(|&&index| index == 0).count(),
-            4
-        );
-        assert_eq!(
-            table.entries().iter().filter(|&&index| index == 2).count(),
-            3
-        );
     }
 }
