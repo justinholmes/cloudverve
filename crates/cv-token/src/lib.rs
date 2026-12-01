@@ -37,7 +37,7 @@ pub enum Error {
     NotYetValid,
     #[error("could not encode JWT")]
     Encode(#[from] serde_json::Error),
-    #[error("issuer must be an HTTPS URL without user information, query, or fragment")]
+    #[error("issuer must be an HTTPS URL without user information, query, fragment, or empty interior path segments")]
     InvalidIssuer,
     #[error("invalid Ed25519 PKCS#8 signing key")]
     InvalidSigningKey,

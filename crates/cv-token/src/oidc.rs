@@ -33,15 +33,18 @@ pub fn oauth_authorization_server_metadata(issuer: &Url) -> Result<Value> {
 }
 
 fn endpoint(issuer: &Url, resource: &str) -> Result<Url> {
+    let path_prefix = issuer.path().trim_end_matches('/');
     if issuer.scheme() != "https"
         || issuer.query().is_some()
         || issuer.fragment().is_some()
         || !issuer.username().is_empty()
         || issuer.password().is_some()
+        || path_prefix.contains("//")
     {
         return Err(Error::InvalidIssuer);
     }
     let mut url = issuer.clone();
+    url.set_path(path_prefix);
     url.path_segments_mut()
         .map_err(|_| Error::InvalidIssuer)?
         .pop_if_empty()
@@ -132,6 +135,45 @@ mod tests {
                     "jwks_uri": format!("{base}/v1/jwks"),
                 })
             );
+        }
+    }
+
+    #[test]
+    fn issuer_trailing_slashes_normalized() {
+        for (path, prefix) in [
+            ("///", ""),
+            ("/control//", "/control"),
+            ("/control%2Ftenant///", "/control%2Ftenant"),
+        ] {
+            let issuer = Url::parse(&format!("https://example.internal{path}")).unwrap();
+            let discovery = discovery_document(&issuer).unwrap();
+            let oauth = oauth_authorization_server_metadata(&issuer).unwrap();
+            assert_eq!(discovery["issuer"], issuer.as_str());
+            assert_eq!(oauth["issuer"], issuer.as_str());
+            assert_eq!(
+                discovery["jwks_uri"],
+                format!("https://example.internal{prefix}/v1/jwks")
+            );
+            assert_eq!(oauth["jwks_uri"], discovery["jwks_uri"]);
+            assert_eq!(
+                oauth["token_endpoint"],
+                format!("https://example.internal{prefix}/v1/token")
+            );
+        }
+    }
+
+    #[test]
+    fn issuer_inner_empty_segment_rejected() {
+        for path in ["/a//b", "/a//b///", "//a"] {
+            let issuer = Url::parse(&format!("https://example.internal{path}")).unwrap();
+            assert!(matches!(
+                discovery_document(&issuer),
+                Err(Error::InvalidIssuer)
+            ));
+            assert!(matches!(
+                oauth_authorization_server_metadata(&issuer),
+                Err(Error::InvalidIssuer)
+            ));
         }
     }
 
