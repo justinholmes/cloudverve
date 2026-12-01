@@ -3,8 +3,8 @@
 | Number | Title | Status | Milestone |
 | --- | --- | --- | --- |
 | 0001 | [cloudverve v1 architecture](0001-v1-architecture.md) | Accepted | [M0](0001-v1-architecture.md#15-delivery-milestones) |
-| 0002 [design] | [Keys on OpenBao](0002-keys-on-openbao.md) | Draft | [M3](0001-v1-architecture.md#15-delivery-milestones) [spec] |
-| 0003 | [Resource, identity and permission naming](0003-naming.md) | Draft | [M2](0001-v1-architecture.md#15-delivery-milestones) |
+| 0002 | [Keys on OpenBao](0002-keys-on-openbao.md) | Accepted | [M3](0001-v1-architecture.md#15-delivery-milestones) |
+| 0003 | [Resource, identity and permission naming](0003-naming.md) | Accepted | [M2](0001-v1-architecture.md#15-delivery-milestones) |
 
 ## Lifecycle
 
