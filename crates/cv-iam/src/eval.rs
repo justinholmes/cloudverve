@@ -1,12 +1,74 @@
 use std::collections::BTreeSet;
 
-use crate::{member::canonical_email, role, Member, Policy};
+use thiserror::Error;
+
+use crate::{member::canonical_email, role, Member, MemberParseError, Policy};
+
+/// Provenance provided by the authentication layer after verifying the identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Provenance {
+    Native,
+    Federated { issuer: String },
+}
 
 /// An authenticated identity and its group email addresses from a trusted source.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Principal {
-    pub member: Member,
-    pub groups: Vec<String>,
+    member: Member,
+    groups: Vec<String>,
+    provenance: Provenance,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum PrincipalError {
+    #[error(transparent)]
+    InvalidMember(#[from] MemberParseError),
+    #[error("a service account principal requires a UID")]
+    MissingServiceAccountUid,
+    #[error("a binding selector cannot authenticate")]
+    NotAnIdentity,
+}
+
+impl Principal {
+    /// Construct a principal from a verified identity and trusted group memberships.
+    /// Before authorizing a service account token, the caller must verify that its email and
+    /// UID still identify a live account in the repository.
+    pub fn new(
+        member: Member,
+        groups: Vec<String>,
+        provenance: Provenance,
+    ) -> Result<Self, PrincipalError> {
+        let member = member.canonicalized()?;
+        match member {
+            Member::ServiceAccount { uid: None, .. } => {
+                return Err(PrincipalError::MissingServiceAccountUid);
+            }
+            Member::Group(_) | Member::AllAuthenticatedUsers | Member::Deleted(_) => {
+                return Err(PrincipalError::NotAnIdentity);
+            }
+            _ => {}
+        }
+        Ok(Self {
+            member,
+            groups: groups
+                .iter()
+                .filter_map(|group| canonical_email(group).ok())
+                .collect(),
+            provenance,
+        })
+    }
+
+    pub fn member(&self) -> &Member {
+        &self.member
+    }
+
+    pub fn groups(&self) -> &[String] {
+        &self.groups
+    }
+
+    pub fn provenance(&self) -> &Provenance {
+        &self.provenance
+    }
 }
 
 /// Return requested permissions granted by any of the supplied allow policies.
@@ -15,18 +77,6 @@ pub fn test_permissions(
     policies: &[&Policy],
     wanted: &[&str],
 ) -> BTreeSet<String> {
-    let Ok(member) = principal.member.canonicalized() else {
-        return BTreeSet::new();
-    };
-    if matches!(member, Member::Group(_) | Member::AllAuthenticatedUsers) {
-        return BTreeSet::new();
-    }
-
-    let groups: BTreeSet<_> = principal
-        .groups
-        .iter()
-        .filter_map(|group| canonical_email(group).ok())
-        .collect();
     let wanted: BTreeSet<_> = wanted.iter().copied().collect();
     let mut granted = BTreeSet::new();
     for policy in policies
@@ -41,9 +91,10 @@ pub fn test_permissions(
                 .members
                 .iter()
                 .any(|selector| match selector.canonicalized() {
-                    Ok(Member::AllAuthenticatedUsers) => true,
-                    Ok(Member::Group(email)) => groups.contains(&email),
-                    Ok(selector) => selector == member,
+                    Ok(Member::AllAuthenticatedUsers) => principal.provenance == Provenance::Native,
+                    Ok(Member::Group(email)) => principal.groups.contains(&email),
+                    Ok(Member::Deleted(_) | Member::ServiceAccount { uid: None, .. }) => false,
+                    Ok(selector) => selector == principal.member,
                     Err(_) => false,
                 })
             {

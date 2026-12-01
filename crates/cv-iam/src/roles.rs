@@ -22,6 +22,7 @@ struct RoleDefinition {
 
 enum RolePermissions {
     Explicit(&'static [&'static str]),
+    WithViewer(&'static [&'static str]),
     FromRegistry(fn(&str) -> bool),
 }
 
@@ -63,6 +64,13 @@ static ROLE_PERMISSIONS: LazyLock<[Cow<'static, [&'static str]>; DEFINITIONS.len
     LazyLock::new(|| {
         std::array::from_fn(|index| match DEFINITIONS[index].permissions {
             RolePermissions::Explicit(permissions) => Cow::Borrowed(permissions),
+            RolePermissions::WithViewer(permissions) => Cow::Owned(
+                VIEWER_PERMISSIONS
+                    .iter()
+                    .chain(permissions)
+                    .copied()
+                    .collect(),
+            ),
             RolePermissions::FromRegistry(include) => Cow::Owned(
                 permission_registry()
                     .iter()
@@ -77,12 +85,82 @@ fn is_read(permission: &str) -> bool {
     permission.ends_with(".get") || permission.ends_with(".list")
 }
 
+const VIEWER_PERMISSIONS: &[&str] = &[
+    "cloudkms.cryptoKeys.get",
+    "cloudkms.cryptoKeys.list",
+    "cloudkms.cryptoKeyVersions.get",
+    "cloudkms.cryptoKeyVersions.list",
+    "cloudkms.keyRings.get",
+    "cloudkms.keyRings.list",
+    "compute.disks.get",
+    "compute.disks.list",
+    "compute.firewalls.get",
+    "compute.firewalls.list",
+    "compute.instances.get",
+    "compute.instances.list",
+    "compute.networks.get",
+    "compute.networks.list",
+    "compute.zones.get",
+    "compute.zones.list",
+    "iam.roles.get",
+    "iam.roles.list",
+    "iam.serviceAccountKeys.get",
+    "iam.serviceAccountKeys.list",
+    "iam.serviceAccounts.get",
+    "iam.serviceAccounts.list",
+    "resourcemanager.projects.get",
+    "resourcemanager.projects.getIamPolicy",
+    "resourcemanager.projects.list",
+    "secretmanager.secrets.get",
+    "secretmanager.secrets.list",
+    "secretmanager.versions.get",
+    "secretmanager.versions.list",
+    "storage.buckets.get",
+    "storage.buckets.list",
+    "storage.objects.get",
+    "storage.objects.list",
+];
+
 const DEFINITIONS: [RoleDefinition; 20] = [
     RoleDefinition::from_registry("roles/owner", "Owner", |_| true),
-    RoleDefinition::from_registry("roles/editor", "Editor", |permission| {
-        !permission.ends_with(".setIamPolicy") && !permission.starts_with("iam.")
-    }),
-    RoleDefinition::from_registry("roles/viewer", "Viewer", is_read),
+    // Cloudverve Editor is intentionally stricter than GCP's legacy Editor. It inherits
+    // Viewer and adds resource management through an explicit allowlist. Project deletion,
+    // policy writes, tunnel and serial access, secret payload reads, cryptographic use,
+    // and service-account credential and impersonation permissions require separate grants.
+    RoleDefinition {
+        name: "roles/editor",
+        title: "Editor",
+        permissions: RolePermissions::WithViewer(&[
+            "cloudkms.cryptoKeys.create",
+            "cloudkms.cryptoKeys.delete",
+            "cloudkms.cryptoKeys.update",
+            "cloudkms.keyRings.create",
+            "cloudkms.keyRings.delete",
+            "cloudkms.keyRings.update",
+            "compute.disks.create",
+            "compute.disks.delete",
+            "compute.disks.update",
+            "compute.firewalls.create",
+            "compute.firewalls.delete",
+            "compute.firewalls.update",
+            "compute.instances.create",
+            "compute.instances.delete",
+            "compute.instances.update",
+            "compute.networks.create",
+            "compute.networks.delete",
+            "compute.networks.update",
+            "secretmanager.secrets.create",
+            "secretmanager.secrets.delete",
+            "secretmanager.secrets.update",
+            "storage.buckets.create",
+            "storage.buckets.delete",
+            "storage.buckets.update",
+            "storage.objects.create",
+            "storage.objects.delete",
+            "storage.objects.update",
+        ]),
+    },
+    RoleDefinition::explicit("roles/viewer", "Viewer", VIEWER_PERMISSIONS),
     RoleDefinition::explicit(
         "roles/resourcemanager.projectIamAdmin",
         "Project IAM Admin",
