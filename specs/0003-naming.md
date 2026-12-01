@@ -1,19 +1,19 @@
 # 0003 · Resource, identity and permission naming
 
-- **Status** — Draft
+- **Status** — Accepted
 - **Milestone** — M2 (applies to all later milestones)
 
 cloudverve defines its own public identifiers. This spec fixes the syntax of resource names, principals, permissions, roles and enumerated values used by the API, IAM policies, tokens and the CLI. Every crate and spec uses these forms.
 
 ## Principles
 
-- Identifiers are lowercase ASCII. Multi-word tokens use `-` (kebab case).
+- Identifiers are lowercase ASCII unless a protocol-defined spelling is specified. Multi-word tokens use `-` (kebab case).
 - Each kind of identifier has one syntax, distinct from the others, so a string can't be mistaken for another kind.
 - Names are stable API. Changing one is a breaking change that needs a spec revision.
 
 ## Resource names
 
-A resource name is a `/`-separated path of `collection/id` pairs. Collections are plural nouns. IDs follow the rules of their collection.
+Match resource names against the complete templates below. Interpret `org`, `operations` and `kms` as literals only in their specified positions. Elsewhere apply the field's ID rule. For example, `projects/operations` is valid and `projects/org` fails the six-byte project ID minimum. Reject empty segments, trailing slashes and noncanonical case.
 
 | Resource | Name |
 | --- | --- |
@@ -25,17 +25,21 @@ A resource name is a `/`-separated path of `collection/id` pairs. Collections ar
 | Disk | `projects/{project}/zones/{zone}/disks/{disk}` |
 | Bucket | `projects/{project}/buckets/{bucket}` |
 | Key ring | `projects/{project}/regions/{region}/kms/key-rings/{key-ring}` |
-| Key | `…/key-rings/{key-ring}/keys/{key}` |
-| Key version | `…/keys/{key}/versions/{version}` |
+| Key | `projects/{project}/regions/{region}/kms/key-rings/{key-ring}/keys/{key}` |
+| Key version | `projects/{project}/regions/{region}/kms/key-rings/{key-ring}/keys/{key}/versions/{version}` |
+| Import job | `projects/{project}/regions/{region}/kms/import-jobs/{job}` |
 | Secret | `projects/{project}/secrets/{secret}` |
 | Secret version | `projects/{project}/secrets/{secret}/versions/{version}` |
 | Operation | `projects/{project}/operations/{uuid}`, or `org/operations/{uuid}` for organization-level work |
 
-Project IDs: 6–30 characters, `[a-z][a-z0-9-]*[a-z0-9]`, unique and never reused. Other IDs: 1–63 characters, `[a-z0-9]([a-z0-9-]*[a-z0-9])?`, unless the collection states otherwise. Key versions and secret versions are positive integers.
+- Project IDs are 6–30 bytes and match `[a-z][a-z0-9-]*[a-z0-9]`. They are unique and never reused. Other IDs, including service-account names, are 1–63 bytes and match `[a-z0-9]([a-z0-9-]*[a-z0-9])?` unless specified otherwise.
+- `{bucket}` is the complete bucket name. Atomically reserve it in the applicable namespace and bind it to its owning project. Reject collisions and names over 63 bytes after composition. Authorize from the stored ownership record. [Object storage tenancy](0001-v1-architecture.md#8-object-storage)
+- Operation IDs use lowercase 36-byte hyphenated UUIDs in the form `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`, where each `x` is a hexadecimal digit.
+- Key and secret version IDs are canonical decimal integers in `1..18446744073709551615`, inclusive, with no leading zero. Secret version user aliases are 1–63-byte IDs starting with a letter and resolve to their assigned versions. Reserve `latest` for the newest enabled version. Resolve aliases before applying state, expiry and access checks. The resolved numeric version ID appears in the canonical name.
 
 ## Principals
 
-A principal is written `{kind}:{id}`.
+Individual principals and groups are written `{kind}:{id}`. Bindings also support the selectors below.
 
 | Kind | Form | Example |
 | --- | --- | --- |
@@ -46,8 +50,9 @@ A principal is written `{kind}:{id}`.
 | Service agent | `agent:{project}/{service}` | `agent:billing-prod/compute` |
 | Any authenticated cloudverve principal | `authenticated` | `authenticated` |
 
-- Principals are ASCII only. Emails are lowercased and trimmed.
-- In stored bindings, a service-account principal is bound to the account's UID, written `sa:{project}/{name}#{uid}`. Clients may omit `#{uid}` on write; the server resolves it. A binding to a deleted account renders as `deleted:sa:{project}/{name}#{uid}` and never matches.
+- Split once at the kind colon. Reject non-ASCII before trimming outer ASCII whitespace from a user or group email. Accept one unquoted dot-atom local part and one DNS domain. Reject `/`, `#` and `:` in the address. Limit the local part to 64 bytes and the address to 254 bytes, then lowercase. The identity provider must map each canonical address to one identity per kind.
+- Apply the resource project-ID and service-account name rules in principals. A workload subject is one 1–63-byte ID under the default ID rule. Agent services are `compute`, `storage` and `secrets`.
+- Only a service-account binding member accepts one `#` followed by a lowercase 36-byte hyphenated UUID. Resolve an omitted UID atomically with the binding write and reject a supplied UID that differs from the live account's UID. Store the member as `sa:{project}/{name}#{uid}`. A binding to a deleted account renders as `deleted:sa:{project}/{name}#{uid}` and never matches.
 - `authenticated` matches only principals issued by this cloudverve deployment, never externally federated identities.
 
 ## Permissions
@@ -61,25 +66,49 @@ Examples:
 - `kms:keys.encrypt`
 - `secrets:versions.access`
 
-The full registry lives in `cv-iam` and is the authority; tests assert that every role refers only to registered permissions.
+The role table defines the registered permission sets that `cv-iam` implements. Every permission in the table must be registered in `cv-iam` under its canonical spelling.
 
 ## Roles
 
-A role is written `{service}.{name}`, with the name in kebab case. v1 roles are predefined; custom roles are not offered.
+A role is written `{service}.{name}`, with the name in kebab case. Permission service `projects` uses role prefix `project`. v1 offers only the predefined roles below.
 
-| Role | Grants |
-| --- | --- |
-| `org.admin` | Organization policy, project create and delete, root-level service-account key administration |
-| `org.project-creator` | `projects:projects.create` |
-| `project.owner` | All permissions within the project |
-| `project.editor` | Create, update and delete on project resources. Excludes: policy changes, project deletion, VM tunnelling and serial console, secret payload access, KMS cryptographic use, service-account impersonation and key creation |
-| `project.viewer` | `get` and `list` on project resources. Excludes secret payloads and cryptographic use |
-| `iam.policy-admin` | Read and set the project IAM policy |
-| `iam.sa-admin`, `iam.sa-user`, `iam.sa-key-admin`, `iam.sa-token-creator` | Manage, act as, manage keys for, and mint tokens for service accounts |
-| `compute.admin`, `compute.vm-admin`, `compute.viewer`, `compute.tunnel-user` | Compute administration, VM lifecycle, read-only access, and tunnel access |
-| `storage.admin`, `storage.object-admin`, `storage.object-reader`, `storage.object-writer` | Bucket and object access |
-| `kms.admin`, `kms.key-user`, `kms.signer`, `kms.public-key-reader`, `kms.viewer` | Key administration, encrypt and decrypt, sign and verify, public-key retrieval, read-only access |
-| `secrets.admin`, `secrets.accessor`, `secrets.version-adder`, `secrets.viewer` | Secret administration, payload access, adding versions, read-only access |
+Bind `org.admin` and `org.project-creator` at `org`. Evaluate project creation there. Project and descendant-resource bindings cannot grant organization-level authority. `org.admin` can administer the organization policy, read organization operations, delete any project and administer service-account keys across projects. At project scope, `project.owner` can delete only the bound project. Project and resource grants apply at the bound resource and below it where the permission applies. Check collection requests at the collection's parent, using grants from its ancestors where applicable. When listing projects, return only projects for which the caller has `projects:projects.list`. Reject a binding whose role is invalid at the target scope.
+
+Each row specifies the complete permission set. Braces expand to one permission per verb, so `projects:projects.{get,list}` means `projects:projects.get` and `projects:projects.list`. A role referenced in the permission column contributes exactly its listed permissions. The binding scope always comes from the row being granted.
+
+| Role | Valid binding scopes | Exact permission set |
+| --- | --- | --- |
+| `org.admin` | `org` | `iam:policies.{get,set}`, `projects:projects.{create,delete}`, `iam:service-account-keys.{create,delete,disable,enable,get,list}`, `operations:operations.get` (organization operations) |
+| `org.project-creator` | `org` | `projects:projects.create` |
+| `project.owner` | Project | `project.editor`, `projects:projects.{delete,update}`, `iam.policy-admin`, `iam.sa-admin`, `iam.sa-user`, `iam.sa-key-admin`, `iam.sa-token-creator`, `compute.admin`, `compute.tunnel-user`, `storage.admin`, `kms.admin`, `kms.key-user`, `kms.signer`, `kms.public-key-reader`, `secrets.admin` |
+| `project.editor` | Project | `project.viewer`, `compute:disks.{create,delete,update}`, `compute:firewalls.{create,delete,update}`, `compute:networks.{create,delete,update}`, `compute:vms.{create,delete,update}`, `storage:buckets.{create,delete,update}`, `storage:objects.{create,delete,update}`, `kms:key-rings.create`, `kms:keys.{create,update}`, `secrets:secrets.{create,delete,update}` |
+| `project.viewer` | Project | `projects:projects.{get,list}`, `iam:policies.get`, `iam:roles.{get,list}`, `iam:service-accounts.{get,list}`, `iam:service-account-keys.{get,list}`, `compute.viewer`, `storage:buckets.{get,list}`, `storage.object-reader`, `kms.viewer`, `secrets.viewer`, `operations:operations.get` (project operations) |
+| `iam.policy-admin` | Project | `projects:projects.get`, `iam:policies.{get,set}` |
+| `iam.sa-admin` | Project, service account | `iam:service-accounts.{create,delete,disable,enable,get,get-policy,list,set-policy,update}` |
+| `iam.sa-user` | Project, service account | `iam:service-accounts.act-as` |
+| `iam.sa-key-admin` | Project, service account | `iam:service-account-keys.{create,delete,disable,enable,get,list}` |
+| `iam.sa-token-creator` | Project, service account | `iam:service-accounts.{mint-access-token,mint-id-token,sign-blob,sign-jwt}` |
+| `compute.admin` | Project, VM, disk | `compute.vm-admin`, `compute:firewalls.{create,delete,get,list,update}`, `compute:networks.{create,delete,update}` |
+| `compute.vm-admin` | Project, VM | `compute:disks.{create,delete,get,list,update,use}`, `compute:networks.{get,list,use}`, `compute:vms.{create,delete,get,get-policy,list,reset,serial,set-policy,start,stop,update}`, `compute:zones.{get,list}` |
+| `compute.viewer` | Project, VM, disk | `compute:disks.{get,list}`, `compute:firewalls.{get,list}`, `compute:networks.{get,list}`, `compute:vms.{get,list}`, `compute:zones.{get,list}` |
+| `compute.tunnel-user` | Project, VM | `compute:vms.tunnel` |
+| `storage.admin` | Project, bucket | `storage:buckets.{create,delete,get,get-policy,list,set-policy,update}`, `storage:multipart-uploads.{abort,create,list,list-parts}`, `storage.object-admin` |
+| `storage.object-admin` | Project, bucket | `storage:objects.{create,delete,get,list,update}`, `storage:object-versions.{delete,get,list}` |
+| `storage.object-reader` | Project, bucket | `storage:objects.{get,list}` |
+| `storage.object-writer` | Project, bucket | `storage:objects.create` |
+| `kms.admin` | Project, key ring, key | `kms.viewer`, `kms:import-jobs.create`, `kms:key-rings.{create,get-policy,set-policy}`, `kms:keys.{create,get-policy,import,set-policy,update}`, `kms:versions.{create,destroy,restore,update}` |
+| `kms.key-user` | Project, key ring, key | `kms:keys.{decrypt,encrypt}` |
+| `kms.signer` | Project, key ring, key | `kms:keys.{generate-mac,sign,verify-mac}` |
+| `kms.public-key-reader` | Project, key ring, key | `kms:versions.get-public-key` |
+| `kms.viewer` | Project, key ring, key | `kms:import-jobs.get`, `kms:key-rings.{get,list}`, `kms:keys.{get,list}`, `kms:versions.{get,list}` |
+| `secrets.admin` | Project, secret | `secrets.viewer`, `secrets.accessor`, `secrets.version-adder`, `secrets:secrets.{create,delete,get-policy,set-policy,update}`, `secrets:versions.{destroy,disable,enable}` |
+| `secrets.accessor` | Project, secret | `secrets:versions.access` |
+| `secrets.version-adder` | Project, secret | `secrets:versions.add` |
+| `secrets.viewer` | Project, secret | `secrets:secrets.{get,list}`, `secrets:versions.{get,list}` |
+
+`project.editor` includes `project.viewer` plus the explicitly listed resource-management permissions. It grants no policy writes, project deletion, tunnel or serial access, secret payload reads, cryptographic use, service-account impersonation, token minting, signing or service-account credential management. Service-account key reads expose only metadata. New permissions require explicit inclusion.
+
+`kms.signer` grants asymmetric signing and MAC generation and verification. Asymmetric verification uses a separately retrieved public key. `kms.public-key-reader` grants retrieval for enabled asymmetric versions.
 
 ## Enumerated values
 
@@ -91,15 +120,21 @@ API enum values are kebab case.
 | Key version state | `enabled`, `disabled`, `destroy-scheduled`, `destroyed` |
 | Key protection | `software` |
 | Secret version state | `enabled`, `disabled`, `destroyed` |
+| Secret replication | `automatic`, `user-managed` |
 | Operation state | `pending`, `running`, `done` |
 
-Error responses use gRPC status names (for example `INVALID_ARGUMENT` and `PERMISSION_DENIED`) as their `status` field, with the matching HTTP code.
+The gRPC `status` field uses protocol-defined uppercase names such as `INVALID_ARGUMENT`, `PERMISSION_DENIED` and `RESOURCE_EXHAUSTED`, with the matching HTTP code. Error reasons use kebab case, such as `insufficient-capacity`.
 
 ## Tokens
 
-The access token `sub` claim is the canonical principal string, for example `sa:billing-prod/exporter`. Service-account tokens also carry `cv_uid` and `cv_epoch`.
+The access token `sub` claim identifies a live individual principal using its canonical principal string, such as `sa:billing-prod/exporter`. Require `cv_uid` and `cv_epoch` in service-account tokens and validate both against the current account. `authenticated` and `deleted:` forms are binding selectors only.
 
 ## Verification
 
-- `cv-iam` tests parse and render every principal kind, reject non-ASCII input and malformed forms, and assert the role catalogue's permission references.
-- An identifier-format test fails CI if a role, permission or enum value doesn't match the syntax above.
+- `cv-iam` tests parse and render every principal kind and binding selector, reject non-ASCII input and malformed forms, and verify service-account UID binding and token checks.
+- CI checks the exact registered permission sets, each predefined role's valid binding scopes, the editor exclusions and rejection of legacy spellings.
+- Identifier-format tests cover complete resource templates, ID limits, version and alias resolution, enum values and the protocol spelling of `status`.
+
+## Revisions
+
+2026-12-02 — Accepted after review with explicit role grants and scopes, canonical resource and principal validation, and storage and key naming rules.
