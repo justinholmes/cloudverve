@@ -3,6 +3,8 @@
 pub mod auth;
 pub mod error;
 pub mod expiry;
+#[cfg(feature = "iam")]
+pub mod iam_routes;
 pub mod idempotency;
 pub mod operations;
 pub mod router;

@@ -28,6 +28,8 @@ pub enum PolicyError {
     UnsupportedVersion(u32),
     #[error("unknown role {0}")]
     UnknownRole(String),
+    #[error("wildcard members are forbidden for role {0}")]
+    WildcardMember(String),
     #[error("invalid member for role {role}: {source}")]
     InvalidMember {
         role: String,
@@ -47,9 +49,18 @@ impl Policy {
 
         let mut bindings = Vec::with_capacity(self.bindings.len());
         for binding in &self.bindings {
-            if role(&binding.role).is_none() {
-                return Err(PolicyError::UnknownRole(binding.role.clone()));
-            }
+            let role = role(&binding.role)
+                .ok_or_else(|| PolicyError::UnknownRole(binding.role.clone()))?;
+            let requires_explicit_members = role.permissions.iter().any(|permission| {
+                permission.ends_with(".setIamPolicy")
+                    || matches!(
+                        *permission,
+                        "iam.serviceAccountKeys.create"
+                            | "iam.serviceAccounts.actAs"
+                            | "iam.serviceAccounts.getAccessToken"
+                            | "iam.serviceAccounts.signJwt"
+                    )
+            });
 
             let mut seen = HashSet::new();
             let mut members = Vec::with_capacity(binding.members.len());
@@ -61,6 +72,9 @@ impl Policy {
                             role: binding.role.clone(),
                             source,
                         })?;
+                if requires_explicit_members && member.is_wildcard() {
+                    return Err(PolicyError::WildcardMember(binding.role.clone()));
+                }
                 if seen.insert(member.clone()) {
                     members.push(member);
                 }

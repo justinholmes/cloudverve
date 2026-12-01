@@ -173,6 +173,11 @@ pub struct SweepLease<S: ?Sized> {
 }
 
 impl<S: MetaStore + ?Sized> SweepLease<S> {
+    /// Requires that this lease still owns the lock when a transaction commits.
+    pub fn fence(&self) -> Compare {
+        Compare::ModRevision(LOCK_KEY.to_vec(), self.revision)
+    }
+
     pub async fn release(self) -> Result<(), ApiError> {
         match self.store.lease_revoke(self.id).await {
             Ok(()) | Err(MetaError::LeaseNotFound(_)) => Ok(()),
@@ -194,7 +199,7 @@ impl<S: MetaStore + ?Sized> SweepLease<S> {
             let record = self.store.get(&key).await?;
             let revision = record.as_ref().map_or(0, |entry| entry.mod_revision);
             let compares = vec![
-                Compare::ModRevision(LOCK_KEY.to_vec(), self.revision),
+                self.fence(),
                 Compare::ModRevision(index.key.clone(), index.mod_revision),
                 Compare::ModRevision(key.clone(), revision),
             ];

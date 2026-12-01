@@ -21,6 +21,7 @@ pub struct ApiState<S: ?Sized> {
     operations: Operations<S>,
     verifier: Arc<dyn TokenVerifier>,
     policies: Arc<dyn PolicySource>,
+    legacy_creation_parent: Option<&'static str>,
 }
 
 impl<S: ?Sized> Clone for ApiState<S> {
@@ -29,6 +30,7 @@ impl<S: ?Sized> Clone for ApiState<S> {
             operations: self.operations.clone(),
             verifier: self.verifier.clone(),
             policies: self.policies.clone(),
+            legacy_creation_parent: self.legacy_creation_parent,
         }
     }
 }
@@ -43,7 +45,14 @@ impl<S: MetaStore + ?Sized> ApiState<S> {
             operations: Operations::new(store),
             verifier,
             policies,
+            legacy_creation_parent: None,
         }
+    }
+
+    /// Restrict legacy creation operations without submitter metadata to organization operators.
+    pub fn with_legacy_creation_parent(mut self, project: &'static str) -> Self {
+        self.legacy_creation_parent = Some(project);
+        self
     }
 }
 
@@ -77,10 +86,16 @@ async fn get_operation<S: MetaStore + ?Sized>(
         return Err(invalid_name());
     }
     let target = format!("projects/{project}");
+    let (permission_target, permission) = if state.legacy_creation_parent == Some(project.as_str())
+    {
+        ("organizations/root", "resourcemanager.projects.create")
+    } else {
+        (target.as_str(), GET_OPERATION_PERMISSION)
+    };
     authorize(
         &principal,
-        &target,
-        GET_OPERATION_PERMISSION,
+        permission_target,
+        permission,
         state.policies.as_ref(),
     )
     .await?;

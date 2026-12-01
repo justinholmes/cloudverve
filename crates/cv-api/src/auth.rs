@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use async_trait::async_trait;
 use axum::{
@@ -8,12 +8,15 @@ use axum::{
     response::Response,
 };
 
+use cv_meta::Compare;
+
 use crate::ApiError;
 
 /// The caller identity established by a verified token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedPrincipal {
     pub member: String,
+    pub credential_epoch: u64,
 }
 
 #[async_trait]
@@ -33,12 +36,52 @@ pub trait PolicySource: Send + Sync {
         resource_name: &str,
         permission: &str,
     ) -> PolicyDecision;
+
+    /// Authorizes a write and returns comparisons that must hold at commit.
+    /// Store-backed adapters return the caller and policy versions used by the decision.
+    async fn authorize_mutation(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        resource_name: &str,
+        permission: &str,
+    ) -> Result<Vec<Compare>, ApiError> {
+        permission_result(
+            self.has_permission(principal, resource_name, permission)
+                .await,
+        )?;
+        Ok(Vec::new())
+    }
+
+    /// Returns the requested permissions that effective policy grants.
+    async fn granted_permissions(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        resource_name: &str,
+        wanted: &[&str],
+    ) -> Result<BTreeSet<String>, ApiError> {
+        let mut granted = BTreeSet::new();
+        for permission in wanted {
+            match self
+                .has_permission(principal, resource_name, permission)
+                .await
+            {
+                PolicyDecision::Allow => {
+                    granted.insert((*permission).to_owned());
+                }
+                PolicyDecision::Deny => {}
+                PolicyDecision::Unauthenticated => return Err(invalid_bearer()),
+                PolicyDecision::Unavailable => return Err(policy_unavailable()),
+            }
+        }
+        Ok(granted)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PolicyDecision {
     Allow,
     Deny,
+    Unauthenticated,
     Unavailable,
 }
 
@@ -48,9 +91,8 @@ pub async fn authenticate(
     mut request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    let unauthenticated = || ApiError::Unauthenticated("Valid bearer token required".into());
-    let token = bearer_token(request.headers()).ok_or_else(unauthenticated)?;
-    let principal = verifier.verify(token).await.ok_or_else(unauthenticated)?;
+    let token = bearer_token(request.headers()).ok_or_else(invalid_bearer)?;
+    let principal = verifier.verify(token).await.ok_or_else(invalid_bearer)?;
     request.extensions_mut().insert(principal);
     Ok(next.run(request).await)
 }
@@ -76,14 +118,27 @@ pub async fn authorize(
     permission: &str,
     policies: &dyn PolicySource,
 ) -> Result<(), ApiError> {
-    match policies
-        .has_permission(principal, resource_name, permission)
-        .await
-    {
+    permission_result(
+        policies
+            .has_permission(principal, resource_name, permission)
+            .await,
+    )
+}
+
+fn permission_result(decision: PolicyDecision) -> Result<(), ApiError> {
+    match decision {
         PolicyDecision::Allow => Ok(()),
         PolicyDecision::Deny => Err(ApiError::PermissionDenied("Permission denied".into())),
-        PolicyDecision::Unavailable => {
-            Err(ApiError::Unavailable("Policy service unavailable".into()))
-        }
+        PolicyDecision::Unauthenticated => Err(invalid_bearer()),
+        PolicyDecision::Unavailable => Err(policy_unavailable()),
     }
+}
+
+/// Fixed response for bearer credentials that cannot authenticate the request.
+pub fn invalid_bearer() -> ApiError {
+    ApiError::Unauthenticated("Valid bearer token required".into())
+}
+
+fn policy_unavailable() -> ApiError {
+    ApiError::Unavailable("Policy service unavailable".into())
 }

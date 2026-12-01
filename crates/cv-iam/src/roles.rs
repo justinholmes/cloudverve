@@ -85,6 +85,10 @@ fn is_read(permission: &str) -> bool {
     permission.ends_with(".get") || permission.ends_with(".list")
 }
 
+fn is_service_account_key_permission(permission: &str) -> bool {
+    permission.starts_with("iam.serviceAccountKeys.")
+}
+
 const VIEWER_PERMISSIONS: &[&str] = &[
     "cloudkms.cryptoKeys.get",
     "cloudkms.cryptoKeys.list",
@@ -121,8 +125,34 @@ const VIEWER_PERMISSIONS: &[&str] = &[
     "storage.objects.list",
 ];
 
-const DEFINITIONS: [RoleDefinition; 20] = [
-    RoleDefinition::from_registry("roles/owner", "Owner", |_| true),
+const DEFINITIONS: [RoleDefinition; 22] = [
+    RoleDefinition::from_registry("roles/owner", "Owner", |permission| {
+        !matches!(
+            permission,
+            "resourcemanager.projects.create"
+                | "resourcemanager.organizations.getIamPolicy"
+                | "resourcemanager.organizations.setIamPolicy"
+        )
+    }),
+    RoleDefinition::from_registry(
+        crate::ORGANIZATION_ADMIN,
+        "Organization Admin",
+        |permission| {
+            is_service_account_key_permission(permission)
+                || matches!(
+                    permission,
+                    "resourcemanager.organizations.getIamPolicy"
+                        | "resourcemanager.organizations.setIamPolicy"
+                        | "resourcemanager.projects.create"
+                        | "resourcemanager.projects.delete"
+                )
+        },
+    ),
+    RoleDefinition::explicit(
+        crate::PROJECT_CREATOR,
+        "Project Creator",
+        &["resourcemanager.projects.create"],
+    ),
     // Cloudverve Editor is intentionally stricter than GCP's legacy Editor. It inherits
     // Viewer and adds resource management through an explicit allowlist. Project deletion,
     // policy writes, tunnel and serial access, secret payload reads, cryptographic use,
@@ -196,7 +226,7 @@ const DEFINITIONS: [RoleDefinition; 20] = [
     RoleDefinition::from_registry(
         "roles/iam.serviceAccountKeyAdmin",
         "Service Account Key Admin",
-        |permission| permission.starts_with("iam.serviceAccountKeys."),
+        is_service_account_key_permission,
     ),
     RoleDefinition::explicit(
         "roles/iam.serviceAccountTokenCreator",
@@ -290,6 +320,8 @@ mod tests {
     fn catalogue_permissions_all_registered() {
         let names = [
             "roles/owner",
+            crate::ORGANIZATION_ADMIN,
+            crate::PROJECT_CREATOR,
             "roles/editor",
             "roles/viewer",
             "roles/resourcemanager.projectIamAdmin",

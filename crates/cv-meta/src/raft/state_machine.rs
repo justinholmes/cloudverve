@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     io::{self, Write},
-    ops::Bound::{Excluded, Included, Unbounded},
+    ops::Bound::{self, Excluded, Included, Unbounded},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -131,12 +131,26 @@ impl RedbStateMachine {
         prefix: &[u8],
         limit: usize,
     ) -> Result<(Vec<KeyValue>, Revision), MetaError> {
-        apply::validate_prefix(prefix)?;
+        let start = crate::range_start(prefix, None)?;
+        self.range_from(prefix, start, limit)
+    }
+
+    pub(crate) fn range_from(
+        &self,
+        prefix: &[u8],
+        start: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<(Vec<KeyValue>, Revision), MetaError> {
         let txn = self.db.begin_read().map_err(storage_error)?;
         let state = StateMeta::read(&txn.open_table(META).map_err(storage_error)?)
             .map_err(storage_error)?;
-        let entries = kv_rows(&txn.open_table(KV).map_err(storage_error)?, prefix, limit)
-            .map_err(storage_error)?;
+        let entries = kv_rows(
+            &txn.open_table(KV).map_err(storage_error)?,
+            prefix,
+            start,
+            limit,
+        )
+        .map_err(storage_error)?;
         Ok((entries, state.revision))
     }
 
@@ -793,11 +807,12 @@ impl ApplyStorage for ApplyTables<'_> {
 fn kv_rows(
     table: &impl ReadableTable<&'static [u8], &'static [u8]>,
     prefix: &[u8],
+    start: Bound<&[u8]>,
     limit: usize,
 ) -> io::Result<Vec<KeyValue>> {
     let mut entries = Vec::new();
     for row in table
-        .range((Included(prefix), Unbounded))
+        .range((start, Unbounded))
         .map_err(io::Error::other)?
         .take(limit)
     {

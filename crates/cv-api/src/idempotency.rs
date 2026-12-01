@@ -1,11 +1,12 @@
 //! Atomic mutation and replay storage under `/api/idem/`.
 
 use std::{
+    future::Future,
     sync::Arc,
     time::{Duration, SystemTime},
 };
 
-use cv_meta::{Compare, MetaStore, Op};
+use cv_meta::{Compare, MetaStore, Op, Revision};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
 use sha2::{Digest, Sha256};
@@ -34,6 +35,7 @@ pub struct CanonicalRequest {
     request_id: Uuid,
     target: String,
     hash: [u8; 32],
+    previous_hash: Option<[u8; 32]>,
 }
 
 impl CanonicalRequest {
@@ -53,7 +55,19 @@ impl CanonicalRequest {
             request_id,
             target,
             hash,
+            previous_hash: None,
         })
+    }
+
+    /// Preserve exact replays when an RPC moves to a different canonical parent.
+    #[cfg(feature = "iam")]
+    pub(crate) fn with_previous_target(
+        mut self,
+        target: &str,
+        payload: Value,
+    ) -> Result<Self, ApiError> {
+        self.previous_hash = Some(Self::new(self.request_id, target, payload)?.hash);
+        Ok(self)
     }
 
     fn key(&self, scope: &IdemScope) -> Result<Vec<u8>, ApiError> {
@@ -132,6 +146,24 @@ impl<S: MetaStore + ?Sized> Idempotency<S> {
         conflict: ApiError,
         plan: impl FnOnce() -> Result<MutationPlan<T>, ApiError>,
     ) -> Result<T, ApiError> {
+        self.execute_with_revision(scope, request, conflict, || async { plan() })
+            .await
+            .map(|(result, _)| result)
+    }
+
+    /// Supports asynchronous planning and returns the original commit revision on replay.
+    /// The revision can be used for a result field, such as an etag, that is only known at commit.
+    pub async fn execute_with_revision<T, F>(
+        &self,
+        scope: &IdemScope,
+        request: &CanonicalRequest,
+        conflict: ApiError,
+        plan: impl FnOnce() -> F,
+    ) -> Result<(T, Revision), ApiError>
+    where
+        T: Serialize + DeserializeOwned,
+        F: Future<Output = Result<MutationPlan<T>, ApiError>>,
+    {
         tokio::time::timeout(
             EXECUTION_TIMEOUT,
             self.execute_inner(scope, request, conflict, plan),
@@ -140,20 +172,39 @@ impl<S: MetaStore + ?Sized> Idempotency<S> {
         .map_err(|_| ApiError::Unavailable("Idempotent transaction timed out".into()))?
     }
 
-    async fn execute_inner<T: Serialize + DeserializeOwned>(
+    /// Tests for an exact, unexpired deletion receipt scoped to the same verified identity.
+    /// A different request using the ID cannot use this receipt as authorization.
+    #[cfg(feature = "iam")]
+    pub(crate) async fn has_delete_receipt(
+        &self,
+        scope: &IdemScope,
+        request: &CanonicalRequest,
+    ) -> Result<bool, ApiError> {
+        match self.replay::<()>(&request.key(scope)?, request).await {
+            Ok(result) => Ok(result.is_some()),
+            Err(ApiError::Aborted(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn execute_inner<T, F>(
         &self,
         scope: &IdemScope,
         request: &CanonicalRequest,
         conflict: ApiError,
-        plan: impl FnOnce() -> Result<MutationPlan<T>, ApiError>,
-    ) -> Result<T, ApiError> {
+        plan: impl FnOnce() -> F,
+    ) -> Result<(T, Revision), ApiError>
+    where
+        T: Serialize + DeserializeOwned,
+        F: Future<Output = Result<MutationPlan<T>, ApiError>>,
+    {
         let key = request.key(scope)?;
-        if let Some(replay) = self.replay(&key, &request.hash).await? {
+        if let Some(replay) = self.replay(&key, request).await? {
             return Ok(replay);
         }
-        let mut plan = match plan() {
+        let mut plan = match plan().await {
             Ok(plan) => plan,
-            Err(error) => return self.replay(&key, &request.hash).await?.ok_or(error),
+            Err(error) => return self.replay(&key, request).await?.ok_or(error),
         };
         if plan.ops.iter().any(touches_reserved_key) {
             return Err(ApiError::InvalidArgument(
@@ -176,18 +227,18 @@ impl<S: MetaStore + ?Sized> Idempotency<S> {
         plan.ops.push(index_put(expires_at, &key)?);
         plan.ops.push(put(key.clone(), value));
         let failure = match self.store.txn(plan.compares, plan.ops, vec![]).await {
-            Ok(committed) if committed.succeeded => return Ok(result),
+            Ok(committed) if committed.succeeded => return Ok((result, committed.revision)),
             Ok(_) => conflict,
             Err(error) => error.into(),
         };
-        self.replay(&key, &request.hash).await?.ok_or(failure)
+        self.replay(&key, request).await?.ok_or(failure)
     }
 
     async fn replay<T: DeserializeOwned>(
         &self,
         key: &[u8],
-        hash: &[u8; 32],
-    ) -> Result<Option<T>, ApiError> {
+        request: &CanonicalRequest,
+    ) -> Result<Option<(T, Revision)>, ApiError> {
         for _ in 0..3 {
             let Some(entry) = self.store.get(key).await? else {
                 return Ok(None);
@@ -195,12 +246,13 @@ impl<S: MetaStore + ?Sized> Idempotency<S> {
             let record: Record<&RawValue> = serde_json::from_slice(&entry.value)
                 .map_err(|_| ApiError::Internal("Invalid idempotency record".into()))?;
             if record.expires_at > unix_ms(SystemTime::now())? {
-                if record.hash != *hash {
+                if record.hash != request.hash && Some(record.hash) != request.previous_hash {
                     return Err(ApiError::Aborted(
                         "Request ID already used for a different request".into(),
                     ));
                 }
-                return decode_result(record.result).map(Some);
+                return decode_result(record.result)
+                    .map(|result| Some((result, entry.mod_revision)));
             }
             let index = index_key(record.expires_at, key)?;
             let cleared = self

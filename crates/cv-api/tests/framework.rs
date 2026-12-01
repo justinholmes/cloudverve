@@ -34,6 +34,7 @@ impl TokenVerifier for ExampleVerifier {
     async fn verify(&self, token: &str) -> Option<AuthenticatedPrincipal> {
         self.0.fetch_add(1, Ordering::Relaxed);
         (token == TOKEN).then(|| AuthenticatedPrincipal {
+            credential_epoch: 0,
             member: MEMBER.into(),
         })
     }

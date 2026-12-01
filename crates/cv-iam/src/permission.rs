@@ -40,6 +40,8 @@ pub fn permission_registry() -> &'static BTreeSet<&'static str> {
 
 static REGISTRY: LazyLock<BTreeSet<&'static str>> = LazyLock::new(|| {
     BTreeSet::from([
+        "resourcemanager.organizations.getIamPolicy",
+        "resourcemanager.organizations.setIamPolicy",
         "resourcemanager.projects.create",
         "resourcemanager.projects.delete",
         "resourcemanager.projects.get",
@@ -47,6 +49,7 @@ static REGISTRY: LazyLock<BTreeSet<&'static str>> = LazyLock::new(|| {
         "resourcemanager.projects.list",
         "resourcemanager.projects.setIamPolicy",
         "resourcemanager.projects.update",
+        "longrunning.operations.get",
         "iam.roles.get",
         "iam.roles.list",
         "iam.serviceAccounts.actAs",

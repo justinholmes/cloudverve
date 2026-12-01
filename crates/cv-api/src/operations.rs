@@ -50,12 +50,40 @@ pub enum OperationUpdate {
     Failed(ApiError),
 }
 
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub(crate) struct PendingWork {
+    pub submitted_at_ms: u64,
+    pub retry_at_ms: u64,
+    attempts: u32,
+}
+
+impl PendingWork {
+    #[cfg(feature = "iam")]
+    fn new(now_ms: u64) -> Self {
+        Self {
+            submitted_at_ms: now_ms,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(feature = "iam")]
+    fn back_off(&mut self, now_ms: u64) {
+        let seconds = (1_u64 << self.attempts.min(9)).min(300);
+        self.attempts = self.attempts.saturating_add(1);
+        self.retry_at_ms = now_ms.saturating_add(seconds * 1000);
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct OperationRecord {
     #[serde(flatten)]
     operation: Operation,
     #[serde(default)]
     target: Option<String>,
+    #[serde(default)]
+    submitter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_work: Option<PendingWork>,
     #[serde(default)]
     replay_until_ms: u64,
     #[serde(default)]
@@ -111,17 +139,52 @@ impl<S: MetaStore + ?Sized> Operations<S> {
         let project = target_project(target).ok_or_else(|| {
             ApiError::InvalidArgument("Operation target must belong to a project".into())
         })?;
+        self.plan_create_at(&format!("projects/{project}"), target, metadata, None)
+    }
+
+    #[cfg(feature = "iam")]
+    pub(crate) fn plan_create_organization(
+        &self,
+        metadata: Option<Value>,
+        submitter: String,
+    ) -> Result<MutationPlan<Operation>, ApiError> {
+        self.plan_create_at(
+            "organizations/root",
+            "organizations/root",
+            metadata,
+            Some(submitter),
+        )
+    }
+
+    fn plan_create_at(
+        &self,
+        parent: &str,
+        target: &str,
+        metadata: Option<Value>,
+        submitter: Option<String>,
+    ) -> Result<MutationPlan<Operation>, ApiError> {
         let operation = Operation {
-            name: format!("projects/{project}/operations/{}", Uuid::new_v4()),
+            name: format!("{parent}/operations/{}", Uuid::new_v4()),
             done: false,
             error: None,
             response: None,
             metadata,
         };
         let key = operation_key(&operation.name)?;
+        let pending_work = submitter
+            .as_ref()
+            .map(|_| {
+                unix_ms(SystemTime::now()).map(|submitted_at_ms| PendingWork {
+                    submitted_at_ms,
+                    ..PendingWork::default()
+                })
+            })
+            .transpose()?;
         let record = OperationRecord {
             operation: operation.clone(),
+            pending_work,
             target: Some(target.into()),
+            submitter,
             replay_until_ms: 0,
             expires_at_ms: None,
         };
@@ -169,6 +232,25 @@ impl<S: MetaStore + ?Sized> Operations<S> {
         metadata: Option<Value>,
         update: OperationUpdate,
     ) -> Result<Operation, ApiError> {
+        let plan = self.plan_update(name, metadata, update).await?;
+        if plan.ops.is_empty() {
+            return Ok(plan.result);
+        }
+        self.store
+            .txn(plan.compares, plan.ops, vec![])
+            .await?
+            .succeeded
+            .then_some(plan.result)
+            .ok_or_else(|| ApiError::Aborted("Operation changed during update".into()))
+    }
+
+    /// Plan an operation transition to commit with its effects and the worker's lease fence.
+    pub async fn plan_update(
+        &self,
+        name: &str,
+        metadata: Option<Value>,
+        update: OperationUpdate,
+    ) -> Result<MutationPlan<Operation>, ApiError> {
         let key = operation_key(name)?;
         let (mut record, entry) = self.read(&key).await?;
         let (done, error, response) = match update {
@@ -183,8 +265,13 @@ impl<S: MetaStore + ?Sized> Operations<S> {
             response,
             metadata,
         };
+        let compares = vec![Compare::ModRevision(key.clone(), entry.mod_revision)];
         if operation == record.operation {
-            return Ok(operation);
+            return Ok(MutationPlan {
+                compares,
+                ops: vec![],
+                result: operation,
+            });
         }
         if record.operation.done {
             return Err(ApiError::Aborted("Operation is already complete".into()));
@@ -192,21 +279,17 @@ impl<S: MetaStore + ?Sized> Operations<S> {
         record.operation = operation.clone();
         let mut ops = Vec::new();
         if done {
+            record.pending_work = None;
             let expires = deadline(SystemTime::now(), self.retention)?.max(record.replay_until_ms);
             record.expires_at_ms = Some(expires);
             ops.push(index_put(expires, &key)?);
         }
         ops.push(put(key.clone(), record.encode()?));
-        self.store
-            .txn(
-                vec![Compare::ModRevision(key, entry.mod_revision)],
-                ops,
-                vec![],
-            )
-            .await?
-            .succeeded
-            .then_some(operation)
-            .ok_or_else(|| ApiError::Aborted("Operation changed during update".into()))
+        Ok(MutationPlan {
+            compares,
+            ops,
+            result: operation,
+        })
     }
 
     pub async fn get(&self, name: &str) -> Result<Operation, ApiError> {
@@ -220,6 +303,46 @@ impl<S: MetaStore + ?Sized> Operations<S> {
     ) -> Result<(Operation, Option<String>), ApiError> {
         let (record, _) = self.read(&operation_key(name)?).await?;
         Ok((record.operation, record.target))
+    }
+
+    #[cfg(feature = "iam")]
+    pub(crate) async fn get_with_submitter(
+        &self,
+        name: &str,
+    ) -> Result<(Operation, Option<String>), ApiError> {
+        let (record, _) = self.read(&operation_key(name)?).await?;
+        Ok((record.operation, record.submitter))
+    }
+
+    #[cfg(feature = "iam")]
+    pub(crate) async fn work_state(
+        &self,
+        name: &str,
+    ) -> Result<(Operation, Option<PendingWork>), ApiError> {
+        let (record, _) = self.read(&operation_key(name)?).await?;
+        Ok((record.operation, record.pending_work))
+    }
+
+    #[cfg(feature = "iam")]
+    pub(crate) async fn plan_retry(
+        &self,
+        name: &str,
+        now_ms: u64,
+    ) -> Result<Option<MutationPlan<()>>, ApiError> {
+        let key = operation_key(name)?;
+        let (mut record, entry) = self.read(&key).await?;
+        if record.operation.done {
+            return Ok(None);
+        }
+        record
+            .pending_work
+            .get_or_insert_with(|| PendingWork::new(now_ms))
+            .back_off(now_ms);
+        Ok(Some(MutationPlan {
+            compares: vec![Compare::ModRevision(key.clone(), entry.mod_revision)],
+            ops: vec![put(key, record.encode()?)],
+            result: (),
+        }))
     }
 
     async fn read(&self, key: &[u8]) -> Result<(OperationRecord, KeyValue), ApiError> {
@@ -255,10 +378,17 @@ pub(crate) fn retain_for_replay<T>(
             .any(|compare| matches!(compare, Compare::Missing(expected) if expected == key));
         let reference = plan.compares.iter().any(|compare| matches!(compare, Compare::Value(expected, contents) if expected == key && contents == value))
             && plan.compares.iter().any(|compare| matches!(compare, Compare::ModRevision(expected, _) if expected == key));
-        let parent_matches = project_operation(&record.operation.name)
-            .map_or(reference, |(project, _)| {
+        let parent_matches = if organization_operation(&record.operation.name).is_some() {
+            target == "organizations/root"
+                && record
+                    .submitter
+                    .as_ref()
+                    .is_some_and(|caller| !caller.is_empty())
+        } else {
+            project_operation(&record.operation.name).map_or(reference, |(project, _)| {
                 Some(project) == target_project(target)
-            });
+            })
+        };
         if lease.is_some()
             || !seen.insert(key.clone())
             || operation_key(&record.operation.name)? != *key
@@ -296,11 +426,18 @@ fn operation_key(name: &str) -> Result<Vec<u8>, ApiError> {
     if let Some((project, id)) = project_operation(name) {
         return Ok(format!("/api/operations/{project}/{id}").into_bytes());
     }
+    if let Some(id) = organization_operation(name) {
+        return Ok(format!("/api/operations/organizations/root/{id}").into_bytes());
+    }
     // Keep existing operation records readable by workers using the original name.
     name.strip_prefix("operations/")
         .and_then(|id| Uuid::parse_str(id).ok())
         .map(|id| format!("/api/operations/{id}").into_bytes())
         .ok_or_else(|| ApiError::InvalidArgument("Invalid operation name".into()))
+}
+
+fn organization_operation(name: &str) -> Option<Uuid> {
+    Uuid::parse_str(name.strip_prefix("organizations/root/operations/")?).ok()
 }
 
 fn project_operation(name: &str) -> Option<(&str, Uuid)> {

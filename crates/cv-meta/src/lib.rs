@@ -41,6 +41,23 @@ pub trait MetaStore: Send + Sync {
         limit: usize,
     ) -> Result<(Vec<KeyValue>, Revision), MetaError>;
 
+    /// Lists one bounded page after an exclusive cursor within the prefix.
+    async fn range_after(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<(Vec<KeyValue>, Revision), MetaError> {
+        range_start(prefix, after)?;
+        let Some(after) = after else {
+            return self.range(prefix, limit).await;
+        };
+        let (mut entries, revision) = self.range(prefix, usize::MAX).await?;
+        entries.retain(|entry| entry.key.as_slice() > after);
+        entries.truncate(limit);
+        Ok((entries, revision))
+    }
+
     /// Inserts or replaces a key, optionally attaching it to a lease.
     async fn put(
         &self,
@@ -80,4 +97,23 @@ pub trait MetaStore: Send + Sync {
     /// stream item, re-list the prefix and watch from the new snapshot revision plus one.
     /// On store shutdown, the stream can drain buffered batches before a terminal `Unavailable` or `Compacted`.
     async fn watch(&self, prefix: &[u8], from: Revision) -> Result<WatchStream, MetaError>;
+}
+
+fn range_start<'a>(
+    prefix: &'a [u8],
+    after: Option<&'a [u8]>,
+) -> Result<std::ops::Bound<&'a [u8]>, MetaError> {
+    use std::ops::Bound::{Excluded, Included};
+
+    apply::validate_prefix(prefix)?;
+    match after {
+        Some(after) if after.starts_with(prefix) => {
+            apply::validate_key(after)?;
+            Ok(Excluded(after))
+        }
+        Some(_) => Err(MetaError::InvalidArgument(
+            "range cursor must match prefix".into(),
+        )),
+        None => Ok(Included(prefix)),
+    }
 }
