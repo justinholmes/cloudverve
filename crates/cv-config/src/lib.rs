@@ -5,7 +5,7 @@ use serde::{
     Serialize,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -23,7 +23,11 @@ pub enum ConfigError {
         message: String,
     },
     #[error("invalid environment override {var}: {message}")]
-    Env { var: String, message: String },
+    Env {
+        /// The variable name, or a comma-separated list when the field is unknown.
+        var: String,
+        message: String,
+    },
 }
 
 /// Applies a TOML file and then environment overrides to `T::default()`.
@@ -33,6 +37,9 @@ pub enum ConfigError {
 /// Environment keys must use uppercase ASCII, with `__` separating nested
 /// keys. For example, `CV_META__DATA_DIR` sets `meta.data_dir`. Existing string
 /// values take the environment text verbatim. Other values can use TOML syntax.
+///
+/// If Serde reports an error without a field path after buffering values, the
+/// error lists the environment variables that contributed to that subtree.
 ///
 /// Use `#[serde(deny_unknown_fields)]` on configuration structs and nested
 /// structs to reject unrecognized fields.
@@ -68,17 +75,18 @@ fn load_with_env<T: DeserializeOwned + Default + Serialize>(
         message,
     };
     let defaults = Table::try_from(T::default()).map_err(|error| parse_error(error.to_string()))?;
-    let mut config = defaults.clone();
+    let mut env_layer = Table::new();
     let mut overrides = EnvOverrides::default();
 
-    if let Some(path) = path {
+    let file = if let Some(path) = path {
         let contents = fs::read_to_string(path).map_err(|source| ConfigError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        let file = toml::from_str(&contents).map_err(|error| parse_error(error.to_string()))?;
-        merge(&mut config, file);
-    }
+        toml::from_str(&contents).map_err(|error| parse_error(error.to_string()))?
+    } else {
+        Table::new()
+    };
 
     for (var, raw) in env.iter().filter(|(var, _)| has_prefix(var, env_prefix)) {
         let env_error = |message| ConfigError::Env {
@@ -97,48 +105,66 @@ fn load_with_env<T: DeserializeOwned + Default + Serialize>(
             return Err(env_error("expected uppercase keys separated by __".into()));
         }
 
-        let mut table = &mut config;
+        let mut table = &mut env_layer;
+        let mut file_table = Some(&file);
         let mut default_table = Some(&defaults);
         let mut sources = &mut overrides;
         let key = suffix.to_ascii_lowercase();
         let mut sections = key.split("__").peekable();
         while let Some(section) = sections.next() {
             let default = default_table.and_then(|table| table.get(section));
+            let file_value = file_table.and_then(|table| table.get(section));
             sources = sources.children.entry(section.to_owned()).or_default();
             if sections.peek().is_none() {
-                sources.literal = table.get(section).is_some_and(Value::is_str)
+                let literal = table.get(section).or(file_value).is_some_and(Value::is_str)
                     || default.is_some_and(Value::is_str);
                 let value = if default.is_some_and(Value::is_str) {
                     Value::String(raw.clone())
                 } else {
                     parse_env_value(raw).unwrap_or_else(|| Value::String(raw.clone()))
                 };
-                table.insert(section.to_owned(), value);
-                sources.var = Some(var);
+                *sources = EnvOverrides::for_value(var, &value);
                 sources.raw = Some(raw);
+                sources.literal = literal;
+                table.insert(section.to_owned(), value);
                 break;
             }
-            let value = table.entry(section).or_insert_with(|| {
-                sources.var = Some(var);
-                Value::Table(Table::new())
-            });
+            let value = table
+                .entry(section)
+                .or_insert_with(|| Value::Table(Table::new()));
             table = value
                 .as_table_mut()
                 .ok_or_else(|| env_error(format!("{section:?} is not a table")))?;
             default_table = default.and_then(Value::as_table);
+            file_table = file_value.and_then(Value::as_table);
         }
     }
 
+    // Compose higher-priority layers first so a replaced file scalar cannot
+    // erase defaults for siblings in the environment table.
+    let mut overlay = file.clone();
+    merge(&mut overlay, env_layer);
+    let mut config = defaults;
+    merge(&mut config, overlay);
+
     T::deserialize(ConfigValue {
         value: Value::Table(config),
-        env: Some(&overrides),
+        sources: Sources {
+            env: Some(&overrides),
+            file: path.map(|_| &file),
+            from_file: path.is_some(),
+        },
     })
-    .map_err(|error| match error.var {
-        Some(var) => ConfigError::Env {
+    .map_err(|error| match error.origin {
+        Some(Origin::Env(var)) => ConfigError::Env {
             var,
             message: error.message,
         },
-        None => parse_error(error.message),
+        Some(Origin::Default) => ConfigError::Parse {
+            path: None,
+            message: error.message,
+        },
+        _ => parse_error(error.message),
     })
 }
 
@@ -150,26 +176,94 @@ struct EnvOverrides<'a> {
     children: BTreeMap<String, EnvOverrides<'a>>,
 }
 
+impl<'a> EnvOverrides<'a> {
+    fn for_value(var: &'a str, value: &Value) -> Self {
+        let children = value
+            .as_table()
+            .into_iter()
+            .flatten()
+            .map(|(key, value)| (key.clone(), Self::for_value(var, value)))
+            .collect();
+        Self {
+            var: Some(var),
+            children,
+            ..Self::default()
+        }
+    }
+
+    fn collect_vars(&self, vars: &mut BTreeSet<&'a str>) {
+        vars.extend(self.var);
+        for child in self.children.values() {
+            child.collect_vars(vars);
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Origin {
+    Default,
+    File,
+    Env(String),
+}
+
+// Carry each layer's path alongside the value. An absent origin at a child
+// means that layer did not supply the child, even when it supplied its parent.
+#[derive(Clone, Copy)]
+struct Sources<'a> {
+    env: Option<&'a EnvOverrides<'a>>,
+    file: Option<&'a Table>,
+    from_file: bool,
+}
+
+impl<'a> Sources<'a> {
+    fn child(self, key: &str) -> Self {
+        let file_value = self.file.and_then(|file| file.get(key));
+        Self {
+            env: self.env.and_then(|env| env.children.get(key)),
+            file: file_value.and_then(Value::as_table),
+            from_file: file_value.is_some(),
+        }
+    }
+
+    fn origin(self) -> Origin {
+        let mut vars = BTreeSet::new();
+        if let Some(env) = self.env {
+            env.collect_vars(&mut vars);
+        }
+        if vars.is_empty() {
+            if self.from_file {
+                Origin::File
+            } else {
+                Origin::Default
+            }
+        } else {
+            Origin::Env(vars.into_iter().collect::<Vec<_>>().join(", "))
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 #[error("{message}")]
 struct ValidationError {
     message: String,
-    var: Option<String>,
+    origin: Option<Origin>,
 }
 
 impl de::Error for ValidationError {
     fn custom<T: std::fmt::Display>(message: T) -> Self {
         Self {
             message: message.to_string(),
-            var: None,
+            origin: None,
         }
     }
 }
 
 impl ValidationError {
-    fn with_source(mut self, source: Option<&EnvOverrides<'_>>) -> Self {
-        if self.var.is_none() {
-            self.var = source.and_then(|env| env.var).map(str::to_owned);
+    fn with_source(mut self, sources: Sources<'_>) -> Self {
+        // Direct key/value failures get an origin before the enclosing visitor
+        // sees them. Buffered errors only have the enclosing table as context.
+        if self.origin.is_none() {
+            self.origin = Some(sources.origin());
         }
         self
     }
@@ -177,14 +271,16 @@ impl ValidationError {
 
 struct ConfigValue<'a> {
     value: Value,
-    env: Option<&'a EnvOverrides<'a>>,
+    sources: Sources<'a>,
 }
 
 impl ConfigValue<'_> {
     fn into_text_value(self, allow_table: bool) -> Self {
         // An environment value can look like a TOML number or boolean even when
         // the destination is a string and the defaults omit that field.
-        let Some(env) = self.env else { return self };
+        let Some(env) = self.sources.env else {
+            return self;
+        };
         let Some(raw) = env.raw else { return self };
         let matches_destination = self.value.is_str() || allow_table && self.value.is_table();
         if env.children.is_empty() && (env.literal || !matches_destination) {
@@ -201,13 +297,13 @@ impl<'de> de::Deserializer<'de> for ConfigValue<'_> {
     type Error = ValidationError;
 
     fn deserialize_any<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        match (self.value, self.env) {
-            (Value::Table(table), Some(env)) if !env.children.is_empty() => visitor
-                .visit_map(ConfigMap::new(table, env))
-                .map_err(|error: ValidationError| error.with_source(Some(env))),
-            (value, env) => value
+        match self.value {
+            Value::Table(table) => visitor
+                .visit_map(ConfigMap::new(table, self.sources))
+                .map_err(|error| error.with_source(self.sources)),
+            value => value
                 .deserialize_any(visitor)
-                .map_err(|error| ValidationError::custom(error).with_source(env)),
+                .map_err(ValidationError::custom),
         }
     }
 
@@ -225,18 +321,20 @@ impl<'de> de::Deserializer<'de> for ConfigValue<'_> {
         variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
-        let Self { value, env } = self.into_text_value(true);
-        match (value, env) {
-            (Value::Table(table), Some(env)) if table.len() == 1 && !env.children.is_empty() => {
+        let Self { value, sources } = self.into_text_value(true);
+        match value {
+            Value::Table(table)
+                if table.len() == 1 && sources.env.is_some_and(|env| !env.children.is_empty()) =>
+            {
                 visitor
                     .visit_enum(de::value::MapAccessDeserializer::new(ConfigMap::new(
-                        table, env,
+                        table, sources,
                     )))
-                    .map_err(|error| error.with_source(Some(env)))
+                    .map_err(|error| error.with_source(sources))
             }
-            (value, env) => value
+            value => value
                 .deserialize_enum(name, variants, visitor)
-                .map_err(|error| ValidationError::custom(error).with_source(env)),
+                .map_err(ValidationError::custom),
         }
     }
 
@@ -263,15 +361,15 @@ impl<'de> de::Deserializer<'de> for ConfigValue<'_> {
 struct ConfigMap<'a> {
     entries: <Table as IntoIterator>::IntoIter,
     pending: Option<ConfigValue<'a>>,
-    env: &'a EnvOverrides<'a>,
+    sources: Sources<'a>,
 }
 
 impl<'a> ConfigMap<'a> {
-    fn new(table: Table, env: &'a EnvOverrides<'a>) -> Self {
+    fn new(table: Table, sources: Sources<'a>) -> Self {
         Self {
             entries: table.into_iter(),
             pending: None,
-            env,
+            sources,
         }
     }
 }
@@ -286,11 +384,11 @@ impl<'de> de::MapAccess<'de> for ConfigMap<'_> {
         let Some((key, value)) = self.entries.next() else {
             return Ok(None);
         };
-        let env = self.env.children.get(&key);
-        self.pending = Some(ConfigValue { value, env });
+        let sources = self.sources.child(&key);
+        self.pending = Some(ConfigValue { value, sources });
         seed.deserialize(de::value::StringDeserializer::<ValidationError>::new(key))
             .map(Some)
-            .map_err(|error| error.with_source(env))
+            .map_err(|error| error.with_source(sources))
     }
 
     fn next_value_seed<V: de::DeserializeSeed<'de>>(
@@ -301,9 +399,9 @@ impl<'de> de::MapAccess<'de> for ConfigMap<'_> {
             .pending
             .take()
             .ok_or_else(|| ValidationError::custom("value is missing"))?;
-        let env = value.env;
+        let sources = value.sources;
         seed.deserialize(value)
-            .map_err(|error| error.with_source(env))
+            .map_err(|error| error.with_source(sources))
     }
 
     fn size_hint(&self) -> Option<usize> {
@@ -442,6 +540,66 @@ mod tests {
     }
 
     #[test]
+    fn env_nested_override_replaces_file_scalar() {
+        let file = ConfigFile::new("meta = 'bad'\n");
+        let config = load_settings(Some(&file.path()), &[("CV_META__VOTERS", "5")]).unwrap();
+        assert_eq!(config.meta.voters, 5);
+        assert_eq!(config.meta.data_dir, Settings::default().meta.data_dir);
+    }
+
+    #[test]
+    fn flatten_type_error_attributed_to_env_var() {
+        #[derive(Debug, Default, Deserialize, Serialize)]
+        struct FlattenedSettings {
+            #[serde(flatten)]
+            limits: Limits,
+        }
+
+        #[derive(Debug, Default, Deserialize, Serialize)]
+        struct Limits {
+            voters: u8,
+        }
+
+        let file = ConfigFile::new("voters = 4\n");
+        let env = BTreeMap::from([("CV_VOTERS".to_owned(), "bad".to_owned())]);
+        let error =
+            load_with_env::<FlattenedSettings>(Some(&file.path()), "CV_", &env).unwrap_err();
+        assert!(matches!(error, ConfigError::Env { var, .. } if var == "CV_VOTERS"));
+    }
+
+    #[test]
+    fn flatten_error_lists_only_vars_in_its_subtree_when_path_is_missing() {
+        #[derive(Debug, Default, Deserialize, Serialize)]
+        struct SettingsWithFlatten {
+            meta: FlattenedMeta,
+            name: String,
+        }
+
+        #[derive(Debug, Default, Deserialize, Serialize)]
+        struct FlattenedMeta {
+            data_dir: String,
+            #[serde(flatten)]
+            limits: Limits,
+        }
+
+        #[derive(Debug, Default, Deserialize, Serialize)]
+        struct Limits {
+            voters: u8,
+        }
+
+        let env = BTreeMap::from([
+            ("CV_META__DATA_DIR".to_owned(), "example".to_owned()),
+            ("CV_META__VOTERS".to_owned(), "bad".to_owned()),
+            ("CV_NAME".to_owned(), "example".to_owned()),
+        ]);
+        let error = load_with_env::<SettingsWithFlatten>(None, "CV_", &env).unwrap_err();
+        assert!(matches!(
+            error,
+            ConfigError::Env { var, .. } if var == "CV_META__DATA_DIR, CV_META__VOTERS"
+        ));
+    }
+
+    #[test]
     fn multiple_env_keys_fill_required_nested_struct() {
         #[derive(Debug, Default, Deserialize, Serialize)]
         struct OptionalSettings {
@@ -487,7 +645,7 @@ mod tests {
     fn bad_file_value_names_file_even_with_unrelated_env_override() {
         let file = ConfigFile::new("[meta]\nvoters = 'bad'\n");
         let path = file.path();
-        let error = load_settings(Some(&path), &[("CV_NAME", "new-name")]).unwrap_err();
+        let error = load_settings(Some(&path), &[("CV_META__DATA_DIR", "other-data")]).unwrap_err();
         assert!(
             matches!(error, ConfigError::Parse { path: Some(error_path), .. } if error_path == path)
         );
