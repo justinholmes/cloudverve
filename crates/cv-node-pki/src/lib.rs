@@ -19,17 +19,16 @@ use rustls::{
     pki_types::DnsName,
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
-    SignatureScheme,
+    RootCertStore, SignatureScheme,
 };
 use secrecy::SecretString;
 use tokio::{task::JoinHandle, time::sleep};
 use url::Url;
 
-use certificate::Identity;
+use certificate::{Identity, CERTIFICATE_TTL_HOURS, FABRIC_NAME};
 
 /// The node PKI role used by the fabric deployment.
 pub const FABRIC_NODE_ROLE: &str = "fabric-node";
-const CERTIFICATE_TTL: &str = "72h";
 const MIN_RETRY: Duration = Duration::from_secs(1);
 const MAX_RETRY: Duration = Duration::from_secs(60);
 const CLOCK_RECHECK: Duration = Duration::from_secs(30 * 60);
@@ -39,6 +38,8 @@ pub struct NodePkiConfig {
     pub node_id: String,
     /// File in an existing, operator-controlled directory on local storage.
     pub cache_path: PathBuf,
+    /// PEM trust anchors for issued and cached node certificate chains.
+    pub node_ca_pem: PathBuf,
     pub openbao: OpenBaoConfig,
     pub pki_mount: String,
     /// Signing role, typically [`FABRIC_NODE_ROLE`].
@@ -66,15 +67,21 @@ pub struct AppRoleConfig {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("node ID must be a DNS name")]
+    #[error("node ID must be a DNS name distinct from the fabric name")]
     InvalidNodeId,
-    #[error("no valid node identity is cached and no AppRole bootstrap credential is configured")]
-    BootstrapRequired,
+    #[error("node identity needs bootstrap with a fresh response-wrapped AppRole secret_id")]
+    NeedsBootstrap,
+    #[error("unable to load node CA trust anchors")]
+    InvalidNodeCa,
     #[error("unable to generate the node key or certificate signing request")]
     KeyGeneration,
     #[error("node certificate chain, identity, or private key is invalid")]
     InvalidIdentity,
-    #[error("node certificate is outside its validity period")]
+    #[error("node certificate chain does not validate against the configured node CA")]
+    UntrustedChain,
+    #[error("node certificate has expired")]
+    CertificateExpired,
+    #[error("node certificate start time exceeds the allowed clock skew")]
     CertificateNotCurrent,
     #[error("unable to access the private node identity cache: {0}")]
     Cache(#[from] io::Error),
@@ -85,11 +92,12 @@ pub enum Error {
 }
 
 type Result<T> = std::result::Result<T, Error>;
-type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+type Clock = Arc<dyn Fn() -> Duration + Send + Sync>;
+type Jitter = fn(u64, u64) -> u64;
 
 /// Owns the renewal task. Keep this handle alive for as long as renewal is needed.
-/// Disable TLS session resumption in consumers that require a current certificate
-/// on every new connection. Rustls consults certificate resolvers on full handshakes.
+/// Fabric TLS uses `cv-tls` (M3.6) to disable session resumption and require
+/// certificate authentication on each new connection.
 pub struct NodeIdentity {
     resolver: Arc<IdentityResolver>,
     renewal: JoinHandle<()>,
@@ -98,6 +106,7 @@ pub struct NodeIdentity {
 impl NodeIdentity {
     /// Loads a usable identity from disk, or obtains and caches one using AppRole.
     /// A cached identity can serve TLS before the background worker reaches OpenBao.
+    /// An expired cache returns [`Error::NeedsBootstrap`]. See the crate README.
     pub async fn load_or_bootstrap(cfg: NodePkiConfig) -> Result<Self> {
         let openbao = cfg.openbao.clone();
         let connect = move |auth, mount: &str| {
@@ -117,9 +126,8 @@ impl NodeIdentity {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
-                .as_secs()
         });
-        Self::load(cfg, connect, clock).await
+        Self::load(cfg, connect, clock, system_jitter).await
     }
 
     /// Resolves the current certified key for incoming TLS handshakes.
@@ -136,25 +144,40 @@ impl NodeIdentity {
         mut cfg: NodePkiConfig,
         connect: impl Fn(AuthMethod, &str) -> Result<S> + Send + Sync + 'static,
         clock: Clock,
+        jitter: Jitter,
     ) -> Result<Self> {
         DnsName::try_from(cfg.node_id.as_str()).map_err(|_| Error::InvalidNodeId)?;
+        if cfg.node_id.eq_ignore_ascii_case(FABRIC_NAME) {
+            return Err(Error::InvalidNodeId);
+        }
         let path = cfg.cache_path.clone();
         let node_id = cfg.node_id.clone();
-        let cached = tokio::task::spawn_blocking(move || cache::load(&path, &node_id))
-            .await
-            .map_err(|_| Error::CacheTask)?;
+        let ca_path = cfg.node_ca_pem.clone();
+        let cache_clock = Arc::clone(&clock);
+        let (roots, cached) = tokio::task::spawn_blocking(move || {
+            let roots = certificate::load_roots(&ca_path)?;
+            let cached = cache::load(&path, &node_id, &roots, cache_clock().as_secs());
+            Ok::<_, Error>((roots, cached))
+        })
+        .await
+        .map_err(|_| Error::CacheTask)??;
         let approle = cfg.approle.take();
         let identity = match cached {
-            Ok(identity) if identity.is_current(clock()) => identity,
+            Ok(identity) if identity.is_current(clock().as_secs()) => identity,
+            Ok(identity) if identity.remaining(clock()).is_zero() => {
+                return Err(Error::NeedsBootstrap)
+            }
+            Err(Error::CertificateExpired) => return Err(Error::NeedsBootstrap),
             Err(Error::Cache(error)) if error.kind() == io::ErrorKind::Unsupported => {
                 return Err(Error::Cache(error));
             }
             unusable => {
                 let approle = approle.ok_or_else(|| match unusable {
-                    Err(Error::Cache(error)) if error.kind() != io::ErrorKind::NotFound => {
-                        Error::Cache(error)
+                    Err(Error::Cache(error)) if error.kind() == io::ErrorKind::NotFound => {
+                        Error::NeedsBootstrap
                     }
-                    _ => Error::BootstrapRequired,
+                    Err(error) => error,
+                    Ok(_) => Error::NeedsBootstrap,
                 })?;
                 let session = connect(
                     AuthMethod::AppRole {
@@ -165,14 +188,14 @@ impl NodeIdentity {
                     },
                     &approle.auth_mount,
                 )?;
-                issue(&cfg, &session, &clock).await?
+                issue(&cfg, &roots, &session, &clock).await?
             }
         };
         let resolver = Arc::new(IdentityResolver {
             current: ArcSwap::from_pointee(identity),
             clock,
         });
-        let renewal = tokio::spawn(renew(cfg, connect, Arc::clone(&resolver)));
+        let renewal = tokio::spawn(renew(cfg, roots, connect, Arc::clone(&resolver), jitter));
         Ok(Self { resolver, renewal })
     }
 }
@@ -197,7 +220,7 @@ impl fmt::Debug for IdentityResolver {
 impl IdentityResolver {
     fn resolve(&self, schemes: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
         let identity = self.current.load();
-        if identity.is_current((self.clock)())
+        if identity.is_current((self.clock)().as_secs())
             && identity.certified.key.choose_scheme(schemes).is_some()
         {
             Some(Arc::clone(&identity.certified))
@@ -223,7 +246,7 @@ impl ResolvesClientCert for IdentityResolver {
     }
 
     fn has_certs(&self) -> bool {
-        self.current.load().is_current((self.clock)())
+        self.current.load().is_current((self.clock)().as_secs())
     }
 }
 
@@ -256,34 +279,39 @@ impl SigningSession for BaoClient {
 
 async fn issue(
     cfg: &NodePkiConfig,
+    roots: &RootCertStore,
     session: &impl SigningSession,
     clock: &Clock,
 ) -> Result<Identity> {
     let (csr, key) = certificate::create_request(&cfg.node_id)?;
+    let ttl = format!("{CERTIFICATE_TTL_HOURS}h");
     let issued = session
-        .sign(&cfg.pki_mount, &cfg.pki_role, &csr, CERTIFICATE_TTL)
+        .sign(&cfg.pki_mount, &cfg.pki_role, &csr, &ttl)
         .await?;
     let chain = certificate::issued_chain(&issued)?;
-    let identity = Identity::new(chain, key.as_ref(), &cfg.node_id)?;
-    if !identity.is_current(clock()) {
-        return Err(Error::CertificateNotCurrent);
-    }
+    let identity = Identity::new(chain, key.as_ref(), &cfg.node_id, roots, clock().as_secs())?;
 
     let path = cfg.cache_path.clone();
     let certified = Arc::clone(&identity.certified);
     tokio::task::spawn_blocking(move || cache::store(&path, key.as_ref(), &certified.cert))
         .await
         .map_err(|_| Error::CacheTask)??;
+    if identity.remaining(clock()).is_zero() {
+        return Err(Error::CertificateExpired);
+    }
     Ok(identity)
 }
 
 async fn renew<S: SigningSession>(
     cfg: NodePkiConfig,
+    roots: RootCertStore,
     connect: impl Fn(AuthMethod, &str) -> Result<S>,
     resolver: Arc<IdentityResolver>,
+    jitter: Jitter,
 ) {
     let mut session = None;
     let mut retry = MIN_RETRY;
+    let mut renew_at = resolver.current.load().renewal_time(jitter);
     loop {
         let attempt = async {
             let client = match &mut session {
@@ -297,9 +325,8 @@ async fn renew<S: SigningSession>(
                     slot.insert(client)
                 }
             };
-            let renew_at = resolver.current.load().renew_at;
-            if (resolver.clock)() >= renew_at {
-                return issue(&cfg, client, &resolver.clock).await.map(Some);
+            if (resolver.clock)().as_secs() >= renew_at {
+                return issue(&cfg, &roots, client, &resolver.clock).await.map(Some);
             }
             Ok(None)
         }
@@ -307,6 +334,7 @@ async fn renew<S: SigningSession>(
 
         let delay = match attempt {
             Ok(Some(identity)) => {
+                renew_at = identity.renewal_time(jitter);
                 resolver.current.store(Arc::new(identity));
                 // Drop the token and connection pool so the next cert login presents
                 // the new leaf even when the previous TLS connection is still open.
@@ -316,19 +344,47 @@ async fn renew<S: SigningSession>(
             }
             Ok(None) => {
                 retry = MIN_RETRY;
-                let renew_at = resolver.current.load().renew_at;
-                Duration::from_secs(renew_at.saturating_sub((resolver.clock)()))
+                Duration::from_secs(renew_at)
+                    .saturating_sub((resolver.clock)())
                     .clamp(MIN_RETRY, CLOCK_RECHECK)
             }
             Err(error) => {
-                tracing::warn!(%error, "node certificate renewal attempt failed");
-                let delay = retry;
+                let current = resolver.current.load();
+                let remaining = current.remaining((resolver.clock)());
+                let remaining_seconds = remaining.as_secs();
+                if remaining < Duration::from_secs(current.lifetime()) / 3 {
+                    tracing::warn!(%error, remaining_seconds, "node certificate renewal failed with less than one third of its lifetime remaining");
+                } else {
+                    tracing::debug!(%error, remaining_seconds, "node certificate renewal attempt failed");
+                }
+                let delay = retry_delay(retry, remaining, jitter);
                 retry = (retry * 2).min(MAX_RETRY);
                 delay
             }
         };
         sleep(delay).await;
     }
+}
+
+fn system_jitter(low: u64, high: u64) -> u64 {
+    let mut bytes = [0; 8];
+    if aws_lc_rs::rand::fill(&mut bytes).is_err() {
+        return low + (high - low) / 2;
+    }
+    low + u64::from_le_bytes(bytes) % (high - low + 1)
+}
+
+fn retry_delay(backoff: Duration, remaining: Duration, jitter: Jitter) -> Duration {
+    let cap = if remaining.is_zero() {
+        // An existing OpenBao session may still be usable after leaf expiry.
+        backoff
+    } else {
+        backoff.min(remaining)
+    };
+    if cap < MIN_RETRY {
+        return cap;
+    }
+    Duration::from_millis(jitter(MIN_RETRY.as_millis() as u64, cap.as_millis() as u64))
 }
 
 #[cfg(all(test, unix))]

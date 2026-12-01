@@ -633,6 +633,7 @@ dependencies = [
  "rcgen",
  "rustix",
  "rustls",
+ "rustls-webpki",
  "secrecy",
  "tempfile",
  "thiserror",

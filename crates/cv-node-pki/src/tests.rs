@@ -11,7 +11,7 @@ use std::{
 use cv_bao::BaoError;
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateSigningRequestParams, DnType,
-    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, SanType,
+    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType,
 };
 use rustls::{
     crypto::aws_lc_rs, pki_types::CertificateDer, server::Acceptor, version::TLS13, ClientConfig,
@@ -37,7 +37,8 @@ enum Event {
 
 struct MockBao {
     issuer: Issuer<'static, KeyPair>,
-    ca_pem: String,
+    issuer_pem: String,
+    root_pem: String,
     now: Arc<AtomicU64>,
     offline: AtomicBool,
     events: Mutex<Vec<Event>>,
@@ -45,6 +46,15 @@ struct MockBao {
 
 impl MockBao {
     fn sign_csr(&self, csr: &str, issued_at: u64) -> IssuedCertificate {
+        self.sign_csr_with(csr, issued_at, |_| {})
+    }
+
+    fn sign_csr_with(
+        &self,
+        csr: &str,
+        issued_at: u64,
+        configure_leaf: impl FnOnce(&mut CertificateParams),
+    ) -> IssuedCertificate {
         // Parsing through rcgen verifies the CSR signature and signs its public key.
         let mut request = CertificateSigningRequestParams::from_pem(csr).unwrap();
         assert_eq!(
@@ -57,17 +67,20 @@ impl MockBao {
         );
         request.params.not_before = OffsetDateTime::from_unix_timestamp(issued_at as i64).unwrap();
         request.params.not_after = request.params.not_before + time::Duration::seconds(TTL as i64);
+        request.params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         request.params.extended_key_usages = vec![
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
+        configure_leaf(&mut request.params);
+        let expiration = request.params.not_after.unix_timestamp() as u64;
         let leaf = request.signed_by(&self.issuer).unwrap();
         IssuedCertificate {
             certificate: leaf.pem(),
-            issuing_ca: self.ca_pem.clone(),
-            ca_chain: vec![self.ca_pem.clone()],
+            issuing_ca: self.issuer_pem.clone(),
+            ca_chain: vec![self.issuer_pem.clone(), self.root_pem.clone()],
             serial_number: "01".into(),
-            expiration: issued_at + TTL,
+            expiration,
         }
     }
 
@@ -129,24 +142,40 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let mut ca = CertificateParams::default();
-        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let key = KeyPair::generate().unwrap();
-        let ca_pem = ca.self_signed(&key).unwrap().pem();
-        Self {
+        let mut root = ca_params("Fabric Root");
+        root.is_ca = IsCa::Ca(BasicConstraints::Constrained(1));
+        let root_key = KeyPair::generate().unwrap();
+        let root_pem = root.self_signed(&root_key).unwrap().pem();
+        let root = Issuer::new(root, root_key);
+        let issuer = ca_params("Fabric Issuer");
+        let issuer_key = KeyPair::generate().unwrap();
+        let issuer_pem = issuer.signed_by(&issuer_key, &root).unwrap().pem();
+        let fixture = Self {
             dir: tempfile::tempdir().unwrap(),
             bao: Arc::new(MockBao {
-                issuer: Issuer::new(ca, key),
-                ca_pem,
+                issuer: Issuer::new(issuer, issuer_key),
+                issuer_pem,
+                root_pem,
                 now: Arc::new(AtomicU64::new(START)),
                 offline: AtomicBool::new(false),
                 events: Mutex::new(Vec::new()),
             }),
-        }
+        };
+        fs::write(fixture.trust(), &fixture.bao.root_pem).unwrap();
+        fixture
     }
 
     fn cache(&self) -> PathBuf {
         self.dir.path().join("node.identity")
+    }
+
+    fn trust(&self) -> PathBuf {
+        self.dir.path().join("node-ca.pem")
+    }
+
+    fn cached(&self, now: u64) -> Result<Identity> {
+        let roots = certificate::load_roots(&self.trust()).unwrap();
+        cache::load(&self.cache(), NODE, &roots, now)
     }
 
     fn seed(&self, issued_at: u64) -> CertificateDer<'static> {
@@ -160,6 +189,7 @@ impl Fixture {
         let cfg = NodePkiConfig {
             node_id: NODE.into(),
             cache_path: self.cache(),
+            node_ca_pem: self.trust(),
             openbao: OpenBaoConfig {
                 addr: "https://openbao.example.internal".parse().unwrap(),
                 ca_pem: self.dir.path().join("ca.pem"),
@@ -198,7 +228,8 @@ impl Fixture {
                     resolver,
                 })
             },
-            Arc::new(move || now.load(Relaxed)),
+            Arc::new(move || Duration::from_secs(now.load(Relaxed))),
+            |low, high| low + (high - low) / 2,
         )
         .await
     }
@@ -214,6 +245,14 @@ impl Fixture {
     async fn wait_for_events(&self, count: usize) {
         eventually(|| self.bao.events.lock().unwrap().len() >= count).await;
     }
+}
+
+fn ca_params(name: &str) -> CertificateParams {
+    let mut params = CertificateParams::default();
+    params.distinguished_name.push(DnType::CommonName, name);
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    params
 }
 
 async fn eventually(check: impl Fn() -> bool) {
@@ -254,9 +293,9 @@ async fn bootstrap_with_approle_then_cert_auth() {
     let identity = fixture.load(true).await.unwrap();
     let certified = resolve_client(identity.client_resolver().as_ref()).unwrap();
     certified.keys_match().unwrap();
-    assert_eq!(certified.cert.len(), 2);
+    assert_eq!(certified.cert.len(), 3);
     assert_eq!(
-        cache::load(&fixture.cache(), NODE).unwrap().certified.cert,
+        fixture.cached(START).unwrap().certified.cert,
         certified.cert
     );
     fixture.wait_for_events(2).await;
@@ -266,6 +305,125 @@ async fn bootstrap_with_approle_then_cert_auth() {
             Event::BootstrapSign,
             Event::CertLogin(Some(certified.cert[0].clone()))
         ]
+    );
+}
+
+#[tokio::test]
+async fn untrusted_issuer_rejected() {
+    let fixture = Fixture::new();
+    let other_ca = Fixture::new();
+    fs::write(fixture.trust(), &other_ca.bao.root_pem).unwrap();
+
+    assert!(matches!(
+        fixture.load(true).await,
+        Err(Error::UntrustedChain)
+    ));
+    assert!(!fixture.cache().exists());
+    assert_eq!(*fixture.bao.events.lock().unwrap(), [Event::BootstrapSign]);
+}
+
+#[tokio::test]
+async fn cached_chain_untrusted_rejected() {
+    let fixture = Fixture::new();
+    let original = fixture.seed(START);
+    let other_ca = Fixture::new();
+    fs::write(fixture.trust(), &other_ca.bao.root_pem).unwrap();
+
+    assert!(matches!(
+        fixture.load(false).await,
+        Err(Error::UntrustedChain)
+    ));
+    assert!(fixture.bao.events.lock().unwrap().is_empty());
+    fs::write(fixture.trust(), &fixture.bao.root_pem).unwrap();
+    assert_eq!(fixture.cached(START).unwrap().certified.cert[0], original);
+}
+
+#[test]
+fn leaf_policy_requires_exact_names_and_explicit_usages() {
+    let fixture = Fixture::new();
+    let (csr, key) = certificate::create_request(NODE).unwrap();
+    let roots = certificate::load_roots(&fixture.trust()).unwrap();
+    let invalid_leaves: [fn(&mut CertificateParams); 8] = [
+        |params| {
+            params.subject_alt_names.push(SanType::DnsName(
+                "other.example.internal".try_into().unwrap(),
+            ))
+        },
+        |params| params.subject_alt_names[0] = SanType::IpAddress("192.0.2.1".parse().unwrap()),
+        |params| {
+            params.subject_alt_names[0] =
+                SanType::URI("https://node.example.internal".try_into().unwrap())
+        },
+        |params| params.key_usages.clear(),
+        |params| params.key_usages = vec![KeyUsagePurpose::KeyAgreement],
+        |params| params.extended_key_usages.clear(),
+        |params| params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth],
+        |params| {
+            params
+                .extended_key_usages
+                .push(ExtendedKeyUsagePurpose::Any)
+        },
+    ];
+
+    for configure_leaf in invalid_leaves {
+        let issued = fixture.bao.sign_csr_with(&csr, START, configure_leaf);
+        let chain = certificate::issued_chain(&issued).unwrap();
+        assert!(matches!(
+            Identity::new(chain, key.as_ref(), NODE, &roots, START),
+            Err(Error::InvalidIdentity)
+        ));
+    }
+}
+
+#[test]
+fn leaf_validity_allows_bounded_backdating_and_start_time_skew() {
+    let fixture = Fixture::new();
+    let (csr, key) = certificate::create_request(NODE).unwrap();
+    let roots = certificate::load_roots(&fixture.trust()).unwrap();
+    let validate = |backdate: i64, now| {
+        let issued = fixture.bao.sign_csr_with(&csr, START, |params| {
+            params.not_before -= time::Duration::seconds(backdate);
+        });
+        let chain = certificate::issued_chain(&issued).unwrap();
+        Identity::new(chain, key.as_ref(), NODE, &roots, now)
+    };
+
+    assert!(validate(300, START).is_ok());
+    assert!(matches!(validate(301, START), Err(Error::InvalidIdentity)));
+    let identity = validate(0, START - 60).unwrap();
+    assert!(identity.is_current(START - 60));
+    assert!(!identity.is_current(START - 61));
+    assert!(matches!(
+        validate(0, START - 61),
+        Err(Error::CertificateNotCurrent)
+    ));
+    assert!(matches!(
+        validate(0, START + TTL),
+        Err(Error::CertificateExpired)
+    ));
+}
+
+#[test]
+fn renewal_and_retry_jitter_stay_within_the_expiry_budget() {
+    let fixture = Fixture::new();
+    fixture.seed(START);
+    let identity = fixture.cached(START).unwrap();
+    assert_eq!(
+        identity.renewal_time(|low, _| low),
+        START + RENEWAL_AGE - RENEWAL_AGE / 10
+    );
+    assert_eq!(
+        identity.renewal_time(|_, high| high),
+        START + RENEWAL_AGE + RENEWAL_AGE / 10
+    );
+    let remaining = Duration::from_millis(2_500);
+    assert_eq!(retry_delay(MAX_RETRY, remaining, |low, _| low), MIN_RETRY);
+    assert_eq!(retry_delay(MAX_RETRY, remaining, |_, high| high), remaining);
+    let remaining = Duration::from_millis(500);
+    assert_eq!(retry_delay(MAX_RETRY, remaining, system_jitter), remaining);
+    assert_eq!(
+        retry_delay(MAX_RETRY, Duration::ZERO, |_, high| high),
+        MAX_RETRY
     );
 }
 
@@ -305,11 +463,18 @@ async fn expired_cache_and_openbao_down_fails_closed() {
     fixture.set_offline(true);
     assert!(matches!(
         fixture.load(true).await,
-        Err(Error::OpenBao(BaoError::Transport))
+        Err(Error::NeedsBootstrap)
     ));
-    assert_eq!(*fixture.bao.events.lock().unwrap(), [Event::BootstrapSign]);
-    assert_eq!(
-        cache::load(&fixture.cache(), NODE).unwrap().certified.cert[0],
+    assert!(fixture.bao.events.lock().unwrap().is_empty());
+    assert_eq!(fixture.cached(START).unwrap().certified.cert[0], original);
+
+    fs::rename(fixture.cache(), fixture.dir.path().join("expired.identity")).unwrap();
+    fixture.set_offline(false);
+    let recovered = fixture.load(true).await.unwrap();
+    assert_ne!(
+        resolve_client(recovered.client_resolver().as_ref())
+            .unwrap()
+            .cert[0],
         original
     );
 }
@@ -346,7 +511,7 @@ async fn renewal_swaps_resolver_without_restart() {
         &resolve_server(server.as_ref()).unwrap()
     ));
     assert_eq!(
-        cache::load(&fixture.cache(), NODE).unwrap().certified.cert,
+        fixture.cached(START + RENEWAL_AGE).unwrap().certified.cert,
         renewed.cert
     );
 
@@ -397,7 +562,7 @@ fn cached_key_mode_0600_and_parent_synced() {
         let updated = fs::metadata(&path)?;
         assert_eq!(updated.permissions().mode() & 0o7777, 0o600);
         assert_ne!(updated.ino(), original.metadata()?.ino());
-        let certified = cache::load(&path, NODE).unwrap().certified;
+        let certified = fixture.cached(START + RENEWAL_AGE).unwrap().certified;
         assert_eq!(certified.cert, chain);
         assert_ne!(certified.cert[0], prior);
         parent.sync_all()?;
@@ -416,15 +581,9 @@ fn cache_rejects_mismatched_keys_and_permissive_files() {
     let (_, other_key) = certificate::create_request(NODE).unwrap();
     let path = fixture.cache();
     cache::store(&path, other_key.as_ref(), &chain).unwrap();
-    assert!(matches!(
-        cache::load(&path, NODE),
-        Err(Error::InvalidIdentity)
-    ));
+    assert!(matches!(fixture.cached(START), Err(Error::InvalidIdentity)));
 
     fixture.seed(START);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(matches!(
-        cache::load(&path, NODE),
-        Err(Error::InvalidIdentity)
-    ));
+    assert!(matches!(fixture.cached(START), Err(Error::InvalidIdentity)));
 }

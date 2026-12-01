@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{path::Path, sync::Arc, time::Duration};
 
 use aws_lc_rs::{
     pkcs8::Document,
@@ -8,30 +8,66 @@ use aws_lc_rs::{
 use rcgen::{CertificateParams, DnType, PublicKeyData, SigningKey, PKCS_ECDSA_P256_SHA256};
 use rustls::{
     crypto::aws_lc_rs::sign::any_ecdsa_type,
-    pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime},
     sign::CertifiedKey,
-    SignatureScheme,
+    RootCertStore, SignatureScheme,
 };
+use webpki::{EndEntityCert, KeyUsage, ALL_VERIFICATION_ALGS};
 use x509_parser::{parse_x509_certificate, prelude::GeneralName};
 
-use crate::{Error, IssuedCertificate, Result};
+use crate::{Error, IssuedCertificate, Jitter, Result};
 
-const FABRIC_NAME: &str = "cloudverve-fabric";
+pub(crate) const FABRIC_NAME: &str = "cloudverve-fabric";
+pub(crate) const CERTIFICATE_TTL_HOURS: u64 = 72;
+const BACKDATING_ALLOWANCE: u64 = 5 * 60;
+const MAX_LIFETIME: u64 = CERTIFICATE_TTL_HOURS * 60 * 60 + BACKDATING_ALLOWANCE;
+const NOT_BEFORE_SKEW: u64 = 60;
+
+pub(crate) fn load_roots(path: &Path) -> Result<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(path).map_err(|_| Error::InvalidNodeCa)? {
+        roots
+            .add(cert.map_err(|_| Error::InvalidNodeCa)?)
+            .map_err(|_| Error::InvalidNodeCa)?;
+    }
+    if roots.is_empty() {
+        return Err(Error::InvalidNodeCa);
+    }
+    Ok(roots)
+}
 
 pub(crate) struct Identity {
     pub certified: Arc<CertifiedKey>,
     not_before: u64,
     not_after: u64,
-    pub renew_at: u64,
 }
 
 impl Identity {
-    pub fn new(chain: Vec<CertificateDer<'static>>, key: &[u8], node_id: &str) -> Result<Self> {
+    pub fn new(
+        chain: Vec<CertificateDer<'static>>,
+        key: &[u8],
+        node_id: &str,
+        roots: &RootCertStore,
+        now: u64,
+    ) -> Result<Self> {
         let (leaf, issuers) = chain.split_first().ok_or(Error::InvalidIdentity)?;
         let (remaining, certificate) =
             parse_x509_certificate(leaf).map_err(|_| Error::InvalidIdentity)?;
         if !remaining.is_empty() || certificate.is_ca() {
             return Err(Error::InvalidIdentity);
+        }
+        let not_before = u64::try_from(certificate.validity().not_before.timestamp())
+            .map_err(|_| Error::InvalidIdentity)?;
+        let not_after = u64::try_from(certificate.validity().not_after.timestamp())
+            .map_err(|_| Error::InvalidIdentity)?;
+        if now >= not_after {
+            return Err(Error::CertificateExpired);
+        }
+        if !(1..=MAX_LIFETIME).contains(&not_after.saturating_sub(not_before)) {
+            return Err(Error::InvalidIdentity);
+        }
+        if not_before > now.saturating_add(NOT_BEFORE_SKEW) {
+            return Err(Error::CertificateNotCurrent);
         }
         if !certificate
             .subject()
@@ -45,35 +81,48 @@ impl Identity {
             .subject_alternative_name()
             .map_err(|_| Error::InvalidIdentity)?
             .ok_or(Error::InvalidIdentity)?;
-        if ![FABRIC_NAME, node_id].into_iter().all(|expected| {
-            san.value.general_names.iter().any(|name| {
-                matches!(name, GeneralName::DNSName(name) if name.eq_ignore_ascii_case(expected))
-            })
-        }) {
+        let [GeneralName::DNSName(first), GeneralName::DNSName(second)] =
+            san.value.general_names.as_slice()
+        else {
+            return Err(Error::InvalidIdentity);
+        };
+        if !((first.eq_ignore_ascii_case(FABRIC_NAME) && second.eq_ignore_ascii_case(node_id))
+            || (second.eq_ignore_ascii_case(FABRIC_NAME) && first.eq_ignore_ascii_case(node_id)))
+        {
             return Err(Error::InvalidIdentity);
         }
+        let usage = certificate
+            .key_usage()
+            .map_err(|_| Error::InvalidIdentity)?
+            .ok_or(Error::InvalidIdentity)?;
         let eku = certificate
             .extended_key_usage()
-            .map_err(|_| Error::InvalidIdentity)?;
-        if eku.is_some_and(|eku| !(eku.value.any || eku.value.client_auth && eku.value.server_auth))
+            .map_err(|_| Error::InvalidIdentity)?
+            .ok_or(Error::InvalidIdentity)?;
+        if !usage.value.digital_signature()
+            || eku.value.any
+            || !eku.value.client_auth
+            || !eku.value.server_auth
         {
             return Err(Error::InvalidIdentity);
         }
 
-        let not_before = u64::try_from(certificate.validity().not_before.timestamp())
-            .map_err(|_| Error::InvalidIdentity)?;
-        let not_after = u64::try_from(certificate.validity().not_after.timestamp())
-            .map_err(|_| Error::InvalidIdentity)?;
-        let lifetime = not_after
-            .checked_sub(not_before)
-            .filter(|&ttl| ttl > 0)
-            .ok_or(Error::InvalidIdentity)?;
-        for issuer in issuers {
-            let (remaining, _) =
-                parse_x509_certificate(issuer).map_err(|_| Error::InvalidIdentity)?;
-            if !remaining.is_empty() {
-                return Err(Error::InvalidIdentity);
-            }
+        // Advance validation time only for a leaf within the notBefore allowance.
+        // Expiry is checked against the actual clock and is never extended.
+        let time = UnixTime::since_unix_epoch(Duration::from_secs(now.max(not_before)));
+        let end_entity = EndEntityCert::try_from(leaf).map_err(|_| Error::InvalidIdentity)?;
+        for usage in [KeyUsage::server_auth(), KeyUsage::client_auth()] {
+            end_entity
+                .verify_for_usage(
+                    ALL_VERIFICATION_ALGS,
+                    &roots.roots,
+                    issuers,
+                    time,
+                    usage,
+                    None,
+                    None,
+                )
+                .map_err(|_| Error::UntrustedChain)?;
         }
 
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key));
@@ -90,12 +139,26 @@ impl Identity {
             certified: Arc::new(certified),
             not_before,
             not_after,
-            renew_at: not_before + (lifetime * 2).div_ceil(3),
         })
     }
 
     pub fn is_current(&self, now: u64) -> bool {
-        (self.not_before..self.not_after).contains(&now)
+        self.not_before <= now.saturating_add(NOT_BEFORE_SKEW) && now < self.not_after
+    }
+
+    pub fn lifetime(&self) -> u64 {
+        self.not_after - self.not_before
+    }
+
+    pub fn remaining(&self, now: Duration) -> Duration {
+        Duration::from_secs(self.not_after).saturating_sub(now)
+    }
+
+    pub fn renewal_time(&self, jitter: Jitter) -> u64 {
+        let nominal = (self.lifetime() * 2).div_ceil(3);
+        let variation = nominal / 10;
+        let age = jitter(nominal - variation, nominal + variation);
+        self.not_before + age.min(self.lifetime() - 1)
     }
 }
 

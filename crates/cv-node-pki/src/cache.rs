@@ -1,6 +1,6 @@
 use std::{io, path::Path};
 
-use rustls::pki_types::CertificateDer;
+use rustls::{pki_types::CertificateDer, RootCertStore};
 
 use crate::{certificate::Identity, Result};
 
@@ -8,7 +8,12 @@ use crate::{certificate::Identity, Result};
 pub(crate) use unix::{load, store};
 
 #[cfg(not(unix))]
-pub(crate) fn load(_path: &Path, _node_id: &str) -> Result<Identity> {
+pub(crate) fn load(
+    _path: &Path,
+    _node_id: &str,
+    _roots: &RootCertStore,
+    _now: u64,
+) -> Result<Identity> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "a Unix node cache is required").into())
 }
 
@@ -35,7 +40,12 @@ mod unix {
     const MAX_CACHE_BYTES: usize = 1024 * 1024;
     const PRIVATE_MODE: u32 = 0o600;
 
-    pub(crate) fn load(path: &Path, node_id: &str) -> Result<Identity> {
+    pub(crate) fn load(
+        path: &Path,
+        node_id: &str,
+        roots: &RootCertStore,
+        now: u64,
+    ) -> Result<Identity> {
         let fd = open(
             path,
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
@@ -72,7 +82,7 @@ mod unix {
             chain.push(CertificateDer::from(cert.to_vec()));
             records = rest;
         }
-        Identity::new(chain, key, node_id)
+        Identity::new(chain, key, node_id, roots, now)
     }
 
     fn take_record(bytes: &[u8]) -> Result<(&[u8], &[u8])> {
