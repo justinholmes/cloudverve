@@ -1,9 +1,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    mem::size_of,
+    mem::{self, size_of},
     ops::Bound::{Included, Unbounded},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, PoisonError},
     task::Poll,
     time::{Duration, Instant},
 };
@@ -74,7 +74,7 @@ impl Clock for ManualClock {
     }
 }
 
-/// A single-node, in-memory metadata store with revisioned watch history.
+/// A single-node, in-memory metadata store whose watches drain retained batches on shutdown.
 pub struct MemStore {
     clock: Box<dyn Clock>,
     state: Arc<Mutex<State>>,
@@ -136,10 +136,37 @@ impl MemStore {
     }
 
     fn with_state<T>(&self, op: impl FnOnce(&mut State, Instant) -> T) -> T {
-        let mut state = self.state.lock().expect("metadata store poisoned");
-        let now = self.clock.now();
-        state.expire(now);
-        op(&mut state, now)
+        let (result, notifications) = {
+            let mut state = self.state.lock().expect("metadata store poisoned");
+            let now = self.clock.now();
+            state.expire(now);
+            let result = op(&mut state, now);
+            (result, mem::take(&mut state.notifications))
+        };
+        notify_watchers(notifications);
+        result
+    }
+}
+
+impl Drop for MemStore {
+    fn drop(&mut self) {
+        let notifications = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.closed = true;
+            state
+                .watchers
+                .values()
+                .map(|watcher| watcher.changed.clone())
+                .collect()
+        };
+        notify_watchers(notifications);
+    }
+}
+
+fn notify_watchers(notifications: Vec<watch::Sender<()>>) {
+    // A waker can drop its stream synchronously, which needs the state lock.
+    for changed in notifications {
+        changed.send_replace(());
     }
 }
 
@@ -166,6 +193,8 @@ struct State {
     history: BTreeMap<Revision, Vec<WatchEvent>>,
     watchers: BTreeMap<u64, Watcher>,
     next_watch: u64,
+    notifications: Vec<watch::Sender<()>>,
+    closed: bool,
 }
 
 struct Lease {
@@ -183,35 +212,38 @@ struct Watcher {
 }
 
 struct HistoryWatch {
-    state: Weak<Mutex<State>>,
+    state: Arc<Mutex<State>>,
     id: u64,
     changed: watch::Receiver<()>,
 }
 
 impl HistoryWatch {
-    async fn next(&mut self) -> Option<Result<WatchBatch, MetaError>> {
+    async fn next(&mut self) -> Result<WatchBatch, MetaError> {
         loop {
             {
-                let state = self.state.upgrade()?;
-                let mut state = state.lock().expect("metadata store poisoned");
+                let mut state = self.state.lock().expect("metadata store poisoned");
                 if let Poll::Ready(batch) = state.read_watch(self.id) {
-                    return Some(batch);
+                    return batch;
                 }
             }
-            self.changed.changed().await.ok()?;
+            self.changed
+                .changed()
+                .await
+                .expect("registered watch has a sender");
         }
     }
 }
 
 impl Drop for HistoryWatch {
     fn drop(&mut self) {
-        if let Some(state) = self.state.upgrade() {
-            state
-                .lock()
-                .expect("metadata store poisoned")
-                .watchers
-                .remove(&self.id);
-        }
+        // Dropping the last sender can also wake the receiver.
+        let watcher = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .watchers
+            .remove(&self.id);
+        drop(watcher);
     }
 }
 
@@ -231,7 +263,7 @@ impl State {
         }
         for watcher in self.watchers.values() {
             if watcher.next < floor {
-                watcher.changed.send_replace(());
+                self.notifications.push(watcher.changed.clone());
             }
         }
     }
@@ -261,7 +293,7 @@ impl State {
             }
             watcher.pending_bytes = watcher.pending_bytes.saturating_add(bytes);
             watcher.overflowed = watcher.pending_bytes > self.options.watch_buffer_bytes;
-            watcher.changed.send_replace(());
+            self.notifications.push(watcher.changed.clone());
         }
         self.history.insert(revision, events);
         revision
@@ -291,7 +323,11 @@ impl State {
             return Poll::Ready(Ok(WatchBatch { revision, events }));
         }
         watcher.next = watcher.next.max(self.revision + 1);
-        Poll::Pending
+        if self.closed {
+            Poll::Ready(Err(MetaError::Unavailable("store closed".into())))
+        } else {
+            Poll::Pending
+        }
     }
 
     fn expire(&mut self, now: Instant) {
@@ -606,14 +642,14 @@ impl MetaStore for MemStore {
                 },
             );
             Ok(HistoryWatch {
-                state: Arc::downgrade(&self.state),
+                state: Arc::clone(&self.state),
                 id,
                 changed: receiver,
             })
         })?;
         let batches = stream::unfold(Some(subscription), |subscription| async {
             let mut subscription = subscription?;
-            let batch = subscription.next().await?;
+            let batch = subscription.next().await;
             let subscription = batch.is_ok().then_some(subscription);
             Some((batch, subscription))
         });
@@ -658,6 +694,85 @@ mod tests {
         timeout(Duration::from_secs(5), watch.next())
             .await
             .expect("watch event timed out")
+    }
+
+    #[tokio::test]
+    async fn drop_store_drains_then_unavailable() {
+        let store = MemStore::new();
+        let replay = store.put(b"p/a".to_vec(), vec![], None).await.unwrap();
+        let mut watch = store.watch(b"p/", replay).await.unwrap();
+        let live = store.put(b"p/b".to_vec(), vec![], None).await.unwrap();
+        let mut caught_up = store.watch(b"p/", live + 1).await.unwrap();
+        assert!(caught_up.next().now_or_never().is_none());
+        drop(store);
+
+        assert_eq!(next_batch(&mut watch).await.revision, replay);
+        assert_eq!(next_batch(&mut watch).await.revision, live);
+        for watch in [&mut watch, &mut caught_up] {
+            assert_eq!(
+                next_item(watch).await,
+                Some(Err(MetaError::Unavailable("store closed".into())))
+            );
+            assert_eq!(next_item(watch).await, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn drop_store_delivers_pending_compacted() {
+        let store = MemStore::new();
+        let first = store.put(b"a".to_vec(), vec![], None).await.unwrap();
+        let mut watch = store.watch(b"", first).await.unwrap();
+        let floor = store.put(b"b".to_vec(), vec![], None).await.unwrap();
+        store.compact(floor);
+        drop(store);
+
+        assert_eq!(
+            next_item(&mut watch).await,
+            Some(Err(MetaError::Compacted { floor }))
+        );
+        assert_eq!(next_item(&mut watch).await, None);
+    }
+
+    #[tokio::test]
+    async fn waker_dropping_stream_does_not_deadlock() {
+        use std::{
+            sync::Mutex,
+            task::{Context, Wake, Waker},
+        };
+
+        struct DropStream(Mutex<Option<WatchStream>>);
+
+        impl Wake for DropStream {
+            fn wake(self: Arc<Self>) {
+                let stream = self.0.lock().unwrap().take();
+                drop(stream);
+            }
+        }
+
+        let store = MemStore::new();
+        let mut watch = store.watch(b"p/", 1).await.unwrap();
+        let drop_stream = Arc::new(DropStream(Mutex::new(None)));
+        let waker = Waker::from(Arc::clone(&drop_stream));
+        assert!(watch
+            .as_mut()
+            .poll_next(&mut Context::from_waker(&waker))
+            .is_pending());
+        *drop_stream.0.lock().unwrap() = Some(watch);
+
+        // A dedicated thread keeps the timeout runnable even if the synchronous wake deadlocks.
+        let (finished, done) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let result = futures::executor::block_on(store.put(b"p/a".to_vec(), vec![], None));
+            let _ = finished.send(result);
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(5), done)
+                .await
+                .expect("write deadlocked")
+                .unwrap(),
+            Ok(1)
+        );
+        assert!(drop_stream.0.lock().unwrap().is_none());
     }
 
     #[tokio::test]
