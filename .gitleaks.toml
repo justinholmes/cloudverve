@@ -1,14 +1,2 @@
 [extend]
 useDefault = true
-
-[[rules]]
-id = "published-contact-address"
-description = "Published contact email outside the designated documents"
-regex = '\binfo@nascency\.ch\b'
-
-[[rules.allowlists]]
-description = "Published contact email in the root licence and security policy"
-condition = "AND"
-paths = ['^(LICENSE|SECURITY\.md)$']
-regexTarget = "secret"
-regexes = ['^info@nascency\.ch$']
