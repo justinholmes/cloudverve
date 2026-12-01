@@ -1,0 +1,317 @@
+//! Leader-driven lease expiry.
+//!
+//! An expiry proposed by a previous leader may commit in a later term. Apply expires
+//! only leases whose committed deadline is at or before the entry's `as_of_ms`, meaning
+//! that no renewal in time under the proposing leader's clock extended the deadline
+//! past that cutoff. This matches etcd lease semantics. Correctness of inherited expiry
+//! does not require the successor's reset to apply first.
+
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use openraft::{
+    async_runtime::watch::WatchReceiver, impls::ProgressResponder, raft::WriteOption,
+    type_config::alias::CommittedLeaderIdOf, vote::RaftLeaderId, RaftMetrics, ServerState,
+};
+use tokio::{
+    sync::RwLock,
+    time::{interval, timeout, MissedTickBehavior},
+};
+
+use crate::{LeaseId, MetaError};
+
+use super::{
+    network::unavailable,
+    node::{applied_leader, MetaRaft},
+    Command, CommandResponse, RedbStateMachine, TypeConfig,
+};
+
+const TICK: Duration = Duration::from_millis(100);
+// Even with the largest postcard-encoded IDs, this fits the minimum command limit.
+const BATCH: usize = 1_024;
+
+fn epoch_ms() -> u64 {
+    millis(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default(),
+    )
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+pub(super) fn lease_deadline(ttl_s: u32) -> u64 {
+    epoch_ms().saturating_add(u64::from(ttl_s) * 1_000)
+}
+
+type Leader = CommittedLeaderIdOf<TypeConfig>;
+
+/// Grants, renewals, resets and expiry share one epoch anchor per leadership term.
+/// Wall-clock steps within the term have no effect. On a new term, reset apply preserves
+/// any existing deadline later than the deadline computed from the new anchor.
+#[derive(Default)]
+pub(crate) struct LeaderClock(Mutex<Option<(Leader, Anchor)>>);
+
+#[derive(Clone, Copy)]
+struct Anchor {
+    base_ms: u64,
+    started: Instant,
+}
+
+impl Anchor {
+    fn now_ms(self) -> u64 {
+        self.at(Instant::now())
+    }
+
+    fn at(self, now: Instant) -> u64 {
+        self.base_ms
+            .saturating_add(millis(now.saturating_duration_since(self.started)))
+    }
+}
+
+impl LeaderClock {
+    fn anchor(&self, leader: Leader) -> Option<Anchor> {
+        self.anchor_with(leader, || Anchor {
+            base_ms: epoch_ms(),
+            started: Instant::now(),
+        })
+    }
+
+    fn anchor_with(&self, leader: Leader, sample: impl FnOnce() -> Anchor) -> Option<Anchor> {
+        let mut current = self.0.lock().expect("leader clock lock poisoned");
+        if let Some((previous, anchor)) = *current {
+            if previous >= leader {
+                return (previous == leader).then_some(anchor);
+            }
+        }
+        let anchor = sample();
+        *current = Some((leader, anchor));
+        Some(anchor)
+    }
+}
+
+pub(super) fn stamp_deadline(
+    state: &RedbStateMachine,
+    clock: &LeaderClock,
+    leader: Leader,
+    command: &mut Command,
+) -> Result<(), MetaError> {
+    let (ttl_s, deadline) = match command {
+        Command::LeaseGrant {
+            ttl_s, deadline, ..
+        } => (*ttl_s, deadline),
+        Command::LeaseKeepalive { id, deadline } => {
+            let lease = state.lease(*id)?.ok_or(MetaError::LeaseNotFound(*id))?;
+            (lease.ttl_s, deadline)
+        }
+        _ => return Ok(()),
+    };
+    let anchor = clock
+        .anchor(leader)
+        .ok_or_else(|| unavailable("lease leadership changed"))?;
+    *deadline = anchor.now_ms().saturating_add(u64::from(ttl_s) * 1_000);
+    Ok(())
+}
+
+pub(super) async fn run(
+    raft: MetaRaft,
+    state: RedbStateMachine,
+    protocol: Arc<RwLock<()>>,
+    clock: Arc<LeaderClock>,
+    rpc_timeout: Duration,
+) {
+    let local_leader = |metrics: &RaftMetrics<TypeConfig>| {
+        (metrics.state == ServerState::Leader
+            && metrics.vote.is_committed()
+            && metrics.current_leader == Some(*raft.node_id()))
+        .then(|| metrics.vote.leader_id().to_committed())
+    };
+    let mut metrics = raft.metrics();
+    loop {
+        let ready = {
+            let metrics = metrics.borrow_and_update();
+            local_leader(&metrics).and_then(|leader| {
+                let anchor = clock.anchor(leader)?;
+                (applied_leader(&metrics) == Some(leader)).then_some((leader, anchor))
+            })
+        };
+        if let Some((leader, anchor)) = ready {
+            let lost = async {
+                loop {
+                    if metrics.changed().await.is_err() {
+                        return false;
+                    }
+                    if local_leader(&metrics.borrow_and_update()) != Some(leader) {
+                        return true;
+                    }
+                }
+            };
+            // Cancel in-flight work as soon as this term loses leadership. The write option
+            // also guards against metrics lag at submission.
+            let still_running = tokio::select! {
+                biased;
+                result = lost => result,
+                () = run_term(&raft, &state, &protocol, rpc_timeout, leader, anchor) => unreachable!(),
+            };
+            if !still_running {
+                return;
+            }
+        } else if metrics.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn run_term(
+    raft: &MetaRaft,
+    state: &RedbStateMachine,
+    protocol: &RwLock<()>,
+    rpc_timeout: Duration,
+    leader: Leader,
+    clock: Anchor,
+) {
+    let mut tick = interval(TICK);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let propose = |command, option| propose(raft, protocol, rpc_timeout, command, option);
+    let term = WriteOption::expect_leader(leader);
+    loop {
+        tick.tick().await;
+        let machine = state.clone();
+        let Ok(Ok(leases)) = tokio::task::spawn_blocking(move || machine.leases()).await else {
+            continue;
+        };
+        let now = clock.now_ms();
+        let mut by_ttl = BTreeMap::<u32, Vec<LeaseId>>::new();
+        for (id, lease) in leases {
+            by_ttl.entry(lease.ttl_s).or_default().push(id);
+        }
+        // Even an empty table gets a committed reset for this leadership term.
+        if by_ttl.is_empty() {
+            by_ttl.insert(0, Vec::new());
+        }
+        let resets = by_ttl.iter().flat_map(|(&ttl_s, ids)| {
+            let deadline = now.saturating_add(u64::from(ttl_s) * 1_000);
+            (0..ids.len().max(1))
+                .step_by(BATCH)
+                .map(move |start| Command::LeaseResetDeadlines {
+                    ids: ids[start..(start + BATCH).min(ids.len())].to_vec(),
+                    deadline,
+                })
+        });
+        let mut reset = true;
+        for command in resets {
+            if !propose(command, term.clone()).await {
+                reset = false;
+                break;
+            }
+        }
+        if reset {
+            break;
+        }
+    }
+
+    loop {
+        tick.tick().await;
+        let machine = state.clone();
+        let now = clock.now_ms();
+        let Ok(ids) = super::blocking(move || machine.due_leases(now, BATCH)).await else {
+            continue;
+        };
+        if !ids.is_empty() {
+            expire(raft, state, protocol, rpc_timeout, ids, term.clone(), clock).await;
+        }
+    }
+}
+
+async fn expire(
+    raft: &MetaRaft,
+    state: &RedbStateMachine,
+    protocol: &RwLock<()>,
+    budget: Duration,
+    ids: Vec<LeaseId>,
+    term: WriteOption<TypeConfig>,
+    clock: Anchor,
+) {
+    let state = state.clone();
+    let _ = timeout(budget, async {
+        // Drain in-flight proposals and exclude new ones until expiry is submitted. This gives
+        // expiry a chance to proceed under sustained writes. Release the gate before commit.
+        let _protocol = protocol.write().await;
+        let now = clock.now_ms();
+        let Ok((Some(applied), ids)) =
+            super::blocking(move || state.check_due_leases(ids, now)).await
+        else {
+            return;
+        };
+        if !ids.is_empty() {
+            // A timed-out renewal may still be unapplied. Raft compares the log tip to the
+            // exact applied log ID from the lease read, so such an entry forces a fresh attempt.
+            let _ = raft
+                .write(Command::LeaseExpire { ids, as_of_ms: now })
+                .with_option(term.with_last_log_id(applied))
+                .await;
+        }
+    })
+    .await;
+}
+
+async fn propose(
+    raft: &MetaRaft,
+    protocol: &RwLock<()>,
+    budget: Duration,
+    command: Command,
+    option: WriteOption<TypeConfig>,
+) -> bool {
+    timeout(budget, async {
+        let _protocol = protocol.read().await;
+        let (responder, response) = ProgressResponder::complete_only();
+        if raft
+            .write(command)
+            .with_option(option)
+            .responder(responder)
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        matches!(response.await, Ok(Ok(result)) if result.data == Ok(CommandResponse::Done))
+    })
+    .await
+    .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leader_clock_step_after_acquisition_has_no_effect() {
+        let clock = LeaderClock::default();
+        let leader = Leader::new(1, 1);
+        let start = Instant::now();
+        let sample = |base_ms, elapsed| Anchor {
+            base_ms,
+            started: start + Duration::from_millis(elapsed),
+        };
+        let anchor = clock.anchor_with(leader, || sample(100_000, 0)).unwrap();
+        let five_seconds = start + Duration::from_secs(5);
+        for stepped_wall_ms in [10_000, 1_000_000] {
+            let same_term = clock
+                .anchor_with(leader, || sample(stepped_wall_ms, 5_000))
+                .unwrap();
+            assert_eq!(same_term.at(five_seconds), 105_000);
+            assert_eq!(same_term.at(five_seconds), anchor.at(five_seconds));
+        }
+        let new_term = clock
+            .anchor_with(Leader::new(2, 1), || sample(1_000_000, 5_000))
+            .unwrap();
+        assert_eq!(new_term.at(five_seconds), 1_000_000);
+        assert!(clock.anchor_with(leader, || unreachable!()).is_none());
+    }
+}

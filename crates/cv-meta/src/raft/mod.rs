@@ -1,5 +1,6 @@
 //! Persistent OpenRaft storage for the metadata service.
 
+pub(crate) mod lease;
 mod log_store;
 pub(crate) mod network;
 pub(crate) mod node;

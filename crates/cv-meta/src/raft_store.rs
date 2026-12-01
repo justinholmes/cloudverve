@@ -2,7 +2,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
     path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
@@ -188,9 +187,8 @@ mod peer_ids {
 
 /// Replicated metadata backed by OpenRaft and redb.
 ///
-/// Lease grants and renewals persist deadlines. Automatic expiry starts with the
-/// leader-side expiry scheduler. Until then, leases stay active until revoked or
-/// an explicit expiry command is committed.
+/// Lease grants and renewals persist deadlines. The leader resets inherited deadlines
+/// and commits expiry through the Raft log.
 ///
 /// A write whose submission or reply is interrupted can return
 /// [`MetaError::Unavailable`] with an unknown outcome. It may still commit.
@@ -272,6 +270,7 @@ impl RaftStore {
     }
 
     async fn propose_until(&self, command: Command, until: Instant) -> CommandResult {
+        command.validate_client()?;
         crate::raft::network::check_command_size(&command, self.node.max_command_bytes)?;
         let mut metrics = self.node.raft.metrics();
         let mut last_progress = None;
@@ -321,7 +320,15 @@ impl RaftStore {
             };
 
             let result = if id == self.node_id {
-                node::write(&self.node.raft, &self.node.protocol, command.clone(), until).await
+                node::write(
+                    &self.node.raft,
+                    &self.node.state,
+                    &self.node.protocol,
+                    &self.node.lease_clock,
+                    command.clone(),
+                    until,
+                )
+                .await
             } else {
                 self.node.network.forward(&address, &command, until).await
             };
@@ -458,12 +465,11 @@ impl MetaStore for RaftStore {
             .fill(&mut bytes)
             .map_err(|_| unavailable("could not generate lease ID"))?;
         let id = LeaseId::from_le_bytes(bytes);
-        let deadline = lease_deadline(ttl_s)?;
         match self
             .propose(Command::LeaseGrant {
                 id,
                 ttl_s,
-                deadline,
+                deadline: 0,
             })
             .await?
         {
@@ -475,15 +481,8 @@ impl MetaStore for RaftStore {
     async fn lease_keepalive(&self, id: LeaseId) -> Result<u32, MetaError> {
         let until = Instant::now() + self.node.rpc_timeout;
         self.read_barrier_until(until).await?;
-        let ttl_s = self
-            .node
-            .state
-            .lease(id)?
-            .ok_or(MetaError::LeaseNotFound(id))?
-            .ttl_s;
-        let deadline = lease_deadline(ttl_s)?;
         match self
-            .propose_until(Command::LeaseKeepalive { id, deadline }, until)
+            .propose_until(Command::LeaseKeepalive { id, deadline: 0 }, until)
             .await?
         {
             CommandResponse::LeaseKeptAlive(ttl_s) => Ok(ttl_s),
@@ -501,13 +500,6 @@ impl MetaStore for RaftStore {
     async fn watch(&self, prefix: &[u8], from: Revision) -> Result<WatchStream, MetaError> {
         self.node.state.watch(prefix, from).await
     }
-}
-
-fn lease_deadline(ttl_s: u32) -> Result<u64, MetaError> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(unavailable)?;
-    u64::try_from(now.as_millis() + u128::from(ttl_s) * 1_000).map_err(unavailable)
 }
 
 fn unexpected(response: CommandResponse) -> MetaError {

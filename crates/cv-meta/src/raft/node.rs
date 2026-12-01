@@ -25,7 +25,7 @@ use crate::{
 };
 
 use super::{
-    blocking,
+    blocking, lease,
     network::{
         decode_request, encode, snapshot_id, unavailable, Network, ReadIndexResult, WriteAttempt,
         WriteFailure, APPEND_OVERHEAD, SNAPSHOT_CHUNK_BYTES,
@@ -50,8 +50,10 @@ pub(crate) struct Node {
     pub(crate) rpc_timeout: Duration,
     pub(crate) max_command_bytes: usize,
     pub(crate) protocol: Arc<RwLock<()>>,
+    pub(crate) lease_clock: Arc<lease::LeaderClock>,
     stop: Option<oneshot::Sender<()>>,
     server: Option<JoinHandle<Result<(), MetaError>>>,
+    lease_expiry: Option<JoinHandle<()>>,
 }
 
 impl Node {
@@ -121,6 +123,7 @@ impl Node {
         .map_err(unavailable)?;
 
         let protocol = Arc::new(RwLock::new(()));
+        let lease_clock = Arc::new(lease::LeaderClock::default());
         let rpc = Rpc {
             raft: raft.clone(),
             machine: state.clone(),
@@ -128,6 +131,7 @@ impl Node {
             max_command_bytes: config.max_command_bytes,
             staged,
             protocol: Arc::clone(&protocol),
+            lease_clock: Arc::clone(&lease_clock),
         };
         let acceptor = TlsAcceptor::from(server_tls);
         let connections = Arc::new(Connections::new(config.max_connections));
@@ -163,6 +167,13 @@ impl Node {
             incoming,
             stopped,
         ));
+        let lease_expiry = tokio::spawn(lease::run(
+            raft.clone(),
+            state.clone(),
+            Arc::clone(&protocol),
+            Arc::clone(&lease_clock),
+            rpc_timeout,
+        ));
 
         Ok(Self {
             raft,
@@ -172,13 +183,19 @@ impl Node {
             rpc_timeout,
             max_command_bytes: config.max_command_bytes,
             protocol,
+            lease_clock,
             stop: Some(stop),
             server: Some(server),
+            lease_expiry: Some(lease_expiry),
         })
     }
 
     pub(crate) async fn shutdown(&mut self) -> Result<(), MetaError> {
         self.stop.take();
+        if let Some(lease_expiry) = self.lease_expiry.take() {
+            lease_expiry.abort();
+            let _ = lease_expiry.await;
+        }
         if let Some(server) = self.server.take() {
             server.await.map_err(unavailable)??;
         }
@@ -219,15 +236,23 @@ fn validate_limits(config: &MetaConfig) -> Result<u64, MetaError> {
 impl Drop for Node {
     fn drop(&mut self) {
         self.stop.take();
+        if let Some(lease_expiry) = &self.lease_expiry {
+            lease_expiry.abort();
+        }
     }
 }
 
 pub(crate) async fn write(
     raft: &MetaRaft,
+    state: &RedbStateMachine,
     protocol: &RwLock<()>,
-    command: Command,
+    lease_clock: &lease::LeaderClock,
+    mut command: Command,
     until: Instant,
 ) -> WriteAttempt {
+    if let Err(error) = command.validate_client() {
+        return Ok(Err(error));
+    }
     let mut metrics = raft.metrics();
     let leader = loop {
         {
@@ -245,15 +270,19 @@ pub(crate) async fn write(
             .map_err(|error| WriteFailure::NotSent(error.to_string()))?;
     };
 
-    write_as_leader(raft, protocol, command, leader, until).await
+    write_as_leader(raft, protocol, leader, until, || {
+        lease::stamp_deadline(state, lease_clock, leader, &mut command)?;
+        Ok(command)
+    })
+    .await
 }
 
 pub(super) async fn write_as_leader(
     raft: &MetaRaft,
     protocol: &RwLock<()>,
-    command: Command,
     leader: CommittedLeaderIdOf<TypeConfig>,
     until: Instant,
+    prepare_command: impl FnOnce() -> Result<Command, MetaError> + Send,
 ) -> WriteAttempt {
     let _protocol = timeout_at(until, protocol.read())
         .await
@@ -263,6 +292,10 @@ pub(super) async fn write_as_leader(
             "proposal deadline elapsed before submission".into(),
         ));
     }
+    let command = match prepare_command() {
+        Ok(command) => command,
+        Err(error) => return Ok(Err(error)),
+    };
     timeout_at(until, async {
         let (responder, response) = ProgressResponder::complete_only();
         // The core checks the term before appending, closing the race with the metrics check.
@@ -338,6 +371,7 @@ pub(super) struct Rpc {
     machine: RedbStateMachine,
     rpc_timeout: Duration,
     max_command_bytes: usize,
+    lease_clock: Arc<lease::LeaderClock>,
 }
 
 #[tonic::async_trait]
@@ -379,7 +413,18 @@ impl MetaRpc for Rpc {
         }
         let command = decode_request(&data)?;
         let until = Instant::now() + self.rpc_timeout;
-        encode(&write(&self.raft, &self.protocol, command, until).await).map(Response::new)
+        encode(
+            &write(
+                &self.raft,
+                &self.machine,
+                &self.protocol,
+                &self.lease_clock,
+                command,
+                until,
+            )
+            .await,
+        )
+        .map(Response::new)
     }
 
     async fn read_index(&self, _: Request<ReadIndexRequest>) -> Result<Response<Payload>, Status> {

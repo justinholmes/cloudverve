@@ -60,6 +60,7 @@ use super::{
     applied_leader, encode, server, Connections, IncomingSnapshots, MetaRaft, Network, Rpc,
 };
 
+mod lease;
 mod watch;
 
 const WAIT: Duration = Duration::from_secs(45);
@@ -308,7 +309,7 @@ async fn follower_forwards_writes() {
     let lease = check(
         follower_id,
         "forward lease grant",
-        follower.lease_grant(30).await,
+        follower.lease_grant(120).await,
     );
     let revision = check(
         follower_id,
@@ -322,7 +323,7 @@ async fn follower_forwards_writes() {
         "forward lease renewal",
         follower.lease_keepalive(lease).await,
     );
-    assert_eq!(ttl, 30, "node {follower_id}, lease renewal TTL");
+    assert_eq!(ttl, 120, "node {follower_id}, lease renewal TTL");
     let entry =
         check(leader_id, "read forwarded put", leader.get(b"key").await).unwrap_or_else(|| {
             panic!("node {leader_id}, read forwarded put: key absent at revision {revision}")
@@ -378,7 +379,7 @@ async fn txn_vs_lease_expiry_serializable() {
     let lease = check(
         leader_id,
         "grant lease for transaction race",
-        leader.lease_grant(1).await,
+        leader.lease_grant(120).await,
     );
     let initial = check(
         leader_id,
@@ -404,10 +405,14 @@ async fn txn_vs_lease_expiry_serializable() {
         ],
         vec![put(b"marker", b"expiry first", None)],
     );
-    let expiry = leader.propose(Command::LeaseExpire { ids: vec![lease] });
+    let expiry = leader.node().raft.client_write(Command::LeaseExpire {
+        ids: vec![lease],
+        as_of_ms: u64::MAX,
+    });
     let (txn, expiry) = tokio::join!(txn, expiry);
     let txn = check(leader_id, "commit CAS in race", txn);
-    check(leader_id, "commit expiry in race", expiry);
+    let expiry = check(leader_id, "commit expiry in race", expiry);
+    check(leader_id, "apply expiry in race", expiry.data);
 
     for store in &cluster.nodes {
         let node = id(store);
@@ -629,8 +634,10 @@ async fn write_waits_for_initial_election_and_applies_once() {
             rpc_timeout: WAIT,
             max_command_bytes: default_max_command_bytes(),
             protocol: Arc::new(RwLock::new(())),
+            lease_clock: Arc::default(),
             stop: None,
             server: None,
+            lease_expiry: None,
         },
         BTreeMap::from([(1, BasicNode::default())]),
     );
@@ -706,6 +713,7 @@ fn serve_duplex_with_protocol(
         max_command_bytes: cfg.max_command_bytes,
         staged: Arc::new(staged),
         protocol,
+        lease_clock: Arc::default(),
     };
     let connections = Arc::new(Connections::new(cfg.max_connections));
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
@@ -831,8 +839,10 @@ async fn oversized_command_rejected_before_append() {
             rpc_timeout: WAIT,
             max_command_bytes: cfg.max_command_bytes,
             protocol: Arc::new(RwLock::new(())),
+            lease_clock: Arc::default(),
             stop: None,
             server: None,
+            lease_expiry: None,
         },
         BTreeMap::from([(cfg.node_id, BasicNode::new("localhost:1234"))]),
     );
@@ -1310,11 +1320,16 @@ async fn watch_replays_batches_and_reports_compaction() {
         "node {follower_id}, live watch batch: {batch:?}"
     );
 
-    check(
+    let compact = check(
         leader_id,
         "compact first watch revision",
-        leader.propose(Command::Compact { floor: latest }).await,
+        leader
+            .node()
+            .raft
+            .client_write(Command::Compact { floor: latest })
+            .await,
     );
+    check(leader_id, "apply compaction", compact.data);
     check(
         follower_id,
         "apply compaction through read barrier",

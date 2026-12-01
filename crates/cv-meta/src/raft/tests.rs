@@ -268,6 +268,194 @@ async fn stale_keepalive_does_not_shorten_lease() {
 }
 
 #[tokio::test]
+async fn inherited_expiry_after_reset_is_noop() {
+    let dir = TempDir::new().unwrap();
+    let (_, mut state) = open(dir.path()).unwrap();
+    let inherited_expiry = Command::LeaseExpire {
+        ids: vec![1],
+        as_of_ms: 2_000,
+    };
+    apply(
+        &mut state,
+        [
+            entry(
+                1,
+                Command::LeaseGrant {
+                    id: 1,
+                    ttl_s: 1,
+                    deadline: 1_000,
+                },
+            ),
+            entry(2, put(b"key", b"value", Some(1))),
+            entry(
+                3,
+                Command::LeaseResetDeadlines {
+                    ids: vec![1],
+                    deadline: 3_000,
+                },
+            ),
+            entry(4, inherited_expiry),
+        ],
+    )
+    .await;
+    assert_eq!(state.leases().unwrap()[&1].deadline, 3_000);
+    assert_eq!(state.range(b"", 10).unwrap().1, 1);
+    assert!(state.get(b"key").unwrap().is_some());
+    assert!(state.watch_history(2).unwrap().is_empty());
+    assert!(state.due_leases(2_000, 10).unwrap().is_empty());
+    assert_eq!(state.due_leases(3_000, 10).unwrap(), vec![1]);
+}
+
+#[tokio::test]
+async fn expiry_behind_keepalive_is_noop() {
+    let dir = TempDir::new().unwrap();
+    let (_, mut state) = open(dir.path()).unwrap();
+    apply(
+        &mut state,
+        [
+            entry(
+                1,
+                Command::LeaseGrant {
+                    id: 1,
+                    ttl_s: 1,
+                    deadline: 1_000,
+                },
+            ),
+            entry(
+                2,
+                Command::LeaseGrant {
+                    id: 2,
+                    ttl_s: 1,
+                    deadline: 1_000,
+                },
+            ),
+            entry(3, put(b"renewed", b"value", Some(1))),
+            entry(4, put(b"due", b"value", Some(2))),
+            entry(
+                5,
+                Command::LeaseKeepalive {
+                    id: 1,
+                    deadline: 2_000,
+                },
+            ),
+            entry(
+                6,
+                Command::LeaseExpire {
+                    ids: vec![1],
+                    as_of_ms: 1_000,
+                },
+            ),
+        ],
+    )
+    .await;
+    assert!(state.get(b"renewed").unwrap().is_some());
+    assert!(state.watch_history(3).unwrap().is_empty());
+    assert_eq!(state.due_leases(1_000, 10).unwrap(), vec![2]);
+    apply(
+        &mut state,
+        [entry(
+            7,
+            Command::LeaseExpire {
+                ids: vec![1, 2],
+                as_of_ms: 1_000,
+            },
+        )],
+    )
+    .await;
+    assert!(state.get(b"renewed").unwrap().is_some());
+    assert_eq!(state.leases().unwrap()[&1].deadline, 2_000);
+    assert_eq!(state.get(b"due"), Ok(None));
+    assert_eq!(state.watch_history(3).unwrap()[0].events.len(), 1);
+}
+
+#[tokio::test]
+async fn lease_reset_deadlines_matches_memstore() {
+    let dir = TempDir::new().unwrap();
+    let (_, mut state) = open(dir.path()).unwrap();
+    let clock = ManualClock::new();
+    let start = clock.now();
+    let mem = MemStore::with_clock(clock.clone());
+    let short = mem.lease_grant(2).await.unwrap();
+    let long = mem.lease_grant(8).await.unwrap();
+    let revision = mem.put(b"key".to_vec(), vec![], Some(short)).await.unwrap();
+    apply(
+        &mut state,
+        [
+            entry(
+                1,
+                Command::LeaseGrant {
+                    id: short,
+                    ttl_s: 2,
+                    deadline: 2_000,
+                },
+            ),
+            entry(
+                2,
+                Command::LeaseGrant {
+                    id: long,
+                    ttl_s: 8,
+                    deadline: 8_000,
+                },
+            ),
+            entry(3, put(b"key", b"", Some(short))),
+        ],
+    )
+    .await;
+
+    clock.advance(Duration::from_secs(3));
+    for (index, ids, deadline) in [(4, vec![short, long, 999], 5_000), (5, vec![short], 4_000)] {
+        mem.reset_lease_deadlines(ids.clone(), start + Duration::from_millis(deadline));
+        apply(
+            &mut state,
+            [entry(index, Command::LeaseResetDeadlines { ids, deadline })],
+        )
+        .await;
+    }
+    assert_eq!(
+        mem.lease_state(),
+        vec![
+            (short, 2, start + Duration::from_secs(5)),
+            (long, 8, start + Duration::from_secs(8)),
+        ]
+    );
+    let leases = state.leases().unwrap();
+    assert_eq!(leases.len(), 2);
+    assert_eq!(
+        leases[&short],
+        Lease {
+            ttl_s: 2,
+            deadline: 5_000
+        }
+    );
+    assert_eq!(
+        leases[&long],
+        Lease {
+            ttl_s: 8,
+            deadline: 8_000
+        }
+    );
+    assert_eq!(state.range(b"", 10), mem.range(b"", 10).await);
+    assert_eq!(state.range(b"", 10).unwrap().1, revision);
+    assert!(state.watch_history(revision + 1).unwrap().is_empty());
+
+    clock.advance(Duration::from_secs(2));
+    mem.tick();
+    apply(
+        &mut state,
+        [entry(
+            6,
+            Command::LeaseExpire {
+                ids: vec![short],
+                as_of_ms: 5_000,
+            },
+        )],
+    )
+    .await;
+    assert_eq!(state.get(b"key"), Ok(None));
+    assert_eq!(state.range(b"", 10), mem.range(b"", 10).await);
+}
+
+#[tokio::test]
 async fn snapshot_roundtrip_restores_kv_leases_revision() {
     let source = TempDir::new().unwrap();
     let target = TempDir::new().unwrap();
@@ -306,7 +494,13 @@ async fn snapshot_roundtrip_restores_kv_leases_revision() {
     let expected_applied = source.applied_state().await.unwrap();
     apply(
         &mut source,
-        [entry(7, Command::LeaseExpire { ids: vec![1] })],
+        [entry(
+            7,
+            Command::LeaseExpire {
+                ids: vec![1],
+                as_of_ms: 20,
+            },
+        )],
     )
     .await;
     let newest = source
@@ -380,6 +574,16 @@ async fn snapshot_roundtrip_restores_kv_leases_revision() {
         Err(MetaError::Compacted { floor: 2 })
     );
     assert_eq!(state.applied_state().await.unwrap(), expected_applied);
+    assert!(state.due_leases(19, 10).unwrap().is_empty());
+    let ids = state.due_leases(20, 10).unwrap();
+    assert_eq!(ids, vec![1]);
+    apply(
+        &mut state,
+        [entry(7, Command::LeaseExpire { ids, as_of_ms: 20 })],
+    )
+    .await;
+    assert_eq!(state.get(b"a"), Ok(None));
+    assert!(state.get(b"b").unwrap().is_some());
 }
 
 #[tokio::test]
@@ -476,7 +680,10 @@ async fn apply_parity_with_memstore() {
                     .filter_map(|(&id, lease)| (lease.deadline <= now).then_some(id))
                     .collect();
                 mem.tick();
-                (Command::LeaseExpire { ids }, Ok(CommandResponse::Done))
+                (
+                    Command::LeaseExpire { ids, as_of_ms: now },
+                    Ok(CommandResponse::Done),
+                )
             }
             4 => {
                 let floor = rng.next(step + 1);

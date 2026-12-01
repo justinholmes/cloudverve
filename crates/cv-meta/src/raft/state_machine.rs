@@ -15,8 +15,9 @@ use openraft::{
     RaftSnapshotBuilder,
 };
 use redb::{
-    Database, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata, Table,
-    TableDefinition,
+    Database, MultimapTable, MultimapTableDefinition, ReadTransaction, ReadableDatabase,
+    ReadableMultimapTable, ReadableTable, ReadableTableMetadata, Table, TableDefinition,
+    WriteTransaction,
 };
 use serde::{Deserialize, Serialize};
 
@@ -36,10 +37,15 @@ use super::{
 
 const KV: TableDefinition<&[u8], &[u8]> = TableDefinition::new("kv");
 const LEASES: TableDefinition<LeaseId, &[u8]> = TableDefinition::new("leases");
+const LEASE_KEYS: MultimapTableDefinition<LeaseId, &[u8]> =
+    MultimapTableDefinition::new("lease_keys");
+const LEASE_DEADLINES: TableDefinition<(u64, LeaseId), ()> =
+    TableDefinition::new("lease_deadlines");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 // Keying by revision and position lets a revision span any number of values.
 const HISTORY: TableDefinition<(Revision, u64), &[u8]> = TableDefinition::new("watch_history");
 const STATE: &str = "state";
+const LEASE_INDEXES_BUILT: &str = "lease_indexes_built";
 type Snapshot = SnapshotOf<TypeConfig, SnapshotData>;
 type PendingResponse = (Option<ApplyResponder<TypeConfig>>, CommandResult);
 
@@ -87,6 +93,7 @@ impl RedbStateMachine {
         txn.open_table(LEASES).map_err(io::Error::other)?;
         txn.open_table(META).map_err(io::Error::other)?;
         txn.open_table(HISTORY).map_err(io::Error::other)?;
+        ensure_lease_indexes(&txn)?;
         txn.commit().map_err(io::Error::other)?;
         sync_parent(path)?;
         let snapshot_dir = path
@@ -128,6 +135,34 @@ impl RedbStateMachine {
     pub fn leases(&self) -> Result<BTreeMap<LeaseId, Lease>, MetaError> {
         let txn = self.db.begin_read().map_err(storage_error)?;
         lease_rows(&txn.open_table(LEASES).map_err(storage_error)?).map_err(storage_error)
+    }
+
+    pub(super) fn due_leases(&self, now: u64, limit: usize) -> io::Result<Vec<LeaseId>> {
+        let txn = self.db.begin_read().map_err(io::Error::other)?;
+        let deadlines = txn.open_table(LEASE_DEADLINES).map_err(io::Error::other)?;
+        let due = deadlines
+            .range(..=(now, LeaseId::MAX))
+            .map_err(io::Error::other)?;
+        due.take(limit)
+            .map(|row| row.map(|(key, _)| key.value().1).map_err(io::Error::other))
+            .collect()
+    }
+
+    pub(super) fn check_due_leases(
+        &self,
+        ids: Vec<LeaseId>,
+        now: u64,
+    ) -> io::Result<(Option<LogIdOf<TypeConfig>>, Vec<LeaseId>)> {
+        let txn = self.db.begin_read().map_err(io::Error::other)?;
+        let state = StateMeta::read(&txn.open_table(META).map_err(io::Error::other)?)?;
+        let leases = txn.open_table(LEASES).map_err(io::Error::other)?;
+        let mut due = Vec::new();
+        for id in ids {
+            if read_value::<_, Lease>(&leases, id)?.is_some_and(|lease| lease.deadline <= now) {
+                due.push(id);
+            }
+        }
+        Ok((state.last_applied, due))
     }
 
     pub(crate) fn lease(&self, id: LeaseId) -> Result<Option<Lease>, MetaError> {
@@ -330,14 +365,30 @@ impl RaftStateMachine<TypeConfig> for RedbStateMachine {
             }
             txn.delete_table(KV).map_err(io::Error::other)?;
             txn.delete_table(LEASES).map_err(io::Error::other)?;
+            txn.delete_multimap_table(LEASE_KEYS)
+                .map_err(io::Error::other)?;
+            txn.delete_table(LEASE_DEADLINES)
+                .map_err(io::Error::other)?;
             txn.delete_table(HISTORY).map_err(io::Error::other)?;
             {
                 let mut kv = txn.open_table(KV).map_err(io::Error::other)?;
                 let mut leases = txn.open_table(LEASES).map_err(io::Error::other)?;
+                let mut lease_keys = txn
+                    .open_multimap_table(LEASE_KEYS)
+                    .map_err(io::Error::other)?;
+                let mut deadlines = txn.open_table(LEASE_DEADLINES).map_err(io::Error::other)?;
                 let mut history = txn.open_table(HISTORY).map_err(io::Error::other)?;
                 let incoming = snapshot.read(&meta, |record| match record {
-                    Record::Key(entry) => write_value(&mut kv, entry.key.as_slice(), &entry),
-                    Record::Lease(id, lease) => write_value(&mut leases, id, &lease),
+                    Record::Key(entry) => {
+                        index_lease_key(&mut lease_keys, &entry)?;
+                        write_value(&mut kv, entry.key.as_slice(), &entry)
+                    }
+                    Record::Lease(id, lease) => {
+                        deadlines
+                            .insert((lease.deadline, id), ())
+                            .map_err(io::Error::other)?;
+                        write_value(&mut leases, id, &lease)
+                    }
                     Record::Event(revision, position, event) => {
                         write_value(&mut history, (revision, position), &event)
                     }
@@ -447,6 +498,48 @@ fn write_snapshot_tables(read: &ReadTransaction, output: &mut impl Write) -> io:
     Ok(())
 }
 
+fn ensure_lease_indexes(txn: &WriteTransaction) -> io::Result<()> {
+    let mut meta = txn.open_table(META).map_err(io::Error::other)?;
+    if meta
+        .get(LEASE_INDEXES_BUILT)
+        .map_err(io::Error::other)?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let mut keys = txn
+        .open_multimap_table(LEASE_KEYS)
+        .map_err(io::Error::other)?;
+    let kv = txn.open_table(KV).map_err(io::Error::other)?;
+    for row in kv.iter().map_err(io::Error::other)? {
+        let (_, value) = row.map_err(io::Error::other)?;
+        index_lease_key(&mut keys, &decode(value.value())?)?;
+    }
+    let mut deadlines = txn.open_table(LEASE_DEADLINES).map_err(io::Error::other)?;
+    let leases = txn.open_table(LEASES).map_err(io::Error::other)?;
+    for row in leases.iter().map_err(io::Error::other)? {
+        let (id, value) = row.map_err(io::Error::other)?;
+        let lease: Lease = decode(value.value())?;
+        deadlines
+            .insert((lease.deadline, id.value()), ())
+            .map_err(io::Error::other)?;
+    }
+    meta.insert(LEASE_INDEXES_BUILT, &[][..])
+        .map_err(io::Error::other)?;
+    Ok(())
+}
+
+fn index_lease_key(
+    keys: &mut MultimapTable<'_, LeaseId, &'static [u8]>,
+    entry: &KeyValue,
+) -> io::Result<()> {
+    if let Some(id) = entry.lease {
+        keys.insert(id, entry.key.as_slice())
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
 fn apply_batch(
     db: &Database,
     watches: &Watches,
@@ -468,6 +561,10 @@ fn apply_batch(
         let mut storage = ApplyTables {
             kv: txn.open_table(KV).map_err(io::Error::other)?,
             leases: txn.open_table(LEASES).map_err(io::Error::other)?,
+            lease_keys: txn
+                .open_multimap_table(LEASE_KEYS)
+                .map_err(io::Error::other)?,
+            deadlines: txn.open_table(LEASE_DEADLINES).map_err(io::Error::other)?,
             history: txn.open_table(HISTORY).map_err(io::Error::other)?,
             state,
             watch_batches,
@@ -516,6 +613,8 @@ fn apply_batch(
 struct ApplyTables<'a> {
     kv: Table<'a, &'static [u8], &'static [u8]>,
     leases: Table<'a, LeaseId, &'static [u8]>,
+    lease_keys: MultimapTable<'a, LeaseId, &'static [u8]>,
+    deadlines: Table<'a, (u64, LeaseId), ()>,
     history: Table<'a, (Revision, u64), &'static [u8]>,
     state: StateMeta,
     watch_batches: Option<&'a mut Vec<WatchBatch>>,
@@ -548,8 +647,12 @@ impl ApplyTables<'_> {
             Command::LeaseRevoke { id } => {
                 apply::lease_revoke(self, id).map(|()| CommandResponse::Done)
             }
-            Command::LeaseExpire { ids } => {
-                apply::lease_expire(self, ids.into_iter().collect()).map(|()| CommandResponse::Done)
+            Command::LeaseExpire { ids, as_of_ms } => {
+                apply::lease_expire(self, ids.into_iter().collect(), as_of_ms)
+                    .map(|()| CommandResponse::Done)
+            }
+            Command::LeaseResetDeadlines { ids, deadline } => {
+                apply::lease_reset_deadlines(self, ids, deadline).map(|()| CommandResponse::Done)
             }
             Command::Compact { floor } => {
                 apply::compact(self, floor).map(|()| CommandResponse::Done)
@@ -565,12 +668,29 @@ impl ApplyStorage for ApplyTables<'_> {
         read_value(&self.kv, key).map_err(storage_error)
     }
 
-    fn put(&mut self, entry: KeyValue) -> Result<(), MetaError> {
+    fn put(&mut self, entry: KeyValue, previous_lease: Option<LeaseId>) -> Result<(), MetaError> {
+        if previous_lease != entry.lease {
+            if let Some(id) = previous_lease {
+                self.lease_keys
+                    .remove(id, entry.key.as_slice())
+                    .map_err(storage_error)?;
+            }
+            index_lease_key(&mut self.lease_keys, &entry).map_err(storage_error)?;
+        }
         write_value(&mut self.kv, entry.key.as_slice(), &entry).map_err(storage_error)
     }
 
     fn delete(&mut self, key: &[u8]) -> Result<bool, MetaError> {
-        Ok(self.kv.remove(key).map_err(storage_error)?.is_some())
+        let Some(value) = self.kv.remove(key).map_err(storage_error)? else {
+            return Ok(false);
+        };
+        if let Some(id) = decode::<KeyValue>(value.value())
+            .map_err(storage_error)?
+            .lease
+        {
+            self.lease_keys.remove(id, key).map_err(storage_error)?;
+        }
+        Ok(true)
     }
 
     fn prefix_keys(&self, prefix: &[u8]) -> Result<Vec<Vec<u8>>, MetaError> {
@@ -591,13 +711,12 @@ impl ApplyStorage for ApplyTables<'_> {
 
     fn leased_keys(&self, ids: &BTreeSet<LeaseId>) -> Result<Vec<Vec<u8>>, MetaError> {
         let mut keys = Vec::new();
-        for row in self.kv.iter().map_err(storage_error)? {
-            let (key, encoded) = row.map_err(storage_error)?;
-            let entry: KeyValue = decode(encoded.value()).map_err(storage_error)?;
-            if entry.lease.is_some_and(|id| ids.contains(&id)) {
-                keys.push(key.value().to_vec());
+        for &id in ids {
+            for key in self.lease_keys.get(id).map_err(storage_error)? {
+                keys.push(key.map_err(storage_error)?.value().to_vec());
             }
         }
+        keys.sort_unstable();
         Ok(keys)
     }
 
@@ -606,11 +725,29 @@ impl ApplyStorage for ApplyTables<'_> {
     }
 
     fn put_lease(&mut self, id: LeaseId, lease: Lease) -> Result<(), MetaError> {
+        if let Some(previous) = self.get_lease(id)? {
+            if previous == lease {
+                return Ok(());
+            }
+            self.deadlines
+                .remove((previous.deadline, id))
+                .map_err(storage_error)?;
+        }
+        self.deadlines
+            .insert((lease.deadline, id), ())
+            .map_err(storage_error)?;
         write_value(&mut self.leases, id, &lease).map_err(storage_error)
     }
 
     fn delete_lease(&mut self, id: LeaseId) -> Result<bool, MetaError> {
-        Ok(self.leases.remove(id).map_err(storage_error)?.is_some())
+        let Some(value) = self.leases.remove(id).map_err(storage_error)? else {
+            return Ok(false);
+        };
+        let lease: Lease = decode(value.value()).map_err(storage_error)?;
+        self.deadlines
+            .remove((lease.deadline, id))
+            .map_err(storage_error)?;
+        Ok(true)
     }
 
     fn revision(&self) -> Revision {
@@ -723,4 +860,49 @@ fn trim_history(
 
 fn storage_error(err: impl fmt::Display) -> MetaError {
     MetaError::Storage(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_redb_state_backfills_lease_indexes_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        let old = Database::create(&path).unwrap();
+        let txn = durable_write(&old).unwrap();
+        write_value(
+            &mut txn.open_table(LEASES).unwrap(),
+            1,
+            &Lease {
+                ttl_s: 1,
+                deadline: 1_000,
+            },
+        )
+        .unwrap();
+        write_value(
+            &mut txn.open_table(KV).unwrap(),
+            b"leased".as_slice(),
+            &KeyValue {
+                key: b"leased".to_vec(),
+                value: vec![],
+                create_revision: 1,
+                mod_revision: 1,
+                version: 1,
+                lease: Some(1),
+            },
+        )
+        .unwrap();
+        txn.commit().unwrap();
+        drop(old);
+
+        let state = RedbStateMachine::open(&path, 100).unwrap();
+        assert_eq!(state.due_leases(1_000, 10).unwrap(), vec![1]);
+        let txn = state.db.begin_read().unwrap();
+        let table = txn.open_multimap_table(LEASE_KEYS).unwrap();
+        let mut keys = table.get(1).unwrap();
+        assert_eq!(keys.next().unwrap().unwrap().value(), b"leased");
+        assert!(keys.next().is_none());
+    }
 }

@@ -67,14 +67,11 @@ pub(super) async fn compact_history(
         if let Some(target) = retention_floor(revision, config.watch_history).filter(|&r| r > floor)
         {
             // Keep the same term through submission, including time spent reading redb.
-            let _ = node::write_as_leader(
-                raft,
-                protocol,
-                Command::Compact { floor: target },
-                leader,
-                Instant::now() + rpc_timeout,
-            )
-            .await;
+            let _ =
+                node::write_as_leader(raft, protocol, leader, Instant::now() + rpc_timeout, || {
+                    Ok(Command::Compact { floor: target })
+                })
+                .await;
         }
     }
 }
