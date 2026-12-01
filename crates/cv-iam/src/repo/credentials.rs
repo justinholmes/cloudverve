@@ -221,25 +221,11 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         }
         let member = account_member(&owner);
         let root = self.policy_snapshot(ORGANIZATION_ROOT).await?;
-        let mut compares = root.compares;
-        let mut ops = Vec::new();
-        let root_key = policy_key(ORGANIZATION_ROOT);
-        if compares.contains(&Compare::ModRevision(root_key.clone(), 0)) {
-            if keep_existing_keys {
-                return Err(IamError::FailedPrecondition(
-                    "Legacy bootstrap promotion requires revoking its existing keys".into(),
-                ));
-            }
-            // Upgrade a cluster initialized before the organization policy existed.
-            let legacy = self.policy_snapshot(&format!("projects/{project}")).await?;
-            if !has_binding(&legacy.policy, "roles/owner", &member) {
-                return Err(inactive_bootstrap_admin());
-            }
-            compares.extend(legacy.compares);
-            ops.push(put(root_key, &bootstrap_root_policy(member))?);
-        } else if !has_binding(&root.policy, ORGANIZATION_ADMIN, &member) {
+        if !has_binding(&root.policy, ORGANIZATION_ADMIN, &member) {
             return Err(inactive_bootstrap_admin());
         }
+        let mut compares = root.compares;
+        let mut ops = Vec::new();
         account.advance_credential_epoch()?;
         if !keep_existing_keys {
             ops.extend(account.revoke_all_keys());
@@ -463,16 +449,10 @@ fn account_member(account: &ServiceAccount) -> Member {
 fn bootstrap_root_policy(member: Member) -> Policy {
     Policy {
         version: Policy::VERSION,
-        bindings: vec![
-            Binding {
-                role: ORGANIZATION_ADMIN.into(),
-                members: vec![member.clone()],
-            },
-            Binding {
-                role: "roles/iam.serviceAccountKeyAdmin".into(),
-                members: vec![member],
-            },
-        ],
+        bindings: vec![Binding {
+            role: ORGANIZATION_ADMIN.into(),
+            members: vec![member],
+        }],
         etag: String::new(),
     }
 }

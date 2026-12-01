@@ -6,8 +6,8 @@ use cv_api::{
     TokenVerifier,
 };
 use cv_iam::{
-    test_permissions, IamError, IamRepo, Member, Policy, PolicySnapshot, Principal, Provenance,
-    ORGANIZATION_ROOT,
+    test_permissions, test_permissions_without_wildcards, IamError, IamRepo, Member, Policy,
+    PolicySnapshot, Principal, Provenance, ORGANIZATION_ROOT,
 };
 use cv_meta::{Compare, MetaStore};
 use cv_token::{Claims, Expectations, TokenType};
@@ -136,22 +136,23 @@ fn grants(
     wanted: &[&str],
 ) -> BTreeSet<String> {
     let policies: Vec<_> = snapshots.iter().map(|snapshot| &snapshot.policy).collect();
-    let wanted: Vec<_> = wanted
+    if target == ORGANIZATION_ROOT {
+        return test_permissions_without_wildcards(principal, &policies, wanted);
+    }
+    let (root_only, inherited): (Vec<_>, Vec<_>) = wanted
         .iter()
         .copied()
         .filter(|permission| {
-            target == ORGANIZATION_ROOT
-                || (*permission != CREATE_PROJECT
-                    && !permission.starts_with("resourcemanager.organizations."))
+            *permission != CREATE_PROJECT
+                && !permission.starts_with("resourcemanager.organizations.")
         })
-        .collect();
-    let mut granted = test_permissions(principal, &policies, &wanted);
-    if org_managed {
-        let root_grants = test_permissions(principal, &policies[..1], &wanted);
-        granted.retain(|permission| {
-            !organization_managed_permission(permission) || root_grants.contains(permission)
-        });
-    }
+        .partition(|permission| org_managed && organization_managed_permission(permission));
+    let mut granted = test_permissions(principal, &policies, &inherited);
+    granted.extend(test_permissions_without_wildcards(
+        principal,
+        &policies[..1],
+        &root_only,
+    ));
     granted
 }
 

@@ -96,6 +96,18 @@ pub(crate) fn valid_project_id(project: &str) -> bool {
 }
 
 impl Member {
+    /// Whether this member is a wildcard selector or uses wildcard syntax.
+    pub(crate) fn is_wildcard(&self) -> bool {
+        match self {
+            Self::AllAuthenticatedUsers => true,
+            Self::User(email) | Self::Group(email) | Self::ServiceAccount { email, .. } => {
+                email.contains('*')
+            }
+            Self::WorkloadIdentity { subject, .. } => subject.contains('*'),
+            Self::Deleted(_) => false,
+        }
+    }
+
     pub(crate) fn canonicalized(&self) -> Result<Self, MemberParseError> {
         match self {
             Self::User(email) => Ok(Self::User(canonical_email(email)?)),

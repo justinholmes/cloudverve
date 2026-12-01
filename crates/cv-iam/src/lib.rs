@@ -7,7 +7,9 @@ pub mod policy;
 pub mod repo;
 pub mod roles;
 
-pub use eval::{test_permissions, Principal, PrincipalError, Provenance};
+pub use eval::{
+    test_permissions, test_permissions_without_wildcards, Principal, PrincipalError, Provenance,
+};
 pub use member::{Member, MemberParseError};
 pub use permission::{permission_registry, Permission, UnknownPermission};
 pub use policy::{Binding, Policy, PolicyError};

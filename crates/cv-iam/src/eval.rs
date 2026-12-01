@@ -92,6 +92,27 @@ pub fn test_permissions(
     policies: &[&Policy],
     wanted: &[&str],
 ) -> BTreeSet<String> {
+    evaluate_permissions(principal, policies, wanted, true)
+}
+
+/// Evaluate permissions for a privileged operation using only non-wildcard grants.
+pub fn test_permissions_without_wildcards(
+    principal: &Principal,
+    policies: &[&Policy],
+    wanted: &[&str],
+) -> BTreeSet<String> {
+    evaluate_permissions(principal, policies, wanted, false)
+}
+
+fn evaluate_permissions(
+    principal: &Principal,
+    policies: &[&Policy],
+    wanted: &[&str],
+    allow_wildcards: bool,
+) -> BTreeSet<String> {
+    if wanted.is_empty() {
+        return BTreeSet::new();
+    }
     let wanted: BTreeSet<_> = wanted.iter().copied().collect();
     let mut granted = BTreeSet::new();
     for policy in policies
@@ -105,6 +126,7 @@ pub fn test_permissions(
             if binding
                 .members
                 .iter()
+                .filter(|selector| allow_wildcards || !selector.is_wildcard())
                 .any(|selector| match selector.canonicalized() {
                     Ok(Member::AllAuthenticatedUsers) => principal.provenance == Provenance::Native,
                     Ok(Member::Group(email)) => principal.groups.contains(&email),

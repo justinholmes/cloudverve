@@ -85,6 +85,10 @@ fn is_read(permission: &str) -> bool {
     permission.ends_with(".get") || permission.ends_with(".list")
 }
 
+fn is_service_account_key_permission(permission: &str) -> bool {
+    permission.starts_with("iam.serviceAccountKeys.")
+}
+
 const VIEWER_PERMISSIONS: &[&str] = &[
     "cloudkms.cryptoKeys.get",
     "cloudkms.cryptoKeys.list",
@@ -130,15 +134,19 @@ const DEFINITIONS: [RoleDefinition; 22] = [
                 | "resourcemanager.organizations.setIamPolicy"
         )
     }),
-    RoleDefinition::explicit(
+    RoleDefinition::from_registry(
         crate::ORGANIZATION_ADMIN,
         "Organization Admin",
-        &[
-            "resourcemanager.organizations.getIamPolicy",
-            "resourcemanager.organizations.setIamPolicy",
-            "resourcemanager.projects.create",
-            "resourcemanager.projects.delete",
-        ],
+        |permission| {
+            is_service_account_key_permission(permission)
+                || matches!(
+                    permission,
+                    "resourcemanager.organizations.getIamPolicy"
+                        | "resourcemanager.organizations.setIamPolicy"
+                        | "resourcemanager.projects.create"
+                        | "resourcemanager.projects.delete"
+                )
+        },
     ),
     RoleDefinition::explicit(
         crate::PROJECT_CREATOR,
@@ -218,7 +226,7 @@ const DEFINITIONS: [RoleDefinition; 22] = [
     RoleDefinition::from_registry(
         "roles/iam.serviceAccountKeyAdmin",
         "Service Account Key Admin",
-        |permission| permission.starts_with("iam.serviceAccountKeys."),
+        is_service_account_key_permission,
     ),
     RoleDefinition::explicit(
         "roles/iam.serviceAccountTokenCreator",

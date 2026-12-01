@@ -364,7 +364,9 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         policy: &Policy,
         removes: impl Fn(&Member) -> bool,
     ) -> Result<Vec<Compare>> {
-        for member in organization_admins(policy).filter(|member| !removes(member)) {
+        for member in
+            organization_admins(policy).filter(|member| !member.is_wildcard() && !removes(member))
+        {
             match member {
                 Member::User(_) => return Ok(vec![]),
                 Member::ServiceAccount {
@@ -425,9 +427,17 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             None
         };
         let (key, target_compare, project) = if root.is_some() {
-            if organization_admins(&policy)
-                .any(|member| matches!(member, Member::AllAuthenticatedUsers | Member::Group(_)))
+            if policy
+                .bindings
+                .iter()
+                .flat_map(|binding| &binding.members)
+                .any(Member::is_wildcard)
             {
+                return Err(invalid_argument(
+                    "organization bindings require non-wildcard members",
+                ));
+            }
+            if organization_admins(&policy).any(|member| matches!(member, Member::Group(_))) {
                 return Err(invalid_argument(
                     "organization administrator bindings require individual identities",
                 ));
@@ -484,16 +494,8 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             let additions = policy_memberships(&policy);
             let mut promoted = HashSet::new();
             for (_, member) in additions.difference(&previous) {
-                match member {
-                    Member::ServiceAccount { email, .. } => {
-                        promoted.insert(email.as_str());
-                    }
-                    Member::AllAuthenticatedUsers => {
-                        return Err(invalid_argument(
-                            "new organization bindings require explicit identities",
-                        ));
-                    }
-                    _ => {}
+                if let Member::ServiceAccount { email, .. } = member {
+                    promoted.insert(email.as_str());
                 }
             }
             compares.extend(self.require_remaining_admin(&policy, |member| {
@@ -588,7 +590,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
     }
 
     /// Match a service account against the supplied root policy snapshot.
-    /// Group resolution is unavailable. An existing native wildcard matches service accounts.
+    /// Group resolution is unavailable. A native wildcard still classifies accounts as protected.
     pub async fn root_service_account_membership(
         &self,
         email: &str,
