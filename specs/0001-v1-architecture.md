@@ -51,9 +51,11 @@ MetaStore uses pinned openraft 0.10.x with a redb log and state machine behind a
 - KV get, put and delete with revisions.
 - Multi-key compare-and-swap transactions.
 - TTL leases that expire their attached keys.
-- Watches on a key or prefix from a revision. If the revision has been compacted, clients re-list and start a new watch.
+- Watches on a key or prefix from a revision. If the revision has been compacted, clients re-list and start a new watch from the listed revision plus one.
 - Linearizable reads, snapshots and restore.
 - Membership changes to add learners, promote them and remove members.
+
+When watch history exceeds its configured window (100,000 revisions by default), automatic compaction uses the inclusive floor `current_revision - watch_history + 1`. This retains exactly `watch_history` revisions through the revision used to compute the floor. A new Raft leader waits at least one configured compaction interval before proposing its first compaction, and waits at least that long between subsequent proposals.
 
 MetaStore holds control metadata only. It stores projects, IAM, VM, volume, bucket and network records, placement inventory and reservations, leases and an audit index. Values have a size cap, with 1 MiB as the reference limit. The default is 3 voters on separate hosts, in separate failure domains where available. Export snapshots hourly to object storage, keep an off-site copy and document the restore procedure.
 
