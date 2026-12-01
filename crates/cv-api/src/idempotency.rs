@@ -35,6 +35,7 @@ pub struct CanonicalRequest {
     request_id: Uuid,
     target: String,
     hash: [u8; 32],
+    previous_hash: Option<[u8; 32]>,
 }
 
 impl CanonicalRequest {
@@ -54,7 +55,19 @@ impl CanonicalRequest {
             request_id,
             target,
             hash,
+            previous_hash: None,
         })
+    }
+
+    /// Preserve exact replays when an RPC moves to a different canonical parent.
+    #[cfg(feature = "iam")]
+    pub(crate) fn with_previous_target(
+        mut self,
+        target: &str,
+        payload: Value,
+    ) -> Result<Self, ApiError> {
+        self.previous_hash = Some(Self::new(self.request_id, target, payload)?.hash);
+        Ok(self)
     }
 
     fn key(&self, scope: &IdemScope) -> Result<Vec<u8>, ApiError> {
@@ -167,7 +180,7 @@ impl<S: MetaStore + ?Sized> Idempotency<S> {
         scope: &IdemScope,
         request: &CanonicalRequest,
     ) -> Result<bool, ApiError> {
-        match self.replay::<()>(&request.key(scope)?, &request.hash).await {
+        match self.replay::<()>(&request.key(scope)?, request).await {
             Ok(result) => Ok(result.is_some()),
             Err(ApiError::Aborted(_)) => Ok(false),
             Err(error) => Err(error),
@@ -186,12 +199,12 @@ impl<S: MetaStore + ?Sized> Idempotency<S> {
         F: Future<Output = Result<MutationPlan<T>, ApiError>>,
     {
         let key = request.key(scope)?;
-        if let Some(replay) = self.replay(&key, &request.hash).await? {
+        if let Some(replay) = self.replay(&key, request).await? {
             return Ok(replay);
         }
         let mut plan = match plan().await {
             Ok(plan) => plan,
-            Err(error) => return self.replay(&key, &request.hash).await?.ok_or(error),
+            Err(error) => return self.replay(&key, request).await?.ok_or(error),
         };
         if plan.ops.iter().any(touches_reserved_key) {
             return Err(ApiError::InvalidArgument(
@@ -218,13 +231,13 @@ impl<S: MetaStore + ?Sized> Idempotency<S> {
             Ok(_) => conflict,
             Err(error) => error.into(),
         };
-        self.replay(&key, &request.hash).await?.ok_or(failure)
+        self.replay(&key, request).await?.ok_or(failure)
     }
 
     async fn replay<T: DeserializeOwned>(
         &self,
         key: &[u8],
-        hash: &[u8; 32],
+        request: &CanonicalRequest,
     ) -> Result<Option<(T, Revision)>, ApiError> {
         for _ in 0..3 {
             let Some(entry) = self.store.get(key).await? else {
@@ -233,7 +246,7 @@ impl<S: MetaStore + ?Sized> Idempotency<S> {
             let record: Record<&RawValue> = serde_json::from_slice(&entry.value)
                 .map_err(|_| ApiError::Internal("Invalid idempotency record".into()))?;
             if record.expires_at > unix_ms(SystemTime::now())? {
-                if record.hash != *hash {
+                if record.hash != request.hash && Some(record.hash) != request.previous_hash {
                     return Err(ApiError::Aborted(
                         "Request ID already used for a different request".into(),
                     ));

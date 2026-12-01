@@ -80,7 +80,15 @@ impl Fixture {
 
     async fn bootstrap(&self) -> (String, String) {
         let mut output = Vec::new();
-        init_admin(&self.repo, false, &mut output).await.unwrap();
+        init_admin(
+            self.store.as_ref(),
+            &self.repo,
+            false,
+            false,
+            Destination::Writer(&mut output),
+        )
+        .await
+        .unwrap();
         read_credential(output)
     }
 
@@ -547,7 +555,10 @@ async fn operation_worker_resumes_after_restart() {
 
     clock.advance(Duration::from_secs(31));
     store.tick();
-    projects.finish_pending(&crashed_lease, 16).await.unwrap();
+    assert!(matches!(
+        projects.finish_pending(&crashed_lease, 16).await,
+        Err(ApiError::Aborted(_))
+    ));
     assert!(restarted.repo.get_project("project-restart").await.is_err());
     let worker = tokio::spawn(run_maintenance(
         restarted.store.clone(),
@@ -604,11 +615,31 @@ async fn init_admin_idempotent() {
     let (left, right) = tokio::join!(
         async {
             let mut writer = Vec::new();
-            (init_admin(&fixture.repo, false, &mut writer).await, writer)
+            (
+                init_admin(
+                    fixture.store.as_ref(),
+                    &fixture.repo,
+                    false,
+                    false,
+                    Destination::Writer(&mut writer),
+                )
+                .await,
+                writer,
+            )
         },
         async {
             let mut writer = Vec::new();
-            (init_admin(&fixture.repo, false, &mut writer).await, writer)
+            (
+                init_admin(
+                    fixture.store.as_ref(),
+                    &fixture.repo,
+                    false,
+                    false,
+                    Destination::Writer(&mut writer),
+                )
+                .await,
+                writer,
+            )
         },
     );
     let mut results = [left, right];
@@ -622,11 +653,23 @@ async fn init_admin_idempotent() {
     ));
     assert!(repeated.is_empty());
 
+    let initial = fixture.repo.verify_access_key(&key, &secret).await.unwrap();
     let mut output = Vec::new();
-    init_admin(&fixture.repo, true, &mut output).await.unwrap();
+    init_admin(
+        fixture.store.as_ref(),
+        &fixture.repo,
+        true,
+        false,
+        Destination::Writer(&mut output),
+    )
+    .await
+    .unwrap();
     let (another_key, another_secret) = read_credential(output);
     assert_ne!(key, another_key);
-    let initial = fixture.repo.verify_access_key(&key, &secret).await.unwrap();
+    assert!(matches!(
+        fixture.repo.verify_access_key(&key, &secret).await,
+        Err(cv_iam::IamError::Unauthenticated)
+    ));
     let forced = fixture
         .repo
         .verify_access_key(&another_key, &another_secret)
@@ -906,7 +949,6 @@ async fn account_update_rejects_replaced_target() {
         fixture.repo.clone(),
         auth.clone(),
         Arc::new(ReplaceOnAuthorization(auth)),
-        project.clone(),
     );
 
     let response = fixture
@@ -925,4 +967,635 @@ async fn account_update_rejects_replaced_target() {
         .unwrap();
     assert_ne!(replacement.uid, account.uid);
     assert!(!replacement.disabled);
+}
+
+#[test]
+fn plaintext_nonloopback_rejected() {
+    for address in ["0.0.0.0:8080", "192.0.2.10:8080", "[::]:8080"] {
+        let settings: config::Settings = serde_json::from_value(json!({
+            "profile": "evaluation", "meta": {"mode": "memory"},
+            "listen": address, "token_ttl_secs": 900,
+        }))
+        .unwrap();
+        assert!(matches!(
+            Config::try_from(settings),
+            Err(config::ConfigError::Invalid(
+                "non-loopback listeners require TLS"
+            ))
+        ));
+    }
+}
+
+#[test]
+fn issuer_path_prefix_rejected() {
+    let fixture = Fixture::memory();
+    for issuer in [
+        "https://issuer.example.internal/control",
+        "https://issuer.example.internal/control/..",
+    ] {
+        assert!(matches!(
+            Tokens::new(issuer.into(), AUDIENCE.into(), 900, fixture.key.clone()),
+            Err(cv_token::Error::InvalidIssuer)
+        ));
+    }
+}
+
+const ORG: &str = cv_iam::ORGANIZATION_ROOT;
+
+async fn org_policy(fixture: &Fixture, caller: &str) -> Value {
+    let response = fixture
+        .request(
+            Method::POST,
+            "/v1/organizations/root:getIamPolicy",
+            Some(caller),
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    json_body(response).await
+}
+
+async fn set_org_policy(fixture: &Fixture, caller: &str, policy: Value) -> Response {
+    fixture
+        .request(
+            Method::POST,
+            "/v1/organizations/root:setIamPolicy",
+            Some(caller),
+            Some(json!({
+                "requestId": Uuid::new_v4(), "policy": policy,
+            })),
+        )
+        .await
+}
+
+fn member_for(account: &str) -> String {
+    format!("serviceAccount:{account}@{ADMIN_PROJECT}.iam.cloudverve.internal")
+}
+
+#[tokio::test]
+async fn project_owner_cannot_create_projects() {
+    let fixture = Fixture::memory();
+    fixture.bootstrap().await;
+    let owner = fixture.account_token("owner", Some("roles/owner")).await;
+    let response = fixture
+        .submit("owner-project", &owner, Uuid::new_v4())
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = fixture
+        .request(
+            Method::POST,
+            "/v1/organizations/root:getIamPolicy",
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let admin_keys = format!("/v1/projects/{ADMIN_PROJECT}/serviceAccounts/admin@{ADMIN_PROJECT}.iam.cloudverve.internal/keys");
+    let response = fixture
+        .request(
+            Method::POST,
+            &admin_keys,
+            Some(&owner),
+            Some(json!({"requestId": Uuid::new_v4()})),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let project = format!("/v1/projects/{ADMIN_PROJECT}");
+    let response = fixture
+        .request(
+            Method::POST,
+            &format!("{project}:testIamPermissions"),
+            Some(&owner),
+            Some(json!({
+                "permissions": ["resourcemanager.projects.create", "resourcemanager.projects.get"]
+            })),
+        )
+        .await;
+    assert_eq!(
+        json_body(response).await["permissions"],
+        json!(["resourcemanager.projects.get"])
+    );
+}
+
+#[tokio::test]
+async fn last_org_admin_not_removable() {
+    let fixture = Fixture::memory();
+    let admin = fixture.admin_token().await;
+    let current = org_policy(&fixture, &admin).await;
+    let mut requested = current.clone();
+    requested["bindings"] = json!([]);
+    let response = set_org_policy(&fixture, &admin, requested).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json_body(response).await["error"]["status"],
+        "FAILED_PRECONDITION"
+    );
+    assert_eq!(org_policy(&fixture, &admin).await, current);
+    assert!(matches!(
+        fixture.repo.delete_project(ADMIN_PROJECT).await,
+        Err(cv_iam::IamError::FailedPrecondition(_))
+    ));
+    let email = member_for(ADMIN_ACCOUNT)
+        .strip_prefix("serviceAccount:")
+        .unwrap()
+        .to_owned();
+    assert!(matches!(
+        fixture.repo.disable_service_account(&email).await,
+        Err(cv_iam::IamError::FailedPrecondition(_))
+    ));
+    assert!(matches!(
+        fixture.repo.delete_service_account(&email).await,
+        Err(cv_iam::IamError::FailedPrecondition(_))
+    ));
+}
+
+#[tokio::test]
+async fn org_policy_inherited() {
+    let fixture = Fixture::memory();
+    let admin = fixture.admin_token().await;
+    let reader = fixture.account_token("org-reader", None).await;
+    let project = "/v1/projects/inherited-project";
+    let response = fixture
+        .submit("inherited-project", &admin, Uuid::new_v4())
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let sweeper = Sweeper::new(fixture.store.clone());
+    let projects = ProjectCreates::new(fixture.store.clone(), fixture.repo.clone());
+    maintenance_pass(&sweeper, &projects).await.unwrap();
+    assert_eq!(
+        fixture
+            .request(Method::GET, project, Some(&reader), None)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let mut policy = org_policy(&fixture, &admin).await;
+    policy["bindings"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "roles/viewer", "members": [member_for("org-reader")]}));
+    assert_eq!(
+        set_org_policy(&fixture, &admin, policy).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fixture
+            .request(Method::GET, project, Some(&reader), None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fixture
+            .submit("reader-project", &reader, Uuid::new_v4())
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn other_principal_cannot_poll_creation_operation() {
+    let fixture = Fixture::memory();
+    let admin = fixture.admin_token().await;
+    let creator = fixture.account_token("creator", None).await;
+    let project_owner = fixture
+        .account_token("project-owner", Some("roles/owner"))
+        .await;
+    let original = org_policy(&fixture, &admin).await;
+    let mut delegated = original.clone();
+    delegated["bindings"].as_array_mut().unwrap().push(json!({
+        "role": cv_iam::PROJECT_CREATOR, "members": [member_for("creator")],
+    }));
+    let response = set_org_policy(&fixture, &admin, delegated).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let created = fixture
+        .submit("delegated-project", &creator, Uuid::new_v4())
+        .await;
+    assert_eq!(created.status(), StatusCode::ACCEPTED);
+    let pending = json_body(created).await;
+    let name = pending["name"].as_str().unwrap();
+    assert!(name.starts_with(&format!("{ORG}/operations/")));
+    assert_eq!(fixture.get_operation(&pending, &creator).await, pending);
+    assert_eq!(fixture.get_operation(&pending, &admin).await, pending);
+    for name in [
+        name.to_owned(),
+        format!("{ORG}/operations/{}", Uuid::new_v4()),
+    ] {
+        let response = fixture
+            .request(
+                Method::GET,
+                &format!("/v1/{name}"),
+                Some(&project_owner),
+                None,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            json_body(response).await["error"]["message"],
+            "Operation not found"
+        );
+    }
+    let mut revoked = original;
+    revoked["etag"] = json_body(response).await["etag"].clone();
+    assert_eq!(
+        set_org_policy(&fixture, &admin, revoked).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(fixture.get_operation(&pending, &creator).await, pending);
+}
+
+#[tokio::test]
+async fn key_creation_aborts_after_concurrent_revocation() {
+    #[derive(Clone, Copy)]
+    enum Revocation {
+        Grant,
+        Caller,
+    }
+
+    struct RevokeOnAuthorization {
+        auth: Arc<IamAuth>,
+        revocation: Revocation,
+        email: String,
+    }
+
+    #[async_trait::async_trait]
+    impl cv_api::PolicySource for RevokeOnAuthorization {
+        async fn has_permission(
+            &self,
+            caller: &cv_api::AuthenticatedPrincipal,
+            resource: &str,
+            permission: &str,
+        ) -> cv_api::PolicyDecision {
+            self.auth.has_permission(caller, resource, permission).await
+        }
+
+        async fn authorize_mutation(
+            &self,
+            caller: &cv_api::AuthenticatedPrincipal,
+            resource: &str,
+            permission: &str,
+        ) -> Result<Vec<cv_meta::Compare>, ApiError> {
+            let compares = self
+                .auth
+                .authorize_mutation(caller, resource, permission)
+                .await?;
+            match self.revocation {
+                Revocation::Grant => {
+                    let mut policy = self.auth.repo.get_iam_policy(resource).await.unwrap();
+                    policy.bindings.clear();
+                    self.auth
+                        .repo
+                        .set_iam_policy(resource, policy)
+                        .await
+                        .unwrap();
+                }
+                Revocation::Caller => {
+                    self.auth
+                        .repo
+                        .disable_service_account(&self.email)
+                        .await
+                        .unwrap();
+                }
+            }
+            Ok(compares)
+        }
+    }
+
+    for revocation in [Revocation::Grant, Revocation::Caller] {
+        let mut fixture = Fixture::memory();
+        fixture.bootstrap().await;
+        let caller = fixture.account_token("key-issuer", None).await;
+        let target = fixture
+            .repo
+            .create_service_account(ADMIN_PROJECT, "key-target")
+            .await
+            .unwrap();
+        let resource = format!("projects/{ADMIN_PROJECT}/serviceAccounts/{}", target.email);
+        let mut policy = fixture.repo.get_iam_policy(&resource).await.unwrap();
+        policy.bindings.push(Binding {
+            role: "roles/iam.serviceAccountKeyAdmin".into(),
+            members: vec![member_for("key-issuer").parse().unwrap()],
+        });
+        fixture
+            .repo
+            .set_iam_policy(&resource, policy)
+            .await
+            .unwrap();
+        let auth = Arc::new(IamAuth {
+            repo: fixture.repo.clone(),
+            tokens: fixture.tokens.clone(),
+        });
+        fixture.app = iam_routes::router(
+            fixture.store.clone(),
+            fixture.repo.clone(),
+            auth.clone(),
+            Arc::new(RevokeOnAuthorization {
+                auth,
+                revocation,
+                email: format!("key-issuer@{ADMIN_PROJECT}.iam.cloudverve.internal"),
+            }),
+        );
+        let before = fixture
+            .store
+            .range(b"/iam/access-keys/", usize::MAX)
+            .await
+            .unwrap()
+            .0;
+        let response = fixture
+            .request(
+                Method::POST,
+                &format!("/v1/{resource}/keys"),
+                Some(&caller),
+                Some(json!({"requestId": Uuid::new_v4()})),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(json_body(response).await["error"]["status"], "ABORTED");
+        assert_eq!(
+            fixture
+                .store
+                .range(b"/iam/access-keys/", usize::MAX)
+                .await
+                .unwrap()
+                .0,
+            before
+        );
+    }
+}
+
+#[tokio::test]
+async fn failing_item_does_not_starve_others() {
+    let fixture = Fixture::memory();
+    let admin = fixture.admin_token().await;
+    for project in ["project-alpha", "project-bravo"] {
+        assert_eq!(
+            fixture
+                .submit(project, &admin, Uuid::new_v4())
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+    }
+    let (pending, _) = fixture
+        .store
+        .range(b"/control/pending-project-creates/", 2)
+        .await
+        .unwrap();
+    let mut failing: Value = serde_json::from_slice(&pending[0].value).unwrap();
+    let later: Value = serde_json::from_slice(&pending[1].value).unwrap();
+    failing["project"] = json!("bad");
+    fixture
+        .store
+        .put(
+            pending[0].key.clone(),
+            serde_json::to_vec(&failing).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let sweeper = Sweeper::new(fixture.store.clone());
+    let projects = ProjectCreates::new(fixture.store.clone(), fixture.repo.clone());
+    let lease = sweeper.try_acquire().await.unwrap().unwrap();
+    assert!(projects.finish_pending(&lease, 1).await.is_err());
+    let operation_key = format!(
+        "/api/operations/{}",
+        failing["name"].as_str().unwrap().replace("/operations", "")
+    );
+    let snapshot = fixture
+        .store
+        .get(operation_key.as_bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    let state: Value = serde_json::from_slice(&snapshot.value).unwrap();
+    assert_eq!(state["pending_work"]["attempts"], 1);
+    assert!(
+        state["pending_work"]["retry_at_ms"].as_u64().unwrap()
+            > state["pending_work"]["submitted_at_ms"].as_u64().unwrap()
+    );
+
+    projects.finish_pending(&lease, 1).await.unwrap();
+    assert_eq!(fixture.get_operation(&later, &admin).await["done"], true);
+    assert_eq!(fixture.get_operation(&failing, &admin).await["done"], false);
+    lease.release().await.unwrap();
+}
+
+#[test]
+fn bootstrap_requires_explicit_destination() {
+    assert!(Args::try_parse_from(["cv-control", "--init-admin"]).is_err());
+    assert!(Args::try_parse_from(["cv-control", "--init-admin", "--stdout"]).is_ok());
+    assert!(Args::try_parse_from([
+        "cv-control",
+        "--init-admin",
+        "--secret-file",
+        "key",
+        "--stdout"
+    ])
+    .is_err());
+    assert!(Args::try_parse_from([
+        "cv-control",
+        "--init-admin",
+        "--stdout",
+        "--keep-existing-keys"
+    ])
+    .is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bootstrap_secret_file_is_exclusive_and_removed_on_conflict() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("admin-key");
+    let fixture = Fixture::memory();
+    init_admin(
+        fixture.store.as_ref(),
+        &fixture.repo,
+        false,
+        false,
+        Destination::File(&path),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let (key, secret) = read_credential(fs::read(&path).unwrap());
+    assert!(init_admin(
+        fixture.store.as_ref(),
+        &fixture.repo,
+        true,
+        false,
+        Destination::File(&path)
+    )
+    .await
+    .is_err());
+    let original = fixture.repo.verify_access_key(&key, &secret).await.unwrap();
+
+    let additional = directory.path().join("additional-key");
+    init_admin(
+        fixture.store.as_ref(),
+        &fixture.repo,
+        true,
+        true,
+        Destination::File(&additional),
+    )
+    .await
+    .unwrap();
+    let (additional_key, additional_secret) = read_credential(fs::read(&additional).unwrap());
+    assert_ne!(additional_key, key);
+    assert_eq!(
+        fixture.repo.verify_access_key(&key, &secret).await.unwrap(),
+        original
+    );
+    assert_eq!(
+        fixture
+            .repo
+            .verify_access_key(&additional_key, &additional_secret)
+            .await
+            .unwrap(),
+        original
+    );
+
+    let conflicted = Fixture::memory();
+    conflicted.repo.create_project(ADMIN_PROJECT).await.unwrap();
+    let path = directory.path().join("conflicted-key");
+    let result = init_admin(
+        conflicted.store.as_ref(),
+        &conflicted.repo,
+        false,
+        false,
+        Destination::File(&path),
+    )
+    .await;
+    assert!(matches!(
+        result.unwrap_err().downcast_ref::<cv_iam::IamError>(),
+        Some(cv_iam::IamError::Aborted(_))
+    ));
+    assert!(!path.exists());
+    assert!(conflicted
+        .repo
+        .get_iam_policy(ORG)
+        .await
+        .unwrap()
+        .bindings
+        .is_empty());
+    assert!(conflicted
+        .store
+        .range(b"/iam/access-keys/", 1)
+        .await
+        .unwrap()
+        .0
+        .is_empty());
+}
+
+#[tokio::test]
+async fn access_key_revocation_is_scoped_and_replayable() {
+    let fixture = Fixture::memory();
+    let admin = fixture.admin_token().await;
+    let owner = fixture
+        .repo
+        .create_service_account(ADMIN_PROJECT, "credential")
+        .await
+        .unwrap();
+    let (key, secret) = fixture.repo.create_access_key(&owner.email).await.unwrap();
+    let parent = format!("/v1/projects/{ADMIN_PROJECT}/serviceAccounts");
+    let wrong = format!(
+        "{parent}/admin@{ADMIN_PROJECT}.iam.cloudverve.internal/keys/{key}?requestId={}",
+        Uuid::new_v4()
+    );
+    let correct = format!(
+        "{parent}/{}/keys/{key}?requestId={}",
+        owner.email,
+        Uuid::new_v4()
+    );
+    assert_eq!(
+        fixture
+            .request(Method::DELETE, &wrong, Some(&admin), None)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert!(fixture.repo.verify_access_key(&key, &secret).await.is_ok());
+    for _ in 0..2 {
+        assert_eq!(
+            fixture
+                .request(Method::DELETE, &correct, Some(&admin), None)
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(token_request(&key, &secret, false))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn legacy_project_creation_receipt_is_replayable_by_root_creator() {
+    let fixture = Fixture::memory();
+    let admin = fixture.admin_token().await;
+    let account = fixture
+        .repo
+        .get_service_account(&format!("admin@{ADMIN_PROJECT}.iam.cloudverve.internal"))
+        .await
+        .unwrap();
+    let caller = Member::ServiceAccount {
+        email: account.email,
+        uid: Some(account.uid),
+    };
+    let scope = cv_api::IdemScope {
+        principal: caller.to_string(),
+        method: "resourcemanager.projects.create",
+    };
+    let target = "projects/control-admin";
+    let request_id = Uuid::new_v4();
+    let request =
+        cv_api::CanonicalRequest::new(request_id, target, json!({"projectId": "legacy-project"}))
+            .unwrap();
+    let operations = cv_api::Operations::new(fixture.store.clone());
+    let legacy = cv_api::Idempotency::new(fixture.store.clone())
+        .execute(&scope, &request, || {
+            operations.plan_create(target, Some(json!({"target": "projects/legacy-project"})))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        json_body(fixture.submit("legacy-project", &admin, request_id).await).await["name"],
+        legacy.name
+    );
+    assert_eq!(
+        fixture
+            .submit("other-project", &admin, request_id)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let outsider = fixture
+        .account_token("project-owner", Some("roles/owner"))
+        .await;
+    let path = format!("/v1/{}", legacy.name);
+    assert_eq!(
+        fixture
+            .request(Method::GET, &path, Some(&outsider), None)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        fixture
+            .request(Method::GET, &path, Some(&admin), None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
 }

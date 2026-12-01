@@ -18,6 +18,7 @@ use axum::{
 };
 use cv_iam::{
     permission_registry, IamError, IamMutation, IamRepo, Member, Policy, Project, ServiceAccount,
+    ORGANIZATION_ROOT,
 };
 use cv_meta::{Compare, MetaStore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -36,7 +37,6 @@ struct IamState {
     idempotency: Idempotency<dyn MetaStore>,
     creates: ProjectCreates,
     policies: Arc<dyn PolicySource>,
-    create_authority: String,
 }
 
 /// The create authority is the existing project whose policy governs new project creation.
@@ -45,17 +45,23 @@ pub fn router(
     repo: Arc<IamRepo<dyn MetaStore>>,
     verifier: Arc<dyn TokenVerifier>,
     policies: Arc<dyn PolicySource>,
-    create_authority: String,
 ) -> Router {
     let state = Arc::new(IamState {
         repo: repo.clone(),
         idempotency: Idempotency::new(store.clone()),
         creates: ProjectCreates::new(store, repo),
         policies,
-        create_authority,
     });
     Router::new()
         .route("/v1/projects", post(create_project))
+        .route(
+            "/v1/organizations/{organization}",
+            post(organization_action),
+        )
+        .route(
+            "/v1/organizations/root/operations/{name}",
+            get(get_creation_operation),
+        )
         .route(
             "/v1/projects/{project}",
             get(get_project).delete(delete_project).post(project_action),
@@ -75,6 +81,10 @@ pub fn router(
             "/v1/projects/{project}/serviceAccounts/{account}/keys",
             post(create_key),
         )
+        .route(
+            "/v1/projects/{project}/serviceAccounts/{account}/keys/{key}",
+            axum::routing::delete(revoke_key),
+        )
         .route_layer(middleware::from_fn_with_state(verifier, authenticate))
         .method_not_allowed_fallback(|| async {
             ApiError::MethodNotAllowed("Method not allowed".into())
@@ -89,6 +99,7 @@ impl From<IamError> for ApiError {
             IamError::NotFound(_) => Self::NotFound("Resource not found".into()),
             IamError::AlreadyExists(message) => Self::AlreadyExists(message),
             IamError::Aborted(message) => Self::Aborted(message),
+            IamError::FailedPrecondition(message) => Self::FailedPrecondition(message),
             IamError::ResourceExhausted(message) => Self::ResourceExhausted(message),
             IamError::Unauthenticated => Self::Unauthenticated("Invalid credentials".into()),
             IamError::Unavailable => Self::Unavailable("IAM service unavailable".into()),
@@ -135,22 +146,57 @@ impl IamState {
         resource: &str,
         permission: &str,
     ) -> Result<Option<AccountFence>, ApiError> {
-        let fence = if let Some((_, email)) = resource.split_once("/serviceAccounts/") {
-            let fence = self
-                .repo
-                .service_account_precondition(email)
-                .await
-                .map(|compare| AccountFence {
-                    email: email.into(),
-                    compare,
-                });
-            Some(fence)
-        } else {
-            None
-        };
+        let fence = self.account_fence(resource).await;
         // Surface snapshot failures only after authorization.
         self.authorize(principal, resource, permission).await?;
-        Ok(fence.transpose()?)
+        fence
+    }
+
+    async fn account_fence(&self, resource: &str) -> Result<Option<AccountFence>, ApiError> {
+        let Some((_, email)) = resource.split_once("/serviceAccounts/") else {
+            return Ok(None);
+        };
+        let compare = self.repo.service_account_precondition(email).await?;
+        Ok(Some(AccountFence {
+            email: email.into(),
+            compare,
+        }))
+    }
+
+    async fn authorize_write(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        resource: &str,
+        permission: &str,
+    ) -> Result<Vec<Compare>, ApiError> {
+        let fence = self.account_fence(resource).await;
+        let mut compares = self
+            .policies
+            .authorize_mutation(principal, resource, permission)
+            .await?;
+        if let Some(fence) = fence? {
+            if matches!(
+                permission,
+                "iam.serviceAccountKeys.create" | "iam.serviceAccountKeys.delete"
+            ) {
+                let (root_caller, root_compares) =
+                    self.repo.root_credential_principal(&fence.email).await?;
+                compares.extend(root_compares);
+                if root_caller.is_some_and(|member| member.to_string() != principal.member) {
+                    compares.extend(
+                        self.policies
+                            .authorize_mutation(
+                                principal,
+                                ORGANIZATION_ROOT,
+                                "resourcemanager.organizations.setIamPolicy",
+                            )
+                            .await?,
+                    );
+                }
+            }
+            compares.push(fence.compare);
+        }
+        Ok(compares)
     }
 
     async fn mutate<T, F>(
@@ -166,7 +212,7 @@ impl IamState {
         self.idempotency
             .execute_with_revision(&mutation.scope, &mutation.request, conflict, || async {
                 let mut plan = mutation_plan(plan().await?);
-                plan.compares.extend(mutation.account_compare.clone());
+                plan.compares.extend(mutation.authorization.iter().cloned());
                 Ok(plan)
             })
             .await
@@ -176,19 +222,19 @@ impl IamState {
     async fn delete<F>(
         &self,
         principal: &AuthenticatedPrincipal,
-        target: &str,
-        permission: &'static str,
-        request_id: Uuid,
+        resource: &str,
+        mutation: Mutation,
         plan: impl FnOnce() -> F,
     ) -> Result<StatusCode, ApiError>
     where
         F: Future<Output = Result<IamMutation<()>, IamError>>,
     {
-        let authorized = self.authorize_resource(principal, target, permission).await;
-        let mutation = Mutation::new(principal, permission, target, request_id, Value::Null)?;
-        match authorized {
-            Ok(fence) => {
-                self.mutate(&mutation.with_account_fence(fence), changed(), plan)
+        match self
+            .authorize_write(principal, resource, mutation.scope.method)
+            .await
+        {
+            Ok(compares) => {
+                self.mutate(&mutation.with_authorization(compares), changed(), plan)
                     .await?
             }
             Err(error @ ApiError::PermissionDenied(_)) => {
@@ -211,7 +257,7 @@ impl IamState {
 struct Mutation {
     scope: IdemScope,
     request: CanonicalRequest,
-    account_compare: Option<Compare>,
+    authorization: Vec<Compare>,
 }
 
 impl Mutation {
@@ -228,12 +274,12 @@ impl Mutation {
                 method,
             },
             request: CanonicalRequest::new(request_id, target, payload)?,
-            account_compare: None,
+            authorization: Vec::new(),
         })
     }
 
-    fn with_account_fence(mut self, fence: Option<AccountFence>) -> Self {
-        self.account_compare = fence.map(|fence| fence.compare);
+    fn with_authorization(mut self, compares: Vec<Compare>) -> Self {
+        self.authorization = compares;
         self
     }
 }
@@ -339,8 +385,8 @@ async fn create_project(
     input: Result<Json<CreateProject>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Operation>), ApiError> {
     const RPC: &str = "resourcemanager.projects.create";
-    state
-        .authorize(&principal, &state.create_authority, RPC)
+    let compares = state
+        .authorize_write(&principal, ORGANIZATION_ROOT, RPC)
         .await?;
     let input = body(input)?;
     project_name(&input.project_id)?;
@@ -348,20 +394,22 @@ async fn create_project(
         .member
         .parse()
         .map_err(|_| ApiError::Internal("Invalid authenticated member".into()))?;
-    let mutation = Mutation::new(
+    let payload = json!({"projectId": input.project_id});
+    let mut mutation = Mutation::new(
         &principal,
         RPC,
-        &state.create_authority,
+        ORGANIZATION_ROOT,
         input.request_id,
-        json!({"projectId": input.project_id}),
+        payload.clone(),
     )?;
+    mutation.request = mutation
+        .request
+        .with_previous_target("projects/control-admin", payload)?;
     let operation = state
         .creates
         .submit(
             &state.idempotency,
-            &mutation.scope,
-            &mutation.request,
-            &state.create_authority,
+            &mutation.with_authorization(compares),
             &input.project_id,
             owner,
         )
@@ -392,15 +440,55 @@ async fn delete_project(
     query: Result<Query<RequestId>, QueryRejection>,
 ) -> Result<StatusCode, ApiError> {
     let project = path(project)?;
+    let target = project_name(&project)?;
+    let mutation = Mutation::new(
+        &principal,
+        "resourcemanager.projects.delete",
+        &target,
+        request_id(query)?,
+        Value::Null,
+    )?;
     state
-        .delete(
-            &principal,
-            &project_name(&project)?,
-            "resourcemanager.projects.delete",
-            request_id(query)?,
-            || async { state.repo.plan_delete_project(&project) },
-        )
+        .delete(&principal, &target, mutation, || {
+            state.repo.plan_delete_project(&project)
+        })
         .await
+}
+
+async fn organization_action(
+    State(state): State<Arc<IamState>>,
+    Extension(principal): Extension<AuthenticatedPrincipal>,
+    organization: Result<Path<String>, PathRejection>,
+    request: axum::extract::Request,
+) -> Result<Response, ApiError> {
+    let organization = path(organization)?;
+    let (name, action) = split_action(&organization)?;
+    if name != "root" {
+        return Err(ApiError::NotFound("Route not found".into()));
+    }
+    policy_action(
+        &state,
+        &principal,
+        ORGANIZATION_ROOT,
+        "resourcemanager.organizations",
+        action,
+        request,
+    )
+    .await
+}
+
+async fn get_creation_operation(
+    State(state): State<Arc<IamState>>,
+    Extension(principal): Extension<AuthenticatedPrincipal>,
+    name: Result<Path<Uuid>, PathRejection>,
+) -> Result<Json<Operation>, ApiError> {
+    let name = format!("{ORGANIZATION_ROOT}/operations/{}", path(name)?);
+    Ok(Json(
+        state
+            .creates
+            .get_visible(&name, &principal, state.policies.as_ref())
+            .await?,
+    ))
 }
 
 async fn project_action(
@@ -481,8 +569,13 @@ async fn policy_action(
             Ok(Json(policy).into_response())
         }
         "testIamPermissions" => {
+            let permission = if resource == ORGANIZATION_ROOT {
+                "resourcemanager.organizations.getIamPolicy".to_owned()
+            } else {
+                format!("{service}.get")
+            };
             let fence = state
-                .authorize_resource(principal, resource, &format!("{service}.get"))
+                .authorize_resource(principal, resource, &permission)
                 .await?;
             state.repo.get_iam_policy(resource).await?;
             let input = body(Json::<TestPermissions>::from_request(request, &()).await)?;
@@ -502,12 +595,12 @@ async fn policy_action(
             Ok(Json(json!({"permissions": granted})).into_response())
         }
         "setIamPolicy" => {
-            let rpc = if service == "resourcemanager.projects" {
-                "resourcemanager.projects.setIamPolicy"
-            } else {
-                "iam.serviceAccounts.setIamPolicy"
+            let rpc = match service {
+                "resourcemanager.organizations" => "resourcemanager.organizations.setIamPolicy",
+                "resourcemanager.projects" => "resourcemanager.projects.setIamPolicy",
+                _ => "iam.serviceAccounts.setIamPolicy",
             };
-            let fence = state.authorize_resource(principal, resource, rpc).await?;
+            let authorization = state.authorize_write(principal, resource, rpc).await?;
             let SetPolicy {
                 request_id,
                 mut policy,
@@ -522,7 +615,7 @@ async fn policy_action(
                 request_id,
                 json!({"policy": policy}),
             )?
-            .with_account_fence(fence);
+            .with_authorization(authorization);
             let (policy, revision) = state
                 .idempotency
                 .execute_with_revision(&mutation.scope, &mutation.request, changed(), || async {
@@ -542,18 +635,19 @@ async fn policy_action(
                                 ApiError::InvalidArgument("Invalid policy member".into())
                             })?;
                         let target = AccountTarget::new(project, email)?;
-                        let fence = state
-                            .authorize_resource(
-                                principal,
-                                &target.name(),
-                                "iam.serviceAccounts.get",
-                            )
-                            .await?;
-                        compares.extend(fence.map(|fence| fence.compare));
+                        compares.extend(
+                            state
+                                .authorize_write(
+                                    principal,
+                                    &target.name(),
+                                    "iam.serviceAccounts.get",
+                                )
+                                .await?,
+                        );
                     }
                     let mut plan =
                         mutation_plan(state.repo.plan_set_iam_policy(resource, policy).await?);
-                    plan.compares.extend(mutation.account_compare.clone());
+                    plan.compares.extend(mutation.authorization.iter().cloned());
                     plan.compares.extend(compares);
                     Ok(plan)
                 })
@@ -573,7 +667,7 @@ async fn create_account(
     const RPC: &str = "iam.serviceAccounts.create";
     let project = path(project)?;
     let parent = project_name(&project)?;
-    state.authorize(&principal, &parent, RPC).await?;
+    let authorization = state.authorize_write(&principal, &parent, RPC).await?;
     let input = body(input)?;
     let target = AccountTarget::new(
         &project,
@@ -585,17 +679,23 @@ async fn create_account(
         &target.name(),
         input.request_id,
         Value::Null,
-    )?;
+    )?
+    .with_authorization(authorization);
     let account = state
-        .mutate(
-            &mutation,
-            ApiError::AlreadyExists("Service account already exists or project changed".into()),
-            || async {
-                state
-                    .repo
-                    .plan_create_service_account(&project, &input.account_id)
-            },
-        )
+        .mutate(&mutation, changed(), || async {
+            match state.repo.get_service_account(&target.email).await {
+                Ok(_) => {
+                    return Err(IamError::AlreadyExists(
+                        "Service account already exists".into(),
+                    ))
+                }
+                Err(IamError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+            state
+                .repo
+                .plan_create_service_account(&project, &input.account_id)
+        })
         .await?;
     Ok((StatusCode::CREATED, Json(account)))
 }
@@ -667,8 +767,8 @@ async fn change_account(
         "iam.serviceAccounts.enable"
     };
     let resource = target.name();
-    let fence = state
-        .authorize_resource(principal, &resource, permission)
+    let authorization = state
+        .authorize_write(principal, &resource, permission)
         .await?;
     let mutation = Mutation::new(
         principal,
@@ -677,7 +777,7 @@ async fn change_account(
         request_id,
         json!({"disabled": disabled}),
     )?
-    .with_account_fence(fence);
+    .with_authorization(authorization);
     let account = state
         .mutate(&mutation, changed(), || {
             state
@@ -696,14 +796,41 @@ async fn delete_account(
 ) -> Result<StatusCode, ApiError> {
     let (project, email) = path(account)?;
     let target = AccountTarget::new(&project, &email)?;
+    let resource = target.name();
+    let mutation = Mutation::new(
+        &principal,
+        "iam.serviceAccounts.delete",
+        &resource,
+        request_id(query)?,
+        Value::Null,
+    )?;
     state
-        .delete(
-            &principal,
-            &target.name(),
-            "iam.serviceAccounts.delete",
-            request_id(query)?,
-            || state.repo.plan_delete_service_account(&target.email),
-        )
+        .delete(&principal, &resource, mutation, || {
+            state.repo.plan_delete_service_account(&target.email)
+        })
+        .await
+}
+
+async fn revoke_key(
+    State(state): State<Arc<IamState>>,
+    Extension(principal): Extension<AuthenticatedPrincipal>,
+    key: Result<Path<(String, String, String)>, PathRejection>,
+    query: Result<Query<RequestId>, QueryRejection>,
+) -> Result<StatusCode, ApiError> {
+    let (project, email, key) = path(key)?;
+    let target = AccountTarget::new(&project, &email)?;
+    let resource = target.name();
+    let mutation = Mutation::new(
+        &principal,
+        "iam.serviceAccountKeys.delete",
+        &format!("{resource}/keys/{key}"),
+        request_id(query)?,
+        Value::Null,
+    )?;
+    state
+        .delete(&principal, &resource, mutation, || {
+            state.repo.plan_revoke_access_key(&target.email, &key)
+        })
         .await
 }
 
@@ -725,7 +852,7 @@ async fn create_key(
     let (project, email) = path(account)?;
     let target = AccountTarget::new(&project, &email)?;
     let resource = target.name();
-    let fence = state.authorize_resource(&principal, &resource, RPC).await?;
+    let authorization = state.authorize_write(&principal, &resource, RPC).await?;
     let mutation = Mutation::new(
         &principal,
         RPC,
@@ -733,7 +860,7 @@ async fn create_key(
         body(input)?.request_id,
         Value::Null,
     )?
-    .with_account_fence(fence);
+    .with_authorization(authorization);
     let mut candidate = None;
     let (key_id, _) = state
         .idempotency
@@ -744,7 +871,7 @@ async fn create_key(
                 result: (id, secret),
             } = state.repo.plan_create_access_key(&target.email).await?;
             candidate = Some((id.clone(), secret));
-            compares.extend(mutation.account_compare.clone());
+            compares.extend(mutation.authorization.iter().cloned());
             Ok(MutationPlan {
                 compares,
                 ops,

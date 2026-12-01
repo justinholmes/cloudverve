@@ -458,12 +458,26 @@ impl MetaStore for MemStore {
         prefix: &[u8],
         limit: usize,
     ) -> Result<(Vec<KeyValue>, Revision), MetaError> {
+        self.range_after(prefix, None, limit).await
+    }
+
+    async fn range_after(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<(Vec<KeyValue>, Revision), MetaError> {
+        let start = crate::range_start(prefix, after)?;
         self.with_state(|state, _| {
-            validate_prefix(prefix)?;
-            Ok((
-                state.prefix_entries(prefix).take(limit).cloned().collect(),
-                state.revision,
-            ))
+            let entries = state
+                .entries
+                .range::<[u8], _>((start, Unbounded))
+                .map(|(_, entry)| entry)
+                .take_while(|entry| entry.key.starts_with(prefix))
+                .take(limit)
+                .cloned()
+                .collect();
+            Ok((entries, state.revision))
         })
     }
 

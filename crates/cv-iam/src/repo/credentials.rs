@@ -11,14 +11,17 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cv_meta::{Compare, MetaStore, Op, Revision};
 use data_encoding::BASE32_NOPAD;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Semaphore, TryAcquireError};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
-use crate::{member::canonical_email, Member, Principal, Provenance};
+use crate::{
+    member::canonical_email, Binding, Member, Policy, Principal, Provenance, ORGANIZATION_ADMIN,
+    ORGANIZATION_ROOT,
+};
 
 use super::{
-    account_changed, account_key, account_mutation, invalid_argument, new_account, project_key,
-    put, service_account_project, AccountRecord, IamError, IamMutation, IamRepo, Result,
-    ServiceAccount,
+    account_changed, account_key, account_mutation, invalid_argument, new_account, policy_key,
+    project_key, put, service_account_project, AccountRecord, IamError, IamMutation, IamRepo,
+    Result, ServiceAccount,
 };
 
 const MAX_KEYS: usize = 10;
@@ -54,8 +57,14 @@ impl HashAdmission {
         &self,
         hash: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let active = match Arc::clone(&self.active).try_acquire_owned() {
-            Ok(permit) => permit,
+        Self::run_admitted(self.acquire().await?, hash)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    async fn acquire(&self) -> Result<OwnedSemaphorePermit> {
+        match Arc::clone(&self.active).try_acquire_owned() {
+            Ok(permit) => Ok(permit),
             Err(TryAcquireError::NoPermits) => {
                 let _queued = self.queued.try_acquire().map_err(|_| {
                     IamError::ResourceExhausted("access-key hashing queue is full".into())
@@ -63,14 +72,19 @@ impl HashAdmission {
                 Arc::clone(&self.active)
                     .acquire_owned()
                     .await
-                    .map_err(|_| IamError::Internal)?
+                    .map_err(|_| IamError::Internal)
             }
-            Err(TryAcquireError::Closed) => return Err(IamError::Internal),
-        };
+            Err(TryAcquireError::Closed) => Err(IamError::Internal),
+        }
+    }
+
+    async fn run_admitted<T: Send + 'static>(
+        active: OwnedSemaphorePermit,
+        hash: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<(T, OwnedSemaphorePermit)> {
         tokio::task::spawn_blocking(move || {
             // Keep the slot until hashing exits, including if the request is cancelled.
-            let _active = active;
-            hash()
+            Ok((hash()?, active))
         })
         .await
         .map_err(|error| {
@@ -146,70 +160,120 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         })
     }
 
-    /// Atomically create the bootstrap project, owner account, policy and first key.
-    /// A subsequent call may issue another key only for the original enabled owner.
-    pub async fn bootstrap_owner(
+    /// Plan the bootstrap project, account, root policy, and first key, or rotate
+    /// the original bootstrap administrator's keys.
+    pub async fn plan_bootstrap_owner(
         &self,
         project: &str,
         name: &str,
         force_new_key: bool,
-    ) -> Result<(String, String)> {
-        let already_initialized =
-            || IamError::AlreadyExists("administrator already initialized".into());
+        keep_existing_keys: bool,
+    ) -> Result<IamMutation<(String, String)>> {
         if let Some(marker) = self.store.get(BOOTSTRAP_KEY).await? {
             if !force_new_key {
-                return Err(already_initialized());
-            }
-            let owner: ServiceAccount = serde_json::from_slice(&marker.value)?;
-            let (account, _) = self.require_account(&owner.email).await?;
-            let policy = self.get_iam_policy(&format!("projects/{project}")).await?;
-            let member = Member::ServiceAccount {
-                email: owner.email.clone(),
-                uid: Some(owner.uid.clone()),
-            };
-            if !account.account.is_enabled_identity(&owner.uid)
-                || !policy.bindings.iter().any(|binding| {
-                    binding.role == "roles/owner" && binding.members.contains(&member)
-                })
-            {
-                return Err(IamError::InvalidArgument(
-                    "bootstrap owner is no longer active".into(),
+                return Err(IamError::AlreadyExists(
+                    "administrator already initialized".into(),
                 ));
             }
-            return self.issue_access_key(&owner.email, Some(&owner.uid)).await;
+            let owner: ServiceAccount = serde_json::from_slice(&marker.value)?;
+            return self
+                .plan_bootstrap_rotation(owner, keep_existing_keys)
+                .await;
         }
 
         let mut account = new_account(project, name)?;
-        let owner = Member::ServiceAccount {
-            email: account.account.email.clone(),
-            uid: Some(account.account.uid.clone()),
-        };
-        let project_plan = self.plan_create_project(project, Some(&owner))?;
+        let member = account_member(&account.account);
+        let project_plan = self.plan_create_project(project, Some(&member))?;
         let NewAccessKey { id, secret, write } = NewAccessKey::prepare(&account).await?;
         account.key_ids.push(id.clone());
         let account_key = account_key(&account.account.email);
+        let root = policy_key(ORGANIZATION_ROOT);
         let mut compares = project_plan.compares;
         compares.extend([
             Compare::Missing(BOOTSTRAP_KEY.to_vec()),
+            Compare::Missing(root.clone()),
             Compare::Missing(account_key.clone()),
             Compare::Missing(access_key(&id)),
         ]);
         let mut ops = project_plan.ops;
         ops.extend([
             put(BOOTSTRAP_KEY.to_vec(), &account.account)?,
+            put(root, &bootstrap_root_policy(member))?,
             put(account_key, &account)?,
             write,
         ]);
-        self.commit(
-            IamMutation {
-                compares,
-                ops,
-                result: (id, secret),
-            },
-            already_initialized(),
-        )
-        .await
-        .map(|(credential, _)| credential)
+        Ok(IamMutation {
+            compares,
+            ops,
+            result: (id, secret),
+        })
+    }
+
+    async fn plan_bootstrap_rotation(
+        &self,
+        owner: ServiceAccount,
+        keep_existing_keys: bool,
+    ) -> Result<IamMutation<(String, String)>> {
+        let project = service_account_project(&owner.email)?;
+        let (mut account, revision) = self.require_account(&owner.email).await?;
+        if !account.account.is_enabled_identity(&owner.uid) {
+            return Err(inactive_bootstrap_admin());
+        }
+        let member = account_member(&owner);
+        let root = self.policy_snapshot(ORGANIZATION_ROOT).await?;
+        let mut compares = root.compares;
+        let mut ops = Vec::new();
+        let root_key = policy_key(ORGANIZATION_ROOT);
+        if compares.contains(&Compare::ModRevision(root_key.clone(), 0)) {
+            // Upgrade a cluster initialized before the organization policy existed.
+            let legacy = self.policy_snapshot(&format!("projects/{project}")).await?;
+            if !has_binding(&legacy.policy, "roles/owner", &member) {
+                return Err(inactive_bootstrap_admin());
+            }
+            compares.extend(legacy.compares);
+            ops.push(put(root_key, &bootstrap_root_policy(member))?);
+        } else if !has_binding(&root.policy, ORGANIZATION_ADMIN, &member) {
+            return Err(inactive_bootstrap_admin());
+        }
+        if !keep_existing_keys {
+            ops.extend(account.key_ids.drain(..).map(|id| Op::Delete {
+                key: access_key(&id),
+            }));
+        }
+        let key = NewAccessKey::prepare(&account).await?;
+        let plan = key.plan(project, &mut account, revision)?;
+        compares.extend(plan.compares);
+        ops.extend(plan.ops);
+        Ok(IamMutation {
+            compares,
+            ops,
+            result: (key.id, key.secret),
+        })
+    }
+
+    /// Resolve an ambiguous bootstrap commit using the exact key record from the plan.
+    pub async fn bootstrap_key_committed(
+        &self,
+        plan: &IamMutation<(String, String)>,
+    ) -> Result<bool> {
+        let key = access_key(&plan.result.0);
+        let expected = plan
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                Op::Put {
+                    key: written,
+                    value,
+                    ..
+                } if *written == key => Some(value),
+                _ => None,
+            })
+            .ok_or(IamError::Internal)?;
+        Ok(self
+            .store
+            .get(&key)
+            .await?
+            .is_some_and(|entry| entry.value == *expected))
     }
 
     /// Authenticate an access key for its original, currently enabled account.
@@ -221,6 +285,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
     /// Creation and verification share a process-wide limit of 2–8 hashing jobs based
     /// on available parallelism. Up to 64 additional jobs can wait for a slot.
     pub async fn verify_access_key(&self, key_id: &str, secret: &str) -> Result<Principal> {
+        let permit = HASH_ADMISSION.acquire().await?;
         let valid_id = valid_key_id(key_id);
         let lookup = if valid_id {
             key_id
@@ -233,8 +298,12 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             .map_or(DUMMY_RECORD, |entry| entry.value.as_slice());
         let record: AccessKeyRecord = serde_json::from_slice(bytes)?;
         let candidate: Option<[u8; SECRET_LEN]> = secret.as_bytes().try_into().ok();
-        let matches =
-            verify_secret(record.secret_hash, candidate.unwrap_or([0; SECRET_LEN])).await?;
+        let (matches, _permit) = verify_secret(
+            permit,
+            record.secret_hash,
+            candidate.unwrap_or([0; SECRET_LEN]),
+        )
+        .await?;
 
         if !matches || candidate.is_none() || !valid_id || entry.is_none() {
             return Err(IamError::Unauthenticated);
@@ -258,6 +327,44 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             Provenance::Native,
         )
         .map_err(|_| IamError::Internal)
+    }
+
+    /// Plan revocation within the specified account's scope.
+    pub async fn plan_revoke_access_key(
+        &self,
+        email: &str,
+        key_id: &str,
+    ) -> Result<IamMutation<()>> {
+        if !valid_key_id(key_id) {
+            return Err(invalid_argument("invalid access key ID"));
+        }
+        let email = canonical_email(email).map_err(invalid_argument)?;
+        let project = service_account_project(&email)?;
+        let (mut account, revision) = self.require_account(&email).await?;
+        let missing = || IamError::NotFound("access key not found".into());
+        let index = account
+            .key_ids
+            .iter()
+            .position(|id| id == key_id)
+            .ok_or_else(missing)?;
+        let key = access_key(key_id);
+        let entry = self.store.get(&key).await?.ok_or_else(missing)?;
+        let record: AccessKeyRecord = serde_json::from_slice(&entry.value)?;
+        if record.uid != account.account.uid || record.email != email {
+            return Err(missing());
+        }
+        account.key_ids.remove(index);
+        let owner_key = account_key(&email);
+        let mut plan = account_mutation(
+            project,
+            owner_key.clone(),
+            revision,
+            vec![put(owner_key, &account)?, Op::Delete { key: key.clone() }],
+            (),
+        );
+        plan.compares
+            .push(Compare::ModRevision(key, entry.mod_revision));
+        Ok(plan)
     }
 
     pub async fn delete_access_key(&self, key_id: &str) -> Result<()> {
@@ -313,6 +420,35 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             }
         }
     }
+}
+
+fn account_member(account: &ServiceAccount) -> Member {
+    Member::ServiceAccount {
+        email: account.email.clone(),
+        uid: Some(account.uid.clone()),
+    }
+}
+
+fn bootstrap_root_policy(member: Member) -> Policy {
+    Policy {
+        version: Policy::VERSION,
+        bindings: vec![Binding {
+            role: ORGANIZATION_ADMIN.into(),
+            members: vec![member],
+        }],
+        etag: String::new(),
+    }
+}
+
+fn has_binding(policy: &Policy, role: &str, member: &Member) -> bool {
+    policy
+        .bindings
+        .iter()
+        .any(|binding| binding.role == role && binding.members.contains(member))
+}
+
+fn inactive_bootstrap_admin() -> IamError {
+    IamError::FailedPrecondition("bootstrap administrator is no longer active".into())
 }
 
 struct NewAccessKey {
@@ -404,13 +540,16 @@ async fn hash_secret(secret: String, salt: SaltString) -> Result<String> {
         .await
 }
 
-async fn verify_secret(hash: String, secret: [u8; SECRET_LEN]) -> Result<bool> {
-    HASH_ADMISSION
-        .run(move || {
-            let hash = PasswordHash::new(&hash).map_err(|_| IamError::Internal)?;
-            Ok(Argon2::default().verify_password(&secret, &hash).is_ok())
-        })
-        .await
+async fn verify_secret(
+    permit: OwnedSemaphorePermit,
+    hash: String,
+    secret: [u8; SECRET_LEN],
+) -> Result<(bool, OwnedSemaphorePermit)> {
+    HashAdmission::run_admitted(permit, move || {
+        let hash = PasswordHash::new(&hash).map_err(|_| IamError::Internal)?;
+        Ok(Argon2::default().verify_password(&secret, &hash).is_ok())
+    })
+    .await
 }
 
 #[cfg(test)]

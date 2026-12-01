@@ -1,5 +1,7 @@
 mod auth;
+mod bootstrap;
 mod config;
+mod listener;
 mod tokens;
 
 #[cfg(test)]
@@ -7,7 +9,7 @@ mod tests;
 
 use std::{
     error::Error,
-    io::{self, Write},
+    io,
     path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -22,16 +24,16 @@ use cv_api::{
 use cv_iam::IamRepo;
 use cv_meta::{MemStore, MetaStore, RaftStore};
 use cv_token::FileKeyProvider;
-use tokio::{
-    net::TcpListener,
-    time::{interval, timeout, MissedTickBehavior},
-};
+use tokio::time::{interval, timeout, MissedTickBehavior};
 
 use auth::IamAuth;
+use bootstrap::{init_admin, Destination};
 use config::Config;
+use listener::BoundListener;
 use tokens::Tokens;
 
-const ADMIN_PROJECT: &str = "control-admin";
+const ADMIN_PROJECT: &str = "first-project";
+const LEGACY_CREATION_PARENT: &str = "control-admin";
 const ADMIN_ACCOUNT: &str = "admin";
 
 #[derive(Parser)]
@@ -44,11 +46,20 @@ struct Args {
     #[arg(long)]
     init_raft: bool,
     /// Create the bootstrap project, owner account and first access key.
-    #[arg(long)]
+    #[arg(long, requires = "bootstrap_output")]
     init_admin: bool,
+    /// Write the generated credential to a new owner-only file before committing.
+    #[arg(long, requires = "init_admin", group = "bootstrap_output")]
+    secret_file: Option<PathBuf>,
+    /// Explicitly write the generated credential to stdout.
+    #[arg(long, requires = "init_admin", group = "bootstrap_output")]
+    stdout: bool,
     /// Issue another key for the original bootstrap owner.
     #[arg(long, requires = "init_admin")]
     force_new_key: bool,
+    /// Retain earlier access keys when rotating the bootstrap credential.
+    #[arg(long, requires = "force_new_key")]
+    keep_existing_keys: bool,
 }
 
 #[tokio::main]
@@ -65,7 +76,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         config.token_ttl_secs,
         Arc::new(FileKeyProvider::open(&config.signing_key_dir)?),
     )?);
-    let listener = TcpListener::bind(config.listen).await?;
+    let listener = BoundListener::bind(config.listen, config.tls).await?;
     if let Some(raft) = config.meta {
         let raft = Arc::new(RaftStore::start(raft).await?);
         let result = async {
@@ -89,21 +100,34 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 
 async fn serve(
-    listener: TcpListener,
+    listener: BoundListener,
     store: Arc<dyn MetaStore>,
     tokens: Arc<Tokens>,
     args: &Args,
 ) -> Result<(), Box<dyn Error>> {
     let repo = Arc::new(IamRepo::from_shared(store.clone()));
     if args.init_admin {
-        init_admin(&repo, args.force_new_key, io::stdout()).await?;
+        let mut stdout = io::stdout();
+        let destination = match &args.secret_file {
+            Some(path) => Destination::File(path),
+            None if args.stdout => Destination::Writer(&mut stdout),
+            None => {
+                return Err("Administrator initialization requires an output destination".into())
+            }
+        };
+        init_admin(
+            store.as_ref(),
+            &repo,
+            args.force_new_key,
+            args.keep_existing_keys,
+            destination,
+        )
+        .await?;
     }
     let app = app(store.clone(), repo.clone(), tokens);
-    let address = listener.local_addr()?;
     let maintenance = tokio::spawn(run_maintenance(store, repo));
-    tracing::info!(%address, "Control API listening");
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(async {
+    let result = listener
+        .serve(app, async {
             if let Err(error) = tokio::signal::ctrl_c().await {
                 tracing::error!(%error, "Could not listen for shutdown");
             }
@@ -124,28 +148,12 @@ fn app(
         repo: repo.clone(),
         tokens,
     });
-    cv_api::router(ApiState::new(store.clone(), auth.clone(), auth.clone()))
-        .merge(iam_routes::router(
-            store,
-            repo,
-            auth.clone(),
-            auth.clone(),
-            format!("projects/{ADMIN_PROJECT}"),
-        ))
-        .merge(tokens::router(auth))
-}
-
-async fn init_admin(
-    repo: &IamRepo<dyn MetaStore>,
-    force_new_key: bool,
-    mut output: impl Write,
-) -> Result<(), Box<dyn Error>> {
-    let (key_id, secret) = repo
-        .bootstrap_owner(ADMIN_PROJECT, ADMIN_ACCOUNT, force_new_key)
-        .await?;
-    writeln!(output, "{key_id} {secret}")?;
-    output.flush()?;
-    Ok(())
+    cv_api::router(
+        ApiState::new(store.clone(), auth.clone(), auth.clone())
+            .with_legacy_creation_parent(LEGACY_CREATION_PARENT),
+    )
+    .merge(iam_routes::router(store, repo, auth.clone(), auth.clone()))
+    .merge(tokens::router(auth))
 }
 
 async fn run_maintenance(store: Arc<dyn MetaStore>, repo: Arc<IamRepo<dyn MetaStore>>) {
@@ -169,8 +177,10 @@ async fn maintenance_pass(
         return Ok(());
     };
     let work = timeout(Duration::from_secs(10), async {
-        let completed = projects.finish_pending(&lease, 16).await;
-        let swept = lease.sweep_once(SystemTime::now(), 128).await;
+        let (completed, swept) = tokio::join!(
+            projects.finish_pending(&lease, 16),
+            lease.sweep_once(SystemTime::now(), 128)
+        );
         completed.and(swept.map(|_| ()))
     })
     .await;

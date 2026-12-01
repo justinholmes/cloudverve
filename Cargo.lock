@@ -499,6 +499,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tower",
+ "tracing",
  "uuid",
 ]
 
@@ -546,10 +547,15 @@ dependencies = [
  "cv-iam",
  "cv-meta",
  "cv-token",
+ "rcgen",
+ "rustix",
+ "rustls",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tower",
  "tracing",
  "tracing-subscriber",

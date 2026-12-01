@@ -11,7 +11,10 @@ pub use eval::{test_permissions, Principal, PrincipalError, Provenance};
 pub use member::{Member, MemberParseError};
 pub use permission::{permission_registry, Permission, UnknownPermission};
 pub use policy::{Binding, Policy, PolicyError};
-pub use repo::{IamError, IamMutation, IamRepo, Project, RepoError, ServiceAccount};
+pub use repo::{
+    IamError, IamMutation, IamRepo, PolicySnapshot, Project, RepoError, ServiceAccount,
+    ORGANIZATION_ADMIN, ORGANIZATION_ROOT, PROJECT_CREATOR,
+};
 pub use roles::{role, Role};
 
 #[cfg(test)]
@@ -68,11 +71,18 @@ mod tests {
     }
 
     #[test]
-    fn owner_has_every_registered_permission() {
+    fn owner_has_every_project_permission() {
         let owner = role("roles/owner").unwrap().permissions;
         assert_eq!(
             owner.iter().copied().collect::<BTreeSet<_>>(),
-            *permission_registry()
+            permission_registry()
+                .iter()
+                .copied()
+                .filter(|permission| {
+                    !permission.starts_with("resourcemanager.organizations.")
+                        && *permission != "resourcemanager.projects.create"
+                })
+                .collect::<BTreeSet<_>>()
         );
     }
 

@@ -14,7 +14,7 @@ use tokio::{
 };
 
 use crate::{
-    apply::{validate_key, validate_prefix},
+    apply::validate_key,
     raft::{
         admin::default_promotion_max_lag,
         network::{public_address, unavailable, PeerAddress, WriteAttempt, WriteFailure},
@@ -446,9 +446,18 @@ impl MetaStore for RaftStore {
         prefix: &[u8],
         limit: usize,
     ) -> Result<(Vec<KeyValue>, Revision), MetaError> {
-        validate_prefix(prefix)?;
+        self.range_after(prefix, None, limit).await
+    }
+
+    async fn range_after(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<(Vec<KeyValue>, Revision), MetaError> {
+        let start = crate::range_start(prefix, after)?;
         self.read_barrier().await?;
-        self.node.state.range(prefix, limit)
+        self.node.state.range_from(prefix, start, limit)
     }
 
     async fn put(

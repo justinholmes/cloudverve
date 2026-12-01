@@ -8,6 +8,8 @@ use axum::{
     response::Response,
 };
 
+use cv_meta::Compare;
+
 use crate::ApiError;
 
 /// The caller identity established by a verified token.
@@ -33,6 +35,21 @@ pub trait PolicySource: Send + Sync {
         resource_name: &str,
         permission: &str,
     ) -> PolicyDecision;
+
+    /// Authorizes a write and returns comparisons that must hold at commit.
+    /// Store-backed adapters return the caller and policy versions used by the decision.
+    async fn authorize_mutation(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        resource_name: &str,
+        permission: &str,
+    ) -> Result<Vec<Compare>, ApiError> {
+        permission_result(
+            self.has_permission(principal, resource_name, permission)
+                .await,
+        )?;
+        Ok(Vec::new())
+    }
 
     /// Returns the requested permissions that effective policy grants.
     async fn granted_permissions(
@@ -99,10 +116,15 @@ pub async fn authorize(
     permission: &str,
     policies: &dyn PolicySource,
 ) -> Result<(), ApiError> {
-    match policies
-        .has_permission(principal, resource_name, permission)
-        .await
-    {
+    permission_result(
+        policies
+            .has_permission(principal, resource_name, permission)
+            .await,
+    )
+}
+
+fn permission_result(decision: PolicyDecision) -> Result<(), ApiError> {
+    match decision {
         PolicyDecision::Allow => Ok(()),
         PolicyDecision::Deny => Err(ApiError::PermissionDenied("Permission denied".into())),
         PolicyDecision::Unavailable => Err(policy_unavailable()),

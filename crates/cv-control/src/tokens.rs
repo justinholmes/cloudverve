@@ -37,10 +37,15 @@ impl Tokens {
         ttl_secs: u32,
         keys: Arc<dyn SigningKeyProvider>,
     ) -> cv_token::Result<Self> {
-        if !issuer.starts_with("https://")
-            || issuer
-                .chars()
-                .any(|ch| ch.is_whitespace() || ch.is_control())
+        let authority = issuer
+            .strip_prefix("https://")
+            .ok_or(cv_token::Error::InvalidIssuer)?;
+        if authority
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '\\')
+            || authority
+                .split_once('/')
+                .is_some_and(|(_, path)| !path.is_empty())
         {
             return Err(cv_token::Error::InvalidIssuer);
         }
@@ -154,11 +159,6 @@ async fn exchange_token(
         .verify_access_key(&key_id, &secret)
         .await
         .map_err(ApiError::from)?;
-    let principal = auth
-        .repo
-        .resolve_live_principal(&principal)
-        .await
-        .map_err(|_| invalid_credentials())?;
     let Member::ServiceAccount {
         email,
         uid: Some(uid),

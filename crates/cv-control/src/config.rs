@@ -7,6 +7,8 @@ use cv_meta::MetaConfig;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::listener::{Listen, TlsFiles};
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Profile {
@@ -35,7 +37,8 @@ struct Metadata {
 pub struct Settings {
     profile: Profile,
     meta: Metadata,
-    listen: Option<SocketAddr>,
+    listen: Option<String>,
+    tls: Option<TlsFiles>,
     issuer: Option<String>,
     audience: Option<String>,
     signing_key_dir: Option<PathBuf>,
@@ -48,6 +51,7 @@ impl Default for Settings {
             profile: Profile::default(),
             meta: Metadata::default(),
             listen: None,
+            tls: None,
             issuer: None,
             audience: None,
             signing_key_dir: None,
@@ -58,7 +62,8 @@ impl Default for Settings {
 
 pub struct Config {
     pub meta: Option<MetaConfig>,
-    pub listen: SocketAddr,
+    pub listen: Listen,
+    pub tls: Option<TlsFiles>,
     pub issuer: String,
     pub audience: String,
     pub signing_key_dir: PathBuf,
@@ -97,7 +102,26 @@ impl TryFrom<Settings> for Config {
         if !(1..=3600).contains(&settings.token_ttl_secs) {
             return Err(Invalid("token_ttl_secs must be between 1 and 3600"));
         }
-        let listen = settings.listen.ok_or(Invalid("listen is required"))?;
+        let address = settings.listen.ok_or(Invalid("listen is required"))?;
+        let listen = if let Ok(address) = address.parse::<SocketAddr>() {
+            if settings.tls.is_none() && !address.ip().is_loopback() {
+                return Err(Invalid("non-loopback listeners require TLS"));
+            }
+            Listen::Tcp(address)
+        } else if let Some(path) = address
+            .strip_prefix("unix:")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+        {
+            if settings.tls.is_some() {
+                return Err(Invalid("TLS settings require a TCP listener"));
+            }
+            Listen::Unix(path)
+        } else {
+            return Err(Invalid(
+                "listen must be a TCP socket address or unix:/absolute/path",
+            ));
+        };
         let issuer = settings.issuer.ok_or(Invalid("issuer is required"))?;
         let audience = settings
             .audience
@@ -110,6 +134,7 @@ impl TryFrom<Settings> for Config {
         Ok(Self {
             meta,
             listen,
+            tls: settings.tls,
             issuer,
             audience,
             signing_key_dir,

@@ -15,15 +15,22 @@ cv-config = { path = "../cv-config" }
 cv-iam = { path = "../cv-iam" }
 cv-meta = { path = "../cv-meta" }
 cv-token = { path = "../cv-token" }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 url = "2"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+tempfile = "3"
 aws-lc-rs = "1"
 tower = { version = "0.5", features = ["util"] }
 uuid = { version = "1", features = ["v4"] }

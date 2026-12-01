@@ -1,19 +1,27 @@
 # Cloudverve control plane
 
 Start with `cargo run -p cv-control -- --config control.toml`. The API supports
-HTTP/1.1 and HTTP/2. Terminate HTTPS at the ingress for the configured issuer URL
-and forward requests to the API listener. With an issuer path prefix, the ingress
-maps the advertised token and JWKS URLs to the corresponding `/v1` routes.
+HTTP/1.1 and HTTP/2. External TCP listeners serve TLS 1.3 with
+X25519MLKEM768 preferred. For a co-located HTTPS ingress, use a loopback TCP
+listener or an owner-only Unix socket such as `unix:/run/cloudverve/control.sock`.
+Put the socket in a directory owned by the API user or root with group and other
+writes disabled. Configure the issuer as an HTTPS origin, optionally followed
+by a trailing slash. Issuer path prefixes are rejected until issuer-derived
+discovery routing is available.
 
 ## Configuration
 
 ```toml
 profile = "evaluation"
-listen = "192.0.2.10:8080"
+listen = "192.0.2.10:8443"
 issuer = "https://control.example.internal/"
 audience = "control.example.internal"
 signing_key_dir = "/etc/cloudverve/signing"
 token_ttl_secs = 900
+
+[tls]
+cert = "/etc/cloudverve/tls/control-chain.pem"
+key = "/etc/cloudverve/tls/control-key.pem"
 
 [meta]
 mode = "memory"
@@ -26,6 +34,12 @@ are required. The token lifetime defaults to 900 seconds and accepts 1–3600
 seconds. Use owner-only DER PKCS#8 Ed25519 `*.pk8` files in the signing directory.
 Restart the server after key rotation. The newest key signs, and all loaded
 keys appear in the JWKS and verify tokens.
+
+The TLS certificate file contains the server certificate followed by any
+intermediates. The PEM private key must be a regular, owner-only file owned by
+the API user or root. `CV_CONTROL__TLS__CERT` and `CV_CONTROL__TLS__KEY` override
+these paths. Omit the `tls` section for a plaintext loopback or Unix backend
+behind the HTTPS ingress.
 
 The default profile is `production` and the default metadata mode is `raft`.
 Memory mode requires the `evaluation` profile and lasts for the life of the
@@ -57,18 +71,32 @@ node. Subsequent starts use the persisted Raft membership. For example,
 
 ## Bootstrap and token exchange
 
-Start with `--init-admin` to atomically create the `control-admin` project,
-its owner `admin@control-admin.iam.cloudverve.internal`, and an access key.
-The server prints one line containing the key ID and secret to stdout, then
-serves the API. An existing bootstrap rejects another `--init-admin` invocation.
-Use `--init-admin --force-new-key` to issue an additional key for the original,
-enabled owner. Existing access keys remain active.
+Start with `--init-admin --secret-file /run/cloudverve/admin-credential`.
+Bootstrap creates `organizations/root`, `projects/first-project`, and
+`admin@first-project.iam.cloudverve.internal` in one transaction. The account
+receives Organization Admin at the root and Owner on the first project. The
+credential file contains one line with the key ID and one-time secret. The
+server exclusively creates the file with mode `0600`, syncs the file and its
+parent directory before committing, and removes the file after a definitive
+failed commit. Use `--stdout` instead of `--secret-file` to explicitly print
+the generated credential before commit.
+
+An existing bootstrap rejects initialization unless `--force-new-key` is
+given with an output destination. Rotation revokes all existing keys for the
+original enabled administrator in the same transaction. Pass
+`--keep-existing-keys` to retain them. For a Raft cluster initialized before
+organization policies, this rotation also installs the root grant when the
+original bootstrap identity is still an enabled project owner.
 
 Send `POST /v1/token` with an `application/x-www-form-urlencoded` body and
 `grant_type=client_credentials`. Supply the key ID and secret as the HTTP Basic
 username and password, or send them in the `client_id` and `client_secret` form
 fields. Use the returned `access_token` as a bearer token. A saturated hashing
-queue returns HTTP 429 with a `Retry-After` header in seconds. The public
+queue returns HTTP 429 with a `Retry-After` header in seconds. Admission is
+acquired before any metadata lookup and covers lookup, Argon2id verification,
+and the successful credential's liveness checks. Failed credential hits and
+misses perform the same Argon2id work. End-to-end timing can still vary due
+to metadata lookup, state size, caching, and Raft load. The public
 metadata endpoints are `/.well-known/openid-configuration`,
 `/.well-known/oauth-authorization-server`, and `/v1/jwks`.
 
@@ -81,7 +109,9 @@ replay and only the issuing response contains the one-time secret.
 
 | Request | Behavior |
 | --- | --- |
-| `POST /v1/projects` | Accepts `projectId` and `requestId`. Creation requires `resourcemanager.projects.create` on `projects/control-admin`, and the caller becomes an owner of the new project. Poll `GET /v1/{operation.name}` for completion. |
+| `POST /v1/projects` | Accepts `projectId` and `requestId`. Creation requires `resourcemanager.projects.create` on `organizations/root`. The caller becomes an owner of the new project. |
+| `GET /v1/organizations/root/operations/{id}` | Returns the creation operation to its submitter or a caller holding project creation permission at the root. |
+| `POST /v1/organizations/root:getIamPolicy` or `:setIamPolicy` | Reads or updates the protected organization policy. An update must retain an active Organization Admin. |
 | `GET` or `DELETE /v1/projects/{project}` | Reads or deletes a project. Deleted IDs remain reserved. |
 | `POST /v1/projects/{project}:getIamPolicy` | Returns the policy and its current etag. |
 | `POST /v1/projects/{project}:setIamPolicy` | Accepts `policy` with the current etag and `requestId`. Service account members require read permission on the referenced accounts. |
@@ -89,6 +119,20 @@ replay and only the issuing response contains the one-time secret.
 | `GET` or `POST /v1/projects/{project}/serviceAccounts` | Lists service accounts or creates one using `accountId` and `requestId`. |
 | `GET`, `PATCH`, or `DELETE /v1/projects/{project}/serviceAccounts/{email}` | Reads, changes `disabled` with the matching enable or disable permission, or deletes the account. |
 | `POST /v1/projects/{project}/serviceAccounts/{email}/keys` | Creates an access key using `requestId`. |
+| `DELETE /v1/projects/{project}/serviceAccounts/{email}/keys/{keyId}` | Revokes the named access key for this account using the `requestId` query parameter. |
+
+Organization policies are inherited by projects and their resources.
+`roles/resourcemanager.organizationAdmin` grants root policy management and
+project creation and deletion. `roles/resourcemanager.projectCreator` grants
+project creation. Bind both roles at `organizations/root`. Managing keys for a
+different service account that holds either role also requires root policy
+write permission. Key revocation stops new token exchanges for that key.
+Already issued tokens remain subject to the token TTL and account liveness checks.
+Write transactions
+compare the policy revisions and caller liveness used for authorization.
+A concurrent change to that state returns `409 ABORTED`. Project creation
+workers report `pending_age_seconds` and warn when work remains pending for
+at least 60 seconds.
 
 The IAM policy methods also apply to service account resources and require the
 matching service account permissions. A caller without the required permission
