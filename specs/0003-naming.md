@@ -72,41 +72,60 @@ The role table defines the registered permission sets that `cv-iam` implements. 
 
 A role is written `{service}.{name}`, with the name in kebab case. Permission service `projects` uses role prefix `project`. v1 offers only the predefined roles below.
 
-Bind `org.admin` and `org.project-creator` at `org`. Evaluate project creation there. Project and descendant-resource bindings cannot grant organization-level authority. `org.admin` can administer the organization policy, read organization operations, delete any project and administer service-account keys across projects. At project scope, `project.owner` can delete only the bound project. Project and resource grants apply at the bound resource and below it where the permission applies. Check collection requests at the collection's parent, using grants from its ancestors where applicable. When listing projects, return only projects for which the caller has `projects:projects.list`. Reject a binding whose role is invalid at the target scope.
+Bind `org.admin` and `org.project-creator` at `org`. Evaluate project creation there. Project and descendant-resource bindings cannot grant organization-level authority. `org.admin` can administer the organization policy, read organization operations, delete any project and administer service-account keys across projects. At project scope, `project.owner` can delete only the bound project.
+
+Store the initiating principal's stable identity on the creation operation `org/operations/{uuid}`. The creator can poll that operation using `operations:operations.get` from `org.project-creator`. Create the project and write the initial project policy binding that principal as the first `project.owner` in one transaction. Idempotent retries reuse the original operation and preserve the initial owner. A service-account creator is identified by its account UID.
+
+Project and resource grants apply at the bound resource and below it where the permission applies. Check ordinary collection requests at the collection's parent, using grants from its ancestors where applicable. Authorize project listing exclusively at each candidate project, where `project.viewer` grants `projects:projects.list`. Return only projects for which the caller holds that permission. Reject a binding whose role is invalid at the target scope.
 
 Each row specifies the complete permission set. Braces expand to one permission per verb, so `projects:projects.{get,list}` means `projects:projects.get` and `projects:projects.list`. A role referenced in the permission column contributes exactly its listed permissions. The binding scope always comes from the row being granted.
 
 | Role | Valid binding scopes | Exact permission set |
 | --- | --- | --- |
 | `org.admin` | `org` | `iam:policies.{get,set}`, `projects:projects.{create,delete}`, `iam:service-account-keys.{create,delete,disable,enable,get,list}`, `operations:operations.get` (organization operations) |
-| `org.project-creator` | `org` | `projects:projects.create` |
-| `project.owner` | Project | `project.editor`, `projects:projects.{delete,update}`, `iam.policy-admin`, `iam.sa-admin`, `iam.sa-user`, `iam.sa-key-admin`, `iam.sa-token-creator`, `compute.admin`, `compute.tunnel-user`, `storage.admin`, `kms.admin`, `kms.key-user`, `kms.signer`, `kms.public-key-reader`, `secrets.admin` |
-| `project.editor` | Project | `project.viewer`, `compute:disks.{create,delete,update}`, `compute:firewalls.{create,delete,update}`, `compute:networks.{create,delete,update}`, `compute:vms.{create,delete,update}`, `storage:buckets.{create,delete,update}`, `storage:objects.{create,delete,update}`, `kms:key-rings.create`, `kms:keys.{create,update}`, `secrets:secrets.{create,delete,update}` |
+| `org.project-creator` | `org` | `projects:projects.create`, `operations:operations.get` (the caller's own project-creation operations) |
+| `project.owner` | Project | `project.editor`, `projects:projects.{delete,update}`, `iam.policy-admin`, `iam.sa-admin`, `iam.sa-policy-admin`, `iam.sa-user`, `iam.sa-key-admin`, `iam.sa-token-creator`, `compute.admin`, `compute.tunnel-user`, `storage.admin`, `kms.admin`, `kms.key-user`, `kms.signer`, `kms.public-key-reader`, `secrets.admin`, `secrets.policy-admin` |
+| `project.editor` | Project | `project.viewer`, `compute:disks.{create,delete,update,use}`, `compute:firewalls.{create,delete,update}`, `compute:networks.{create,delete,update,use}`, `compute:vms.{create,delete,update}`, `storage:buckets.{create,delete,update}`, `storage:objects.{create,delete,update}`, `kms:key-rings.create`, `kms:keys.{create,update}`, `secrets:secrets.{create,delete,update}` |
 | `project.viewer` | Project | `projects:projects.{get,list}`, `iam:policies.get`, `iam:roles.{get,list}`, `iam:service-accounts.{get,list}`, `iam:service-account-keys.{get,list}`, `compute.viewer`, `storage:buckets.{get,list}`, `storage.object-reader`, `kms.viewer`, `secrets.viewer`, `operations:operations.get` (project operations) |
 | `iam.policy-admin` | Project | `projects:projects.get`, `iam:policies.{get,set}` |
-| `iam.sa-admin` | Project, service account | `iam:service-accounts.{create,delete,disable,enable,get,get-policy,list,set-policy,update}` |
+| `iam.sa-admin` | Project, service account | `iam:service-accounts.{create,delete,disable,enable,get,get-policy,list,update}` |
+| `iam.sa-policy-admin` | Project, service account | `iam:service-accounts.{get-policy,set-policy}` |
 | `iam.sa-user` | Project, service account | `iam:service-accounts.act-as` |
 | `iam.sa-key-admin` | Project, service account | `iam:service-account-keys.{create,delete,disable,enable,get,list}` |
 | `iam.sa-token-creator` | Project, service account | `iam:service-accounts.{mint-access-token,mint-id-token,sign-blob,sign-jwt}` |
-| `compute.admin` | Project, VM, disk | `compute.vm-admin`, `compute:firewalls.{create,delete,get,list,update}`, `compute:networks.{create,delete,update}` |
-| `compute.vm-admin` | Project, VM | `compute:disks.{create,delete,get,list,update,use}`, `compute:networks.{get,list,use}`, `compute:vms.{create,delete,get,get-policy,list,reset,serial,set-policy,start,stop,update}`, `compute:zones.{get,list}` |
+| `compute.admin` | Project, VM, disk | `compute.vm-admin`, `compute:firewalls.{create,delete,get,list,update}`, `compute:networks.{create,delete,update}`, `compute:vms.set-policy` |
+| `compute.vm-admin` | Project, VM | `compute:disks.{create,delete,get,list,update,use}`, `compute:networks.{get,list,use}`, `compute:vms.{create,delete,get,get-policy,list,reset,serial,start,stop,update}`, `compute:zones.{get,list}` |
 | `compute.viewer` | Project, VM, disk | `compute:disks.{get,list}`, `compute:firewalls.{get,list}`, `compute:networks.{get,list}`, `compute:vms.{get,list}`, `compute:zones.{get,list}` |
 | `compute.tunnel-user` | Project, VM | `compute:vms.tunnel` |
-| `storage.admin` | Project, bucket | `storage:buckets.{create,delete,get,get-policy,list,set-policy,update}`, `storage:multipart-uploads.{abort,create,list,list-parts}`, `storage.object-admin` |
+| `storage.admin` | Project, bucket | `storage:buckets.{create,delete,get,get-policy,list,set-policy,update}`, `storage:multipart-uploads.{abort,complete,create,list,list-parts,upload-part}`, `storage.object-admin` |
 | `storage.object-admin` | Project, bucket | `storage:objects.{create,delete,get,list,update}`, `storage:object-versions.{delete,get,list}` |
-| `storage.object-reader` | Project, bucket | `storage:objects.{get,list}` |
-| `storage.object-writer` | Project, bucket | `storage:objects.create` |
-| `kms.admin` | Project, key ring, key | `kms.viewer`, `kms:import-jobs.create`, `kms:key-rings.{create,get-policy,set-policy}`, `kms:keys.{create,get-policy,import,set-policy,update}`, `kms:versions.{create,destroy,restore,update}` |
+| `storage.object-reader` | Project, bucket | `storage:objects.{get,list}`, `storage:object-versions.{get,list}` |
+| `storage.object-writer` | Project, bucket | `storage:objects.create`, `storage:multipart-uploads.create`, `storage:multipart-uploads.{abort,complete,upload-part}` (only uploads initiated by the caller) |
+| `kms.admin` | Project, key ring, key | `kms.viewer`, `kms:key-rings.{create,get-policy,set-policy}`, `kms:keys.{create,get-policy,set-policy,update}`, `kms:versions.{create,destroy,restore,update}` |
+| `kms.importer` | One import job and one target key, bound as a pair | `kms:import-jobs.{create,get}` (bound job), `kms:keys.import` (bound target key) |
 | `kms.key-user` | Project, key ring, key | `kms:keys.{decrypt,encrypt}` |
 | `kms.signer` | Project, key ring, key | `kms:keys.{generate-mac,sign,verify-mac}` |
 | `kms.public-key-reader` | Project, key ring, key | `kms:versions.get-public-key` |
-| `kms.viewer` | Project, key ring, key | `kms:import-jobs.get`, `kms:key-rings.{get,list}`, `kms:keys.{get,list}`, `kms:versions.{get,list}` |
-| `secrets.admin` | Project, secret | `secrets.viewer`, `secrets.accessor`, `secrets.version-adder`, `secrets:secrets.{create,delete,get-policy,set-policy,update}`, `secrets:versions.{destroy,disable,enable}` |
+| `kms.viewer` | Project, key ring, key | `kms:key-rings.{get,list}`, `kms:keys.{get,list}`, `kms:versions.{get,list}` |
+| `secrets.admin` | Project, secret | `secrets.viewer`, `secrets.version-adder`, `secrets:secrets.{create,delete,update}`, `secrets:versions.{destroy,disable,enable}` |
 | `secrets.accessor` | Project, secret | `secrets:versions.access` |
+| `secrets.policy-admin` | Project, secret | `secrets:secrets.{get-policy,set-policy}` |
 | `secrets.version-adder` | Project, secret | `secrets:versions.add` |
 | `secrets.viewer` | Project, secret | `secrets:secrets.{get,list}`, `secrets:versions.{get,list}` |
 
 `project.editor` includes `project.viewer` plus the explicitly listed resource-management permissions. It grants no policy writes, project deletion, tunnel or serial access, secret payload reads, cryptographic use, service-account impersonation, token minting, signing or service-account credential management. Service-account key reads expose only metadata. New permissions require explicit inclusion.
+
+### Delegation
+
+No role may combine `set-policy` authority with grants that let its holder escalate past its own permissions. Reject policy edits that expand the caller's effective permissions or delegation authority, including through groups, binding selectors or principals the caller can act as. Evaluate the caller's combined grants when checking the proposed change.
+
+Require permission to set the policy being changed. Granting authority to impersonate a service account, manage its credentials or change its policy also requires `iam:service-accounts.set-policy`. Delegating VM tunnel access or VM policy writes requires `compute:vms.set-policy`, which only `compute.admin` and `project.owner` hold. Delegating secret payload access or secret policy writes requires `secrets:secrets.set-policy`, which only `secrets.policy-admin` and `project.owner` hold. Check the corresponding permission at the scope of the grant, including for project-wide bindings and composite roles that confer those permissions. `iam.sa-admin`, `compute.vm-admin` and `secrets.admin` perform lifecycle operations within their listed grants. Payload reads require an explicit `secrets.accessor` grant, including for project owners.
+
+### Resource-specific authorization
+
+- Disk or network attachment requires both the VM permission for the request (`compute:vms.create` for a new VM or `compute:vms.update` for an existing VM) and `compute:disks.use` or `compute:networks.use` on each attached resource. `project.editor` and `compute.vm-admin` grant both use permissions within their binding scopes.
+- Starting a multipart upload checks `storage:multipart-uploads.create` at the bucket and `storage:objects.create` on the destination. Store the initiating principal's stable identity, bucket and object key with the upload ID. For an object writer, uploading a part, completing or aborting requires the corresponding permission and a match to that recorded principal, bucket, object key and upload ID. Completion also checks `storage:objects.create` on the destination. `storage.admin` can manage any upload within its grant scope. `storage.object-reader` can get and list object versions. Version deletion requires `storage:object-versions.delete`.
+- Store a `kms.importer` binding in the project policy with one preselected import job and one existing target key in the same project and region. The binding authorizes creation of that exact job before it exists. Record the target key on job creation and require the same job and target pair on import. Permissions from different bindings cannot be combined to authorize a different pair. [Bring your own key](0002-keys-on-openbao.md#bring-your-own-key)
 
 `kms.signer` grants asymmetric signing and MAC generation and verification. Asymmetric verification uses a separately retrieved public key. `kms.public-key-reader` grants retrieval for enabled asymmetric versions.
 
@@ -133,8 +152,11 @@ The access token `sub` claim identifies a live individual principal using its ca
 
 - `cv-iam` tests parse and render every principal kind and binding selector, reject non-ASCII input and malformed forms, and verify service-account UID binding and token checks.
 - CI checks the exact registered permission sets, each predefined role's valid binding scopes, the editor exclusions and rejection of legacy spellings.
+- Authorization tests cover per-project listing, atomic first-owner creation and creator-only polling under `org.project-creator`, both VM attachment checks and policy delegation through direct, project-wide and composite bindings. Exercise multipart upload ownership, read-only version access and import-job and target-key pairing.
 - Identifier-format tests cover complete resource templates, ID limits, version and alias resolution, enum values and the protocol spelling of `status`.
 
 ## Revisions
 
 2026-12-02 — Accepted after review with explicit role grants and scopes, canonical resource and principal validation, and storage and key naming rules.
+
+2026-12-02 — Clarified project bootstrap, delegation and resource-scoped authorization after re-review.

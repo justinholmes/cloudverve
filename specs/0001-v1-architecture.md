@@ -104,6 +104,8 @@ Benchmark these targets on a representative 10 GbE profile and publish confirmed
 
 ## 8. Object storage
 
+cloudverve implements the S3-compatible protocol through RustFS and uses S3 protocol terms as compatibility names.
+
 **Engine.** Pin a stable RustFS release. Spread erasure sets across 3 zones where available. Use dedicated drives formatted with XFS or 1:1 exclusively reserved volumes. Exclude shared thin pools and replicated disks from the RustFS data path.
 
 **Data path.** Clients use S3 SDKs against the S3-compatible API implemented by RustFS. The client connects to the object storage VIP. The LVS-style XDP DSR and Maglev L4 load balancer selects a RustFS node, which responds directly to the client without a proxy hop.
@@ -118,13 +120,14 @@ Benchmark these targets on a representative 10 GbE profile and publish confirmed
 - The projection controller creates long-lived keys as RustFS service accounts and reconciles cloudverve IAM into RustFS roles and policies.
 - Every credential carries a project boundary policy limited to buckets whose stored ownership records identify the project, with named exceptions through explicit two-sided cross-project shares. RustFS intersects that boundary with role grants. Projection errors can under- or over-grant only within the applicable boundary.
 - Block public access by default for each project.
+- Enforce multipart permissions on the initiating writer's uploads and grant object readers read-only access to versions. [Resource-specific authorization](0003-naming.md#resource-specific-authorization)
 
 **Encryption and accounting.** The S3-compatible API supports server-side encryption with KMS keys (SSE-KMS in S3-compatible terms). RustFS uses `vault_transit` with OpenBao and defaults to the platform-managed project key unless a CMEK is configured. Enforce hard quotas per bucket, track project totals through the controller, send the RustFS audit webhook to the cloudverve audit log and expose usage metrics.
 
 **Adoption gates.** Before building on RustFS, verify all four gates.
 
 1. Run the compatibility, durability, failure-safety and performance harness on representative hardware.
-2. Verify that boundary policies intersect with role grants as specified.
+2. Verify that boundary policies intersect with role grants and enforce multipart upload ownership as specified.
 3. Verify that service-account deletion takes effect immediately on every node.
 4. Verify the policy conditions required for service perimeters.
 
@@ -134,7 +137,7 @@ If any of gates 2–4 fails, implement the affected capability through a co-loca
 
 ## 9. Identity, IAM and keys
 
-**IAM model.** Define projects, principals and predefined roles with service-qualified names. Bind `org.admin` and `org.project-creator` at `org` and evaluate project creation there. Project and descendant-resource bindings cannot grant organization-level authority. The standalone `iam` crate (`cv-iam`) owns the model and evaluator and persists data through MetaStore. Use the resource names, principals, permissions, roles, binding scopes and enum values in [spec 0003](0003-naming.md).
+**IAM model.** Define projects, principals and predefined roles with service-qualified names. Bind `org.admin` and `org.project-creator` at `org` and evaluate project creation there. Write the creator's first `project.owner` binding atomically with project creation and give the creator access to poll its own creation operation. List projects using per-project authorization. Project and descendant-resource bindings cannot grant organization-level authority. The standalone `iam` crate (`cv-iam`) owns the model and evaluator and persists data through MetaStore. Follow the names, grants, binding scopes and delegation rules in [spec 0003](0003-naming.md).
 
 **Authentication.** The console uses OIDC login with an upstream identity provider. Clients exchange access keys for short-lived JWTs. Workloads obtain identity tokens from the metadata server. cloudverve is the OIDC issuer for web-identity token exchange (S3-compatible STS) and external federation and serves discovery and JWKS. Identity and the core API are detailed in a later spec (milestone M2).
 
@@ -145,6 +148,8 @@ If any of gates 2–4 fails, implement the affected capability through a co-loca
 ## 10. Compute and networking
 
 **Virtual machine monitor.** Run Cloud Hypervisor v55.x from a templated systemd unit per VM. Use its REST API over a Unix socket, reattach on agent restart, use direct I/O for disks and provide a serial console.
+
+Attaching a disk or network requires permission to create or update the VM and `use` permission on the attached resource. [Resource-specific authorization](0003-naming.md#resource-specific-authorization)
 
 **Placement.** Filter for feasibility, score candidates across resources including disk IOPS and throughput budgets and optional replica locality, then make a relaxed randomized selection. Support zones and placement groups. Commit optimistically at the node and retry on contention. Return `RESOURCE_EXHAUSTED` with reason `insufficient-capacity` and identify the exhausted placement constraint. Group hosts into CPU-compatibility pools for migration. Placement is detailed in a later spec (milestone M7).
 
