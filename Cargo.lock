@@ -496,6 +496,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cv-lb-core"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "cv-meta"
 version = "0.1.0"
 dependencies = [
