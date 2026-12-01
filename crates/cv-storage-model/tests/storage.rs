@@ -3,6 +3,9 @@ use std::{
     io::Read,
     os::unix::fs::{symlink, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+    time::Duration,
 };
 
 use cv_storage_model::{
@@ -298,6 +301,7 @@ fn revoke_host_first() {
     apply(root, tmp.state(), &old, &no_secrets).unwrap();
 
     let mut desired = desired();
+    desired.subsystems[0].fence_generation = 1;
     desired.subsystems[0].namespaces.clear();
     desired.ports[0]
         .ana_groups
@@ -468,6 +472,7 @@ fn revocation_survives_an_apply_interrupted_by_an_unavailable_key() {
     let tmp = Target::new();
     let mut desired = desired();
     apply(tmp.path(), tmp.state(), &desired, &no_secrets).unwrap();
+    desired.subsystems[0].fence_generation = 1;
     desired.subsystems[0].hosts = vec![HostNqn {
         nqn: REVOKED.into(),
         dhchap_key: Some(SecretRef("compute-b-key".into())),
@@ -627,7 +632,7 @@ fn retry_after_crash_redoes_fence() {
 }
 
 #[test]
-fn interrupted_fence_rejects_an_older_generation() {
+fn stale_generation_rejected() {
     let target = Target::new();
     let old = desired();
     apply(target.path(), target.state(), &old, &no_secrets).unwrap();
@@ -657,7 +662,7 @@ fn interrupted_fence_rejects_an_older_generation() {
 
     assert!(matches!(
         apply(target.path(), target.state(), &old, &no_secrets),
-        Err(StorageError::StaleFence(_))
+        Err(StorageError::StaleGeneration(_))
     ));
     assert!(old_grant.symlink_metadata().is_err());
     let report = apply(target.path(), target.state(), &config, &no_secrets).unwrap();
@@ -714,7 +719,7 @@ fn fence_generation_persisted_atomically() {
     assert!(!temp.exists());
     assert!(matches!(
         apply(target.path(), target.state(), &old, &no_secrets),
-        Err(StorageError::StaleFence(_))
+        Err(StorageError::StaleGeneration(_))
     ));
     assert!(target.path().join(&old_acl).symlink_metadata().is_err());
     assert!(apply(target.path(), target.state(), &config, &no_secrets)
@@ -733,7 +738,7 @@ fn fence_generation_survives_an_empty_configfs_tree() {
     fs::create_dir(target.path()).unwrap();
     assert!(matches!(
         apply(target.path(), target.state(), &desired(), &no_secrets),
-        Err(StorageError::StaleFence(_))
+        Err(StorageError::StaleGeneration(_))
     ));
     assert!(fs::read_dir(target.path()).unwrap().next().is_none());
     apply(target.path(), target.state(), &config, &no_secrets).unwrap();
@@ -934,7 +939,8 @@ fn crash_after_intent_before_mkdir_and_after_mkdir_both_converge() {
         ));
         let state_path = target.state().join("nvmet-state");
         let intent = fs::read_to_string(&state_path).unwrap();
-        assert!(intent.contains(&format!("{SUBSYSTEM}\tcreating\t-\t-\t0\t-\n")));
+        assert!(intent.contains(&format!("{SUBSYSTEM}\tcreating\t-\t-\t")));
+        assert!(intent.ends_with("\t0\t-\n"));
         fs::remove_file(&dir).unwrap();
         if mkdir_completed {
             fs::create_dir(&dir).unwrap();
@@ -993,6 +999,10 @@ fn interrupted_removal_converges_with_or_without_the_directory() {
             fs::remove_dir_all(&dir).unwrap();
         }
 
+        assert!(matches!(
+            apply(target.path(), target.state(), &config, &no_secrets),
+            Err(StorageError::FencingGenerationReuse(_))
+        ));
         apply(target.path(), target.state(), &empty, &no_secrets).unwrap();
         assert!(!dir.exists());
         assert!(!fs::read_to_string(&state_path).unwrap().contains(SUBSYSTEM));
@@ -1003,9 +1013,43 @@ fn interrupted_removal_converges_with_or_without_the_directory() {
 }
 
 #[test]
+fn newer_acl_can_retry_after_an_interrupted_removal() {
+    let target = Target::new();
+    let mut config = desired();
+    apply(target.path(), target.state(), &config, &no_secrets).unwrap();
+    let obstacle = target.path().join(subsystem(SUBSYSTEM)).join("block-rmdir");
+    fs::create_dir(&obstacle).unwrap();
+
+    let empty = NvmetConfig::default();
+    assert!(matches!(
+        apply(target.path(), target.state(), &empty, &no_secrets),
+        Err(StorageError::ConfigFs {
+            action: "remove directory",
+            ..
+        })
+    ));
+    config.subsystems[0].fence_generation = 1;
+    config.subsystems[0].hosts[0].nqn = REVOKED.into();
+    assert!(matches!(
+        apply(target.path(), target.state(), &config, &no_secrets),
+        Err(StorageError::ConfigFs {
+            action: "remove directory",
+            ..
+        })
+    ));
+    fs::remove_dir(obstacle).unwrap();
+    apply(target.path(), target.state(), &config, &no_secrets).unwrap();
+    assert_link(
+        target.path(),
+        &subsystem(SUBSYSTEM).join("allowed_hosts").join(REVOKED),
+        &Path::new("hosts").join(REVOKED),
+    );
+}
+
+#[test]
 fn reads_round_one_ownership_records() {
     let target = Target::new();
-    let config = desired();
+    let mut config = desired();
     apply(target.path(), target.state(), &config, &no_secrets).unwrap();
     let meta = fs::metadata(target.path().join(subsystem(SUBSYSTEM))).unwrap();
     let state_path = target.state().join("nvmet-state");
@@ -1019,9 +1063,18 @@ fn reads_round_one_ownership_records() {
     )
     .unwrap();
 
-    assert!(apply(target.path(), target.state(), &config, &no_secrets)
-        .unwrap()
-        .is_empty());
+    assert!(matches!(
+        apply(target.path(), target.state(), &config, &no_secrets),
+        Err(StorageError::FencingGenerationReuse(_))
+    ));
+    config.subsystems[0].fence_generation = 1;
+    assert_eq!(
+        apply(target.path(), target.state(), &config, &no_secrets)
+            .unwrap()
+            .fences[0]
+            .generation,
+        1
+    );
     apply(
         target.path(),
         target.state(),
@@ -1031,6 +1084,158 @@ fn reads_round_one_ownership_records() {
     .unwrap();
     assert_eq!(
         fs::read_to_string(&state_path).unwrap(),
-        "cv-nvmet-state-v2\n"
+        "cv-nvmet-state-v3\n"
     );
+}
+
+#[test]
+fn same_generation_different_acl_rejected_after_crash() {
+    let target = Target::new();
+    let mut old = desired();
+    apply(target.path(), target.state(), &old, &no_secrets).unwrap();
+    let mut next = old.clone();
+    next.subsystems[0].fence_generation = 1;
+    next.subsystems[0].hosts[0].nqn = REVOKED.into();
+    let allowed = subsystem(SUBSYSTEM).join("allowed_hosts");
+    let exports = target.path().join("ports/1/subsystems");
+    let saved = exports.with_file_name("saved-subsystems");
+    fs::rename(&exports, &saved).unwrap();
+    symlink(&saved, &exports).unwrap();
+
+    assert!(matches!(
+        apply(target.path(), target.state(), &next, &no_secrets),
+        Err(StorageError::ConfigFs { .. })
+    ));
+    assert!(target
+        .path()
+        .join(allowed.join(HOST))
+        .symlink_metadata()
+        .is_err());
+    fs::remove_file(&exports).unwrap();
+    fs::rename(&saved, &exports).unwrap();
+
+    old.subsystems[0].fence_generation = 1;
+    assert!(matches!(
+        apply(target.path(), target.state(), &old, &no_secrets),
+        Err(StorageError::FencingGenerationReuse(nqn)) if nqn == SUBSYSTEM
+    ));
+    assert!(target
+        .path()
+        .join(allowed.join(HOST))
+        .symlink_metadata()
+        .is_err());
+    apply(target.path(), target.state(), &next, &no_secrets).unwrap();
+    assert_link(
+        target.path(),
+        &allowed.join(REVOKED),
+        &Path::new("hosts").join(REVOKED),
+    );
+    assert!(matches!(
+        apply(target.path(), target.state(), &old, &no_secrets),
+        Err(StorageError::FencingGenerationReuse(_))
+    ));
+}
+
+#[test]
+fn acl_binding_is_independent_of_host_order() {
+    let target = Target::new();
+    let mut config = desired();
+    config.subsystems[0].hosts.push(HostNqn {
+        nqn: REVOKED.into(),
+        dhchap_key: None,
+    });
+    apply(target.path(), target.state(), &config, &no_secrets).unwrap();
+
+    config.subsystems[0].hosts.reverse();
+    assert!(apply(target.path(), target.state(), &config, &no_secrets)
+        .unwrap()
+        .is_empty());
+    config.subsystems[0].hosts.pop();
+    assert!(matches!(
+        apply(target.path(), target.state(), &config, &no_secrets),
+        Err(StorageError::FencingGenerationReuse(_))
+    ));
+}
+
+#[test]
+fn concurrent_apply_rejected() {
+    let target = Target::new();
+    let mut config = desired();
+    config.subsystems[0].hosts[0].dhchap_key = Some(SecretRef("compute-a-key".into()));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let (result_tx, result_rx) = mpsc::channel();
+    let timeout = Duration::from_secs(5);
+    thread::scope(|scope| {
+        let root = target.path();
+        let state = target.state();
+        let config = &config;
+        let first = scope.spawn(move || {
+            apply(root, state, config, &|_: &SecretRef| {
+                entered_tx.send(()).unwrap();
+                resume_rx.recv_timeout(timeout).unwrap();
+                Some(KEY.into())
+            })
+        });
+        entered_rx.recv_timeout(timeout).unwrap();
+        scope.spawn(move || {
+            let report = apply(root, state, config, &no_secrets);
+            result_tx.send(report).unwrap();
+        });
+        let second = result_rx.recv_timeout(timeout);
+        resume_tx.send(()).unwrap();
+        first.join().unwrap().unwrap();
+        assert!(matches!(second.unwrap(), Err(StorageError::Busy)));
+    });
+    assert!(target.state().join(".lock").is_file());
+    assert!(
+        apply(target.path(), target.state(), &config, &|_: &SecretRef| {
+            Some(KEY.into())
+        })
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[test]
+fn hosts_dir_restricted_before_host_creation() {
+    let target = Target::new();
+    let hosts = target.path().join("hosts");
+    fs::create_dir(&hosts).unwrap();
+    fs::set_permissions(&hosts, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut config = desired();
+    config.subsystems[0].hosts[0].dhchap_key = Some(SecretRef("compute-a-key".into()));
+    let source = |_: &SecretRef| {
+        assert_eq!(fs::metadata(&hosts).unwrap().mode() & 0o7777, 0o700);
+        assert!(hosts.join(HOST).is_dir());
+        Some(KEY.into())
+    };
+    let report = apply(target.path(), target.state(), &config, &source).unwrap();
+    assert_eq!(
+        report.operations[..2],
+        [
+            ApplyOperation::ProtectDir("hosts".into()),
+            ApplyOperation::Mkdir(Path::new("hosts").join(HOST)),
+        ]
+    );
+    assert_attr(target.path(), hosts.join(HOST).join("dhchap_key"), KEY);
+}
+
+#[test]
+fn refuses_host_creation_if_traversal_cannot_be_restricted() {
+    let target = Target::new();
+    let mut config = desired();
+    config.subsystems[0].hosts[0].dhchap_key = Some(SecretRef("compute-a-key".into()));
+    let other = target.path().join("other");
+    fs::create_dir(&other).unwrap();
+    symlink(&other, target.path().join("hosts")).unwrap();
+    let source = |_: &SecretRef| panic!("key resolution preceded traversal protection");
+    assert!(matches!(
+        apply(target.path(), target.state(), &config, &source),
+        Err(StorageError::ConfigFs {
+            action: "restrict hosts directory",
+            ..
+        })
+    ));
+    assert!(fs::read_dir(&other).unwrap().next().is_none());
 }

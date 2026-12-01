@@ -2,15 +2,17 @@
 
 use std::{
     collections::BTreeMap,
-    fs::{self, DirBuilder, File, Metadata, OpenOptions},
-    io::{self, Write},
+    fs::{self, DirBuilder, File, Metadata, OpenOptions, TryLockError},
+    io::{self, BufWriter, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
 use crate::{nvmet::valid_nqn, StorageError};
 
-const VERSION: &str = "cv-nvmet-state-v2";
+const VERSION: &str = "cv-nvmet-state-v3";
+
+pub(crate) type AclDigest = [u8; 32];
 
 #[derive(Clone, Copy)]
 pub(crate) enum Lifecycle {
@@ -50,14 +52,17 @@ pub(crate) struct SubsystemRecord {
     pub lifecycle: Lifecycle,
     pub generation: u64,
     pub pending_generation: Option<u64>,
+    /// Binds the highest accepted generation, including a pending fence.
+    pub acl_digest: Option<AclDigest>,
 }
 
 impl SubsystemRecord {
-    pub fn creating(generation: u64) -> Self {
+    pub fn creating(generation: u64, acl_digest: AclDigest) -> Self {
         Self {
             lifecycle: Lifecycle::Creating,
             generation,
             pending_generation: None,
+            acl_digest: Some(acl_digest),
         }
     }
 }
@@ -70,27 +75,36 @@ pub(crate) struct State {
 
 impl State {
     pub fn open(dir: &Path) -> Result<Self, StorageError> {
-        let open = || {
-            create_dir_durable(dir)?;
+        let state_error = |source| StorageError::State {
+            path: dir.into(),
+            source,
+        };
+        let open_lock = || {
+            create_dir_durable(dir, &mut sync_directory)?;
             if fs::symlink_metadata(dir)?.mode() & 0o022 != 0 {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
-            // Also covers a previous process dying just after creating the directory.
-            sync_parent(dir)?;
-            let lock_path = dir.join("nvmet.lock");
+            let lock_path = dir.join(".lock");
             check_state_file(&lock_path)?;
-            let lock = OpenOptions::new()
+            OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
                 .truncate(false)
                 .mode(0o600)
-                .open(lock_path)?;
-            lock.lock()?;
+                .open(lock_path)
+        };
+        let lock = open_lock().map_err(state_error)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(StorageError::Busy),
+            Err(TryLockError::Error(error)) => return Err(state_error(error)),
+        }
+        let load = || {
+            // Sync visible entries left by interrupted mkdir or rename, up
+            // through the root of the configured state's absolute path.
+            sync_directory_chain(&dir.canonicalize()?, &mut sync_directory)?;
             let path = dir.join("nvmet-state");
-            // Make any rename left visible by an interrupted writer durable
-            // before relying on the generations it published.
-            sync_parent(&path)?;
             check_state_file(&path)?;
             let subsystems = match fs::read_to_string(&path) {
                 Ok(contents) => decode(&contents)?,
@@ -103,10 +117,7 @@ impl State {
                 _lock: lock,
             })
         };
-        open().map_err(|source| StorageError::State {
-            path: dir.into(),
-            source,
-        })
+        load().map_err(state_error)
     }
 
     pub fn save(&self) -> Result<(), StorageError> {
@@ -124,11 +135,12 @@ impl State {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&temp)?;
+        let mut file = BufWriter::new(file);
         writeln!(file, "{VERSION}")?;
         for (nqn, record) in &self.subsystems {
             let (status, device, inode) = match record.lifecycle {
@@ -140,16 +152,25 @@ impl State {
                     ("removing", device.to_string(), inode.to_string())
                 }
             };
+            write!(file, "{nqn}\t{status}\t{device}\t{inode}\t")?;
+            if let Some(digest) = record.acl_digest {
+                for byte in digest {
+                    write!(file, "{byte:02x}")?;
+                }
+            } else {
+                write!(file, "-")?;
+            }
             writeln!(
                 file,
-                "{nqn}\t{status}\t{device}\t{inode}\t{}\t{}",
+                "\t{}\t{}",
                 record.generation,
                 record
                     .pending_generation
                     .map_or_else(|| "-".into(), |generation| generation.to_string())
             )?;
         }
-        file.sync_all()?;
+        file.flush()?;
+        file.get_ref().sync_all()?;
         sync_parent(&temp)?;
         fs::rename(&temp, &self.path)?;
         sync_parent(&self.path)
@@ -168,9 +189,10 @@ fn check_state_file(path: &Path) -> io::Result<()> {
 fn decode(contents: &str) -> io::Result<BTreeMap<String, SubsystemRecord>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid nvmet state file");
     let mut lines = contents.lines();
-    let legacy = match lines.next() {
-        Some("cv-nvmet-state-v1") => true,
-        Some(VERSION) => false,
+    let version = match lines.next() {
+        Some("cv-nvmet-state-v1") => 1,
+        Some("cv-nvmet-state-v2") => 2,
+        Some(VERSION) => 3,
         _ => return Err(invalid()),
     };
     if !contents.ends_with('\n') {
@@ -179,12 +201,15 @@ fn decode(contents: &str) -> io::Result<BTreeMap<String, SubsystemRecord>> {
     let mut records = BTreeMap::new();
     for line in lines {
         let fields: Vec<_> = line.split('\t').collect();
-        let (nqn, status, device, inode, generation, pending) = match *fields.as_slice() {
-            [nqn, device, inode, generation, pending] if legacy => {
-                (nqn, "owned", device, inode, generation, pending)
+        let (nqn, status, device, inode, digest, generation, pending) = match *fields.as_slice() {
+            [nqn, device, inode, generation, pending] if version == 1 => {
+                (nqn, "owned", device, inode, "-", generation, pending)
             }
-            [nqn, status, device, inode, generation, pending] if !legacy => {
-                (nqn, status, device, inode, generation, pending)
+            [nqn, status, device, inode, generation, pending] if version == 2 => {
+                (nqn, status, device, inode, "-", generation, pending)
+            }
+            [nqn, status, device, inode, digest, generation, pending] if version == 3 => {
+                (nqn, status, device, inode, digest, generation, pending)
             }
             _ => return Err(invalid()),
         };
@@ -207,6 +232,10 @@ fn decode(contents: &str) -> io::Result<BTreeMap<String, SubsystemRecord>> {
         let record = SubsystemRecord {
             lifecycle,
             generation: generation.parse().map_err(|_| invalid())?,
+            acl_digest: match digest {
+                "-" => None,
+                value => Some(decode_digest(value).ok_or_else(invalid)?),
+            },
             pending_generation: match pending {
                 "-" => None,
                 value => Some(value.parse().map_err(|_| invalid())?),
@@ -225,7 +254,21 @@ fn decode(contents: &str) -> io::Result<BTreeMap<String, SubsystemRecord>> {
     Ok(records)
 }
 
-fn create_dir_durable(path: &Path) -> io::Result<()> {
+fn decode_digest(hex: &str) -> Option<AclDigest> {
+    let mut digest = [0; 32];
+    if hex.len() != digest.len() * 2 || !hex.is_ascii() {
+        return None;
+    }
+    for (index, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(digest)
+}
+
+fn create_dir_durable(
+    path: &Path,
+    sync: &mut impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     if path.as_os_str().is_empty() {
         return Ok(());
     }
@@ -236,7 +279,7 @@ fn create_dir_durable(path: &Path) -> io::Result<()> {
         Err(err) => return Err(err),
     }
     if let Some(parent) = path.parent() {
-        create_dir_durable(parent)?;
+        create_dir_durable(parent, sync)?;
     }
     match DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {}
@@ -245,13 +288,81 @@ fn create_dir_durable(path: &Path) -> io::Result<()> {
                 && fs::symlink_metadata(path)?.is_dir() => {}
         Err(err) => return Err(err),
     }
-    sync_parent(path)
+    sync(parent_dir(path))
+}
+
+fn sync_directory_chain(
+    path: &Path,
+    sync: &mut impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    for dir in path.ancestors() {
+        sync(dir)?;
+    }
+    Ok(())
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn sync_directory(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
 }
 
 fn sync_parent(path: &Path) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    File::open(parent)?.sync_all()
+    sync_directory(parent_dir(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_state_creation_syncs_every_new_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("one");
+        let child = parent.join("two");
+        let leaf = child.join("state");
+        let mut synced = Vec::new();
+
+        create_dir_durable(&leaf, &mut |dir| {
+            synced.push(dir.to_owned());
+            sync_directory(dir)
+        })
+        .unwrap();
+
+        assert_eq!(synced, [tmp.path().to_owned(), parent, child]);
+        assert!(leaf.is_dir());
+    }
+
+    #[test]
+    fn retry_syncs_existing_ancestors_left_by_interrupted_creation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let parent = root.join("one");
+        let leaf = parent.join("state");
+        let error =
+            create_dir_durable(&leaf, &mut |_| Err(io::Error::other("interrupted"))).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(parent.is_dir());
+        assert!(!leaf.exists());
+
+        let mut created_parents = Vec::new();
+        create_dir_durable(&leaf, &mut |dir| {
+            created_parents.push(dir.to_owned());
+            sync_directory(dir)
+        })
+        .unwrap();
+        assert_eq!(created_parents, [parent]);
+
+        let mut synced = Vec::new();
+        sync_directory_chain(&leaf, &mut |dir| {
+            synced.push(dir.to_owned());
+            sync_directory(dir)
+        })
+        .unwrap();
+        assert_eq!(synced, leaf.ancestors().collect::<Vec<_>>());
+    }
 }

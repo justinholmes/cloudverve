@@ -23,7 +23,13 @@ pub enum StorageError {
     #[error("subsystem already exists without a matching ownership record: {0}")]
     UnownedSubsystem(String),
     #[error("fence generation regressed for {0}")]
-    StaleFence(String),
+    StaleGeneration(String),
+    #[error(
+        "fence generation is already assigned to a different, unknown, or retired ACL for {0}"
+    )]
+    FencingGenerationReuse(String),
+    #[error("another nvmet apply holds the state directory lock")]
+    Busy,
     #[error("cannot access nvmet state at {path:?}: {source}")]
     State {
         path: PathBuf,

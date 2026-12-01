@@ -19,8 +19,8 @@ pub struct NvmetConfig {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Subsystem {
     pub nqn: String,
-    /// Increase to request a new fence, including when an old ACL link
-    /// is already absent. Generations may only increase for a live subsystem.
+    /// Increase when the host NQN set changes or to request another fence
+    /// for the same set. A generation can only be reused for its original ACL.
     #[serde(default)]
     pub fence_generation: u64,
     pub allow_any_host: bool,

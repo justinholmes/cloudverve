@@ -2,15 +2,17 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, OpenOptions},
+    fs::{self, DirBuilder, OpenOptions},
     io::{self, Write},
-    os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
 
+use sha2::{Digest, Sha256};
+
 use crate::{
     nvmet::{Namespace, NvmetConfig, Port, SecretRef, Subsystem},
-    state::{Lifecycle, State, SubsystemRecord},
+    state::{AclDigest, Lifecycle, State, SubsystemRecord},
     StorageError,
 };
 
@@ -31,6 +33,7 @@ pub enum ApplyOperation {
     Mkdir(PathBuf),
     WriteAttr(PathBuf),
     ProtectAttr(PathBuf),
+    ProtectDir(PathBuf),
     Link(PathBuf),
     Unlink(PathBuf),
     Rmdir(PathBuf),
@@ -56,8 +59,10 @@ impl ApplyReport {
 }
 
 /// Reconciles nvmet using ownership and fence records in a trusted local
-/// directory dedicated to this root. Serialize configfs writers that share
-/// this root. An error may leave completed mutations for a retry.
+/// directory. One applier per node owns the nvmet tree. All of its invocations,
+/// including restarts, must use the same state directory and its advisory
+/// `.lock`. This reservation relies on exclusive management of the tree.
+/// An error may leave completed mutations for a retry.
 ///
 /// ACL revocation comes first. Every export of a fenced subsystem is detached
 /// to shut down its controllers, then its namespaces are disabled to drain
@@ -87,6 +92,10 @@ pub fn apply(
         .subsystems
         .iter()
         .map(|sub| (sub.nqn.as_str(), sub))
+        .collect();
+    let acl_digests: BTreeMap<_, _> = desired_subsystems
+        .iter()
+        .map(|(&nqn, subsystem)| (nqn, acl_digest(subsystem)))
         .collect();
     let desired_hosts: BTreeMap<_, _> = desired
         .subsystems
@@ -133,12 +142,18 @@ pub fn apply(
         }
     }
     for (&nqn, subsystem) in &desired_subsystems {
-        if state.subsystems.get(nqn).is_some_and(|record| {
-            subsystem.fence_generation < record.pending_generation.unwrap_or(record.generation)
-        }) {
-            return Err(StorageError::StaleFence(nqn.into()));
+        if let Some(record) = state.subsystems.get(nqn) {
+            let minimum = record.pending_generation.unwrap_or(record.generation);
+            if subsystem.fence_generation < minimum {
+                return Err(StorageError::StaleGeneration(nqn.into()));
+            }
+            if subsystem.fence_generation == minimum && record.acl_digest != Some(acl_digests[nqn])
+            {
+                return Err(StorageError::FencingGenerationReuse(nqn.into()));
+            }
         }
     }
+    applier.protect_hosts()?;
     let recorded_count = state.subsystems.len();
     // Configfs is rebuilt after reboot. Keep the generation floor for a
     // desired subsystem while its directory is absent, until it is recreated.
@@ -170,6 +185,9 @@ pub fn apply(
             || retiring
         {
             record.pending_generation = Some(generation);
+            // Retirement invalidates the previous ACL. A newer request to
+            // recreate the subsystem binds its own generation for recovery.
+            record.acl_digest = acl_digests.get(nqn.as_str()).copied();
             fences.push(AppliedFence {
                 nqn: nqn.clone(),
                 generation,
@@ -212,7 +230,7 @@ pub fn apply(
             // Replace the retired ownership record with a fresh reservation.
             state.subsystems.insert(
                 nqn.clone(),
-                SubsystemRecord::creating(subsystem.fence_generation),
+                SubsystemRecord::creating(subsystem.fence_generation, acl_digests[nqn.as_str()]),
             );
         }
     }
@@ -241,7 +259,12 @@ pub fn apply(
         applier.mkdir(Path::new("subsystems"))?;
     }
     for subsystem in desired_subsystems.values() {
-        applier.configure_subsystem(subsystem, owned.contains(&subsystem.nqn), &mut state)?;
+        applier.configure_subsystem(
+            subsystem,
+            acl_digests[subsystem.nqn.as_str()],
+            owned.contains(&subsystem.nqn),
+            &mut state,
+        )?;
     }
     for (id, port) in desired_ports {
         let links = Path::new("ports").join(id).join("subsystems");
@@ -250,6 +273,18 @@ pub fn apply(
         }
     }
     Ok(applier.report)
+}
+
+fn acl_digest(subsystem: &Subsystem) -> AclDigest {
+    let mut hosts: Vec<_> = subsystem.hosts.iter().map(|host| &host.nqn).collect();
+    hosts.sort_unstable();
+    let mut hash = Sha256::new();
+    for nqn in hosts {
+        hash.update(nqn.as_bytes());
+        // NQNs cannot contain NUL, so boundaries between hosts are unambiguous.
+        hash.update([0]);
+    }
+    hash.finalize().into()
 }
 
 #[derive(Default)]
@@ -463,9 +498,6 @@ impl Applier<'_> {
         foreign_hosts: &BTreeSet<String>,
         secrets: &dyn SecretSource,
     ) -> Result<(), StorageError> {
-        if !desired_hosts.is_empty() {
-            self.mkdir(Path::new("hosts"))?;
-        }
         for (name, reference) in desired_hosts {
             let dir = Path::new("hosts").join(name);
             self.mkdir(&dir)?;
@@ -501,6 +533,26 @@ impl Applier<'_> {
         Ok(())
     }
 
+    fn protect_hosts(&mut self) -> Result<(), StorageError> {
+        let path = Path::new("hosts");
+        let (created, changed) = io_at(
+            "restrict hosts directory",
+            path,
+            self.fs.protect_dir(&self.root.join(path)),
+        )?;
+        if created {
+            self.report
+                .operations
+                .push(ApplyOperation::Mkdir(path.into()));
+        }
+        if changed {
+            self.report
+                .operations
+                .push(ApplyOperation::ProtectDir(path.into()));
+        }
+        Ok(())
+    }
+
     fn configure_ports(
         &mut self,
         desired_ports: &BTreeMap<String, &Port>,
@@ -530,6 +582,7 @@ impl Applier<'_> {
     fn configure_subsystem(
         &mut self,
         subsystem: &Subsystem,
+        acl_digest: AclDigest,
         already_owned: bool,
         state: &mut State,
     ) -> Result<(), StorageError> {
@@ -537,7 +590,7 @@ impl Applier<'_> {
         if !already_owned {
             state.subsystems.insert(
                 subsystem.nqn.clone(),
-                SubsystemRecord::creating(subsystem.fence_generation),
+                SubsystemRecord::creating(subsystem.fence_generation, acl_digest),
             );
             state.save()?;
             if !self.mkdir(&dir)? {
@@ -712,6 +765,7 @@ enum Entry {
 
 trait ConfigFs {
     fn mkdir(&self, path: &Path) -> io::Result<bool>;
+    fn protect_dir(&self, path: &Path) -> io::Result<(bool, bool)>;
     fn write_attr(&self, path: &Path, value: &str) -> io::Result<()>;
     fn protect_attr(&self, path: &Path) -> io::Result<bool>;
     fn read_attr(&self, path: &Path) -> io::Result<Option<String>>;
@@ -735,6 +789,28 @@ impl ConfigFs for RealConfigFs {
             }
             Err(err) => Err(err),
         }
+    }
+
+    fn protect_dir(&self, path: &Path) -> io::Result<(bool, bool)> {
+        // Configfs already has the hosts group. A fake needs to create it.
+        let created = match DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => true,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(err) => return Err(err),
+        };
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_dir() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let changed = meta.permissions().mode() & 0o7777 != 0o700;
+        if changed {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_dir() || meta.permissions().mode() & 0o7777 != 0o700 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok((created, changed))
     }
 
     fn write_attr(&self, path: &Path, value: &str) -> io::Result<()> {
