@@ -3,6 +3,9 @@
 mod log_store;
 pub(crate) mod network;
 pub(crate) mod node;
+mod server;
+mod snapshot;
+mod snapshot_incoming;
 mod state_machine;
 mod types;
 mod watch;
@@ -21,7 +24,8 @@ use redb::{Database, Durability, Key, ReadableTable, Table, WriteTransaction};
 use serde::{de::DeserializeOwned, Serialize};
 
 pub use log_store::RedbLogStore;
-pub use state_machine::{RedbSnapshotBuilder, RedbStateMachine, SnapshotData};
+pub use snapshot::SnapshotData;
+pub use state_machine::{RedbSnapshotBuilder, RedbStateMachine};
 pub use types::{Command, CommandResponse, CommandResult, Lease, TypeConfig};
 
 #[cfg(test)]

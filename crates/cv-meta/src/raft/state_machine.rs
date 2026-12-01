@@ -1,8 +1,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt, io,
-    ops::Bound::{Included, Unbounded},
-    path::Path,
+    fmt,
+    io::{self, Write},
+    ops::Bound::{Excluded, Included, Unbounded},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -13,7 +14,10 @@ use openraft::{
     type_config::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf},
     RaftSnapshotBuilder,
 };
-use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, Table, TableDefinition};
+use redb::{
+    Database, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata, Table,
+    TableDefinition,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -23,7 +27,10 @@ use crate::{
 };
 
 use super::{
-    blocking, decode, durable_write, invalid_data, read_value, sync_parent, watch::Watches,
+    blocking, create_dir_durable, decode, durable_write, invalid_data, read_value,
+    snapshot::{self, Record, SnapshotData},
+    sync_parent,
+    watch::Watches,
     write_value, Command, CommandResponse, CommandResult, Lease, TypeConfig,
 };
 
@@ -33,18 +40,13 @@ const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 // Keying by revision and position lets a revision span any number of values.
 const HISTORY: TableDefinition<(Revision, u64), &[u8]> = TableDefinition::new("watch_history");
 const STATE: &str = "state";
-const SNAPSHOT_HEADER: &[u8] = b"CVMETA\x01";
-
-/// The versioned snapshot bytes shared by outgoing transfers.
-pub type SnapshotData = Arc<[u8]>;
-
 type Snapshot = SnapshotOf<TypeConfig, SnapshotData>;
 type PendingResponse = (Option<ApplyResponder<TypeConfig>>, CommandResult);
 
 #[derive(Default, Serialize, Deserialize)]
-struct StateMeta {
-    revision: Revision,
-    floor: Revision,
+pub(super) struct StateMeta {
+    pub(super) revision: Revision,
+    pub(super) floor: Revision,
     last_applied: Option<LogIdOf<TypeConfig>>,
     last_membership: StoredMembershipOf<TypeConfig>,
 }
@@ -54,87 +56,11 @@ impl StateMeta {
         Ok(read_value(table, STATE)?.unwrap_or_default())
     }
 
-    fn snapshot_meta(&self) -> SnapshotMetaOf<TypeConfig> {
+    pub(super) fn snapshot_meta(&self) -> SnapshotMetaOf<TypeConfig> {
         SnapshotMetaOf::<TypeConfig> {
             last_log_id: self.last_applied,
             last_membership: self.last_membership.clone(),
         }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-struct SnapshotPayload {
-    state: StateMeta,
-    kv: Vec<KeyValue>,
-    leases: BTreeMap<LeaseId, Lease>,
-    history: Vec<WatchBatch>,
-}
-
-impl SnapshotPayload {
-    fn from_read(txn: &ReadTransaction) -> io::Result<Self> {
-        let state = StateMeta::read(&txn.open_table(META).map_err(io::Error::other)?)?;
-        Ok(Self {
-            kv: kv_rows(
-                &txn.open_table(KV).map_err(io::Error::other)?,
-                b"",
-                usize::MAX,
-            )?,
-            leases: lease_rows(&txn.open_table(LEASES).map_err(io::Error::other)?)?,
-            history: history_rows(
-                &txn.open_table(HISTORY).map_err(io::Error::other)?,
-                state.floor,
-            )?,
-            state,
-        })
-    }
-
-    fn encode(&self) -> io::Result<SnapshotData> {
-        let bytes =
-            postcard::to_extend(self, SNAPSHOT_HEADER.to_vec()).map_err(io::Error::other)?;
-        Ok(bytes.into())
-    }
-
-    fn validate(&self, meta: &SnapshotMetaOf<TypeConfig>) -> io::Result<()> {
-        if self.state.snapshot_meta() != *meta {
-            return Err(invalid_data("snapshot metadata does not match the payload"));
-        }
-        let StateMeta {
-            revision, floor, ..
-        } = self.state;
-        let first = floor.max(1);
-        let count = revision.saturating_sub(first - 1);
-        if floor > revision || self.history.len() as u64 != count {
-            return Err(invalid_data("snapshot has an invalid watch history window"));
-        }
-        for (index, batch) in self.history.iter().enumerate() {
-            if batch.revision != first + index as u64
-                || batch.events.is_empty()
-                || batch.events.iter().any(|event| match event {
-                    WatchEvent::Put(entry) => entry.mod_revision != batch.revision,
-                    WatchEvent::Delete { mod_revision, .. } => *mod_revision != batch.revision,
-                })
-            {
-                return Err(invalid_data("snapshot has an invalid watch batch"));
-            }
-        }
-        if self
-            .leases
-            .values()
-            .any(|lease| !(1..=3600).contains(&lease.ttl_s))
-            || self.kv.windows(2).any(|pair| pair[0].key >= pair[1].key)
-            || self.kv.iter().any(|entry| {
-                apply::validate_key(&entry.key).is_err()
-                    || apply::validate_value(&entry.value).is_err()
-                    || entry.create_revision == 0
-                    || entry.create_revision > entry.mod_revision
-                    || entry.mod_revision > revision
-                    || entry.version == 0
-                    || entry.lease.is_some_and(|id| !self.leases.contains_key(&id))
-            })
-        {
-            return Err(invalid_data("snapshot has invalid key or lease data"));
-        }
-        Ok(())
     }
 }
 
@@ -143,6 +69,7 @@ impl SnapshotPayload {
 pub struct RedbStateMachine {
     db: Arc<Database>,
     watches: Arc<Watches>,
+    snapshot_dir: PathBuf,
     // The durable tables can rebuild a snapshot when OpenRaft recovers purged logs.
     current_snapshot: Arc<Mutex<Option<Snapshot>>>,
 }
@@ -162,9 +89,15 @@ impl RedbStateMachine {
         txn.open_table(HISTORY).map_err(io::Error::other)?;
         txn.commit().map_err(io::Error::other)?;
         sync_parent(path)?;
+        let snapshot_dir = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(snapshot::OUTGOING_DIR);
+        create_dir_durable(&snapshot_dir)?;
         Ok(Self {
             db: Arc::new(db),
             watches: Arc::default(),
+            snapshot_dir,
             current_snapshot: Arc::default(),
         })
     }
@@ -286,9 +219,24 @@ impl RedbStateMachine {
         history_rows(&txn.open_table(HISTORY).map_err(storage_error)?, from).map_err(storage_error)
     }
 
+    pub(super) fn check_snapshot_state(&self, incoming: &StateMeta) -> io::Result<()> {
+        let txn = self.db.begin_read().map_err(io::Error::other)?;
+        let previous = StateMeta::read(&txn.open_table(META).map_err(io::Error::other)?)?;
+        // OpenRaft may acknowledge an already covered snapshot without installing it.
+        if incoming.last_applied.map(|log| log.index) > previous.last_applied.map(|log| log.index)
+            && incoming.revision < previous.revision
+        {
+            return Err(invalid_data(
+                "snapshot would move the metadata revision backwards",
+            ));
+        }
+        Ok(())
+    }
+
     fn builder(&self) -> RedbSnapshotBuilder {
         RedbSnapshotBuilder {
             read: Arc::new(self.db.begin_read().map_err(io::Error::other)),
+            dir: self.snapshot_dir.clone(),
             current_snapshot: Arc::clone(&self.current_snapshot),
         }
     }
@@ -351,11 +299,6 @@ impl RaftStateMachine<TypeConfig> for RedbStateMachine {
         let meta = meta.clone();
         let watches = Arc::clone(&self.watches);
         blocking(move || {
-            let bytes = snapshot
-                .strip_prefix(SNAPSHOT_HEADER)
-                .ok_or_else(|| invalid_data("unsupported metadata snapshot header"))?;
-            let payload: SnapshotPayload = decode(bytes)?;
-            payload.validate(&meta)?;
             let mut current = current_snapshot
                 .lock()
                 .map_err(|_| io::Error::other("snapshot lock poisoned"))?;
@@ -371,33 +314,41 @@ impl RaftStateMachine<TypeConfig> for RedbStateMachine {
                     ));
                 }
             }
-            if payload.state.revision < previous.revision {
-                return Err(invalid_data(
-                    "snapshot would move the metadata revision backwards",
-                ));
-            }
             txn.delete_table(KV).map_err(io::Error::other)?;
             txn.delete_table(LEASES).map_err(io::Error::other)?;
             txn.delete_table(HISTORY).map_err(io::Error::other)?;
             {
                 let mut kv = txn.open_table(KV).map_err(io::Error::other)?;
-                for entry in payload.kv {
-                    write_value(&mut kv, entry.key.as_slice(), &entry)?;
-                }
                 let mut leases = txn.open_table(LEASES).map_err(io::Error::other)?;
-                for (id, lease) in payload.leases {
-                    write_value(&mut leases, id, &lease)?;
-                }
                 let mut history = txn.open_table(HISTORY).map_err(io::Error::other)?;
-                for batch in &payload.history {
-                    write_history(&mut history, batch.revision, &batch.events)?;
+                let incoming = snapshot.read(&meta, |record| match record {
+                    Record::Key(entry) => write_value(&mut kv, entry.key.as_slice(), &entry),
+                    Record::Lease(id, lease) => write_value(&mut leases, id, &lease),
+                    Record::Event(revision, position, event) => {
+                        write_value(&mut history, (revision, position), &event)
+                    }
+                })?;
+                if incoming.revision < previous.revision {
+                    return Err(invalid_data(
+                        "snapshot would move the metadata revision backwards",
+                    ));
                 }
                 let mut table = txn.open_table(META).map_err(io::Error::other)?;
-                write_value(&mut table, STATE, &payload.state)?;
+                write_value(&mut table, STATE, &incoming)?;
             }
             let mut subscriptions = watches.lock();
             txn.commit().map_err(io::Error::other)?;
-            subscriptions.observe(&payload.history, previous.revision);
+            if !subscriptions.is_empty() {
+                let read = db.begin_read().map_err(io::Error::other)?;
+                let table = read.open_table(HISTORY).map_err(io::Error::other)?;
+                let rows = table
+                    .range((Excluded((previous.revision, u64::MAX)), Unbounded))
+                    .map_err(io::Error::other)?;
+                subscriptions.observe_rows(rows.map(|row| {
+                    let (key, value) = row.map_err(io::Error::other)?;
+                    Ok((key.value().0, decode(value.value())?))
+                }))?;
+            }
             *current = Some(Snapshot { meta, snapshot });
             drop(current);
             drop(subscriptions);
@@ -418,6 +369,7 @@ impl RaftStateMachine<TypeConfig> for RedbStateMachine {
 
 /// Builds a snapshot of the state at the time the builder was created.
 pub struct RedbSnapshotBuilder {
+    dir: PathBuf,
     read: Arc<io::Result<ReadTransaction>>,
     current_snapshot: Arc<Mutex<Option<Snapshot>>>,
 }
@@ -427,16 +379,19 @@ impl RaftSnapshotBuilder<TypeConfig> for RedbSnapshotBuilder {
 
     async fn build_snapshot(&mut self) -> io::Result<Snapshot> {
         let read = Arc::clone(&self.read);
+        let dir = self.dir.clone();
         let current_snapshot = Arc::clone(&self.current_snapshot);
         blocking(move || {
             let read = read
                 .as_ref()
                 .as_ref()
                 .map_err(|err| io::Error::new(err.kind(), err.to_string()))?;
-            let payload = SnapshotPayload::from_read(read)?;
+            let state = StateMeta::read(&read.open_table(META).map_err(io::Error::other)?)?;
             let snapshot = Snapshot {
-                meta: payload.state.snapshot_meta(),
-                snapshot: payload.encode()?,
+                meta: state.snapshot_meta(),
+                snapshot: snapshot::build(&dir, &state, |output| {
+                    write_snapshot_tables(read, output)
+                })?,
             };
             let mut current = current_snapshot
                 .lock()
@@ -452,6 +407,30 @@ impl RaftSnapshotBuilder<TypeConfig> for RedbSnapshotBuilder {
         })
         .await
     }
+}
+
+fn write_snapshot_tables(read: &ReadTransaction, output: &mut impl Write) -> io::Result<()> {
+    let leases = read.open_table(LEASES).map_err(io::Error::other)?;
+    output.write_all(&leases.len().map_err(io::Error::other)?.to_le_bytes())?;
+    for row in leases.iter().map_err(io::Error::other)? {
+        let (id, lease) = row.map_err(io::Error::other)?;
+        snapshot::lease(output, id.value(), decode(lease.value())?)?;
+    }
+    let keys = read.open_table(KV).map_err(io::Error::other)?;
+    output.write_all(&keys.len().map_err(io::Error::other)?.to_le_bytes())?;
+    for row in keys.iter().map_err(io::Error::other)? {
+        snapshot::frame(output, row.map_err(io::Error::other)?.1.value())?;
+    }
+    let history = read.open_table(HISTORY).map_err(io::Error::other)?;
+    output.write_all(&history.len().map_err(io::Error::other)?.to_le_bytes())?;
+    for row in history.iter().map_err(io::Error::other)? {
+        let (key, event) = row.map_err(io::Error::other)?;
+        let (revision, position) = key.value();
+        output.write_all(&revision.to_le_bytes())?;
+        output.write_all(&position.to_le_bytes())?;
+        snapshot::frame(output, event.value())?;
+    }
+    Ok(())
 }
 
 fn apply_batch(

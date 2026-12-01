@@ -18,9 +18,12 @@ use openraft::{
     type_config::alias::{LogIdOf, SnapshotOf, VoteOf},
     BasicNode,
 };
+use prost::Message;
 use rustls::{pki_types::ServerName, ClientConfig};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::{
+    io::{AsyncReadExt, AsyncSeekExt},
     net::TcpStream,
     sync::oneshot,
     time::{timeout, timeout_at, Instant},
@@ -43,9 +46,18 @@ use super::{
     Command, CommandResult, SnapshotData, TypeConfig,
 };
 
-pub(super) const SNAPSHOT_CHUNK_BYTES: usize = 256 * 1024;
-// Transactions may contain many values, and Raft can replicate multiple transactions in one RPC.
-pub(super) const MAX_MESSAGE_BYTES: usize = u32::MAX as usize;
+pub(super) const SNAPSHOT_CHUNK_BYTES: usize =
+    crate::apply::MAX_VALUE_BYTES + crate::apply::MAX_KEY_BYTES + 128;
+// Allow for the log id, entry variant, request header, and protobuf envelope.
+pub(super) const APPEND_OVERHEAD: usize = 256;
+
+pub(crate) fn check_command_size(command: &Command, limit: usize) -> Result<(), MetaError> {
+    let size = postcard::experimental::serialized_size(command).map_err(unavailable)?;
+    if size > limit {
+        return Err(MetaError::TooLarge);
+    }
+    Ok(())
+}
 
 type Client = MetaRpcClient<Channel>;
 pub(crate) type WriteAttempt = Result<CommandResult, WriteFailure>;
@@ -71,6 +83,7 @@ pub(crate) struct Network {
     channels: Arc<Mutex<HashMap<String, Channel>>>,
     timeout: Duration,
     connect_timeout: Duration,
+    max_message_bytes: usize,
 }
 
 impl Network {
@@ -78,11 +91,13 @@ impl Network {
         tls: Arc<ClientConfig>,
         timeout: Duration,
         connect_timeout: Duration,
+        max_message_bytes: usize,
     ) -> Self {
         Self {
             tls,
             timeout,
             connect_timeout,
+            max_message_bytes,
             channels: Arc::default(),
         }
     }
@@ -94,7 +109,7 @@ impl Network {
     fn client(&self, address: &str) -> Result<Client, MetaError> {
         let mut channels = self.channels.lock().expect("peer channel cache poisoned");
         if let Some(channel) = channels.get(address) {
-            return Ok(rpc_client(channel.clone()));
+            return Ok(rpc_client(channel.clone(), self.max_message_bytes));
         }
 
         let uri = peer_uri(address)?;
@@ -110,7 +125,7 @@ impl Network {
                 timeout: self.connect_timeout,
             });
         channels.insert(address.to_owned(), channel.clone());
-        Ok(rpc_client(channel))
+        Ok(rpc_client(channel, self.max_message_bytes))
     }
 
     pub(crate) async fn forward(
@@ -157,10 +172,10 @@ fn forward_transport_error(status: Status) -> WriteFailure {
     WriteFailure::unknown(status)
 }
 
-fn rpc_client(channel: Channel) -> Client {
+pub(super) fn rpc_client(channel: Channel, max_message_bytes: usize) -> Client {
     MetaRpcClient::new(channel)
-        .max_decoding_message_size(MAX_MESSAGE_BYTES)
-        .max_encoding_message_size(MAX_MESSAGE_BYTES)
+        .max_decoding_message_size(max_message_bytes)
+        .max_encoding_message_size(max_message_bytes)
 }
 
 fn peer_uri(address: &str) -> Result<Uri, MetaError> {
@@ -232,6 +247,7 @@ impl RaftNetworkFactory<TypeConfig> for Network {
         Peer {
             client: self.client(&node.addr),
             timeout: self.timeout,
+            max_message_bytes: self.max_message_bytes,
         }
     }
 }
@@ -239,6 +255,7 @@ impl RaftNetworkFactory<TypeConfig> for Network {
 pub(crate) struct Peer {
     client: Result<Client, MetaError>,
     timeout: Duration,
+    max_message_bytes: usize,
 }
 
 impl Peer {
@@ -256,7 +273,7 @@ impl RaftNetworkV2<TypeConfig> for Peer {
         option: RPCOption,
     ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
         let request = deadline(
-            encode(&rpc).map_err(rpc_error)?,
+            append_payload(rpc, self.max_message_bytes)?,
             self.timeout.min(option.soft_ttl()),
         );
         let response = self
@@ -302,7 +319,7 @@ impl RaftNetworkV2<TypeConfig> for Peer {
         cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
         option: RPCOption,
     ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
-        let budget = self.timeout.min(option.soft_ttl());
+        let budget = option.soft_ttl();
         tokio::select! {
             biased;
             closed = cancel => Err(closed.into()),
@@ -313,38 +330,88 @@ impl RaftNetworkV2<TypeConfig> for Peer {
     }
 }
 
+fn append_payload(
+    mut rpc: AppendEntriesRequest<TypeConfig>,
+    cap: usize,
+) -> Result<Payload, RPCError<TypeConfig>> {
+    let size = postcard::experimental::serialized_size(&rpc).map_err(rpc_error)?;
+    if size.saturating_add(6) > cap && !rpc.entries.is_empty() {
+        let entries = std::mem::take(&mut rpc.entries);
+        // The empty request already accounts for the vector tag. Allow space for
+        // its length to grow and for the protobuf bytes field around the request.
+        let mut size = postcard::experimental::serialized_size(&rpc).map_err(rpc_error)? + 16;
+        for entry in entries {
+            size = size.saturating_add(
+                postcard::experimental::serialized_size(&entry).map_err(rpc_error)?,
+            );
+            if size > cap {
+                break;
+            }
+            rpc.entries.push(entry);
+        }
+        if rpc.entries.is_empty() {
+            return Err(rpc_error("one Raft entry exceeds the RPC message limit"));
+        }
+    }
+    let payload = encode(&rpc).map_err(rpc_error)?;
+    if payload.encoded_len() > cap {
+        return Err(rpc_error("AppendEntries exceeds the RPC message limit"));
+    }
+    Ok(payload)
+}
+
+pub(super) fn snapshot_id(metadata: &[u8]) -> [u8; 32] {
+    Sha256::digest(metadata).into()
+}
+
+pub(super) fn snapshot_header(
+    vote: &VoteOf<TypeConfig>,
+    snapshot: &SnapshotOf<TypeConfig, SnapshotData>,
+) -> Result<SnapshotHeader, RPCError<TypeConfig>> {
+    let metadata = encode(&snapshot.meta).map_err(rpc_error)?.data;
+    Ok(SnapshotHeader {
+        vote: encode(vote).map_err(rpc_error)?.data,
+        snapshot_id: snapshot_id(&metadata).to_vec(),
+        metadata,
+        size: snapshot.snapshot.len(),
+        sha256: snapshot.snapshot.digest().to_vec(),
+    })
+}
+
 pub(super) async fn send_snapshot(
     client: &mut Client,
     vote: VoteOf<TypeConfig>,
     snapshot: SnapshotOf<TypeConfig, SnapshotData>,
     budget: Duration,
 ) -> Result<SnapshotResponse<TypeConfig>, RPCError<TypeConfig>> {
+    let header = snapshot_header(&vote, &snapshot)?;
     let bytes = snapshot.snapshot;
-    let size = bytes.len() as u64;
-    let header = SnapshotHeader {
-        vote: encode(&vote).map_err(rpc_error)?.data,
-        metadata: encode(&snapshot.meta).map_err(rpc_error)?.data,
-        size,
-    };
+    let size = bytes.len();
+    let mut file = tokio::fs::File::open(bytes.path())
+        .await
+        .map_err(rpc_error)?;
     let (resume, offset) = oneshot::channel();
-    let chunks =
-        stream::once(async move { offset.await.ok() }).flat_map(move |offset: Option<usize>| {
-            let start = offset.unwrap_or(bytes.len());
-            let bytes = Arc::clone(&bytes);
-            stream::iter(
-                (start..bytes.len())
-                    .step_by(SNAPSHOT_CHUNK_BYTES)
-                    .map(move |start| {
-                        let end = start.saturating_add(SNAPSHOT_CHUNK_BYTES).min(bytes.len());
-                        SnapshotFrame {
-                            frame: Some(Frame::Chunk(SnapshotChunk {
-                                offset: start as u64,
-                                data: bytes[start..end].to_vec(),
-                            })),
-                        }
-                    }),
-            )
-        });
+    let chunks = stream::once(async move {
+        let offset = offset.await.ok()?;
+        file.seek(io::SeekFrom::Start(offset)).await.ok()?;
+        Some((file, bytes, offset))
+    })
+    .flat_map(|start| {
+        stream::unfold(start, |start| async move {
+            let (mut file, bytes, offset) = start?;
+            let count = (bytes.len() - offset).min(SNAPSHOT_CHUNK_BYTES as u64) as usize;
+            if count == 0 {
+                return None;
+            }
+            let mut data = vec![0; count];
+            // Ending the stream early makes the receiver reject an incomplete transfer.
+            file.read_exact(&mut data).await.ok()?;
+            let frame = SnapshotFrame {
+                frame: Some(Frame::Chunk(SnapshotChunk { offset, data })),
+            };
+            Some((frame, Some((file, bytes, offset + count as u64))))
+        })
+    });
     let frames = stream::iter([SnapshotFrame {
         frame: Some(Frame::Header(header)),
     }])
@@ -362,7 +429,7 @@ pub(super) async fn send_snapshot(
     {
         Some(Reply::Offset(offset)) if offset <= size => {
             resume
-                .send(offset as usize)
+                .send(offset)
                 .map_err(|_| rpc_error("snapshot request closed"))?;
         }
         _ => return Err(rpc_error("invalid snapshot resume offset")),
@@ -431,7 +498,7 @@ mod tests {
     async fn tonic_preserves_local_connection_failure_before_forward() {
         let channel = Endpoint::from_static("http://peer.invalid")
             .connect_with_connector_lazy(FailedConnector);
-        let error = rpc_client(channel)
+        let error = rpc_client(channel, crate::raft_store::default_max_rpc_message_bytes())
             .forward(Payload::default())
             .await
             .unwrap_err();
@@ -439,6 +506,40 @@ mod tests {
             forward_transport_error(error),
             WriteFailure::NotSent(_)
         ));
+    }
+
+    #[test]
+    fn append_payload_sends_the_prefix_that_fits() {
+        use openraft::{
+            entry::RaftEntry,
+            type_config::alias::{CommittedLeaderIdOf, EntryOf},
+            vote::RaftLeaderId,
+        };
+
+        let leader = CommittedLeaderIdOf::<TypeConfig>::new(1, 1);
+        let append = AppendEntriesRequest {
+            vote: VoteOf::<TypeConfig>::new_committed(1, 1),
+            prev_log_id: None,
+            entries: (1..=3)
+                .map(|index| {
+                    EntryOf::<TypeConfig>::new_normal(
+                        LogIdOf::<TypeConfig>::new(leader, index),
+                        Command::Put {
+                            key: vec![index as u8],
+                            value: vec![7; 1024 * 1024],
+                            lease: None,
+                        },
+                    )
+                })
+                .collect(),
+            leader_commit: None,
+        };
+        let limit = 2_500_000;
+        let payload = append_payload(append, limit).unwrap();
+        assert!(payload.encoded_len() <= limit);
+        let rpc: AppendEntriesRequest<TypeConfig> = decode(&payload.data).unwrap();
+        assert_eq!(rpc.entries.len(), 2);
+        assert_eq!(rpc.last_log_id().unwrap().index, 2);
     }
 
     #[test]

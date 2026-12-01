@@ -62,6 +62,35 @@ pub struct MetaConfig {
     /// Timeout in milliseconds for peer RPCs and client operations. Defaults to 5,000.
     #[serde(default = "rpc_timeout_ms")]
     pub rpc_timeout_ms: u64,
+    /// Maximum encoded protobuf message size. Defaults to 4 MiB.
+    ///
+    /// Use the same wire limit on all peers.
+    #[serde(default = "default_max_rpc_message_bytes")]
+    pub max_rpc_message_bytes: usize,
+    /// Maximum encoded command size before append. Defaults to 2 MiB.
+    #[serde(default = "default_max_command_bytes")]
+    pub max_command_bytes: usize,
+    /// Size of one snapshot and aggregate quota for incomplete transfers. Defaults to 1 GiB.
+    #[serde(default = "default_max_snapshot_bytes")]
+    pub max_snapshot_bytes: u64,
+    /// Idle lifetime of an incomplete snapshot in milliseconds. Defaults to 10 minutes.
+    #[serde(default = "default_snapshot_transfer_ttl_ms")]
+    pub snapshot_transfer_ttl_ms: u64,
+    /// Maximum concurrent connections, including TLS handshakes. Defaults to 64.
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
+    /// Maximum concurrent HTTP/2 streams and RPCs per connection. Defaults to 32.
+    #[serde(default = "default_max_concurrent_streams")]
+    pub max_concurrent_streams: u32,
+    /// HTTP/2 keepalive interval in milliseconds. Defaults to 30 seconds.
+    #[serde(default = "default_http2_keepalive_interval_ms")]
+    pub http2_keepalive_interval_ms: u64,
+    /// HTTP/2 keepalive timeout in milliseconds. Defaults to 10 seconds.
+    #[serde(default = "default_http2_keepalive_timeout_ms")]
+    pub http2_keepalive_timeout_ms: u64,
+    /// Graceful shutdown budget in milliseconds. Defaults to five seconds.
+    #[serde(default = "default_shutdown_grace_ms")]
+    pub shutdown_grace_ms: u64,
 }
 
 fn snapshot_every() -> u64 {
@@ -85,6 +114,42 @@ fn heartbeat_interval_ms() -> u64 {
 }
 
 fn rpc_timeout_ms() -> u64 {
+    5_000
+}
+
+pub(crate) const fn default_max_rpc_message_bytes() -> usize {
+    4 * 1024 * 1024
+}
+
+pub(crate) const fn default_max_command_bytes() -> usize {
+    2 * 1024 * 1024
+}
+
+pub(crate) const fn default_max_snapshot_bytes() -> u64 {
+    1024 * 1024 * 1024
+}
+
+pub(crate) const fn default_snapshot_transfer_ttl_ms() -> u64 {
+    600_000
+}
+
+pub(crate) const fn default_max_connections() -> usize {
+    64
+}
+
+pub(crate) const fn default_max_concurrent_streams() -> u32 {
+    32
+}
+
+pub(crate) const fn default_http2_keepalive_interval_ms() -> u64 {
+    30_000
+}
+
+pub(crate) const fn default_http2_keepalive_timeout_ms() -> u64 {
+    10_000
+}
+
+pub(crate) const fn default_shutdown_grace_ms() -> u64 {
     5_000
 }
 
@@ -200,6 +265,7 @@ impl RaftStore {
     }
 
     async fn propose_until(&self, command: Command, until: Instant) -> CommandResult {
+        crate::raft::network::check_command_size(&command, self.node.max_command_bytes)?;
         let mut metrics = self.node.raft.metrics();
         let mut last_progress = None;
         let mut attempted = BTreeSet::new();
@@ -248,7 +314,7 @@ impl RaftStore {
             };
 
             let result = if id == self.node_id {
-                node::write(&self.node.raft, command.clone(), until).await
+                node::write(&self.node.raft, &self.node.protocol, command.clone(), until).await
             } else {
                 self.node.network.forward(&address, &command, until).await
             };
@@ -410,7 +476,7 @@ impl MetaStore for RaftStore {
             .ttl_s;
         let deadline = lease_deadline(ttl_s)?;
         match self
-            .propose(Command::LeaseKeepalive { id, deadline })
+            .propose_until(Command::LeaseKeepalive { id, deadline }, until)
             .await?
         {
             CommandResponse::LeaseKeptAlive(ttl_s) => Ok(ttl_s),

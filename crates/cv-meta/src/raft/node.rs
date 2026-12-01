@@ -12,30 +12,30 @@ use openraft::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{oneshot, Mutex, OwnedMutexGuard},
+    sync::{oneshot, RwLock, Semaphore},
     task::JoinHandle,
     time::{timeout, timeout_at, Instant},
 };
 use tokio_rustls::TlsAcceptor;
-use tonic::{
-    transport::{server::TcpIncoming, Server},
-    Request, Response, Status, Streaming,
-};
+use tonic::{transport::server::TcpIncoming, Request, Response, Status, Streaming};
 
-use crate::{tls, MetaConfig, MetaError};
+use crate::{
+    apply::{MAX_KEY_BYTES, MAX_VALUE_BYTES},
+    tls, MetaConfig, MetaError,
+};
 
 use super::{
     blocking,
     network::{
-        decode_request, encode, unavailable, Network, ReadIndexResult, WriteAttempt, WriteFailure,
-        MAX_MESSAGE_BYTES, SNAPSHOT_CHUNK_BYTES,
+        decode_request, encode, snapshot_id, unavailable, Network, ReadIndexResult, WriteAttempt,
+        WriteFailure, APPEND_OVERHEAD, SNAPSHOT_CHUNK_BYTES,
     },
     rpc::{
-        meta_rpc_server::{MetaRpc, MetaRpcServer},
-        snapshot_frame::Frame,
-        snapshot_reply::Reply,
-        Payload, ReadIndexRequest, SnapshotFrame, SnapshotHeader, SnapshotReply,
+        meta_rpc_server::MetaRpc, snapshot_frame::Frame, snapshot_reply::Reply, Payload,
+        ReadIndexRequest, SnapshotFrame, SnapshotReply,
     },
+    server::{self, Connections},
+    snapshot_incoming::{IncomingSnapshots, StageError, Transfer, TransferHeader, TransferKey},
     Command, RedbLogStore, RedbStateMachine, SnapshotData, TypeConfig,
 };
 
@@ -47,6 +47,8 @@ pub(crate) struct Node {
     pub(crate) network: Network,
     pub(crate) address: SocketAddr,
     pub(crate) rpc_timeout: Duration,
+    pub(crate) max_command_bytes: usize,
+    pub(crate) protocol: Arc<RwLock<()>>,
     stop: Option<oneshot::Sender<()>>,
     server: Option<JoinHandle<Result<(), MetaError>>>,
 }
@@ -61,11 +63,13 @@ impl Node {
                 "RPC timeout and watch history must be positive".into(),
             ));
         }
+        let max_payload_entries = validate_limits(config)?;
         let raft_config = Config {
             election_timeout_min: config.election_timeout_min_ms,
             election_timeout_max: config.election_timeout_max_ms,
             heartbeat_interval: config.heartbeat_interval_ms,
-            install_snapshot_timeout: config.rpc_timeout_ms,
+            install_snapshot_timeout: config.rpc_timeout_ms.max(config.snapshot_transfer_ttl_ms),
+            max_payload_entries,
             snapshot_policy: SnapshotPolicy::LogsSinceLast(config.snapshot_every),
             snapshot_max_chunk_size: SNAPSHOT_CHUNK_BYTES as u64,
             enable_pre_vote: Some(true),
@@ -77,20 +81,31 @@ impl Node {
         let address = listener.local_addr().map_err(unavailable)?;
 
         let config_for_disk = config.clone();
-        let (log, state, (server_tls, client_tls)) = blocking(move || {
+        let (log, state, (server_tls, client_tls), staged) = blocking(move || {
             let cfg = config_for_disk;
             let tls = tls::configs(&cfg.tls)?;
             super::create_dir_durable(&cfg.data_dir)?;
             let log = RedbLogStore::open(cfg.data_dir.join("log.redb"))?;
             let state = RedbStateMachine::open(cfg.data_dir.join("state.redb"), cfg.watch_history)?;
-            Ok((log, state, tls))
+            let staged = IncomingSnapshots::open(
+                &cfg.data_dir,
+                cfg.max_snapshot_bytes,
+                cfg.max_connections,
+                Duration::from_millis(cfg.snapshot_transfer_ttl_ms),
+            )?;
+            Ok((log, state, tls, Arc::new(staged)))
         })
         .await
         .map_err(|error| MetaError::Storage(error.to_string()))?;
 
         let connect_timeout =
             rpc_timeout.min(Duration::from_millis(config.election_timeout_min_ms));
-        let network = Network::new(client_tls, rpc_timeout, connect_timeout);
+        let network = Network::new(
+            client_tls,
+            rpc_timeout,
+            connect_timeout,
+            config.max_rpc_message_bytes,
+        );
         let raft = Raft::new(
             config.node_id,
             Arc::new(raft_config),
@@ -101,47 +116,49 @@ impl Node {
         .await
         .map_err(unavailable)?;
 
-        let service = MetaRpcServer::new(Rpc {
+        let protocol = Arc::new(RwLock::new(()));
+        let rpc = Rpc {
             raft: raft.clone(),
+            machine: state.clone(),
             rpc_timeout,
-            staged: Arc::default(),
-        })
-        .max_decoding_message_size(MAX_MESSAGE_BYTES)
-        .max_encoding_message_size(MAX_MESSAGE_BYTES);
+            max_command_bytes: config.max_command_bytes,
+            staged,
+            protocol: Arc::clone(&protocol),
+        };
         let acceptor = TlsAcceptor::from(server_tls);
+        let connections = Arc::new(Connections::new(config.max_connections));
+        let accepting = Arc::clone(&connections);
         let incoming = TcpIncoming::from(listener)
             .with_nodelay(Some(true))
             .map(move |socket| {
                 let acceptor = acceptor.clone();
+                let accepting = Arc::clone(&accepting);
                 async move {
                     let socket = socket?;
-                    // A failed handshake affects this connection only.
+                    let Some(permit) = accepting.permit() else {
+                        return Ok(None);
+                    };
+                    // The permit covers both the handshake and the established connection.
                     let stream = timeout(rpc_timeout, acceptor.accept(socket))
                         .await
                         .ok()
                         .and_then(Result::ok)
-                        .filter(|stream| stream.get_ref().1.alpn_protocol() == Some(b"h2"));
+                        .filter(|stream| stream.get_ref().1.alpn_protocol() == Some(b"h2"))
+                        .map(|stream| accepting.wrap(stream, permit));
                     Ok::<_, io::Error>(stream)
                 }
             })
-            .buffer_unordered(32)
+            .buffer_unordered(config.max_connections.min(32))
             .filter_map(|connection| async move { connection.transpose() });
         let (stop, stopped) = oneshot::channel();
-        let ra = raft.clone();
-        let machine = state.clone();
-        let server = tokio::spawn(async move {
-            let result = Server::builder()
-                .timeout(rpc_timeout)
-                .add_service(service)
-                .serve_with_incoming_shutdown(incoming, async {
-                    let _ = stopped.await;
-                })
-                .await
-                .map_err(unavailable);
-            let shutdown = ra.try_shutdown().await.map_err(unavailable);
-            machine.close_watches();
-            result.and(shutdown)
-        });
+        let server = tokio::spawn(server::run(
+            config.clone(),
+            rpc,
+            state.clone(),
+            connections,
+            incoming,
+            stopped,
+        ));
 
         Ok(Self {
             raft,
@@ -149,6 +166,8 @@ impl Node {
             network,
             address,
             rpc_timeout,
+            max_command_bytes: config.max_command_bytes,
+            protocol,
             stop: Some(stop),
             server: Some(server),
         })
@@ -163,13 +182,48 @@ impl Node {
     }
 }
 
+fn validate_limits(config: &MetaConfig) -> Result<u64, MetaError> {
+    if config.max_command_bytes < MAX_KEY_BYTES + MAX_VALUE_BYTES + 64
+        || config
+            .max_rpc_message_bytes
+            .saturating_sub(config.max_command_bytes)
+            < APPEND_OVERHEAD
+        || config.max_rpc_message_bytes > u32::MAX as usize
+    {
+        return Err(MetaError::InvalidArgument(
+            "command and RPC limits need room for a 1 MiB value and its encoding".into(),
+        ));
+    }
+    if config.max_snapshot_bytes == 0
+        || config.snapshot_transfer_ttl_ms == 0
+        || config.max_connections == 0
+        || config.max_connections > Semaphore::MAX_PERMITS
+        || config.max_concurrent_streams == 0
+        || config.http2_keepalive_interval_ms == 0
+        || config.http2_keepalive_timeout_ms == 0
+    {
+        return Err(MetaError::InvalidArgument(
+            "invalid snapshot or HTTP/2 limits".into(),
+        ));
+    }
+    // OpenRaft limits entries by count. Reserve room for wire overhead and
+    // also enforce the actual serialized prefix in the transport.
+    Ok(((config.max_rpc_message_bytes - APPEND_OVERHEAD / 2)
+        / (config.max_command_bytes + APPEND_OVERHEAD / 2)) as u64)
+}
+
 impl Drop for Node {
     fn drop(&mut self) {
         self.stop.take();
     }
 }
 
-pub(crate) async fn write(raft: &MetaRaft, command: Command, until: Instant) -> WriteAttempt {
+pub(crate) async fn write(
+    raft: &MetaRaft,
+    protocol: &RwLock<()>,
+    command: Command,
+    until: Instant,
+) -> WriteAttempt {
     let mut metrics = raft.metrics();
     let leader = loop {
         {
@@ -187,6 +241,9 @@ pub(crate) async fn write(raft: &MetaRaft, command: Command, until: Instant) -> 
             .map_err(|error| WriteFailure::NotSent(error.to_string()))?;
     };
 
+    let _protocol = timeout_at(until, protocol.read())
+        .await
+        .map_err(|_| WriteFailure::NotSent("proposal deadline elapsed before submission".into()))?;
     if until <= Instant::now() {
         return Err(WriteFailure::NotSent(
             "proposal deadline elapsed before submission".into(),
@@ -260,43 +317,19 @@ fn not_leader(forward: &ForwardToLeader<TypeConfig>) -> MetaError {
     }
 }
 
-struct Rpc {
-    raft: MetaRaft,
+pub(super) struct Rpc {
+    pub(super) raft: MetaRaft,
+    pub(super) staged: Arc<IncomingSnapshots>,
+    machine: RedbStateMachine,
     rpc_timeout: Duration,
-    staged: Arc<Mutex<Option<StagedSnapshot>>>,
-}
-
-struct StagedSnapshot {
-    header: SnapshotHeader,
-    partial: Vec<u8>,
-    complete: Option<SnapshotData>,
-}
-
-impl StagedSnapshot {
-    fn offset(&self) -> u64 {
-        self.complete.as_deref().unwrap_or(&self.partial).len() as u64
-    }
-
-    fn push(&mut self, chunk: super::rpc::SnapshotChunk) -> Result<(), Status> {
-        let size = chunk.data.len();
-        if size == 0
-            || size > SNAPSHOT_CHUNK_BYTES
-            || chunk.offset != self.offset()
-            || size as u64 > self.header.size.saturating_sub(chunk.offset)
-        {
-            return Err(Status::invalid_argument("invalid snapshot chunk"));
-        }
-        self.partial
-            .try_reserve(size)
-            .map_err(|_| Status::resource_exhausted("cannot buffer snapshot"))?;
-        self.partial.extend(chunk.data);
-        Ok(())
-    }
+    max_command_bytes: usize,
+    protocol: Arc<RwLock<()>>,
 }
 
 #[tonic::async_trait]
 impl MetaRpc for Rpc {
     async fn append_entries(&self, req: Request<Payload>) -> Result<Response<Payload>, Status> {
+        let _protocol = self.protocol.read().await;
         let result: StreamAppendResult<TypeConfig> = self
             .raft
             .append_entries(decode_request(&req.into_inner().data)?)
@@ -325,9 +358,14 @@ impl MetaRpc for Rpc {
     }
 
     async fn forward(&self, req: Request<Payload>) -> Result<Response<Payload>, Status> {
-        let command = decode_request(&req.into_inner().data)?;
+        let data = req.into_inner().data;
+        if data.len() > self.max_command_bytes {
+            let result: WriteAttempt = Ok(Err(MetaError::TooLarge));
+            return encode(&result).map(Response::new);
+        }
+        let command = decode_request(&data)?;
         let until = Instant::now() + self.rpc_timeout;
-        encode(&write(&self.raft, command, until).await).map(Response::new)
+        encode(&write(&self.raft, &self.protocol, command, until).await).map(Response::new)
     }
 
     async fn read_index(&self, _: Request<ReadIndexRequest>) -> Result<Response<Payload>, Status> {
@@ -348,30 +386,110 @@ impl MetaRpc for Rpc {
         let Some(Frame::Header(header)) = first else {
             return Err(Status::invalid_argument("missing snapshot header"));
         };
+        if header.metadata.len() > SNAPSHOT_CHUNK_BYTES || header.vote.len() > SNAPSHOT_CHUNK_BYTES
+        {
+            return Err(Status::invalid_argument(
+                "snapshot header exceeds its size limit",
+            ));
+        }
         let vote: VoteOf<TypeConfig> = decode_request(&header.vote)?;
         let meta: SnapshotMetaOf<TypeConfig> = decode_request(&header.metadata)?;
-        if header.size == 0 || header.size > isize::MAX as u64 {
-            return Err(Status::invalid_argument("invalid snapshot size"));
+        let id = snapshot_id(&header.metadata);
+        let digest = header
+            .sha256
+            .try_into()
+            .map_err(|_| Status::invalid_argument("invalid snapshot digest"))?;
+        if header.size == 0
+            || header.snapshot_id != id
+            || !vote.is_committed()
+            || meta.last_log_id.as_ref().is_some_and(|log| {
+                log.index == u64::MAX
+                    || meta.last_membership.log_id().is_none()
+                    || log.committed_leader_id() > &vote.leader_id().to_committed()
+            })
+        {
+            return Err(Status::invalid_argument(
+                "invalid snapshot id, log id, or vote",
+            ));
         }
-        let mut staged = timeout(budget, Arc::clone(&self.staged).lock_owned())
+
+        let key = TransferKey {
+            leader: *vote.leader_id().node_id(),
+            snapshot: id,
+        };
+        let details = TransferHeader {
+            len: header.size,
+            digest,
+        };
+        let staging = Arc::clone(&self.staged);
+        let staged = tokio::task::spawn_blocking(move || staging.prepare(key, details))
             .await
-            .map_err(|_| Status::deadline_exceeded("waiting for snapshot receiver"))?;
-        if staged.as_ref().is_none_or(|staged| staged.header != header) {
-            *staged = Some(StagedSnapshot {
-                header,
-                partial: Vec::new(),
-                complete: None,
-            });
-        }
-        let offset = staged.as_ref().expect("snapshot staged").offset();
+            .map_err(raft_status)?
+            .map_err(|error| match error {
+                StageError::Busy => Status::aborted("snapshot transfer already in progress"),
+                StageError::Quota => Status::resource_exhausted("snapshot staging quota exceeded"),
+                StageError::Io(error) => raft_status(error),
+            })?;
         let resume = SnapshotReply {
-            reply: Some(Reply::Offset(offset)),
+            reply: Some(Reply::Offset(staged.offset())),
         };
         let raft = self.raft.clone();
+        let state = self.machine.clone();
+        let protocol = Arc::clone(&self.protocol);
+        let transfer_ttl = self.staged.transfer_ttl();
         let transfer = async move {
-            timeout(budget, receive_snapshot(raft, input, staged, vote, meta))
+            let staged = timeout(transfer_ttl, receive_snapshot(&mut input, staged, budget))
                 .await
-                .map_err(|_| Status::deadline_exceeded("snapshot transfer timed out"))?
+                .map_err(|_| Status::deadline_exceeded("snapshot transfer took too long"))??;
+            let meta_for_file = meta.clone();
+            let (staged, snapshot, metadata) = blocking(move || {
+                let mut staged = staged;
+                let header = staged.header();
+                let file = staged.take_file();
+                let (snapshot, metadata) = SnapshotData::received(
+                    file,
+                    header.len,
+                    header.digest,
+                    &meta_for_file,
+                    staged.data_dir(),
+                )?;
+                Ok((staged, snapshot, metadata))
+            })
+            .await
+            .map_err(snapshot_status)?;
+
+            let _protocol = protocol.write().await;
+            let committed = raft
+                .with_raft_state(|state| state.local_committed().copied())
+                .await
+                .map_err(raft_status)?;
+            if let (Some(last), Some(committed)) = (meta.last_log_id, committed) {
+                if last.index.cmp(&committed.index) != last.cmp(&committed) {
+                    return Err(Status::invalid_argument(
+                        "snapshot conflicts with committed logs",
+                    ));
+                }
+            }
+            if meta.last_log_id > committed {
+                raft.wait(Some(budget))
+                    .applied_index_at_least(
+                        committed.map(|log| log.index),
+                        "apply committed prefix before snapshot",
+                    )
+                    .await
+                    .map_err(raft_status)?;
+                state
+                    .check_snapshot_state(&metadata)
+                    .map_err(snapshot_status)?;
+            }
+            let installed = raft
+                .install_full_snapshot(vote, SnapshotOf::<TypeConfig, _> { meta, snapshot })
+                .await
+                .map_err(raft_status)?;
+            drop(staged);
+            Ok(SnapshotReply {
+                reply: Some(Reply::Installed(encode(&installed)?.data)),
+            })
         };
         let replies = stream::iter([Ok(resume)]).chain(stream::once(transfer));
         Ok(Response::new(replies.boxed()))
@@ -391,34 +509,48 @@ async fn next_frame(input: &mut Streaming<SnapshotFrame>) -> Result<Option<Frame
 }
 
 async fn receive_snapshot(
-    raft: MetaRaft,
-    mut input: Streaming<SnapshotFrame>,
-    mut guard: OwnedMutexGuard<Option<StagedSnapshot>>,
-    vote: VoteOf<TypeConfig>,
-    meta: SnapshotMetaOf<TypeConfig>,
-) -> Result<SnapshotReply, Status> {
-    let staged = guard.as_mut().expect("snapshot staged");
-    while let Some(frame) = next_frame(&mut input).await? {
+    input: &mut Streaming<SnapshotFrame>,
+    mut staged: Transfer,
+    budget: Duration,
+) -> Result<Transfer, Status> {
+    loop {
+        let result = timeout(budget, next_frame(input))
+            .await
+            .map_err(|_| Status::deadline_exceeded("waiting for snapshot chunk"))?;
+        let frame = match result {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(error) => {
+                if error.code() == tonic::Code::InvalidArgument {
+                    staged.discard();
+                }
+                return Err(error);
+            }
+        };
         let Frame::Chunk(chunk) = frame else {
+            staged.discard();
             return Err(Status::invalid_argument("unexpected snapshot header"));
         };
-        staged.push(chunk)?;
+        staged = blocking(move || {
+            staged.push(chunk.offset, &chunk.data)?;
+            Ok(staged)
+        })
+        .await
+        .map_err(snapshot_status)?;
     }
-    if staged.offset() != staged.header.size {
+    if staged.offset() != staged.header().len {
         return Err(Status::failed_precondition("incomplete snapshot"));
     }
-    let snapshot = Arc::clone(
-        staged
-            .complete
-            .get_or_insert_with(|| std::mem::take(&mut staged.partial).into()),
-    );
-    let installed = raft
-        .install_full_snapshot(vote, SnapshotOf::<TypeConfig, _> { meta, snapshot })
-        .await
-        .map_err(raft_status)?;
-    Ok(SnapshotReply {
-        reply: Some(Reply::Installed(encode(&installed)?.data)),
-    })
+    Ok(staged)
+}
+
+fn snapshot_status(error: io::Error) -> Status {
+    match error.kind() {
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
+            Status::invalid_argument(error.to_string())
+        }
+        _ => raft_status(error),
+    }
 }
 
 fn raft_status(error: impl std::fmt::Display) -> Status {

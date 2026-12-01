@@ -345,12 +345,21 @@ async fn snapshot_roundtrip_restores_kv_leases_revision() {
         Err(MetaError::Compacted { floor: 3 })
     );
     let stale = state.range(b"", usize::MAX).unwrap();
-    let mut corrupt = snapshot.snapshot.to_vec();
-    corrupt.push(0);
-    assert!(state
-        .install_snapshot(&snapshot.meta, corrupt.into())
-        .await
-        .is_err());
+    let mut corrupt = super::snapshot::temp_file(target.path(), "corrupt-").unwrap();
+    std::io::copy(
+        &mut std::fs::File::open(snapshot.snapshot.path()).unwrap(),
+        &mut corrupt,
+    )
+    .unwrap();
+    std::io::Write::write_all(&mut corrupt, &[0]).unwrap();
+    assert!(super::SnapshotData::received(
+        corrupt,
+        snapshot.snapshot.len() + 1,
+        snapshot.snapshot.digest(),
+        &snapshot.meta,
+        target.path(),
+    )
+    .is_err());
     assert_eq!(state.range(b"", usize::MAX).unwrap(), stale);
 
     state
@@ -359,7 +368,7 @@ async fn snapshot_roundtrip_restores_kv_leases_revision() {
         .unwrap();
     let installed = state.get_current_snapshot().await.unwrap().unwrap();
     assert_eq!(installed.meta, snapshot.meta);
-    assert_eq!(installed.snapshot, snapshot.snapshot);
+    assert_eq!(installed.snapshot.digest(), snapshot.snapshot.digest());
     drop(state);
 
     let mut state = RedbStateMachine::open(&target_db, 1).unwrap();

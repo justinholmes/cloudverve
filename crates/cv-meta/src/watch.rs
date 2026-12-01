@@ -31,6 +31,13 @@ impl WatchCursor {
             return false;
         }
         let (_, bytes) = batch_size(matching_events(events, &self.prefix));
+        self.observe_size(revision, bytes, limit)
+    }
+
+    pub(crate) fn observe_size(&mut self, revision: Revision, bytes: usize, limit: usize) -> bool {
+        if self.overflowed || self.next > revision {
+            return false;
+        }
         if bytes == 0 {
             if self.next == revision {
                 self.next = revision + 1;

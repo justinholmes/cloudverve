@@ -42,4 +42,9 @@ key = "node.key"
     assert_eq!(meta.watch_history, 100_000);
     assert_eq!(meta.heartbeat_interval_ms, 250);
     assert_eq!(meta.rpc_timeout_ms, 5_000);
+    assert_eq!(meta.max_rpc_message_bytes, 4 * 1024 * 1024);
+    assert_eq!(meta.max_command_bytes, 2 * 1024 * 1024);
+    assert_eq!(meta.max_snapshot_bytes, 1024 * 1024 * 1024);
+    assert_eq!(meta.snapshot_transfer_ttl_ms, 600_000);
+    assert_eq!(meta.shutdown_grace_ms, 5_000);
 }

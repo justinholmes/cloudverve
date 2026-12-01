@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 
 use crate::{Compare, KeyValue, LeaseId, MetaError, Op, Revision, TxnResult, WatchEvent};
 
-const MAX_KEY_BYTES: usize = 4096;
-const MAX_VALUE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_KEY_BYTES: usize = 4096;
+pub(crate) const MAX_VALUE_BYTES: usize = 1024 * 1024;
 
 /// A lease's original TTL and its current deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

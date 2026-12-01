@@ -30,6 +30,8 @@ message SnapshotHeader {
   bytes vote = 1;
   bytes metadata = 2;
   uint64 size = 3;
+  bytes snapshot_id = 4;
+  bytes sha256 = 5;
 }
 
 message SnapshotChunk {

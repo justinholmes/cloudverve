@@ -1,6 +1,10 @@
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    io,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, PoisonError,
+    },
 };
 
 use futures::{stream, StreamExt};
@@ -8,8 +12,8 @@ use tokio::sync::watch;
 
 use crate::{
     apply::validate_prefix,
-    watch::{WatchCursor, DEFAULT_WATCH_BUFFER_BYTES},
-    MetaError, Revision, WatchBatch, WatchStream,
+    watch::{event_key, event_size, WatchCursor, DEFAULT_WATCH_BUFFER_BYTES},
+    MetaError, Revision, WatchBatch, WatchEvent, WatchStream,
 };
 
 use super::state_machine::RedbStateMachine;
@@ -17,6 +21,7 @@ use super::state_machine::RedbStateMachine;
 pub(super) struct Watches {
     subscriptions: Mutex<Subscriptions>,
     changed: watch::Sender<()>,
+    closed: AtomicBool,
 }
 
 impl Default for Watches {
@@ -24,6 +29,7 @@ impl Default for Watches {
         Self {
             subscriptions: Mutex::default(),
             changed: watch::channel(()).0,
+            closed: AtomicBool::new(false),
         }
     }
 }
@@ -32,7 +38,6 @@ impl Default for Watches {
 pub(super) struct Subscriptions {
     next_id: u64,
     cursors: BTreeMap<u64, WatchCursor>,
-    closed: bool,
 }
 
 impl Subscriptions {
@@ -45,6 +50,39 @@ impl Subscriptions {
             for cursor in self.cursors.values_mut() {
                 cursor.observe(batch.revision, &batch.events, DEFAULT_WATCH_BUFFER_BYTES);
             }
+        }
+    }
+    pub(super) fn observe_rows(
+        &mut self,
+        rows: impl Iterator<Item = io::Result<(Revision, WatchEvent)>>,
+    ) -> io::Result<()> {
+        let mut sizes = vec![0; self.cursors.len()];
+        let mut current = None;
+        for row in rows {
+            let (revision, event) = row?;
+            if let Some(previous) = current.filter(|&previous| previous != revision) {
+                self.observe_sizes(previous, &mut sizes);
+            }
+            current = Some(revision);
+            let key = event_key(&event);
+            for (cursor, bytes) in self.cursors.values().zip(&mut sizes) {
+                if key.starts_with(&cursor.prefix) {
+                    if *bytes == 0 {
+                        *bytes = size_of::<WatchBatch>();
+                    }
+                    *bytes = bytes.saturating_add(event_size(&event));
+                }
+            }
+        }
+        if let Some(revision) = current {
+            self.observe_sizes(revision, &mut sizes);
+        }
+        Ok(())
+    }
+
+    fn observe_sizes(&mut self, revision: Revision, sizes: &mut [usize]) {
+        for (cursor, size) in self.cursors.values_mut().zip(sizes) {
+            cursor.observe_size(revision, std::mem::take(size), DEFAULT_WATCH_BUFFER_BYTES);
         }
     }
 }
@@ -61,7 +99,7 @@ impl Watches {
     }
 
     pub(super) fn close(&self) {
-        self.lock().closed = true;
+        self.closed.store(true, Ordering::Release);
         self.notify();
     }
 
@@ -120,7 +158,7 @@ impl Subscription {
             let id = self.id;
             if let Some(batch) = tokio::task::spawn_blocking(move || {
                 let mut subscriptions = watches.lock();
-                let closed = subscriptions.closed;
+                let closed = watches.closed.load(Ordering::Acquire);
                 let Some(cursor) = subscriptions.cursors.get_mut(&id) else {
                     return Ok(None);
                 };
