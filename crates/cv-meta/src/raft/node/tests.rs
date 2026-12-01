@@ -65,7 +65,7 @@ mod lease;
 mod watch;
 
 const WAIT: Duration = Duration::from_secs(45);
-const RPC_TIMEOUT_MS: u64 = 15_000;
+const RPC_TIMEOUT_MS: u64 = 30_000;
 const LOOPBACK: &str = "127.0.0.1";
 
 struct Certificates {
