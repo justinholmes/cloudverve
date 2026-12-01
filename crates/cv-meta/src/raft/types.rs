@@ -38,10 +38,28 @@ pub enum Command {
     LeaseKeepalive { id: LeaseId, deadline: u64 },
     /// Remove one lease and delete its attached keys.
     LeaseRevoke { id: LeaseId },
-    /// Remove the listed leases and delete their attached keys at one revision.
-    LeaseExpire { ids: Vec<LeaseId> },
+    /// Remove due leases and delete their attached keys at one revision.
+    LeaseExpire { ids: Vec<LeaseId>, as_of_ms: u64 },
     /// Advance the oldest retained watch revision.
     Compact { floor: Revision },
+    /// Extend existing leases to at least this deadline in epoch milliseconds.
+    LeaseResetDeadlines { ids: Vec<LeaseId>, deadline: u64 },
+}
+
+impl Command {
+    pub(crate) fn validate_client(&self) -> Result<(), MetaError> {
+        match self {
+            Self::Txn { .. }
+            | Self::Put { .. }
+            | Self::Delete { .. }
+            | Self::LeaseGrant { .. }
+            | Self::LeaseKeepalive { .. }
+            | Self::LeaseRevoke { .. } => Ok(()),
+            _ => Err(MetaError::InvalidArgument(format!(
+                "{self} is an internal Raft command"
+            ))),
+        }
+    }
 }
 
 impl fmt::Display for Command {
@@ -55,6 +73,7 @@ impl fmt::Display for Command {
             Self::LeaseRevoke { .. } => "LeaseRevoke",
             Self::LeaseExpire { .. } => "LeaseExpire",
             Self::Compact { .. } => "Compact",
+            Self::LeaseResetDeadlines { .. } => "LeaseResetDeadlines",
         })
     }
 }

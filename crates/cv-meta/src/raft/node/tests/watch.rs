@@ -26,8 +26,10 @@ async fn single_node(configure: impl FnOnce(&mut MetaConfig)) -> (TempDir, RaftS
             rpc_timeout: Duration::from_millis(cfg.rpc_timeout_ms),
             max_command_bytes: cfg.max_command_bytes,
             protocol,
+            lease_clock: Arc::default(),
             stop: Some(stop),
             server: Some(server),
+            lease_expiry: None,
         },
         Default::default(),
     );
@@ -162,7 +164,19 @@ async fn compacted_watch_recovers_without_gap() {
     let old = write(&store, b"a/1", b"old").await;
     let mut stale = store.watch(b"a/", old).await.unwrap();
     let floor = write(&store, b"a/1", b"listed").await;
-    store.propose(Command::Compact { floor }).await.unwrap();
+    let command = Command::Compact { floor };
+    assert!(matches!(
+        store.propose(command.clone()).await,
+        Err(MetaError::InvalidArgument(_))
+    ));
+    store
+        .node()
+        .raft
+        .client_write(command)
+        .await
+        .unwrap()
+        .data
+        .unwrap();
     assert_eq!(
         store.watch(b"a/", old).await.err(),
         Some(MetaError::Compacted { floor })

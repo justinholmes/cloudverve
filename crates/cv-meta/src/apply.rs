@@ -21,7 +21,7 @@ pub(crate) trait ApplyStorage {
     type Deadline: Ord;
 
     fn get(&self, key: &[u8]) -> Result<Option<KeyValue>, MetaError>;
-    fn put(&mut self, entry: KeyValue) -> Result<(), MetaError>;
+    fn put(&mut self, entry: KeyValue, previous_lease: Option<LeaseId>) -> Result<(), MetaError>;
     fn delete(&mut self, key: &[u8]) -> Result<bool, MetaError>;
     fn prefix_keys(&self, prefix: &[u8]) -> Result<Vec<Vec<u8>>, MetaError>;
     fn leased_keys(&self, ids: &BTreeSet<LeaseId>) -> Result<Vec<Vec<u8>>, MetaError>;
@@ -120,9 +120,9 @@ fn apply_ops(storage: &mut impl ApplyStorage, ops: Vec<Op>) -> Result<Revision, 
     for op in ops {
         match op {
             Op::Put { key, value, lease } => {
-                let (create_revision, version) =
-                    storage.get(&key)?.map_or((revision, 1), |entry| {
-                        (entry.create_revision, entry.version + 1)
+                let (create_revision, version, previous_lease) =
+                    storage.get(&key)?.map_or((revision, 1, None), |entry| {
+                        (entry.create_revision, entry.version + 1, entry.lease)
                     });
                 let entry = KeyValue {
                     key,
@@ -132,7 +132,7 @@ fn apply_ops(storage: &mut impl ApplyStorage, ops: Vec<Op>) -> Result<Revision, 
                     version,
                     lease,
                 };
-                storage.put(entry.clone())?;
+                storage.put(entry.clone(), previous_lease)?;
                 events.push(WatchEvent::Put(entry));
             }
             Op::Delete { key } => events.extend(delete(storage, key, revision)?),
@@ -200,6 +200,26 @@ pub(crate) fn lease_keepalive<S: ApplyStorage>(
     Ok(ttl_s)
 }
 
+#[cfg(feature = "raft")]
+pub(crate) fn lease_reset_deadlines<S: ApplyStorage>(
+    storage: &mut S,
+    ids: Vec<LeaseId>,
+    deadline: S::Deadline,
+) -> Result<(), MetaError>
+where
+    S::Deadline: Copy,
+{
+    for id in ids {
+        if let Some(mut lease) = storage.get_lease(id)? {
+            if lease.deadline < deadline {
+                lease.deadline = deadline;
+                storage.put_lease(id, lease)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn lease_revoke(storage: &mut impl ApplyStorage, id: LeaseId) -> Result<(), MetaError> {
     if !storage.delete_lease(id)? {
         return Err(MetaError::LeaseNotFound(id));
@@ -207,16 +227,23 @@ pub(crate) fn lease_revoke(storage: &mut impl ApplyStorage, id: LeaseId) -> Resu
     delete_leased_keys(storage, &BTreeSet::from([id]))
 }
 
-pub(crate) fn lease_expire(
-    storage: &mut impl ApplyStorage,
+pub(crate) fn lease_expire<S: ApplyStorage>(
+    storage: &mut S,
     ids: BTreeSet<LeaseId>,
+    as_of: S::Deadline,
 ) -> Result<(), MetaError> {
-    let mut removed = false;
-    for &id in &ids {
-        removed |= storage.delete_lease(id)?;
+    let mut expired = BTreeSet::new();
+    for id in ids {
+        if storage
+            .get_lease(id)?
+            .is_some_and(|lease| lease.deadline <= as_of)
+        {
+            storage.delete_lease(id)?;
+            expired.insert(id);
+        }
     }
-    if removed {
-        delete_leased_keys(storage, &ids)?;
+    if !expired.is_empty() {
+        delete_leased_keys(storage, &expired)?;
     }
     Ok(())
 }

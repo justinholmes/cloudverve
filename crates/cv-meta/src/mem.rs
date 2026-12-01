@@ -136,6 +136,13 @@ impl MemStore {
     }
 
     #[cfg(all(test, feature = "raft"))]
+    pub(crate) fn reset_lease_deadlines(&self, ids: Vec<LeaseId>, deadline: Instant) {
+        // Replay a committed reset before the next local expiry sweep.
+        let mut state = self.state.lock().expect("metadata store poisoned");
+        apply::lease_reset_deadlines(&mut *state, ids, deadline).unwrap();
+    }
+
+    #[cfg(all(test, feature = "raft"))]
     pub(crate) fn lease_state(&self) -> Vec<(LeaseId, u32, Instant)> {
         self.with_state(|state, _| {
             state
@@ -198,6 +205,8 @@ struct State {
     options: MemStoreOptions,
     entries: BTreeMap<Vec<u8>, KeyValue>,
     leases: BTreeMap<LeaseId, Lease<Instant>>,
+    lease_keys: BTreeSet<(LeaseId, Vec<u8>)>,
+    lease_deadlines: BTreeSet<(Instant, LeaseId)>,
     next_lease: LeaseId,
     revision: Revision,
     floor: Revision,
@@ -310,11 +319,11 @@ impl State {
 
     fn expire(&mut self, now: Instant) {
         let expired = self
-            .leases
-            .iter()
-            .filter_map(|(&id, lease)| (lease.deadline <= now).then_some(id))
-            .collect::<BTreeSet<_>>();
-        apply::lease_expire(self, expired).expect("in-memory lease expiry");
+            .lease_deadlines
+            .range(..=(now, LeaseId::MAX))
+            .map(|&(_, id)| id)
+            .collect();
+        apply::lease_expire(self, expired, now).expect("in-memory lease expiry");
     }
 
     fn prefix_entries<'a>(&'a self, prefix: &'a [u8]) -> impl Iterator<Item = &'a KeyValue> {
@@ -332,13 +341,27 @@ impl ApplyStorage for State {
         Ok(self.entries.get(key).cloned())
     }
 
-    fn put(&mut self, entry: KeyValue) -> Result<(), MetaError> {
+    fn put(&mut self, entry: KeyValue, previous_lease: Option<LeaseId>) -> Result<(), MetaError> {
+        if previous_lease != entry.lease {
+            if let Some(id) = previous_lease {
+                self.lease_keys.remove(&(id, entry.key.clone()));
+            }
+            if let Some(id) = entry.lease {
+                self.lease_keys.insert((id, entry.key.clone()));
+            }
+        }
         self.entries.insert(entry.key.clone(), entry);
         Ok(())
     }
 
     fn delete(&mut self, key: &[u8]) -> Result<bool, MetaError> {
-        Ok(self.entries.remove(key).is_some())
+        let Some(entry) = self.entries.remove(key) else {
+            return Ok(false);
+        };
+        if let Some(id) = entry.lease {
+            self.lease_keys.remove(&(id, entry.key));
+        }
+        Ok(true)
     }
 
     fn prefix_keys(&self, prefix: &[u8]) -> Result<Vec<Vec<u8>>, MetaError> {
@@ -349,12 +372,17 @@ impl ApplyStorage for State {
     }
 
     fn leased_keys(&self, ids: &BTreeSet<LeaseId>) -> Result<Vec<Vec<u8>>, MetaError> {
-        Ok(self
-            .entries
-            .values()
-            .filter(|entry| entry.lease.is_some_and(|id| ids.contains(&id)))
-            .map(|entry| entry.key.clone())
-            .collect())
+        let mut keys = Vec::new();
+        for &id in ids {
+            keys.extend(
+                self.lease_keys
+                    .range((id, Vec::new())..)
+                    .take_while(|(lease, _)| *lease == id)
+                    .map(|(_, key)| key.clone()),
+            );
+        }
+        keys.sort_unstable();
+        Ok(keys)
     }
 
     fn get_lease(&self, id: LeaseId) -> Result<Option<Lease<Instant>>, MetaError> {
@@ -362,12 +390,19 @@ impl ApplyStorage for State {
     }
 
     fn put_lease(&mut self, id: LeaseId, lease: Lease<Instant>) -> Result<(), MetaError> {
-        self.leases.insert(id, lease);
+        if let Some(previous) = self.leases.insert(id, lease) {
+            self.lease_deadlines.remove(&(previous.deadline, id));
+        }
+        self.lease_deadlines.insert((lease.deadline, id));
         Ok(())
     }
 
     fn delete_lease(&mut self, id: LeaseId) -> Result<bool, MetaError> {
-        Ok(self.leases.remove(&id).is_some())
+        let Some(lease) = self.leases.remove(&id) else {
+            return Ok(false);
+        };
+        self.lease_deadlines.remove(&(lease.deadline, id));
+        Ok(true)
     }
 
     fn revision(&self) -> Revision {
