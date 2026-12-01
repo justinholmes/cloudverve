@@ -59,7 +59,12 @@ impl Drop for Mock {
 }
 
 fn test_client(addr: Url, method: AuthMethod) -> BaoClient {
-    let transport = Transport::new(addr, Transport::builder(Duration::from_secs(5))).unwrap();
+    let transport = Transport::new(
+        addr,
+        Transport::builder(Duration::from_secs(5)),
+        DEFAULT_MAX_RESPONSE_BYTES,
+    )
+    .unwrap();
     BaoClient::with_transport(transport, method)
 }
 
@@ -208,12 +213,23 @@ fn cert_method(dir: &Path) -> AuthMethod {
     }
 }
 
+#[cfg(unix)]
+fn approle_method(dir: &Path, lookup_token: Option<&str>) -> AuthMethod {
+    AuthMethod::AppRole {
+        role_name: "bootstrap".into(),
+        role_id: "mock-role-value".into(),
+        secret_id_file: dir.join("wrapped"),
+        secret_id_lookup_token: lookup_token.map(SecretString::from),
+    }
+}
+
 fn tls_client(server: &Mock, dir: &Path, auth: AuthMethod) -> BaoClient {
     BaoClient::new(BaoConfig {
         addr: server.addr.clone(),
         ca_pem: dir.join("ca.pem"),
         timeout: Duration::from_secs(5),
         auth,
+        max_response_bytes: None,
     })
     .unwrap()
 }
@@ -246,6 +262,7 @@ fn key_metadata() -> Json<Value> {
     }}))
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn approle_login_then_cert_login() {
     let tls = TestTls::new().await;
@@ -258,10 +275,25 @@ async fn approle_login_then_cert_login() {
         async move {
             assert_eq!(request.method(), Method::POST);
             match request.uri().path() {
+                "/v1/sys/wrapping/lookup" => {
+                    assert_eq!(headers[TOKEN_HEADER], "mock-wrapping-value");
+                    Json(json!({"data": {"creation_path": "auth/approle/role/bootstrap/secret-id"}}))
+                }
                 "/v1/sys/wrapping/unwrap" => {
                     assert_eq!(cert_connections.load(Ordering::SeqCst), 0);
                     assert_eq!(headers[TOKEN_HEADER], "mock-wrapping-value");
-                    Json(json!({"data": {"secret_id": "mock-unwrapped-value"}}))
+                    Json(json!({"data": {"secret_id": "mock-unwrapped-value", "secret_id_num_uses": 1}}))
+                }
+                "/v1/auth/approle/role/bootstrap/secret-id/lookup" => {
+                    assert_eq!(headers[TOKEN_HEADER], "mock-lookup-token");
+                    let bytes = axum::body::to_bytes(request.into_body(), 4096)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&bytes).unwrap(),
+                        json!({"secret_id": "mock-unwrapped-value"})
+                    );
+                    Json(json!({"data": {"secret_id_num_uses": 1}}))
                 }
                 "/v1/auth/approle/login" => {
                     assert!(!headers.contains_key(TOKEN_HEADER));
@@ -291,16 +323,61 @@ async fn approle_login_then_cert_login() {
     let client = tls_client(
         &server,
         dir.path(),
-        AuthMethod::AppRole {
-            role_id: "mock-role-value".into(),
-            secret_id_file: dir.path().join("wrapped"),
-        },
+        approle_method(dir.path(), Some("mock-lookup-token")),
     );
     client.login().await.unwrap();
     client.login().await.unwrap();
     assert_eq!(app_logins.load(Ordering::SeqCst), 1);
     let cert_client = tls_client(&server, dir.path(), cert_method(dir.path()));
     cert_client.login().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn wrong_creation_path_rejected() {
+    let router = Router::new().fallback(|request: Request| async move {
+        assert_eq!(request.method(), Method::POST);
+        assert_eq!(request.uri().path(), "/v1/sys/wrapping/lookup");
+        assert_eq!(request.headers()[TOKEN_HEADER], "mock-wrapping-value");
+        Json(json!({"data": {"creation_path": "auth/approle/role/other/secret-id"}}))
+    });
+    let (dir, server) = TestTls::new().await.serve(router);
+    let client = tls_client(&server, dir.path(), approle_method(dir.path(), None));
+    assert_eq!(client.login().await, Err(BaoError::UnexpectedWrappingPath));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reusable_secret_id_rejected() {
+    let router = Router::new().fallback(|request: Request| async move {
+        assert_eq!(request.method(), Method::POST);
+        match request.uri().path() {
+            "/v1/sys/wrapping/lookup" => {
+                assert_eq!(request.headers()[TOKEN_HEADER], "mock-wrapping-value");
+                Json(json!({"data": {"creation_path": "auth/approle/role/bootstrap/secret-id"}}))
+                    .into_response()
+            }
+            "/v1/sys/wrapping/unwrap" => {
+                assert_eq!(request.headers()[TOKEN_HEADER], "mock-wrapping-value");
+                Json(
+                    json!({"data": {"secret_id": "mock-unwrapped-value", "secret_id_num_uses": 0}}),
+                )
+                .into_response()
+            }
+            "/v1/auth/approle/role/bootstrap/secret-id/lookup" => {
+                assert_eq!(request.headers()[TOKEN_HEADER], "mock-denied-token");
+                denied()
+            }
+            _ => panic!("unexpected request path"),
+        }
+    });
+    let (dir, server) = TestTls::new().await.serve(router);
+    for token in [None, Some("mock-denied-token")] {
+        let client = tls_client(&server, dir.path(), approle_method(dir.path(), token));
+        let error = client.login().await.unwrap_err();
+        assert_eq!(error, BaoError::SecretIdNotSingleUse);
+        assert!(!error.to_string().contains("mock-unwrapped-value"));
+    }
 }
 
 #[tokio::test]
@@ -394,6 +471,78 @@ async fn token_expiry_relogin_retries_reads_only() {
     );
     assert_eq!(denied_reads.load(Ordering::SeqCst), 2);
     assert_eq!(logins.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn cancelled_refresh_then_concurrent_get_relogins() {
+    #[derive(Default)]
+    struct Sync {
+        logins: AtomicUsize,
+        second_read_started: Notify,
+        first_refresh_started: Notify,
+        finish_second_read: Notify,
+    }
+
+    let sync = Arc::new(Sync::default());
+    let server_sync = Arc::clone(&sync);
+    let router = Router::new().fallback(move |request: Request| {
+        let sync = Arc::clone(&server_sync);
+        async move {
+            match request.uri().path() {
+                "/v1/auth/cert/login" => match sync.logins.fetch_add(1, Ordering::SeqCst) {
+                    0 => auth_response("mock-rejected-token", 60, false).into_response(),
+                    1 => {
+                        sync.first_refresh_started.notify_one();
+                        std::future::pending().await
+                    }
+                    2 => auth_response("mock-replacement-token", 60, false).into_response(),
+                    _ => panic!("unexpected login"),
+                },
+                "/v1/transit/keys/first" => {
+                    assert_eq!(request.headers()[TOKEN_HEADER], "mock-rejected-token");
+                    sync.second_read_started.notified().await;
+                    denied()
+                }
+                "/v1/transit/keys/second" => {
+                    match request.headers()[TOKEN_HEADER].to_str().unwrap() {
+                        "mock-rejected-token" => {
+                            sync.second_read_started.notify_one();
+                            sync.finish_second_read.notified().await;
+                            denied()
+                        }
+                        "mock-replacement-token" => key_metadata().into_response(),
+                        _ => panic!("unexpected token"),
+                    }
+                }
+                _ => panic!("unexpected request path"),
+            }
+        }
+    });
+    let (dir, server) = TestTls::new().await.serve(router);
+    let client = tls_client(&server, dir.path(), cert_method(dir.path()));
+    client.login().await.unwrap();
+    let first = tokio::spawn({
+        let client = client.clone();
+        async move { client.transit("transit").unwrap().read_key("first").await }
+    });
+    let second =
+        tokio::spawn(async move { client.transit("transit").unwrap().read_key("second").await });
+    timeout(
+        Duration::from_secs(3),
+        sync.first_refresh_started.notified(),
+    )
+    .await
+    .unwrap();
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    sync.finish_second_read.notify_one();
+    let key = timeout(Duration::from_secs(3), second)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(key.latest_version, 1);
+    assert_eq!(sync.logins.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
@@ -542,6 +691,50 @@ async fn secret_never_in_debug_or_error() {
 }
 
 #[test]
+fn bounded_response_buffer_does_not_grow() {
+    assert!(matches!(
+        ResponseBuffer::new(Some(7), 6),
+        Err(BaoError::ResponseTooLarge)
+    ));
+    for (length, limit) in [(None, 6), (Some(6), 12)] {
+        let mut body = ResponseBuffer::new(length, limit).unwrap();
+        let capacity = body.bytes.capacity();
+        let allocation = body.bytes.as_ptr();
+        body.append(b"abc").unwrap();
+        body.append(b"def").unwrap();
+        assert_eq!(body.append(b"g"), Err(BaoError::ResponseTooLarge));
+        assert_eq!(&*body.bytes, b"abcdef");
+        assert_eq!(body.bytes.capacity(), capacity);
+        assert_eq!(body.bytes.as_ptr(), allocation);
+    }
+}
+
+#[tokio::test]
+async fn response_limit_applies_to_successes_and_errors() {
+    let router = Router::new().fallback(|request: Request| async move {
+        let status = if request.uri().path().ends_with("/failure") {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::OK
+        };
+        (status, "oversized")
+    });
+    let (server, mut client) = http_mock(router).await;
+    Arc::get_mut(&mut client.inner)
+        .unwrap()
+        .transport
+        .max_response_bytes = 8;
+    let transit = client.transit("transit").unwrap();
+    for key in ["success", "failure"] {
+        assert_eq!(
+            transit.read_key(key).await.unwrap_err(),
+            BaoError::ResponseTooLarge
+        );
+    }
+    drop(server);
+}
+
+#[test]
 fn path_components_cannot_change_the_route() {
     let root = Url::parse("https://openbao.example.internal/").unwrap();
     for invalid in ["", ".", "..", "a/b", "a\\b"] {
@@ -562,9 +755,12 @@ fn public_client_requires_https() {
         addr: "http://openbao.example.internal:8200".parse().unwrap(),
         ca_pem: PathBuf::from("server-ca.pem"),
         timeout: Duration::from_secs(1),
+        max_response_bytes: None,
         auth: AuthMethod::AppRole {
+            role_name: "bootstrap".into(),
             role_id: "mock-role-value".into(),
             secret_id_file: PathBuf::from("wrapped"),
+            secret_id_lookup_token: None,
         },
     };
     assert!(matches!(

@@ -11,12 +11,22 @@ pub enum BaoError {
     Configuration(&'static str),
     #[error("unable to read a private OpenBao AppRole wrapping token")]
     BootstrapCredential,
+    #[error("cannot verify AppRole wrapping token file permissions on this platform")]
+    UnsupportedPlatform,
+    #[error("OpenBao wrapping token was issued for a different creation path")]
+    UnexpectedWrappingPath,
+    #[error("OpenBao AppRole SecretID must have secret_id_num_uses equal to 1")]
+    SecretIdNotSingleUse,
     #[error("invalid OpenBao API path")]
     InvalidPath,
     #[error("OpenBao request timed out")]
     Timeout,
     #[error("OpenBao transport failed")]
     Transport,
+    #[error("OpenBao response exceeds its byte limit")]
+    ResponseTooLarge,
+    #[error("unable to allocate the OpenBao response buffer")]
+    ResponseBufferAllocation,
     #[error("OpenBao permission denied")]
     PermissionDenied,
     #[error("OpenBao resource not found")]

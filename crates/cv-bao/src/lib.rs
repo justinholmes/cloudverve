@@ -12,11 +12,11 @@ pub mod transit;
 pub use auth::AuthMethod;
 pub use error::{BaoError, Result};
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{io, path::PathBuf, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use reqwest::{
-    header::{HeaderValue, CONTENT_TYPE},
+    header::{HeaderValue, CONTENT_LENGTH, CONTENT_TYPE},
     Method, StatusCode,
 };
 use secrecy::{ExposeSecret, SecretString};
@@ -28,12 +28,15 @@ use auth::Session;
 use error::{Rejection, StatusHandling};
 
 const TOKEN_HEADER: &str = "X-Vault-Token";
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 pub struct BaoConfig {
     pub addr: Url,
     pub ca_pem: PathBuf,
     pub timeout: Duration,
     pub auth: AuthMethod,
+    /// Maximum size of any response body, including errors. Defaults to 1 MiB.
+    pub max_response_bytes: Option<usize>,
 }
 
 /// Clones share one authentication session and HTTP connection pool.
@@ -59,7 +62,11 @@ impl BaoClient {
             .https_only(true)
             .tls_backend_preconfigured(auth::tls_config(&cfg.ca_pem, &cfg.auth)?);
         Ok(Self::with_transport(
-            Transport::new(cfg.addr, builder)?,
+            Transport::new(
+                cfg.addr,
+                builder,
+                cfg.max_response_bytes.unwrap_or(DEFAULT_MAX_RESPONSE_BYTES),
+            )?,
             cfg.auth,
         ))
     }
@@ -179,6 +186,7 @@ impl Mount<'_> {
 struct Transport {
     addr: Url,
     http: reqwest::Client,
+    max_response_bytes: usize,
 }
 
 impl Transport {
@@ -190,11 +198,15 @@ impl Transport {
             .retry(reqwest::retry::never())
     }
 
-    fn new(addr: Url, builder: reqwest::ClientBuilder) -> Result<Self> {
+    fn new(addr: Url, builder: reqwest::ClientBuilder, max_response_bytes: usize) -> Result<Self> {
         let http = builder
             .build()
             .map_err(|_| BaoError::Configuration("unable to build HTTP client"))?;
-        Ok(Self { addr, http })
+        Ok(Self {
+            addr,
+            http,
+            max_response_bytes,
+        })
     }
 
     fn url<'a>(&self, path: impl IntoIterator<Item = &'a str>) -> Result<Url> {
@@ -211,8 +223,9 @@ impl Transport {
     ) -> std::result::Result<Zeroizing<Vec<u8>>, Rejection> {
         let mut request = self.http.request(method, url);
         if let Some(token) = token {
-            let mut header =
-                HeaderValue::from_str(token.expose_secret()).map_err(|_| BaoError::Decode)?;
+            let storage = Zeroizing::new(token.expose_secret().as_bytes().to_vec());
+            let mut header = HeaderValue::from_maybe_shared(Bytes::from_owner(storage))
+                .map_err(|_| BaoError::Decode)?;
             header.set_sensitive(true);
             request = request.header(TOKEN_HEADER, header);
         }
@@ -222,10 +235,21 @@ impl Transport {
 
         let mut response = request.send().await.map_err(transport_error)?;
         let status = response.status();
-        let mut body = Zeroizing::new(Vec::new());
+        let content_length = match response.headers().get(CONTENT_LENGTH) {
+            Some(value) => Some(
+                value
+                    .to_str()
+                    .ok()
+                    .and_then(|text| text.parse().ok())
+                    .ok_or(BaoError::Decode)?,
+            ),
+            None => response.content_length(),
+        };
+        let mut buffer = ResponseBuffer::new(content_length, self.max_response_bytes)?;
         while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
-            body.extend_from_slice(&chunk);
+            buffer.append(&chunk)?;
         }
+        let body = buffer.bytes;
         // OpenBao includes per-item results in partially failed batch responses.
         if status.is_success()
             || (status_handling == StatusHandling::TransitBatch
@@ -236,6 +260,36 @@ impl Transport {
         } else {
             Err(Rejection::from_response(status, &body, status_handling))
         }
+    }
+}
+
+struct ResponseBuffer {
+    bytes: Zeroizing<Vec<u8>>,
+    limit: usize,
+}
+
+impl ResponseBuffer {
+    fn new(content_length: Option<u64>, max_response_bytes: usize) -> Result<Self> {
+        let limit = match content_length {
+            Some(length) => usize::try_from(length)
+                .ok()
+                .filter(|&length| length <= max_response_bytes)
+                .ok_or(BaoError::ResponseTooLarge)?,
+            None => max_response_bytes,
+        };
+        let mut bytes = Zeroizing::new(Vec::new());
+        bytes
+            .try_reserve_exact(limit)
+            .map_err(|_| BaoError::ResponseBufferAllocation)?;
+        Ok(Self { bytes, limit })
+    }
+
+    fn append(&mut self, chunk: &[u8]) -> Result<()> {
+        if chunk.len() > self.limit - self.bytes.len() {
+            return Err(BaoError::ResponseTooLarge);
+        }
+        self.bytes.extend_from_slice(chunk);
+        Ok(())
     }
 }
 
@@ -272,10 +326,39 @@ fn transport_error(error: reqwest::Error) -> BaoError {
     }
 }
 
+#[derive(Default)]
+struct RequestBuffer(Zeroizing<Vec<u8>>);
+
+impl io::Write for RequestBuffer {
+    fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
+        let needed = self
+            .0
+            .len()
+            .checked_add(chunk.len())
+            .ok_or_else(|| io::Error::other("OpenBao request is too large"))?;
+        if needed > self.0.capacity() {
+            let capacity = needed.max(self.0.capacity().saturating_mul(2));
+            let mut replacement = Zeroizing::new(Vec::new());
+            replacement
+                .try_reserve_exact(capacity)
+                .map_err(io::Error::other)?;
+            replacement.extend_from_slice(&self.0);
+            // Assigning drops and wipes the old allocation before the next write.
+            self.0 = replacement;
+        }
+        self.0.extend_from_slice(chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn encode(body: &impl Serialize) -> Result<Bytes> {
-    let mut buffer = Zeroizing::new(Vec::new());
-    serde_json::to_writer(&mut *buffer, body).map_err(|_| BaoError::Encode)?;
-    Ok(Bytes::from_owner(buffer))
+    let mut buffer = RequestBuffer::default();
+    serde_json::to_writer(&mut buffer, body).map_err(|_| BaoError::Encode)?;
+    Ok(Bytes::from_owner(buffer.0))
 }
 
 fn decode<'de, T: Deserialize<'de>>(body: &'de [u8]) -> Result<T> {

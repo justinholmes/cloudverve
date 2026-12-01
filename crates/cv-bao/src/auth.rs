@@ -24,9 +24,13 @@ use crate::{data, decode, encode, BaoError, Result, StatusHandling, Transport};
 
 pub enum AuthMethod {
     AppRole {
+        role_name: String,
         role_id: SecretString,
         /// A mode-0600 file holding a single-use response-wrapping token.
         secret_id_file: PathBuf,
+        /// An optional separate bootstrap token for the role's SecretID lookup endpoint.
+        /// If absent or denied by policy, the wrapped issue response supplies the use count.
+        secret_id_lookup_token: Option<SecretString>,
     },
     Cert {
         /// PEM client certificate chain and PEM private key on disk.
@@ -166,14 +170,14 @@ impl Session {
         }
 
         let mut state = self.lease.lock().await;
-        match state.as_ref() {
-            Some(lease) if Arc::ptr_eq(&lease.token, rejected) => {
-                *state = None;
-                self.replace_with_login(&mut state).await.map(Some)
-            }
-            Some(lease) if lease.usable() => Ok(Some(Arc::clone(&lease.token))),
-            _ => Ok(None),
+        if let Some(lease) = state
+            .as_ref()
+            .filter(|lease| lease.usable() && !Arc::ptr_eq(&lease.token, rejected))
+        {
+            return Ok(Some(Arc::clone(&lease.token)));
         }
+        *state = None;
+        self.replace_with_login(&mut state).await.map(Some)
     }
 
     async fn replace_with_login(
@@ -190,38 +194,16 @@ impl Session {
     async fn login(&self) -> Result<Lease> {
         match &self.method {
             AuthMethod::AppRole {
+                role_name,
                 role_id,
                 secret_id_file,
+                secret_id_lookup_token,
             } => {
-                #[derive(Deserialize)]
-                struct Unwrapped {
-                    secret_id: SecretString,
-                }
-                #[derive(Serialize)]
-                struct Login<'a> {
-                    role_id: &'a str,
-                    secret_id: &'a str,
-                }
-
-                let wrapped = wrapping_token(secret_id_file).await?;
-                let response = self
-                    .transport
-                    .request(
-                        Method::POST,
-                        self.transport.url(["sys", "wrapping", "unwrap"])?,
-                        Some(&wrapped),
-                        None,
-                        StatusHandling::Standard,
-                    )
-                    .await
-                    .map_err(|error| error.error)?;
-                let unwrapped: Unwrapped = data(&response)?;
-                self.authenticate(
-                    ["auth", "approle", "login"],
-                    &Login {
-                        role_id: role_id.expose_secret(),
-                        secret_id: unwrapped.secret_id.expose_secret(),
-                    },
+                self.approle_login(
+                    role_name,
+                    role_id,
+                    secret_id_file,
+                    secret_id_lookup_token.as_ref(),
                 )
                 .await
             }
@@ -236,6 +218,101 @@ impl Session {
                 renew_at: None,
             }),
         }
+    }
+
+    async fn approle_login(
+        &self,
+        role_name: &str,
+        role_id: &SecretString,
+        secret_id_file: &Path,
+        lookup_token: Option<&SecretString>,
+    ) -> Result<Lease> {
+        #[derive(Deserialize)]
+        struct WrappingProperties {
+            creation_path: SecretString,
+        }
+        #[derive(Deserialize)]
+        struct Unwrapped {
+            secret_id: SecretString,
+            secret_id_num_uses: Option<u64>,
+        }
+        #[derive(Deserialize)]
+        struct SecretIdProperties {
+            secret_id_num_uses: Option<u64>,
+        }
+        #[derive(Serialize)]
+        struct SecretId<'a> {
+            secret_id: &'a str,
+        }
+        #[derive(Serialize)]
+        struct Login<'a> {
+            role_id: &'a str,
+            secret_id: &'a str,
+        }
+
+        let creation_path = ["auth", "approle", "role", role_name, "secret-id"];
+        let lookup_url = self
+            .transport
+            .url(creation_path.into_iter().chain(["lookup"]))?;
+        let wrapped = wrapping_token(secret_id_file).await?;
+        let properties: WrappingProperties = self.wrapping_request("lookup", &wrapped).await?;
+        if properties.creation_path.expose_secret() != creation_path.join("/") {
+            return Err(BaoError::UnexpectedWrappingPath);
+        }
+        let unwrapped: Unwrapped = self.wrapping_request("unwrap", &wrapped).await?;
+        drop(wrapped);
+        let secret_id = unwrapped.secret_id.expose_secret();
+
+        let mut uses = unwrapped.secret_id_num_uses;
+        if let Some(token) = lookup_token {
+            let response = self
+                .transport
+                .request(
+                    Method::POST,
+                    lookup_url,
+                    Some(token),
+                    Some(encode(&SecretId { secret_id })?),
+                    StatusHandling::Standard,
+                )
+                .await;
+            match response {
+                Ok(body) => uses = data::<SecretIdProperties>(&body)?.secret_id_num_uses,
+                Err(error) if error.error == BaoError::PermissionDenied => {}
+                Err(error) => return Err(error.error),
+            }
+        }
+        // The issue response records the original limit. A later lookup must not
+        // accept a formerly reusable SecretID with one remaining use.
+        if uses != Some(1) || unwrapped.secret_id_num_uses.is_some_and(|count| count != 1) {
+            return Err(BaoError::SecretIdNotSingleUse);
+        }
+        self.authenticate(
+            ["auth", "approle", "login"],
+            &Login {
+                role_id: role_id.expose_secret(),
+                secret_id,
+            },
+        )
+        .await
+    }
+
+    async fn wrapping_request<T: serde::de::DeserializeOwned>(
+        &self,
+        action: &str,
+        token: &SecretString,
+    ) -> Result<T> {
+        let response = self
+            .transport
+            .request(
+                Method::POST,
+                self.transport.url(["sys", "wrapping", action])?,
+                Some(token),
+                None,
+                StatusHandling::Standard,
+            )
+            .await
+            .map_err(|error| error.error)?;
+        data(&response)
     }
 
     async fn authenticate(&self, path: [&str; 3], body: &impl Serialize) -> Result<Lease> {
@@ -326,33 +403,48 @@ impl Session {
     }
 }
 
+#[cfg(unix)]
 async fn wrapping_token(path: &Path) -> Result<SecretString> {
-    use tokio::io::AsyncReadExt;
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || read_wrapping_token(&path))
+        .await
+        .map_err(|_| BaoError::BootstrapCredential)?
+}
 
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(|_| BaoError::BootstrapCredential)?;
-    let metadata = file
-        .metadata()
-        .await
-        .map_err(|_| BaoError::BootstrapCredential)?;
-    if !metadata.is_file() {
+#[cfg(unix)]
+fn read_wrapping_token(path: &Path) -> Result<SecretString> {
+    use std::{fs::File, io::Read, os::unix::fs::PermissionsExt};
+
+    let mut file = File::open(path).map_err(|_| BaoError::BootstrapCredential)?;
+    let metadata = file.metadata().map_err(|_| BaoError::BootstrapCredential)?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o777 != 0o600 {
         return Err(BaoError::BootstrapCredential);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o777 != 0o600 {
-            return Err(BaoError::BootstrapCredential);
-        }
-    }
-    let mut text = Zeroizing::new(String::new());
-    file.read_to_string(&mut text)
-        .await
+    let len = usize::try_from(metadata.len()).map_err(|_| BaoError::BootstrapCredential)?;
+    let mut text = Zeroizing::new(Vec::new());
+    text.try_reserve_exact(len)
         .map_err(|_| BaoError::BootstrapCredential)?;
-    let token = text.trim();
+    text.resize(len, 0);
+    file.read_exact(&mut text)
+        .map_err(|_| BaoError::BootstrapCredential)?;
+    let mut trailing = Zeroizing::new([0_u8; 1]);
+    if file
+        .read(&mut *trailing)
+        .map_err(|_| BaoError::BootstrapCredential)?
+        != 0
+    {
+        return Err(BaoError::BootstrapCredential);
+    }
+    let token = std::str::from_utf8(&text)
+        .map_err(|_| BaoError::BootstrapCredential)?
+        .trim();
     if token.is_empty() {
         return Err(BaoError::BootstrapCredential);
     }
     Ok(SecretString::from(token))
+}
+
+#[cfg(not(unix))]
+async fn wrapping_token(_path: &Path) -> Result<SecretString> {
+    Err(BaoError::UnsupportedPlatform)
 }
