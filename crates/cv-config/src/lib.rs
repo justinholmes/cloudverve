@@ -28,6 +28,12 @@ pub enum ConfigError {
         var: String,
         message: String,
     },
+    #[error("invalid configuration from {path} or environment overrides {}: {message}", .vars.join(", "))]
+    Ambiguous {
+        path: PathBuf,
+        vars: Vec<String>,
+        message: String,
+    },
 }
 
 /// Applies a TOML file and then environment overrides to `T::default()`.
@@ -39,7 +45,8 @@ pub enum ConfigError {
 /// values take the environment text verbatim. Other values can use TOML syntax.
 ///
 /// If Serde reports an error without a field path after buffering values, the
-/// error lists the environment variables that contributed to that subtree.
+/// error lists the environment variables that contributed to that subtree and
+/// the file path if file values also contributed.
 ///
 /// Use `#[serde(deny_unknown_fields)]` on configuration structs and nested
 /// structs to reject unrecognized fields.
@@ -155,12 +162,17 @@ fn load_with_env<T: DeserializeOwned + Default + Serialize>(
             from_file: path.is_some(),
         },
     })
-    .map_err(|error| match error.origin {
-        Some(Origin::Env(var)) => ConfigError::Env {
-            var,
+    .map_err(|error| match (error.origin, path) {
+        (Some(Origin::Ambiguous(vars)), Some(path)) => ConfigError::Ambiguous {
+            path: path.to_path_buf(),
+            vars,
             message: error.message,
         },
-        Some(Origin::Default) => ConfigError::Parse {
+        (Some(Origin::Env(vars) | Origin::Ambiguous(vars)), _) => ConfigError::Env {
+            var: vars.join(", "),
+            message: error.message,
+        },
+        (Some(Origin::Default), _) => ConfigError::Parse {
             path: None,
             message: error.message,
         },
@@ -173,6 +185,7 @@ struct EnvOverrides<'a> {
     var: Option<&'a str>,
     raw: Option<&'a str>,
     literal: bool,
+    replaces_value: bool,
     children: BTreeMap<String, EnvOverrides<'a>>,
 }
 
@@ -186,6 +199,7 @@ impl<'a> EnvOverrides<'a> {
             .collect();
         Self {
             var: Some(var),
+            replaces_value: !value.is_table(),
             children,
             ..Self::default()
         }
@@ -197,13 +211,26 @@ impl<'a> EnvOverrides<'a> {
             child.collect_vars(vars);
         }
     }
+
+    fn file_values_survive(&self, file: &Table) -> bool {
+        file.iter().any(|(key, value)| {
+            let Some(env) = self.children.get(key) else {
+                return true;
+            };
+            !env.replaces_value
+                && value
+                    .as_table()
+                    .is_some_and(|table| env.file_values_survive(table))
+        })
+    }
 }
 
 #[derive(Debug)]
 enum Origin {
     Default,
     File,
-    Env(String),
+    Env(Vec<String>),
+    Ambiguous(Vec<String>),
 }
 
 // Carry each layer's path alongside the value. An absent origin at a child
@@ -237,7 +264,22 @@ impl<'a> Sources<'a> {
                 Origin::Default
             }
         } else {
-            Origin::Env(vars.into_iter().collect::<Vec<_>>().join(", "))
+            Origin::Env(vars.into_iter().map(str::to_owned).collect())
+        }
+    }
+
+    fn table_origin(self) -> Origin {
+        // Only values that survived the overlay can cause a deferred error.
+        match self.origin() {
+            Origin::Env(vars)
+                if self
+                    .env
+                    .zip(self.file)
+                    .is_some_and(|(env, file)| env.file_values_survive(file)) =>
+            {
+                Origin::Ambiguous(vars)
+            }
+            origin => origin,
         }
     }
 }
@@ -259,11 +301,11 @@ impl de::Error for ValidationError {
 }
 
 impl ValidationError {
-    fn with_source(mut self, sources: Sources<'_>) -> Self {
+    fn with_origin(mut self, origin: impl FnOnce() -> Origin) -> Self {
         // Direct key/value failures get an origin before the enclosing visitor
         // sees them. Buffered errors only have the enclosing table as context.
         if self.origin.is_none() {
-            self.origin = Some(sources.origin());
+            self.origin = Some(origin());
         }
         self
     }
@@ -300,7 +342,7 @@ impl<'de> de::Deserializer<'de> for ConfigValue<'_> {
         match self.value {
             Value::Table(table) => visitor
                 .visit_map(ConfigMap::new(table, self.sources))
-                .map_err(|error| error.with_source(self.sources)),
+                .map_err(|error| error.with_origin(|| self.sources.table_origin())),
             value => value
                 .deserialize_any(visitor)
                 .map_err(ValidationError::custom),
@@ -330,7 +372,7 @@ impl<'de> de::Deserializer<'de> for ConfigValue<'_> {
                     .visit_enum(de::value::MapAccessDeserializer::new(ConfigMap::new(
                         table, sources,
                     )))
-                    .map_err(|error| error.with_source(sources))
+                    .map_err(|error| error.with_origin(|| sources.origin()))
             }
             value => value
                 .deserialize_enum(name, variants, visitor)
@@ -388,7 +430,7 @@ impl<'de> de::MapAccess<'de> for ConfigMap<'_> {
         self.pending = Some(ConfigValue { value, sources });
         seed.deserialize(de::value::StringDeserializer::<ValidationError>::new(key))
             .map(Some)
-            .map_err(|error| error.with_source(sources))
+            .map_err(|error| error.with_origin(|| sources.origin()))
     }
 
     fn next_value_seed<V: de::DeserializeSeed<'de>>(
@@ -401,7 +443,7 @@ impl<'de> de::MapAccess<'de> for ConfigMap<'_> {
             .ok_or_else(|| ValidationError::custom("value is missing"))?;
         let sources = value.sources;
         seed.deserialize(value)
-            .map_err(|error| error.with_source(sources))
+            .map_err(|error| error.with_origin(|| sources.origin()))
     }
 
     fn size_hint(&self) -> Option<usize> {
@@ -567,26 +609,26 @@ mod tests {
         assert!(matches!(error, ConfigError::Env { var, .. } if var == "CV_VOTERS"));
     }
 
+    #[derive(Debug, Default, Deserialize, Serialize)]
+    struct SettingsWithFlatten {
+        meta: FlattenedMeta,
+        name: String,
+    }
+
+    #[derive(Debug, Default, Deserialize, Serialize)]
+    struct FlattenedMeta {
+        data_dir: String,
+        #[serde(flatten)]
+        limits: FlattenedLimits,
+    }
+
+    #[derive(Debug, Default, Deserialize, Serialize)]
+    struct FlattenedLimits {
+        voters: u8,
+    }
+
     #[test]
     fn flatten_error_lists_only_vars_in_its_subtree_when_path_is_missing() {
-        #[derive(Debug, Default, Deserialize, Serialize)]
-        struct SettingsWithFlatten {
-            meta: FlattenedMeta,
-            name: String,
-        }
-
-        #[derive(Debug, Default, Deserialize, Serialize)]
-        struct FlattenedMeta {
-            data_dir: String,
-            #[serde(flatten)]
-            limits: Limits,
-        }
-
-        #[derive(Debug, Default, Deserialize, Serialize)]
-        struct Limits {
-            voters: u8,
-        }
-
         let env = BTreeMap::from([
             ("CV_META__DATA_DIR".to_owned(), "example".to_owned()),
             ("CV_META__VOTERS".to_owned(), "bad".to_owned()),
@@ -596,6 +638,22 @@ mod tests {
         assert!(matches!(
             error,
             ConfigError::Env { var, .. } if var == "CV_META__DATA_DIR, CV_META__VOTERS"
+        ));
+    }
+
+    #[test]
+    fn flatten_bad_file_value_with_unrelated_env_override_is_ambiguous() {
+        let file = ConfigFile::new("[meta]\nvoters = 'bad'\n");
+        let path = file.path();
+        let env = BTreeMap::from([
+            ("CV_META__DATA_DIR".to_owned(), "data".to_owned()),
+            ("CV_NAME".to_owned(), "example".to_owned()),
+        ]);
+        let error = load_with_env::<SettingsWithFlatten>(Some(&path), "CV_", &env).unwrap_err();
+        assert!(matches!(
+            error,
+            ConfigError::Ambiguous { path: error_path, vars, message }
+                if error_path == path && vars == ["CV_META__DATA_DIR"] && message.contains("u8")
         ));
     }
 
