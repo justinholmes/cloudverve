@@ -143,14 +143,18 @@ impl RedbStateMachine {
         Watches::subscribe(self, &self.watches, prefix, from).await
     }
 
+    pub(super) fn watch_bounds(&self) -> io::Result<(Revision, Revision)> {
+        let txn = self.db.begin_read().map_err(io::Error::other)?;
+        let state = StateMeta::read(&txn.open_table(META).map_err(io::Error::other)?)?;
+        Ok((state.floor, state.revision))
+    }
+
     pub(super) fn watch_start(&self, from: Revision) -> Result<Revision, MetaError> {
-        let txn = self.db.begin_read().map_err(storage_error)?;
-        let state = StateMeta::read(&txn.open_table(META).map_err(storage_error)?)
-            .map_err(storage_error)?;
-        if from < state.floor {
-            return Err(MetaError::Compacted { floor: state.floor });
+        let (floor, revision) = self.watch_bounds().map_err(storage_error)?;
+        if from < floor {
+            return Err(MetaError::Compacted { floor });
         }
-        Ok(state.revision)
+        Ok(revision)
     }
 
     pub(super) fn watch_next(

@@ -59,9 +59,12 @@ impl Node {
         config: &MetaConfig,
         listener: TcpListener,
     ) -> Result<Self, MetaError> {
-        if config.rpc_timeout_ms == 0 || config.watch_history == 0 {
+        if config.rpc_timeout_ms == 0
+            || config.watch_history == 0
+            || config.watch_compaction_interval_ms == 0
+        {
             return Err(MetaError::InvalidArgument(
-                "RPC timeout and watch history must be positive".into(),
+                "RPC timeout, watch history and watch compaction interval must be positive".into(),
             ));
         }
         let max_payload_entries = validate_limits(config)?;
@@ -321,10 +324,10 @@ fn not_leader(forward: &ForwardToLeader<TypeConfig>) -> MetaError {
 pub(super) struct Rpc {
     pub(super) raft: MetaRaft,
     pub(super) staged: Arc<IncomingSnapshots>,
+    pub(super) protocol: Arc<RwLock<()>>,
     machine: RedbStateMachine,
     rpc_timeout: Duration,
     max_command_bytes: usize,
-    protocol: Arc<RwLock<()>>,
 }
 
 #[tonic::async_trait]

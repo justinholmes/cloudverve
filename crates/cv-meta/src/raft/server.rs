@@ -143,6 +143,7 @@ where
 {
     let raft = rpc.raft.clone();
     let staged: Arc<IncomingSnapshots> = Arc::clone(&rpc.staged);
+    let protocol = Arc::clone(&rpc.protocol);
     let service = MetaRpcServer::new(rpc)
         .max_decoding_message_size(config.max_rpc_message_bytes)
         .max_encoding_message_size(config.max_rpc_message_bytes);
@@ -177,6 +178,9 @@ where
     let result = tokio::select! {
         result = serve_until_stopped => result.map_err(unavailable),
         () = staged.expire_idle() => unreachable!("snapshot cleanup runs until shutdown"),
+        () = super::watch::compact_history(&raft, &machine, &protocol, &config) => {
+            unreachable!("watch compaction runs until shutdown")
+        }
     };
     connections.force_close();
     machine.close_watches();

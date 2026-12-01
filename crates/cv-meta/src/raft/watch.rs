@@ -5,18 +5,67 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, MutexGuard, PoisonError,
     },
+    time::Duration,
 };
 
 use futures::{stream, StreamExt};
-use tokio::sync::watch;
+use openraft::async_runtime::watch::WatchReceiver;
+use tokio::{
+    sync::{watch, RwLock},
+    time::{sleep, Instant},
+};
 
 use crate::{
     apply::validate_prefix,
     watch::{event_key, event_size, WatchCursor, DEFAULT_WATCH_BUFFER_BYTES},
-    MetaError, Revision, WatchBatch, WatchEvent, WatchStream,
+    MetaConfig, MetaError, Revision, WatchBatch, WatchEvent, WatchStream,
 };
 
-use super::state_machine::RedbStateMachine;
+use super::{
+    blocking,
+    node::{self, MetaRaft},
+    state_machine::RedbStateMachine,
+    Command,
+};
+
+pub(super) async fn compact_history(
+    raft: &MetaRaft,
+    machine: &RedbStateMachine,
+    protocol: &RwLock<()>,
+    config: &MetaConfig,
+) {
+    let interval = Duration::from_millis(config.watch_compaction_interval_ms);
+    let rpc_timeout = Duration::from_millis(config.rpc_timeout_ms);
+    let metrics = raft.metrics();
+    loop {
+        // Pace attempts from completion so a stalled write cannot produce catch-up ticks.
+        sleep(interval).await;
+        {
+            let current = metrics.borrow_watched();
+            if current.current_leader != Some(*raft.node_id())
+                || node::applied_leader(&current).is_none()
+            {
+                continue;
+            }
+        }
+        let local = machine.clone();
+        let Ok((floor, revision)) = blocking(move || local.watch_bounds()).await else {
+            continue;
+        };
+        let target = revision.saturating_sub(config.watch_history);
+        if target > floor {
+            // The local write path fences submission to the leader term. Re-read the
+            // applied floor at the next check even when this attempt has an unknown outcome.
+            let _ = node::write(
+                raft,
+                protocol,
+                Command::Compact { floor: target },
+                Instant::now() + rpc_timeout,
+            )
+            .await;
+        }
+    }
+}
 
 pub(super) struct Watches {
     subscriptions: Mutex<Subscriptions>,
