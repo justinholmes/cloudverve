@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
-use crate::listener::{Listen, TlsFiles};
+use cv_control::{
+    listener::{Listen, TlsFiles},
+    service_tokens::ServiceIdentitySettings,
+};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -103,6 +106,7 @@ pub struct Settings {
     token_ttl_secs: u32,
     secrets: Option<SecretsSettings>,
     registry: Option<crate::nodes::Settings>,
+    service_identity: Option<ServiceIdentitySettings>,
 }
 
 impl Default for Settings {
@@ -119,6 +123,7 @@ impl Default for Settings {
             token_ttl_secs: 900,
             secrets: None,
             registry: None,
+            service_identity: None,
         }
     }
 }
@@ -134,6 +139,7 @@ pub struct Config {
     pub token_ttl_secs: u32,
     pub secrets: Option<SecretsSettings>,
     pub registry: Option<crate::nodes::Settings>,
+    pub service_identity: Option<ServiceIdentitySettings>,
 }
 
 #[derive(Debug, Error)]
@@ -210,6 +216,7 @@ impl TryFrom<Settings> for Config {
             token_ttl_secs: settings.token_ttl_secs,
             secrets: settings.secrets,
             registry: settings.registry,
+            service_identity: settings.service_identity,
         })
     }
 }

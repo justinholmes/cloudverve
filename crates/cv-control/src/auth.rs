@@ -22,6 +22,9 @@ pub struct IamAuth {
 
 fn claims_principal(claims: Claims) -> Option<Principal> {
     let member = claims.access_member()?;
+    if member.references_system_project() || claims.cnf.is_some() {
+        return None;
+    }
     // Only the configured issuer's verified token can attest upstream provenance.
     let provenance = claims
         .cv_federated_issuer

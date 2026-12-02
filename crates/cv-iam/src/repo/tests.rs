@@ -1798,3 +1798,474 @@ async fn clone_delegation_denies_escalation_with_either_grant_added_last() {
         }
     }
 }
+
+#[tokio::test]
+async fn cv_system_reserved_before_tenant_projects() {
+    let repo = IamRepo::new(MemStore::new());
+    let owner = "user:tenant@example.internal".parse().unwrap();
+    let (reserved, created) = tokio::join!(
+        repo.reserve_system_project(),
+        repo.plan_create_project(crate::SYSTEM_PROJECT, Some(&owner)),
+    );
+    reserved.unwrap();
+    assert!(matches!(created, Err(IamError::AlreadyExists(_))));
+    repo.reserve_system_project().await.unwrap();
+    assert_eq!(
+        repo.get_project(crate::SYSTEM_PROJECT).await.unwrap().name,
+        crate::SYSTEM_PROJECT_RESOURCE
+    );
+    assert!(repo
+        .get_iam_policy(crate::SYSTEM_PROJECT_RESOURCE)
+        .await
+        .unwrap()
+        .bindings
+        .is_empty());
+    assert!(repo.delete_project(crate::SYSTEM_PROJECT).await.is_err());
+}
+
+#[tokio::test]
+async fn system_reservation_rejects_tenant_state_on_upgrade() {
+    for key in [
+        super::project_key(crate::SYSTEM_PROJECT),
+        super::tombstone_key(crate::SYSTEM_PROJECT),
+    ] {
+        let repo = IamRepo::new(MemStore::new());
+        let revision = repo
+            .store
+            .put(key.clone(), b"legacy tenant".to_vec(), None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            repo.reserve_system_project().await,
+            Err(IamError::FailedPrecondition(_))
+        ));
+        assert_eq!(
+            repo.store.get(&key).await.unwrap().unwrap().mod_revision,
+            revision
+        );
+    }
+}
+
+#[tokio::test]
+async fn tenants_cannot_bind_or_impersonate_system_principals() {
+    use crate::{AuthorizationContext, ResourceName, SYSTEM_PROJECT, SYSTEM_PROJECT_RESOURCE};
+
+    let repo = account_repo().await;
+    repo.reserve_system_project().await.unwrap();
+    let system = repo
+        .create_service_account(SYSTEM_PROJECT, "controller")
+        .await
+        .unwrap();
+    let member = Member::ServiceAccount {
+        account: system.id(),
+        uid: Some(system.uid.clone()),
+    };
+    let caller = claimed_account(&repo).await;
+    let tenant = repo.get_iam_policy(RESOURCE).await.unwrap();
+    let mixed = viewer_policy(tenant.etag, member.clone());
+    assert!(matches!(
+        repo.set_iam_policy(RESOURCE, mixed).await,
+        Err(IamError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        repo.plan_create_project("another-project", Some(&member))
+            .await,
+        Err(IamError::InvalidArgument(_))
+    ));
+
+    let mut policy = repo.get_iam_policy(SYSTEM_PROJECT_RESOURCE).await.unwrap();
+    policy.bindings.push(Binding {
+        role: "project.owner".into(),
+        members: vec![caller.member().clone()],
+        import_pair: None,
+    });
+    // Even a project-owner grant cannot manage system accounts or bindings.
+    repo.set_iam_policy(SYSTEM_PROJECT_RESOURCE, policy)
+        .await
+        .unwrap();
+    let system_target = ResourceName::parse(&system.name).unwrap();
+    let actions = [
+        "iam:service-accounts.act-as",
+        "iam:service-accounts.mint-access-token",
+        "iam:service-accounts.mint-id-token",
+        "iam:service-accounts.sign-blob",
+        "iam:service-accounts.sign-jwt",
+        "iam:service-account-keys.create",
+        "iam:service-accounts.delete",
+        "iam:service-accounts.disable",
+        "iam:service-accounts.set-policy",
+    ];
+    let (grants, _) = repo
+        .authorize(&caller, system_target, &actions, AuthorizationContext::None)
+        .await
+        .unwrap();
+    assert!(grants.is_empty());
+    assert!(matches!(
+        repo.create_access_key(&system.id()).await,
+        Err(IamError::PermissionDenied(_))
+    ));
+    let policy = repo.get_iam_policy(SYSTEM_PROJECT_RESOURCE).await.unwrap();
+    assert!(matches!(
+        repo.plan_policy_write(&caller, SYSTEM_PROJECT_RESOURCE, policy)
+            .await,
+        Err(IamError::PermissionDenied(_))
+    ));
+
+    // No tenant can register or retire an assignment, even before parsing its fields.
+    let identity = crate::InstanceIdentity {
+        trust: crate::TrustIdentity {
+            region: "region-one".into(),
+            component: crate::ComponentKind::Control,
+            issuer_sha256: "unused".into(),
+        },
+        node_id: "control-one".into(),
+        instance_id: system.uid.clone(),
+        assignment_id: system.uid.clone(),
+    };
+    let spec = crate::InstanceSpec {
+        client_id: "control-one".into(),
+        tls_client_auth_san_dns: "control-one".into(),
+        identity,
+        resources: [crate::ServiceResource::NodeAgent].into(),
+    };
+    assert!(matches!(
+        repo.register_system_instance(&caller, spec, &system.id(), &system.uid)
+            .await,
+        Err(IamError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        repo.retire_system_assignment(&caller, &system.uid).await,
+        Err(IamError::PermissionDenied(_))
+    ));
+}
+
+#[tokio::test]
+async fn system_roles_require_live_explicit_members_and_system_scope() {
+    use crate::{AuthorizationContext, ResourceName, SYSTEM_PROJECT, SYSTEM_PROJECT_RESOURCE};
+
+    let repo = project_repo().await;
+    repo.reserve_system_project().await.unwrap();
+    let system = repo
+        .create_service_account(SYSTEM_PROJECT, "registry")
+        .await
+        .unwrap();
+    let member = Member::ServiceAccount {
+        account: system.id(),
+        uid: Some(system.uid.clone()),
+    };
+    let mut policy = repo.get_iam_policy(SYSTEM_PROJECT_RESOURCE).await.unwrap();
+    let binding = |member| Binding {
+        role: "system.registry".into(),
+        members: vec![member],
+        import_pair: None,
+    };
+    for invalid in [
+        Member::Authenticated,
+        Member::ServiceAccount {
+            account: system.id(),
+            uid: None,
+        },
+        Member::ServiceAccount {
+            account: system.id(),
+            uid: Some("446e656b-31df-4eb8-9ccf-f33ea3f51d85".into()),
+        },
+    ] {
+        policy.bindings = vec![binding(invalid)];
+        assert!(matches!(
+            repo.set_iam_policy(SYSTEM_PROJECT_RESOURCE, policy.clone())
+                .await,
+            Err(IamError::InvalidArgument(_))
+        ));
+    }
+    policy.bindings = vec![binding(member.clone())];
+    assert!(matches!(
+        repo.set_iam_policy(RESOURCE, policy.clone()).await,
+        Err(IamError::InvalidArgument(_))
+    ));
+    repo.disable_service_account(&system.id()).await.unwrap();
+    assert!(matches!(
+        repo.set_iam_policy(SYSTEM_PROJECT_RESOURCE, policy.clone())
+            .await,
+        Err(IamError::InvalidArgument(_))
+    ));
+    repo.enable_service_account(&system.id()).await.unwrap();
+    repo.set_iam_policy(SYSTEM_PROJECT_RESOURCE, policy)
+        .await
+        .unwrap();
+    let principal = Principal::new(member, vec![], Provenance::Native).unwrap();
+    let wanted = [
+        "system:registries.write",
+        "system:registries.manage-leases",
+        "system:commands.ping",
+    ];
+    for target in ["org", RESOURCE, SYSTEM_PROJECT_RESOURCE] {
+        let (grants, _) = repo
+            .authorize(
+                &principal,
+                ResourceName::parse(target).unwrap(),
+                &wanted,
+                AuthorizationContext::None,
+            )
+            .await
+            .unwrap();
+        let expected = if target == SYSTEM_PROJECT_RESOURCE {
+            wanted[..2]
+                .iter()
+                .map(|permission| (*permission).to_string())
+                .collect()
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        assert_eq!(grants, expected, "{target}");
+    }
+}
+
+fn system_seed() -> (crate::SystemBootstrap, crate::SystemControlSeed) {
+    use crate::{
+        ComponentKind, InstanceIdentity, InstanceSpec, ServiceResource, SystemBootstrap,
+        SystemControlSeed, TrustIdentity,
+    };
+    let trust = TrustIdentity {
+        region: "region-one".into(),
+        component: ComponentKind::Control,
+        issuer_sha256: "seed-ca-thumbprint".into(),
+    };
+    let bootstrap = SystemBootstrap {
+        issuer: "https://issuer.example.internal".into(),
+        trust: [trust.clone()].into(),
+    };
+    let seed = SystemControlSeed {
+        account: "controller".into(),
+        instance: InstanceSpec {
+            client_id: "control-one".into(),
+            tls_client_auth_san_dns: "control-one".into(),
+            identity: InstanceIdentity {
+                trust,
+                node_id: "control-one".into(),
+                instance_id: "9d289dc1-589f-4497-9d9c-1b1042b76795".into(),
+                assignment_id: "d2db141e-95c2-42ba-9bc2-aca90970166b".into(),
+            },
+            resources: [ServiceResource::NodeAgent].into(),
+        },
+    };
+    (bootstrap, seed)
+}
+
+#[tokio::test]
+async fn system_bootstrap_reuses_matching_account_and_policy() {
+    use crate::{ServiceResource, SYSTEM_PROJECT, SYSTEM_PROJECT_RESOURCE};
+    let repo = IamRepo::new(MemStore::new());
+    repo.reserve_system_project().await.unwrap();
+    let (bootstrap, seed) = system_seed();
+    let account = repo
+        .create_service_account(SYSTEM_PROJECT, &seed.account)
+        .await
+        .unwrap();
+    let member = Member::ServiceAccount {
+        account: account.id(),
+        uid: Some(account.uid.clone()),
+    };
+    let mut policy = repo.get_iam_policy(SYSTEM_PROJECT_RESOURCE).await.unwrap();
+    for role in ["system.registry", "system.control"] {
+        policy.bindings.push(Binding {
+            role: role.into(),
+            members: vec![member.clone()],
+            import_pair: None,
+        });
+    }
+    let policy = repo
+        .set_iam_policy(SYSTEM_PROJECT_RESOURCE, policy)
+        .await
+        .unwrap();
+    let controls = [seed];
+    repo.bootstrap_system_identity(&bootstrap, &controls)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.get_iam_policy(SYSTEM_PROJECT_RESOURCE).await.unwrap(),
+        policy
+    );
+    assert_eq!(
+        repo.get_service_account(&account.id()).await.unwrap(),
+        account
+    );
+    let claims = repo
+        .authenticate_system_instance(
+            &controls[0].instance.client_id,
+            &controls[0].instance.identity,
+            ServiceResource::NodeAgent,
+            &bootstrap.issuer,
+        )
+        .await
+        .unwrap();
+    assert_eq!(claims.member(), &member);
+    let epoch = repo.authorization_precondition().await.unwrap();
+    repo.bootstrap_system_identity(&bootstrap, &controls)
+        .await
+        .unwrap();
+    assert_eq!(repo.authorization_precondition().await.unwrap(), epoch);
+}
+
+#[tokio::test]
+async fn system_bootstrap_reports_conflicting_accounts_and_stale_policy() {
+    use crate::{SYSTEM_PROJECT, SYSTEM_PROJECT_RESOURCE};
+    let repo = IamRepo::new(MemStore::new());
+    repo.reserve_system_project().await.unwrap();
+    let (bootstrap, seed) = system_seed();
+    let controls = [seed];
+    let account = repo
+        .create_service_account(SYSTEM_PROJECT, &controls[0].account)
+        .await
+        .unwrap();
+    repo.disable_service_account(&account.id()).await.unwrap();
+    let disabled = repo.bootstrap_system_identity(&bootstrap, &controls).await;
+    assert!(
+        matches!(disabled, Err(IamError::FailedPrecondition(message))
+        if message.contains("must be a live, keyless system account"))
+    );
+    repo.enable_service_account(&account.id()).await.unwrap();
+    let mut policy = repo.get_iam_policy(SYSTEM_PROJECT_RESOURCE).await.unwrap();
+    policy.bindings.push(Binding {
+        role: "system.control".into(),
+        members: vec![Member::ServiceAccount {
+            account: account.id(),
+            uid: Some(account.uid.clone()),
+        }],
+        import_pair: None,
+    });
+    repo.set_iam_policy(SYSTEM_PROJECT_RESOURCE, policy)
+        .await
+        .unwrap();
+    repo.delete_service_account(&account.id()).await.unwrap();
+    let replacement = repo
+        .create_service_account(SYSTEM_PROJECT, &controls[0].account)
+        .await
+        .unwrap();
+    assert_ne!(replacement.uid, account.uid);
+    let conflict = repo.bootstrap_system_identity(&bootstrap, &controls).await;
+    assert!(
+        matches!(conflict, Err(IamError::FailedPrecondition(message))
+        if message.contains("system.control binding for cv-system/controller has a different UID"))
+    );
+}
+
+#[tokio::test]
+async fn system_bootstrap_adds_missing_control_binding_without_replacing_policy() {
+    use crate::{SYSTEM_PROJECT, SYSTEM_PROJECT_RESOURCE};
+    let repo = IamRepo::new(MemStore::new());
+    repo.reserve_system_project().await.unwrap();
+    let (bootstrap, seed) = system_seed();
+    let account = repo
+        .create_service_account(SYSTEM_PROJECT, "registry")
+        .await
+        .unwrap();
+    let mut policy = repo.get_iam_policy(SYSTEM_PROJECT_RESOURCE).await.unwrap();
+    let registry = Binding {
+        role: "system.registry".into(),
+        members: vec![Member::ServiceAccount {
+            account: account.id(),
+            uid: Some(account.uid.clone()),
+        }],
+        import_pair: None,
+    };
+    policy.bindings.push(registry.clone());
+    repo.set_iam_policy(SYSTEM_PROJECT_RESOURCE, policy)
+        .await
+        .unwrap();
+    repo.bootstrap_system_identity(&bootstrap, &[seed])
+        .await
+        .unwrap();
+    let policy = repo.get_iam_policy(SYSTEM_PROJECT_RESOURCE).await.unwrap();
+    assert_eq!(policy.bindings.len(), 2);
+    assert_eq!(policy.bindings[0], registry);
+    assert_eq!(policy.bindings[1].role, "system.control");
+}
+
+#[tokio::test]
+async fn command_authorization_requires_the_certificate_nodes_current_assignment() {
+    use crate::{
+        AuthorizationContext, ComponentKind, ResourceName, SYSTEM_PROJECT, SYSTEM_PROJECT_RESOURCE,
+    };
+    let repo = IamRepo::new(MemStore::new());
+    repo.reserve_system_project().await.unwrap();
+    let account = repo
+        .create_service_account(SYSTEM_PROJECT, "agent")
+        .await
+        .unwrap();
+    let member = Member::ServiceAccount {
+        account: account.id(),
+        uid: Some(account.uid.clone()),
+    };
+    let principal = Principal::new(member.clone(), vec![], Provenance::Native).unwrap();
+    let mut policy = repo.get_iam_policy(SYSTEM_PROJECT_RESOURCE).await.unwrap();
+    policy.bindings.push(Binding {
+        role: "system.node-agent".into(),
+        members: vec![member],
+        import_pair: None,
+    });
+    repo.set_iam_policy(SYSTEM_PROJECT_RESOURCE, policy)
+        .await
+        .unwrap();
+
+    let (_, mut seed) = system_seed();
+    seed.instance.identity.trust.component = ComponentKind::NodeAgent;
+    let caller = &seed.instance.identity;
+    let mut other_kind = caller.clone();
+    other_kind.trust.component = ComponentKind::Control;
+    let target = ResourceName::parse(SYSTEM_PROJECT_RESOURCE).unwrap();
+    let wanted = ["system:commands.authorize"];
+    for (context, allowed) in [
+        (AuthorizationContext::None, false),
+        (
+            AuthorizationContext::AuthorizeCommand {
+                caller,
+                target_region: &caller.trust.region,
+                target_node: &caller.node_id,
+                target_assignment_id: &caller.assignment_id,
+            },
+            true,
+        ),
+        (
+            AuthorizationContext::AuthorizeCommand {
+                caller,
+                target_region: "region-two",
+                target_node: &caller.node_id,
+                target_assignment_id: &caller.assignment_id,
+            },
+            false,
+        ),
+        (
+            AuthorizationContext::AuthorizeCommand {
+                caller,
+                target_region: &caller.trust.region,
+                target_node: "different-node",
+                target_assignment_id: &caller.assignment_id,
+            },
+            false,
+        ),
+        (
+            AuthorizationContext::AuthorizeCommand {
+                caller,
+                target_region: &caller.trust.region,
+                target_node: &caller.node_id,
+                target_assignment_id: "8653ed20-be70-4cc5-aaf6-6fa6341185eb",
+            },
+            false,
+        ),
+        (
+            AuthorizationContext::AuthorizeCommand {
+                caller: &other_kind,
+                target_region: &caller.trust.region,
+                target_node: &caller.node_id,
+                target_assignment_id: &caller.assignment_id,
+            },
+            false,
+        ),
+    ] {
+        let (grants, _) = repo
+            .authorize(&principal, target, &wanted, context)
+            .await
+            .unwrap();
+        assert_eq!(grants.contains(wanted[0]), allowed);
+    }
+}

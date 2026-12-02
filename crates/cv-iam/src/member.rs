@@ -101,6 +101,17 @@ fn validate_account(account: &str, uid: Option<&str>) -> Result<(), MemberParseE
 }
 
 impl Member {
+    pub fn is_system_account(&self) -> bool {
+        matches!(self, Self::ServiceAccount { account, .. } | Self::Deleted { account, .. }
+            if account.starts_with("cv-system/"))
+    }
+
+    pub fn references_system_project(&self) -> bool {
+        self.is_system_account()
+            || matches!(self, Self::WorkloadIdentity { project, .. } | Self::ServiceAgent { project, .. }
+                if project == crate::SYSTEM_PROJECT)
+    }
+
     pub(crate) fn is_wildcard(&self) -> bool {
         match self {
             Self::Authenticated => true,

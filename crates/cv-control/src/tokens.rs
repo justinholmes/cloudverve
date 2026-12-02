@@ -12,7 +12,8 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cv_api::ApiError;
-use cv_iam::{IamError, Member};
+use cv_control::service_tokens::has_forwarded_certificate;
+use cv_iam::{IamError, Member, ServiceResource};
 use cv_token::{Claims, SigningKeyProvider, TokenType, VerificationKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,6 +38,9 @@ impl Tokens {
         ttl_secs: u32,
         keys: Arc<dyn SigningKeyProvider>,
     ) -> cv_token::Result<Self> {
+        if ServiceResource::is_internal_audience(&audience) {
+            return Err(cv_token::Error::InvalidClaims);
+        }
         let authority = issuer
             .strip_prefix("https://")
             .ok_or(cv_token::Error::InvalidIssuer)?;
@@ -64,6 +68,15 @@ impl Tokens {
             ttl_secs,
             keys,
         })
+    }
+
+    pub fn signing_keys(&self) -> Arc<dyn SigningKeyProvider> {
+        self.keys.clone()
+    }
+
+    pub fn advertise_mtls(&mut self, endpoint: &Url) -> cv_token::Result<()> {
+        cv_token::advertise_mtls(&mut self.discovery, endpoint)?;
+        cv_token::advertise_mtls(&mut self.oauth_metadata, endpoint)
     }
 }
 
@@ -99,6 +112,7 @@ struct TokenRequest {
     grant_type: String,
     client_id: Option<String>,
     client_secret: Option<String>,
+    resource: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -146,12 +160,18 @@ async fn exchange_token(
     headers: &HeaderMap,
     form: Result<Form<TokenRequest>, FormRejection>,
 ) -> Result<TokenResponse, ApiError> {
+    if has_forwarded_certificate(headers) {
+        return Err(invalid_credentials());
+    }
     let Form(form) =
         form.map_err(|_| ApiError::InvalidArgument("Invalid token request form".into()))?;
     if form.grant_type != "client_credentials" {
         return Err(ApiError::InvalidArgument(
             "grant_type must be client_credentials".into(),
         ));
+    }
+    if form.resource.is_some() {
+        return Err(invalid_credentials());
     }
     let (key_id, secret) = credentials(headers, form).ok_or_else(invalid_credentials)?;
     let principal = auth

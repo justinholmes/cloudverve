@@ -1,3 +1,6 @@
+#[cfg(unix)]
+mod follower;
+
 use std::{
     future::Future,
     task::{Context, Poll, Waker},
@@ -59,6 +62,7 @@ impl Fixture {
             None,
             None,
             None,
+            false,
         );
         Self {
             store,
@@ -82,6 +86,7 @@ impl Fixture {
             None,
             None,
             None,
+            false,
         );
         Self {
             store: self.store.clone(),
@@ -2807,6 +2812,7 @@ async fn control_mounts_kms_routes_with_shared_iam() {
         Some(kms),
         None,
         None,
+        false,
     );
     let path = format!("/v1/projects/{ADMIN_PROJECT}/regions/east/kms/key-rings");
     let response = router
@@ -2865,6 +2871,7 @@ async fn secrets_routes_are_mounted_with_configured_backend() {
         Some(kms),
         Some(secrets.connect(fixture.store.clone(), envelope).unwrap()),
         None,
+        false,
     );
     let path = format!("/v1/projects/{ADMIN_PROJECT}/secrets");
     assert_eq!(
@@ -2931,7 +2938,7 @@ async fn node_routes_require_the_action_permission_at_org() {
         .unwrap();
     let admin = fixture.exchange(&key, &secret).await;
     let registry = Arc::new(RegistryRepo::new(fixture.store.clone(), "region-a").unwrap());
-    let assignment = NodeAssignment::new("region-a", "node-a").unwrap();
+    let assignment = NodeAssignment::legacy("region-a", "node-a").unwrap();
     registry
         .admit(
             &assignment,
@@ -2952,6 +2959,7 @@ async fn node_routes_require_the_action_permission_at_org() {
         None,
         None,
         Some(registry.clone()),
+        false,
     );
 
     let operations = [
@@ -3216,4 +3224,356 @@ async fn network_admin_polls_only_own_firewall_operations() {
         .await
         .unwrap();
     assert!(grants.is_empty());
+}
+
+#[tokio::test]
+async fn discovery_advertises_mtls_service_token_endpoint() {
+    let fixture = Fixture::memory();
+    let endpoint = "https://services.example.internal:8444/v1/token";
+    let mut tokens = Tokens::new(ISSUER.into(), AUDIENCE.into(), 900, fixture.key).unwrap();
+    tokens
+        .advertise_mtls(&url::Url::parse(endpoint).unwrap())
+        .unwrap();
+    let routes = app(
+        fixture.store,
+        fixture.repo,
+        Arc::new(tokens),
+        None,
+        None,
+        None,
+        false,
+    );
+    for path in [
+        "/.well-known/openid-configuration",
+        "/.well-known/oauth-authorization-server",
+    ] {
+        let response = routes
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let metadata = json_body(response).await;
+        assert_eq!(metadata["issuer"], ISSUER);
+        assert_eq!(metadata["jwks_uri"], format!("{ISSUER}/v1/jwks"));
+        assert_eq!(
+            metadata["mtls_endpoint_aliases"]["token_endpoint"],
+            endpoint
+        );
+        assert_eq!(metadata["tls_client_certificate_bound_access_tokens"], true);
+        assert_eq!(
+            metadata["token_endpoint_auth_methods_supported"],
+            json!([
+                "client_secret_post",
+                "client_secret_basic",
+                "tls_client_auth"
+            ])
+        );
+    }
+}
+
+#[tokio::test]
+async fn system_management_requires_org_admin_end_to_end() {
+    let mut fixture = Fixture::memory();
+    let trust = cv_iam::TrustIdentity {
+        region: "region-one".into(),
+        component: cv_iam::ComponentKind::Control,
+        issuer_sha256: cv_token::certificate_thumbprint(b"test-ca"),
+    };
+    fixture
+        .repo
+        .bootstrap_system_identity(
+            &cv_iam::SystemBootstrap {
+                issuer: ISSUER.into(),
+                trust: [trust.clone()].into(),
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    fixture.app = app(
+        fixture.store.clone(),
+        fixture.repo.clone(),
+        fixture.tokens.clone(),
+        None,
+        None,
+        None,
+        true,
+    );
+    let admin = fixture.admin_token().await;
+    let tenant = fixture
+        .account_token("tenant-owner", Some("project.owner"))
+        .await;
+    let create_path = "/v1/projects/cv-system/service-accounts";
+    let account_input = json!({"account_id": "controller", "request_id": Uuid::new_v4()});
+    let denied = fixture
+        .request(
+            Method::POST,
+            create_path,
+            Some(&tenant),
+            Some(account_input.clone()),
+        )
+        .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let created = fixture
+        .request(Method::POST, create_path, Some(&admin), Some(account_input))
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let account = json_body(created).await;
+    let policy = fixture
+        .request(
+            Method::POST,
+            "/v1/projects/cv-system:get-policy",
+            Some(&admin),
+            None,
+        )
+        .await;
+    assert_eq!(policy.status(), StatusCode::OK);
+    let registration = json!({
+        "account": "cv-system/controller",
+        "account_uid": account["uid"],
+        "instance": {
+            "client_id": "controller",
+            "tls_client_auth_san_dns": "control-one",
+            "identity": {
+                "trust": trust,
+                "node_id": "control-one",
+                "instance_id": Uuid::new_v4(),
+                "assignment_id": Uuid::new_v4(),
+            },
+            "resources": ["urn:cloudverve:node-agent"],
+        }
+    });
+    let registrations = "/v1/projects/cv-system/instance-registrations";
+    let retire = format!(
+        "/v1/projects/cv-system/assignments/{}",
+        registration["instance"]["identity"]["assignment_id"]
+            .as_str()
+            .unwrap()
+    );
+    let denied = fixture
+        .request(
+            Method::POST,
+            registrations,
+            Some(&tenant),
+            Some(registration.clone()),
+        )
+        .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let mut secret_client = registration.clone();
+    secret_client["instance"]["client_id"] = json!("cvkaaaaaaaaaaaaaaaaaaaa");
+    let reserved = fixture
+        .request(
+            Method::POST,
+            registrations,
+            Some(&admin),
+            Some(secret_client),
+        )
+        .await;
+    assert_eq!(reserved.status(), StatusCode::BAD_REQUEST);
+    let registered = fixture
+        .request(
+            Method::POST,
+            registrations,
+            Some(&admin),
+            Some(registration.clone()),
+        )
+        .await;
+    assert_eq!(registered.status(), StatusCode::CREATED);
+    let duplicate = fixture
+        .request(
+            Method::POST,
+            registrations,
+            Some(&admin),
+            Some(registration),
+        )
+        .await;
+    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+    let denied = fixture
+        .request(Method::DELETE, &retire, Some(&tenant), None)
+        .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let retired = fixture
+        .request(Method::DELETE, &retire, Some(&admin), None)
+        .await;
+    assert_eq!(retired.status(), StatusCode::NO_CONTENT);
+
+    let keys = "/v1/projects/cv-system/service-accounts/controller/keys";
+    let denied = fixture
+        .request(
+            Method::POST,
+            keys,
+            Some(&admin),
+            Some(json!({"request_id": Uuid::new_v4()})),
+        )
+        .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn org_admin_cannot_self_grant_secrets_accessor_via_cv_system() {
+    let fixture = Fixture::memory();
+    fixture.repo.reserve_system_project().await.unwrap();
+    let admin = fixture.admin_token().await;
+    let mut policy = fixture
+        .repo
+        .get_iam_policy("projects/cv-system")
+        .await
+        .unwrap();
+    policy.bindings.push(Binding {
+        role: "secrets.accessor".into(),
+        members: vec!["sa:first-project/admin".parse().unwrap()],
+        import_pair: None,
+    });
+    let response = fixture
+        .request(
+            Method::POST,
+            "/v1/projects/cv-system:set-policy",
+            Some(&admin),
+            Some(json!({ "policy": policy, "request_id": Uuid::new_v4() })),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(fixture
+        .repo
+        .get_iam_policy("projects/cv-system")
+        .await
+        .unwrap()
+        .bindings
+        .is_empty());
+}
+
+#[tokio::test]
+async fn retried_delete_is_idempotent_and_never_retires_replacement() {
+    use cv_registry::{
+        AssignmentRevocations, DrainState, NodeAssignment, OperatorFields, RegistryRepo,
+    };
+
+    const NODES: &str = "/v1/org/nodes";
+    const NODE_URL: &str = "/v1/org/nodes/worker-one";
+    const NODE: &str = "worker-one";
+    const REGION: &str = "region-one";
+    let mut fixture = Fixture::memory();
+    fixture.bootstrap().await;
+    let registry = Arc::new(RegistryRepo::new(fixture.store.clone(), REGION).unwrap());
+    fixture.app = app(
+        fixture.store.clone(),
+        fixture.repo.clone(),
+        fixture.tokens.clone(),
+        None,
+        None,
+        Some(registry.clone()),
+        false,
+    );
+    let mut policy = fixture.repo.get_iam_policy("org").await.unwrap();
+    let viewer = "user:viewer@example.internal";
+    let operator = "user:operator@example.internal";
+    for (role, member) in [("org.node-viewer", viewer), ("org.node-admin", operator)] {
+        policy.bindings.push(Binding {
+            role: role.into(),
+            members: vec![member.parse().unwrap()],
+            import_pair: None,
+        });
+    }
+    fixture.repo.set_iam_policy("org", policy).await.unwrap();
+    let mint = |subject| {
+        cv_token::mint(
+            fixture.key.as_ref(),
+            &Claims::new(ISSUER, subject, AUDIENCE),
+            TokenType::Access,
+        )
+        .unwrap()
+    };
+    let viewer = mint(viewer);
+    let operator = mint(operator);
+    let assignment_id = Uuid::new_v4();
+    let replacement_id = Uuid::new_v4();
+    let old = NodeAssignment::new(REGION, NODE, assignment_id).unwrap();
+    let replacement = NodeAssignment::new(REGION, NODE, replacement_id).unwrap();
+    let fields = OperatorFields {
+        zone: "zone-one".into(),
+        roles: vec![cv_registry::Role::Compute],
+        labels: Default::default(),
+        schedulable: true,
+        drain: DrainState::None,
+    };
+    registry.admit(&old, fields.clone()).await.unwrap();
+
+    let get = fixture
+        .request(Method::GET, NODE_URL, Some(&viewer), None)
+        .await;
+    assert_eq!(get.status(), StatusCode::OK);
+    let observed = json_body(get).await["record"]["assignment"]["assignment_id"].clone();
+    assert_eq!(observed, assignment_id.to_string());
+    let list = fixture
+        .request(Method::GET, NODES, Some(&viewer), None)
+        .await;
+    assert_eq!(list.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(list).await["nodes"][0]["record"]["assignment"]["assignment_id"],
+        observed
+    );
+    let delete_url = format!("{NODE_URL}?assignment_id={}", observed.as_str().unwrap());
+    assert_eq!(
+        fixture
+            .request(Method::DELETE, &delete_url, Some(&viewer), None)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let missing = fixture
+        .request(Method::DELETE, NODE_URL, Some(&operator), None)
+        .await;
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json_body(missing).await["error"]["status"],
+        "INVALID_ARGUMENT"
+    );
+
+    let initial = fixture
+        .request(Method::DELETE, &delete_url, Some(&operator), None)
+        .await;
+    assert_eq!(initial.status(), StatusCode::NO_CONTENT);
+    assert!(
+        AssignmentRevocations::is_revoked(fixture.store.as_ref(), &old)
+            .await
+            .unwrap()
+    );
+    registry.admit(&replacement, fields).await.unwrap();
+    let before = fixture.store.range(b"", usize::MAX).await.unwrap();
+    let wrong = format!("{NODE_URL}?assignment_id={}", Uuid::new_v4());
+    let mismatch = fixture
+        .request(Method::DELETE, &wrong, Some(&operator), None)
+        .await;
+    assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json_body(mismatch).await["error"]["status"],
+        "FAILED_PRECONDITION"
+    );
+    let other_node = format!("{NODES}/worker-two?assignment_id={assignment_id}");
+    let mismatch = fixture
+        .request(Method::DELETE, &other_node, Some(&operator), None)
+        .await;
+    assert_eq!(
+        json_body(mismatch).await["error"]["status"],
+        "FAILED_PRECONDITION"
+    );
+    let replay = fixture
+        .request(Method::DELETE, &delete_url, Some(&operator), None)
+        .await;
+    assert_eq!(replay.status(), initial.status());
+    assert_eq!(fixture.store.range(b"", usize::MAX).await.unwrap(), before);
+    assert_eq!(
+        registry.get(NODE).await.unwrap().unwrap().record.assignment,
+        replacement
+    );
+    assert!(!registry
+        .is_assignment_retired(replacement_id)
+        .await
+        .unwrap());
+    assert!(
+        !AssignmentRevocations::is_revoked(fixture.store.as_ref(), &replacement)
+            .await
+            .unwrap()
+    );
 }

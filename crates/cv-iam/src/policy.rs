@@ -59,6 +59,10 @@ pub enum PolicyError {
     InvalidScope(String),
     #[error("wildcard members are forbidden for role {0}")]
     WildcardMember(String),
+    #[error("system roles require an explicit UID-bound system service account")]
+    SystemRoleMember,
+    #[error("tenant policies cannot reference system principals")]
+    SystemPrincipal,
     #[error("invalid import job and target key pair")]
     InvalidImportPair,
     #[error("invalid member for role {role}: {source}")]
@@ -94,7 +98,7 @@ impl Policy {
                 if !role
                     .scopes
                     .iter()
-                    .any(|scope| scope.matches(target.kind(), binding.import_pair.is_some()))
+                    .any(|scope| scope.matches(target, binding.import_pair.is_some()))
                 {
                     return Err(PolicyError::InvalidScope(binding.role.clone()));
                 }
@@ -107,6 +111,7 @@ impl Policy {
                 }
             }
 
+            let system_role = role.name.starts_with("system.");
             let requires_explicit = target.is_some_and(|name| name.kind() == ResourceKind::Org)
                 || role
                     .permissions
@@ -123,6 +128,20 @@ impl Policy {
                             role: binding.role.clone(),
                             source,
                         })?;
+                if system_role
+                    && !(member.is_system_account()
+                        && matches!(member, Member::ServiceAccount { uid: Some(_), .. }))
+                {
+                    return Err(PolicyError::SystemRoleMember);
+                }
+                if member.references_system_project()
+                    && target.is_some_and(|target| {
+                        target.kind() != ResourceKind::Org
+                            && target.project() != Some(crate::SYSTEM_PROJECT)
+                    })
+                {
+                    return Err(PolicyError::SystemPrincipal);
+                }
                 if requires_explicit && member.is_wildcard() {
                     return Err(PolicyError::WildcardMember(binding.role.clone()));
                 }

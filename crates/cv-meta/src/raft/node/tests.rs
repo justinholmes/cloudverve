@@ -1680,3 +1680,29 @@ async fn watch_batch(node: u64, step: &str, watch: &mut crate::WatchStream) -> c
         .unwrap_or_else(|| panic!("node {node}, {step}: watch ended"));
     check(node, step, item)
 }
+
+#[tokio::test]
+async fn leader_local_metadata_requires_election_and_reads_applied_state() {
+    let root = tempfile::tempdir().unwrap();
+    let certs = Certificates::new(root.path(), "leader-local-ca");
+    let cfg = local_config(root.path(), &certs, 1);
+    let node = super::Node::start_with_incoming(&cfg, cfg.listen, |_, _, _| {
+        Ok(stream::pending::<
+            Result<server::Connection<DuplexStream>, io::Error>,
+        >())
+    })
+    .await
+    .unwrap();
+    let store = RaftStore::from_node(node);
+    let local = store.leader_local();
+    let key = b"service-identity-bootstrap";
+    assert!(store.get(key).await.unwrap().is_none());
+    assert!(store.is_local_leader());
+    local.put(key.to_vec(), vec![1], None).await.unwrap();
+    let authoritative = local.get(key).await.unwrap().unwrap();
+    let applied = store.applied_entry(key).unwrap().unwrap();
+    assert_eq!(applied.mod_revision, authoritative.mod_revision);
+    assert_eq!(applied.value, vec![1]);
+    drop(local);
+    store.shutdown().await.unwrap();
+}

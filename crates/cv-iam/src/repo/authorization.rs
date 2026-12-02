@@ -52,14 +52,45 @@ impl AuthorizationPolicies<'_> {
         replacement: Option<(ResourceName<'_>, &Policy)>,
     ) -> BTreeSet<String> {
         let policies: Vec<_> = self.policy_bindings(replacement).collect();
-        scoped_permissions(
+        let mut grants = scoped_permissions(
             principal,
             self.target,
             &policies,
             wanted,
             context,
             self.root_bound,
-        )
+        );
+        if self.target.project() == Some(SYSTEM_PROJECT) {
+            let org_admin = self.is_org_admin_with_policy(principal, replacement);
+            for permission in wanted.iter().copied() {
+                if org_admin && system_management_permission(self.target.kind(), permission) {
+                    grants.insert(permission.into());
+                } else if !org_admin && system_account_mutation(permission) {
+                    grants.remove(permission);
+                }
+            }
+        }
+        grants
+    }
+
+    fn is_org_admin(&self, principal: &Principal) -> bool {
+        self.is_org_admin_with_policy(principal, None)
+    }
+
+    fn is_org_admin_with_policy(
+        &self,
+        principal: &Principal,
+        replacement: Option<(ResourceName<'_>, &Policy)>,
+    ) -> bool {
+        self.policy_bindings(replacement).any(|(scope, policy)| {
+            scope.kind() == ResourceKind::Org
+                && policy.version == Policy::VERSION
+                && policy.bindings.iter().any(|binding| {
+                    binding.role == ORGANIZATION_ADMIN
+                        && binding.import_pair.is_none()
+                        && binding.members.contains(principal.member())
+                })
+        })
     }
 
     fn policy_bindings<'a>(
@@ -194,7 +225,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         let policies = self.authorization_policies(target).await?;
         let granted = policies.policies.iter().any(|(scope, policy)| {
             policy.version == Policy::VERSION
-                && role.scopes.iter().any(|s| s.matches(scope.kind(), false))
+                && role.scopes.iter().any(|s| s.matches(*scope, false))
                 && policy.bindings.iter().any(|binding| {
                     binding.role == role_name
                         && binding.import_pair.is_none()
@@ -315,7 +346,12 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         let write_policies = self.authorization_policies(write_scope).await?;
         self.live_principal_preconditions(principal).await?;
         let ctx = AuthorizationContext::None;
-        if !write_policies.grants(principal, &[set], ctx).contains(set) {
+        let allowed = if target.project() == Some(SYSTEM_PROJECT) {
+            write_policies.is_org_admin(principal)
+        } else {
+            write_policies.grants(principal, &[set], ctx).contains(set)
+        };
+        if !allowed {
             return Err(denied());
         }
         let policies = if write_scope == target {
@@ -349,6 +385,9 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
                     })
                 });
         for &(name, member, pair) in additions {
+            if name.starts_with("system.") && policies.is_org_admin(principal) {
+                continue;
+            }
             let delegated = role(name).ok_or(IamError::Internal)?;
             let grants: Vec<_> = delegated
                 .grants
@@ -784,4 +823,38 @@ fn delegation_gate(permission: &str) -> Option<&'static str> {
 
 fn denied() -> IamError {
     IamError::PermissionDenied("Permission denied".into())
+}
+
+fn system_account_mutation(permission: &str) -> bool {
+    matches!(
+        permission,
+        "iam:service-accounts.create"
+            | "iam:service-accounts.update"
+            | "iam:service-accounts.disable"
+            | "iam:service-accounts.enable"
+            | "iam:service-accounts.delete"
+            | "iam:service-accounts.set-policy"
+            | "iam:policies.set"
+    )
+}
+
+fn system_management_permission(kind: ResourceKind, permission: &str) -> bool {
+    match kind {
+        ResourceKind::Project => matches!(
+            permission,
+            "projects:projects.get"
+                | "projects:projects.list"
+                | "iam:policies.get"
+                | "iam:policies.set"
+                | "iam:service-accounts.create"
+                | "iam:service-accounts.list"
+        ),
+        ResourceKind::ServiceAccount => {
+            matches!(
+                permission,
+                "iam:service-accounts.get" | "iam:service-accounts.get-policy"
+            ) || system_account_mutation(permission)
+        }
+        _ => false,
+    }
 }

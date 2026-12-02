@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use cv_iam::resource::valid_id;
 use cv_node_inventory::Inventory;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::repo::RegistryError;
@@ -11,25 +12,80 @@ pub use cv_node_inventory::Role;
 
 /// The immutable identity assigned to a node by an operator.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(from = "StoredAssignment")]
 pub struct NodeAssignment {
     region: String,
     node_id: String,
+    assignment_id: Uuid,
+}
+
+#[derive(Deserialize)]
+struct StoredAssignment {
+    region: String,
+    node_id: String,
+    assignment_id: Option<Uuid>,
+}
+
+impl From<StoredAssignment> for NodeAssignment {
+    fn from(stored: StoredAssignment) -> Self {
+        let assignment_id = stored
+            .assignment_id
+            .unwrap_or_else(|| legacy_assignment_id(&stored.region, &stored.node_id));
+        Self {
+            region: stored.region,
+            node_id: stored.node_id,
+            assignment_id,
+        }
+    }
+}
+
+fn legacy_assignment_id(region: &str, node_id: &str) -> Uuid {
+    let digest = Sha256::digest(format!(
+        "cloudverve:legacy-node-assignment/{region}/{node_id}"
+    ));
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
 }
 
 impl NodeAssignment {
+    /// Recovers the fixed assignment for an original node-name fabric credential.
+    pub fn legacy(
+        region: impl Into<String>,
+        node_id: impl Into<String>,
+    ) -> Result<Self, RegistryError> {
+        let region = region.into();
+        let node_id = node_id.into();
+        let assignment_id = legacy_assignment_id(&region, &node_id);
+        Self::new(region, node_id, assignment_id)
+    }
+
+    pub(crate) fn is_legacy(&self) -> bool {
+        self.assignment_id == legacy_assignment_id(&self.region, &self.node_id)
+    }
+
+    /// The assignment UUID must match the value covered by the instance certificate.
     pub fn new(
         region: impl Into<String>,
         node_id: impl Into<String>,
+        assignment_id: Uuid,
     ) -> Result<Self, RegistryError> {
         let assignment = Self {
             region: region.into(),
             node_id: node_id.into(),
+            assignment_id,
         };
         if !valid_id(&assignment.region) {
             return Err(RegistryError::InvalidRegion);
         }
         validate_node_id(&assignment.node_id)?;
         Ok(assignment)
+    }
+
+    pub fn assignment_id(&self) -> Uuid {
+        self.assignment_id
     }
 
     pub fn region(&self) -> &str {

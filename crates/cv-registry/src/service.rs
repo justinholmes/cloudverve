@@ -6,6 +6,7 @@ use cv_fabric::{
     transport::{parse_address, BoundPeer, MAX_MESSAGE_BYTES},
     CredentialKind,
 };
+use cv_iam::resource::valid_uuid;
 use cv_meta::{MetaError, MetaStore};
 use cv_node_inventory::{Inventory, MAX_INVENTORY_BYTES};
 use tonic::{Request, Response, Status};
@@ -32,7 +33,7 @@ pub struct RegistryService<S: MetaStore + ?Sized> {
 #[allow(clippy::result_large_err)]
 impl<S: MetaStore + ?Sized> RegistryService<S> {
     pub fn new(node_id: String, repo: Arc<RegistryRepo<S>>) -> Result<Self, RegistryError> {
-        NodeAssignment::new(repo.region(), &node_id)?;
+        crate::model::validate_node_id(&node_id)?;
         Ok(Self { node_id, repo })
     }
 
@@ -42,10 +43,23 @@ impl<S: MetaStore + ?Sized> RegistryService<S> {
             .max_encoding_message_size(MAX_MESSAGE_BYTES)
     }
 
+    fn assignment_for(&self, node_id: &str, id: Option<&str>) -> Result<NodeAssignment, Status> {
+        match id {
+            Some(id) if valid_uuid(id) => {
+                let id = id
+                    .parse()
+                    .map_err(|_| Status::unauthenticated("invalid assignment UUID"))?;
+                NodeAssignment::new(self.repo.region(), node_id, id)
+            }
+            Some(_) => return Err(Status::unauthenticated("invalid assignment UUID")),
+            None => NodeAssignment::legacy(self.repo.region(), node_id),
+        }
+        .map_err(registry_status)
+    }
+
     async fn assignment(&self, peer: BoundPeer) -> Result<NodeAssignment, Status> {
         peer.require_kind(CredentialKind::Node)?;
-        let assignment =
-            NodeAssignment::new(self.repo.region(), peer.node_id()).map_err(registry_status)?;
+        let assignment = self.assignment_for(peer.node_id(), peer.assignment_id()?.as_deref())?;
         if self
             .repo
             .credential_revoked(&assignment)
@@ -64,6 +78,11 @@ impl<S: MetaStore + ?Sized> RegistryService<S> {
             .record(assignment.node_id())
             .await
             .map_err(registry_status)?;
+        if record.assignment != *assignment {
+            return Err(Status::permission_denied(
+                "certificate assignment is not current",
+            ));
+        }
         Ok(Observation {
             generation: record.agent.map_or(0, |agent| agent.generation),
             region: record.assignment.region().to_owned(),
@@ -195,9 +214,12 @@ impl<S: MetaStore + ?Sized + 'static> Registry for RegistryService<S> {
             .await?;
         let check = request.into_inner();
         let denied = || Status::permission_denied("command eligibility could not be established");
+        let caller = self
+            .assignment_for(&check.caller_node_id, check.caller_assignment_id.as_deref())
+            .map_err(|_| denied())?;
         let roles = match self
             .repo
-            .command_roles(&check.caller_node_id, &target, check.target_generation)
+            .command_roles(&caller, &target, check.target_generation)
             .await
         {
             Ok(Some(roles)) => roles,

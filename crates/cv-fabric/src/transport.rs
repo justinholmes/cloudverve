@@ -21,7 +21,7 @@ use tonic::{
     Request, Status,
 };
 use tower::service_fn;
-use x509_parser::parse_x509_certificate;
+use x509_parser::{oid_registry::OID_X509_SERIALNUMBER, parse_x509_certificate};
 
 use crate::{authorize_peer, peer_certificates, ClientTls, CredentialKind, PeerIdentity};
 
@@ -182,6 +182,23 @@ impl BoundPeer {
 
     pub fn chain(&self) -> &[CertificateDer<'static>] {
         &self.chain
+    }
+
+    /// Returns the optional assignment identifier signed in the leaf subject.
+    pub fn assignment_id(&self) -> Result<Option<String>, Status> {
+        let invalid = || Status::unauthenticated("invalid fabric certificate assignment");
+        let (_, cert) = parse_x509_certificate(self.chain[0].as_ref()).map_err(|_| invalid())?;
+        let mut attributes = cert.subject().iter_by_oid(&OID_X509_SERIALNUMBER);
+        let Some(attribute) = attributes.next() else {
+            return Ok(None);
+        };
+        if attributes.next().is_some() {
+            return Err(invalid());
+        }
+        attribute
+            .as_str()
+            .map(|id| Some(id.to_owned()))
+            .map_err(|_| invalid())
     }
 
     pub fn deadline(&self) -> Instant {

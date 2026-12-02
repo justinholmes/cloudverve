@@ -126,6 +126,7 @@ impl Commands {
         let check = CommandCheck {
             caller_node_id: peer.node_id().into(),
             target_generation: generation,
+            caller_assignment_id: peer.assignment_id()?,
         };
         let target = timeout_at(
             peer.deadline(),

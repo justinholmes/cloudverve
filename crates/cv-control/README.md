@@ -108,6 +108,101 @@ to metadata lookup, state size, caching, and Raft load. The public
 metadata endpoints are `/.well-known/openid-configuration`,
 `/.well-known/oauth-authorization-server`, and `/v1/jwks`.
 
+## Service identity
+
+The controller reserves `cv-system` at startup before it serves project creation.
+An existing tenant project or tombstone for that ID prevents startup.
+
+Enable service token issuance with the `service_identity` settings. Bind this
+listener on a dedicated TCP endpoint that terminates mTLS at the controller.
+The advertised HTTPS URL must have the path `/v1/token`. All replicas use the
+same issuer, issuing CA identities, and initial control registrations. Direct
+exchange traffic to the Raft leader in the certificate's region. Set
+`registry_region` to the region served by the controller's MetaStore. The
+issuer checks the signed assignment UUID against that region's registry.
+A replica that cannot obtain fresh authoritative state returns HTTP 503.
+
+```toml
+[service_identity]
+listen = "192.0.2.10:8444"
+endpoint = "https://services.example.internal:8444/v1/token"
+registry_region = "region-one"
+
+[service_identity.tls]
+cert = "/etc/cloudverve/tls/services-chain.pem"
+key = "/etc/cloudverve/tls/services-key.pem"
+
+[[service_identity.issuing_cas]]
+region = "region-one"
+component = "control"
+cert = "/etc/cloudverve/pki/region-one-control-ca.pem"
+
+[[service_identity.controls]]
+account = "controller"
+
+[service_identity.controls.instance]
+client_id = "control-one"
+tls_client_auth_san_dns = "control-one"
+resources = ["urn:cloudverve:node-agent"]
+
+[service_identity.controls.instance.identity]
+node_id = "control-one"
+instance_id = "9d289dc1-589f-4497-9d9c-1b1042b76795"
+assignment_id = "d2db141e-95c2-42ba-9bc2-aca90970166b"
+
+[service_identity.controls.instance.identity.trust]
+region = "region-one"
+component = "control"
+issuer_sha256 = "<base64url SHA-256 of the issuing CA certificate DER, without padding>"
+```
+
+Provision each instance's key and leaf under the configured issuing CA for its
+region and component. Use the fabric CN and DNS SAN profile, TLS client
+authentication, and CA-signed subject attributes `organizationalUnitName`
+for the component, `uid` (OID `0.9.2342.19200300.100.1.1`) for the instance
+UUID, and `serialNumber` for the assignment UUID. Use separate issuing keys
+for different trust domains and component kinds. Keep instance keys and
+their issuance and renewal credentials isolated. The supported component
+kinds are `control`, `node-agent`, `registry`, and `meta-client`.
+
+For service token exchange, present the registered leaf and send exactly
+one `client_id` and `resource` with `grant_type=client_credentials`. The endpoint
+uses TLS client authentication and rejects secrets and forwarded certificate
+headers. The metadata alias identifies this endpoint. A controller can also
+exchange its credential using the in-process `ServiceTokens::issue_in_process`
+API. Both paths enforce the account UID and credential epoch, assignment,
+issuing CA, and registration's resource allowlist.
+
+| Resource URI | Access-token audience |
+| --- | --- |
+| `urn:cloudverve:registry` | `cv:registry` |
+| `urn:cloudverve:node-agent` | `cv:node-agent` |
+| `urn:cloudverve:meta` | `cv:meta` |
+| `urn:cloudverve:control` | `cv:control` |
+
+An organization administrator creates system accounts and grants roles using
+the IAM routes. To register an instance, POST to
+`/v1/projects/cv-system/instance-registrations` with the same `instance`
+fields shown above, the `account` in `cv-system/name` form, and `account_uid`.
+DELETE `/v1/projects/cv-system/assignments/{assignment}` retires an assignment.
+Use a fresh client ID, instance UUID, and assignment UUID for each replacement.
+Bootstrap applies the initial registrations and grants once. It preserves
+matching accounts and existing policy grants and stops on conflicts such as
+a disabled seed account or a stale UID in its `system.control` binding.
+
+For the configured region, `GET /v1/org/nodes` and `GET /v1/org/nodes/{node}`
+return each node's UUID in `record.assignment.assignment_id`. Use that UUID
+in `DELETE /v1/org/nodes/{node}?assignment_id={uuid}`. Node reads and deletion
+require the matching `org:nodes.*` permission at `org`. A successful delete
+can be replayed with the same UUID after the node name is reused. An
+unretired UUID that differs from the current assignment returns
+`FAILED_PRECONDITION`. Operator node routes can run on any healthy Raft
+replica. Followers use the leader's read barrier and forward writes.
+
+Run `cargo test --offline -p cv-control --bin cv-control node_routes_work_on_follower -- --ignored`
+on the controller or another host with TCP loopback access. The test starts
+a two-node Raft cluster to exercise actual follower reads and writes.
+
 ## IAM requests
 
 Mutation request IDs are UUIDs. POST and PATCH accept `request_id` in the

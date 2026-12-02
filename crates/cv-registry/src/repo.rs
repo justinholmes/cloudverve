@@ -40,6 +40,10 @@ pub enum RegistryError {
     NotAdmitted,
     #[error("node assignment is retired")]
     Retired,
+    #[error("assignment UUID does not match the node")]
+    AssignmentMismatch,
+    #[error("authorization or node record changed")]
+    AuthorizationChanged,
     #[error("node has no registration")]
     NotRegistered,
     #[error("registration generation differs from current generation {current}")]
@@ -54,8 +58,6 @@ pub enum RegistryError {
     RegistrationTooLarge { bytes: usize, limit: usize },
     #[error("registration lease expired")]
     LeaseExpired,
-    #[error("registry authorization or node record changed")]
-    AuthorizationChanged,
     #[error("system clock is before the Unix epoch")]
     Clock(#[from] std::time::SystemTimeError),
     #[error("invalid inventory: {0}")]
@@ -68,9 +70,9 @@ pub enum RegistryError {
     Store(#[from] MetaError),
 }
 
-/// Plans durable deny-list writes for all credentials issued to an assignment.
+/// Plans additional PKI deny-list writes for the credentials issued to an assignment.
 pub trait PkiRevocation: Send + Sync {
-    /// Return writes to the PKI-owned keys in the same MetaStore. Planning must be
+    /// Return writes to additional PKI-owned keys in the same MetaStore. Planning must be
     /// side-effect free and safe to repeat. Credential checks must consult the
     /// committed fence on every use, including on existing fabric connections.
     fn revocation_ops(
@@ -79,30 +81,8 @@ pub trait PkiRevocation: Send + Sync {
     ) -> Result<Vec<Op>, Box<dyn Error + Send + Sync>>;
 }
 
-/// Durable deny-list for the regional assignment, shared by its credentials.
+/// Durable PKI revocation fence shared by the credentials for an assignment.
 pub struct AssignmentRevocations;
-
-impl PkiRevocation for AssignmentRevocations {
-    fn revocation_ops(
-        &self,
-        assignment: &NodeAssignment,
-    ) -> Result<Vec<Op>, Box<dyn Error + Send + Sync>> {
-        Ok(vec![Op::Put {
-            key: revocation_key(assignment),
-            value: vec![],
-            lease: None,
-        }])
-    }
-}
-
-fn revocation_key(assignment: &NodeAssignment) -> Vec<u8> {
-    format!(
-        "pki/node-revocations/{}/{}",
-        assignment.region(),
-        assignment.node_id()
-    )
-    .into_bytes()
-}
 
 impl AssignmentRevocations {
     pub async fn is_revoked<S: MetaStore + ?Sized>(
@@ -113,12 +93,30 @@ impl AssignmentRevocations {
     }
 }
 
+fn revocation_key(assignment: &NodeAssignment) -> Vec<u8> {
+    if assignment.is_legacy() {
+        return format!(
+            "pki/node-revocations/{}/{}",
+            assignment.region(),
+            assignment.node_id()
+        )
+        .into_bytes();
+    }
+    format!(
+        "pki/node-revocations/{}/{}",
+        assignment.region(),
+        assignment.assignment_id(),
+    )
+    .into_bytes()
+}
+
 /// Internal repository for one region. The calling service authorizes operator
 /// operations and supplies authenticated assignments for agent operations.
 pub struct RegistryRepo<S: MetaStore + ?Sized> {
     store: Arc<S>,
     region: String,
     lease_ttl_s: u32,
+    pki: Option<Arc<dyn PkiRevocation>>,
 }
 
 impl<S: MetaStore + ?Sized> RegistryRepo<S> {
@@ -131,6 +129,7 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
             store,
             region,
             lease_ttl_s: DEFAULT_LEASE_TTL_S,
+            pki: None,
         })
     }
 
@@ -140,6 +139,12 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
         }
         self.lease_ttl_s = ttl_s;
         Ok(self)
+    }
+
+    /// Add backend-specific revocation writes to the mandatory assignment fence.
+    pub fn with_pki_revocation(mut self, pki: Arc<dyn PkiRevocation>) -> Self {
+        self.pki = Some(pki);
+        self
     }
 
     pub async fn admit(
@@ -156,22 +161,29 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
             operator,
             registration: None,
         };
-        let write = keys.put_node(&node)?;
-        let result = self
-            .store
-            .txn(
-                vec![
-                    Compare::Missing(keys.node),
-                    Compare::Missing(keys.retired.clone()),
-                ],
-                vec![write],
-                vec![],
-            )
-            .await?;
-        if result.succeeded {
+        let id = assignment.assignment_id();
+        let retired = self.retirement_key(id);
+        let key = format!("node-assignments/{}/{id}", self.region).into_bytes();
+        let mut compares = vec![
+            Compare::Missing(keys.node.clone()),
+            Compare::Missing(retired.clone()),
+            Compare::Missing(key.clone()),
+        ];
+        if assignment.is_legacy() {
+            compares.push(Compare::Missing(keys.legacy_retired.clone()));
+        }
+        let ops = vec![
+            keys.put_node(&node)?,
+            Op::Put {
+                key,
+                value: serde_json::to_vec(assignment)?,
+                lease: None,
+            },
+        ];
+        if self.store.txn(compares, ops, vec![]).await?.succeeded {
             return Ok(());
         }
-        if self.store.get(&keys.retired).await?.is_some() {
+        if self.is_retired(assignment).await? {
             return Err(RegistryError::Retired);
         }
         Err(RegistryError::AlreadyAdmitted)
@@ -187,7 +199,7 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
     ) -> Result<u64, RegistryError> {
         let keys = self.assignment_keys(assignment)?;
         let inventory = request.inventory.to_json()?;
-        let result_key = keys.registration_result(request.request_id);
+        let result_key = keys.registration_result(assignment, request.request_id);
         let mut fingerprint = Sha256::new();
         fingerprint.update(serde_json::to_vec(&(
             request.expected_generation,
@@ -196,7 +208,7 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
         fingerprint.update(Sha256::digest(&inventory));
         let fingerprint = fingerprint.finalize().into();
         loop {
-            let (mut node, compare) = self.load_node(&keys).await?;
+            let (mut node, compare) = self.load_assignment(assignment, &keys).await?;
             if let Some(entry) = self.store.get(&result_key).await? {
                 let result: RegistrationResult = serde_json::from_slice(&entry.value)?;
                 if result.fingerprint == fingerprint {
@@ -207,7 +219,7 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
             let current = node.registration.as_ref().map_or(0, |r| r.agent.generation);
             if request.expected_generation != current {
                 // Retirement can remove the results after the node read above.
-                if self.store.get(&keys.retired).await?.is_some() {
+                if self.is_retired(assignment).await? {
                     return Err(RegistryError::Retired);
                 }
                 return Err(RegistryError::StaleGeneration { current });
@@ -283,7 +295,7 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
     ) -> Result<u32, RegistryError> {
         let keys = self.assignment_keys(assignment)?;
         loop {
-            let (lease, compare) = self.load_session(&keys, generation).await?;
+            let (lease, compare) = self.load_session(assignment, &keys, generation).await?;
             if let Some(ttl_s) = self
                 .store
                 .lease_keepalive_if(lease, compare)
@@ -304,7 +316,7 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
         let keys = self.assignment_keys(assignment)?;
         let bytes = inventory.to_json()?;
         loop {
-            let (lease, compare) = self.load_session(&keys, generation).await?;
+            let (lease, compare) = self.load_session(assignment, &keys, generation).await?;
             let result = self
                 .store
                 .txn(
@@ -337,16 +349,17 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
     /// target's live registration. Check both in one committed view.
     pub(crate) async fn command_roles(
         &self,
-        caller: &str,
+        caller: &NodeAssignment,
         target: &NodeAssignment,
         target_generation: u64,
     ) -> Result<Option<Vec<Role>>, RegistryError> {
-        let (caller, caller_compare) = self.load_node(&NodeKeys::new(caller)?).await?;
+        let caller_keys = self.assignment_keys(caller)?;
+        let (caller, caller_compare) = self.load_assignment(caller, &caller_keys).await?;
         if !caller.operator.roles.contains(&Role::Control) {
             return Ok(None);
         }
         let keys = self.assignment_keys(target)?;
-        let (target, target_compare) = self.load_node(&keys).await?;
+        let (target, target_compare) = self.load_assignment(target, &keys).await?;
         if target
             .registration
             .as_ref()
@@ -378,7 +391,7 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
         generation: u64,
     ) -> Result<bool, RegistryError> {
         let keys = self.assignment_keys(assignment)?;
-        let (_, compare) = self.load_session(&keys, generation).await?;
+        let (_, compare) = self.load_session(assignment, &keys, generation).await?;
         Ok(self
             .store
             .txn(
@@ -429,35 +442,74 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
         .await
     }
 
-    /// Commits retirement, the PKI deny-list writes and removal of node keys and
-    /// registration results at the same revision. Repeating deletion succeeds.
-    pub async fn delete(
+    /// Retires the original node-name assignment used by fabric credentials
+    /// issued before assignment UUIDs. A replacement always needs its own UUID.
+    pub async fn delete_legacy_fenced(
         &self,
         node_id: &str,
-        pki: &dyn PkiRevocation,
+        authorization: &[Compare],
     ) -> Result<(), RegistryError> {
-        self.delete_fenced(node_id, pki, &[]).await
+        let assignment = NodeAssignment::legacy(&self.region, node_id)?;
+        self.delete_fenced(node_id, assignment.assignment_id(), authorization)
+            .await
+    }
+
+    /// Commits retirement, the PKI fence and node removal at the same revision.
+    /// Replays for the same node and retired UUID return the original success.
+    pub async fn delete(&self, node_id: &str, assignment_id: Uuid) -> Result<(), RegistryError> {
+        self.delete_fenced(node_id, assignment_id, &[]).await
     }
 
     pub async fn delete_fenced(
         &self,
         node_id: &str,
-        pki: &dyn PkiRevocation,
+        assignment_id: Uuid,
         authorization: &[Compare],
     ) -> Result<(), RegistryError> {
         let keys = NodeKeys::new(node_id)?;
+        let retirement = self.retirement_key(assignment_id);
+        if assignment_id == NodeAssignment::legacy(&self.region, node_id)?.assignment_id()
+            && self
+                .replay_retirement(&keys.legacy_retired, node_id, assignment_id)
+                .await?
+        {
+            return Ok(());
+        }
         loop {
-            let (node, compare) = match self.load_node(&keys).await {
-                Ok(loaded) => loaded,
-                Err(RegistryError::Retired) => return Ok(()),
-                Err(error) => return Err(error),
+            let current = self.read_node(&keys).await?;
+            // Read the UUID fence after the node. A committed deletion can be
+            // replayed even when the node name has already been reassigned.
+            if self
+                .replay_retirement(&retirement, node_id, assignment_id)
+                .await?
+            {
+                return Ok(());
+            }
+            let (node, compare) = current.ok_or(RegistryError::NotAdmitted)?;
+            if node.assignment.assignment_id() != assignment_id {
+                return Err(RegistryError::AssignmentMismatch);
+            }
+            let mut ops = match &self.pki {
+                Some(pki) => pki
+                    .revocation_ops(&node.assignment)
+                    .map_err(RegistryError::PkiRevocation)?,
+                None => Vec::new(),
             };
-            let mut ops = pki
-                .revocation_ops(&node.assignment)
-                .map_err(RegistryError::PkiRevocation)?;
+            if node.assignment.is_legacy() {
+                ops.push(Op::Put {
+                    key: keys.legacy_retired.clone(),
+                    value: serde_json::to_vec(&node.assignment)?,
+                    lease: None,
+                });
+            }
             ops.extend([
                 Op::Put {
-                    key: keys.retired.clone(),
+                    key: revocation_key(&node.assignment),
+                    value: vec![],
+                    lease: None,
+                },
+                Op::Put {
+                    key: retirement.clone(),
                     value: serde_json::to_vec(&node.assignment)?,
                     lease: None,
                 },
@@ -471,16 +523,20 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
                     prefix: keys.registration_results.clone(),
                 },
             ]);
-            if self
-                .store
-                .txn(with_authorization(compare, authorization), ops, vec![])
-                .await?
-                .succeeded
-            {
+            let mut compares = vec![compare, Compare::Missing(retirement.clone())];
+            compares.extend_from_slice(authorization);
+            if self.store.txn(compares, ops, vec![]).await?.succeeded {
                 return Ok(());
             }
             if !authorization.is_empty() {
-                return Err(RegistryError::AuthorizationChanged);
+                return if self
+                    .replay_retirement(&retirement, node_id, assignment_id)
+                    .await?
+                {
+                    Ok(())
+                } else {
+                    Err(RegistryError::AuthorizationChanged)
+                };
             }
         }
     }
@@ -492,10 +548,57 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
         Ok(AssignmentRevocations::is_revoked(self.store.as_ref(), assignment).await?)
     }
 
-    /// Checks the durable assignment fence for credential verification.
+    /// Checks the durable fence for the given assignment.
     pub async fn is_retired(&self, assignment: &NodeAssignment) -> Result<bool, RegistryError> {
         let keys = self.assignment_keys(assignment)?;
-        Ok(self.store.get(&keys.retired).await?.is_some())
+        if self
+            .is_assignment_retired(assignment.assignment_id())
+            .await?
+        {
+            return Ok(true);
+        }
+        if assignment.is_legacy() {
+            return self
+                .replay_retirement(
+                    &keys.legacy_retired,
+                    assignment.node_id(),
+                    assignment.assignment_id(),
+                )
+                .await;
+        }
+        Ok(false)
+    }
+
+    async fn replay_retirement(
+        &self,
+        key: &[u8],
+        node_id: &str,
+        assignment_id: Uuid,
+    ) -> Result<bool, RegistryError> {
+        let Some(entry) = self.store.get(key).await? else {
+            return Ok(false);
+        };
+        let retired: NodeAssignment = serde_json::from_slice(&entry.value)?;
+        if retired.node_id() != node_id
+            || retired.region() != self.region
+            || retired.assignment_id() != assignment_id
+        {
+            return Err(RegistryError::AssignmentMismatch);
+        }
+        Ok(true)
+    }
+
+    /// Check the regional retirement fence for a certificate's signed assignment UUID.
+    pub async fn is_assignment_retired(&self, assignment_id: Uuid) -> Result<bool, RegistryError> {
+        Ok(self
+            .store
+            .get(&self.retirement_key(assignment_id))
+            .await?
+            .is_some())
+    }
+
+    fn retirement_key(&self, assignment_id: Uuid) -> Vec<u8> {
+        format!("node-assignments-retired/{}/{assignment_id}", self.region).into_bytes()
     }
 
     pub async fn get(&self, node_id: &str) -> Result<Option<NodeStatus>, RegistryError> {
@@ -552,12 +655,41 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
         Ok(node)
     }
 
+    async fn read_node(
+        &self,
+        keys: &NodeKeys,
+    ) -> Result<Option<(StoredNode, Compare)>, RegistryError> {
+        let Some(entry) = self.store.get(&keys.node).await? else {
+            return Ok(None);
+        };
+        let node = self.decode_node(&entry)?;
+        Ok(Some((
+            node,
+            Compare::ModRevision(entry.key, entry.mod_revision),
+        )))
+    }
+
     async fn load_node(&self, keys: &NodeKeys) -> Result<(StoredNode, Compare), RegistryError> {
-        if let Some(entry) = self.store.get(&keys.node).await? {
-            let node = self.decode_node(&entry)?;
-            return Ok((node, Compare::ModRevision(entry.key, entry.mod_revision)));
+        if let Some(loaded) = self.read_node(keys).await? {
+            return Ok(loaded);
         }
-        if self.store.get(&keys.retired).await?.is_some() {
+        if self.store.get(&keys.legacy_retired).await?.is_some() {
+            return Err(RegistryError::Retired);
+        }
+        Err(RegistryError::NotAdmitted)
+    }
+
+    async fn load_assignment(
+        &self,
+        assignment: &NodeAssignment,
+        keys: &NodeKeys,
+    ) -> Result<(StoredNode, Compare), RegistryError> {
+        if let Some(loaded) = self.read_node(keys).await? {
+            if loaded.0.assignment == *assignment {
+                return Ok(loaded);
+            }
+        }
+        if self.is_retired(assignment).await? {
             return Err(RegistryError::Retired);
         }
         Err(RegistryError::NotAdmitted)
@@ -565,10 +697,11 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
 
     async fn load_session(
         &self,
+        assignment: &NodeAssignment,
         keys: &NodeKeys,
         generation: u64,
     ) -> Result<(LeaseId, Compare), RegistryError> {
-        let (node, compare) = self.load_node(keys).await?;
+        let (node, compare) = self.load_assignment(assignment, keys).await?;
         let registration = node.registration.ok_or(RegistryError::NotRegistered)?;
         let current = registration.agent.generation;
         if generation != current {
@@ -585,7 +718,10 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
     ) -> Result<(), RegistryError> {
         let keys = NodeKeys::new(node_id)?;
         loop {
-            let (mut node, compare) = self.load_node(&keys).await?;
+            let (mut node, compare) = self
+                .read_node(&keys)
+                .await?
+                .ok_or(RegistryError::NotAdmitted)?;
             update(&mut node.operator);
             let result = self
                 .store
@@ -673,8 +809,8 @@ struct NodeKeys {
     children: Vec<u8>,
     alive: Vec<u8>,
     inventory: Vec<u8>,
-    retired: Vec<u8>,
     registration_results: Vec<u8>,
+    legacy_retired: Vec<u8>,
 }
 
 impl NodeKeys {
@@ -685,14 +821,24 @@ impl NodeKeys {
             children: format!("{node}/").into_bytes(),
             alive: format!("{node}/alive").into_bytes(),
             inventory: format!("{node}/inventory").into_bytes(),
-            retired: format!("nodes-retired/{node_id}").into_bytes(),
             registration_results: format!("node-registrations/{node_id}/").into_bytes(),
+            legacy_retired: format!("nodes-retired/{node_id}").into_bytes(),
             node: node.into_bytes(),
         })
     }
 
-    fn registration_result(&self, request_id: Uuid) -> Vec<u8> {
+    fn registration_result(&self, assignment: &NodeAssignment, request_id: Uuid) -> Vec<u8> {
         let mut key = self.registration_results.clone();
+        if !assignment.is_legacy() {
+            key.extend_from_slice(
+                assignment
+                    .assignment_id()
+                    .hyphenated()
+                    .encode_lower(&mut Uuid::encode_buffer())
+                    .as_bytes(),
+            );
+            key.push(b'/');
+        }
         key.extend_from_slice(
             request_id
                 .hyphenated()

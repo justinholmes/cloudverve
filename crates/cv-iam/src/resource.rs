@@ -52,6 +52,7 @@ fn permission_templates(permission: &str) -> &'static [ResourceKind] {
     };
     match resource {
         "org:nodes" | "org:policies" => &[Org],
+        "system:nodes" | "system:commands" | "system:registries" => &[Project],
         "projects:projects" | "iam:policies" | "iam:roles" | "compute:zones" => &[Project],
         "compute:networks" if matches!(verb, "create" | "list") => &[Project],
         "compute:firewalls" if matches!(verb, "create" | "list") => &[Project],

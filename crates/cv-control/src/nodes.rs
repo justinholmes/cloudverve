@@ -1,7 +1,10 @@
 use std::{error::Error, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
-    extract::{rejection::PathRejection, Path, State},
+    extract::{
+        rejection::{PathRejection, QueryRejection},
+        Path, Query, State,
+    },
     http::StatusCode,
     middleware,
     routing::get,
@@ -10,25 +13,24 @@ use axum::{
 use cv_api::{
     auth::authenticate, authorize, ApiError, AuthenticatedPrincipal, PolicySource, TokenVerifier,
 };
+use cv_control::listener::TlsFiles;
 use cv_fabric::transport;
-use cv_iam::ORGANIZATION_ROOT;
+use cv_iam::{resource::valid_uuid, ORGANIZATION_ROOT};
 use cv_meta::MetaStore;
 use cv_registry::{
-    service::RegistryService, AssignmentRevocations, NodeStatus, RegistryError, RegistryRepo,
-    DEFAULT_LEASE_TTL_S,
+    service::RegistryService, NodeStatus, RegistryError, RegistryRepo, DEFAULT_LEASE_TTL_S,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tonic::transport::Server;
-
-use crate::listener::TlsFiles;
+use uuid::Uuid;
 
 pub type RegionalRegistry = Arc<RegistryRepo<dyn MetaStore>>;
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    region: String,
+    pub region: String,
     node_id: String,
     listen: SocketAddr,
     trust_roots: PathBuf,
@@ -169,20 +171,44 @@ async fn node_action(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+struct DeleteNode {
+    assignment_id: Option<String>,
+}
+
 async fn delete(
     State(state): State<Arc<Nodes>>,
     Extension(caller): Extension<AuthenticatedPrincipal>,
     path: Result<Path<String>, PathRejection>,
+    query: Result<Query<DeleteNode>, QueryRejection>,
 ) -> Result<StatusCode, ApiError> {
     let authorization = state
         .policies
         .authorize_mutation(&caller, ORGANIZATION_ROOT, "org:nodes.delete")
         .await?;
-    state
-        .repo
-        .delete_fenced(&node_id(path)?, &AssignmentRevocations, &authorization)
-        .await
-        .map_err(api_error)?;
+    let node = node_id(path)?;
+    let invalid = || ApiError::InvalidArgument("A canonical assignment_id UUID is required".into());
+    let Query(request) = query.map_err(|_| invalid())?;
+    if let Some(id) = request.assignment_id {
+        if !valid_uuid(&id) {
+            return Err(invalid());
+        }
+        let assignment = Uuid::parse_str(&id).map_err(|_| invalid())?;
+        state
+            .repo
+            .delete_fenced(&node, assignment, &authorization)
+            .await
+            .map_err(api_error)?;
+    } else {
+        state
+            .repo
+            .delete_legacy_fenced(&node, &authorization)
+            .await
+            .map_err(|error| match error {
+                RegistryError::AssignmentMismatch => invalid(),
+                error => api_error(error),
+            })?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -197,6 +223,7 @@ fn api_error(error: RegistryError) -> ApiError {
         RegistryError::NotAdmitted | RegistryError::Retired => {
             ApiError::NotFound("Node not found".into())
         }
+        RegistryError::AssignmentMismatch => ApiError::FailedPrecondition(error.to_string()),
         RegistryError::AuthorizationChanged => {
             ApiError::Aborted("Authorization or node record changed".into())
         }
