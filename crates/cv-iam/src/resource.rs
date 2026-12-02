@@ -18,6 +18,8 @@ pub enum ResourceKind {
     SecretVersion,
     Operation,
     OrgOperation,
+    Network,
+    Firewall,
 }
 
 impl ResourceKind {
@@ -33,6 +35,7 @@ impl ResourceKind {
                 KeyVersion => Key.within(scope),
                 Key => KeyRing.within(scope),
                 SecretVersion => Secret.within(scope),
+                Network | Firewall => Project.within(scope),
                 ServiceAccount | Vm | Disk | Bucket | KeyRing | ImportJob | Secret | Operation => {
                     Project.within(scope)
                 }
@@ -49,8 +52,11 @@ fn permission_templates(permission: &str) -> &'static [ResourceKind] {
     };
     match resource {
         "org:nodes" | "org:policies" => &[Org],
-        "projects:projects" | "iam:policies" | "iam:roles" | "compute:firewalls"
-        | "compute:networks" | "compute:zones" => &[Project],
+        "projects:projects" | "iam:policies" | "iam:roles" | "compute:zones" => &[Project],
+        "compute:networks" if matches!(verb, "create" | "list") => &[Project],
+        "compute:firewalls" if matches!(verb, "create" | "list") => &[Project],
+        "compute:networks" => &[Network],
+        "compute:firewalls" => &[Firewall],
         "iam:service-accounts" => &[ServiceAccount],
         "iam:service-account-keys" => &[ServiceAccount, ServiceAccountKey],
         "compute:vms" => &[Vm],
@@ -78,7 +84,11 @@ pub(crate) fn permission_in_scope(permission: &str, scope: ResourceKind) -> bool
 }
 
 pub(crate) fn permission_at_target(permission: &str, target: ResourceKind) -> bool {
-    if target == ResourceKind::Project && !permission.starts_with("compute:disks.") {
+    if target == ResourceKind::Project
+        && !permission.starts_with("compute:disks.")
+        && !permission.starts_with("compute:networks.")
+        && !permission.starts_with("compute:firewalls.")
+    {
         permission_in_scope(permission, target)
     } else {
         permission_templates(permission).contains(&target)
@@ -119,6 +129,8 @@ impl<'a> ResourceName<'a> {
                     {
                         DiskSnapshot
                     }
+                    ["networks", network] if valid_id(network) => Network,
+                    ["firewalls", firewall] if valid_id(firewall) => Firewall,
                     ["buckets", bucket] if valid_id(bucket) => Bucket,
                     ["regions", region, "kms", "key-rings", ring]
                         if valid_id(region) && valid_id(ring) =>
@@ -203,6 +215,14 @@ impl<'a> ResourceName<'a> {
             (parent.kind != ResourceKind::Org).then_some(parent)
         })
     }
+}
+
+/// Metadata key for the live network record. Its JSON object carries the canonical `name`.
+pub fn network_key(network: ResourceName<'_>) -> Result<Vec<u8>, InvalidResource> {
+    if network.kind() != ResourceKind::Network {
+        return Err(InvalidResource);
+    }
+    Ok(format!("/compute/{}", network.as_str()).into_bytes())
 }
 
 pub fn valid_id(value: &str) -> bool {

@@ -3020,3 +3020,200 @@ async fn node_routes_require_the_action_permission_at_org() {
             .unwrap()
     );
 }
+
+#[tokio::test]
+async fn network_admin_polls_only_own_firewall_operations() {
+    use cv_api::{FirewallMutationKind, OperationAccess, Operations};
+    use cv_iam::ResourceName;
+
+    let fixture = Fixture::memory();
+    fixture.repo.create_project(ADMIN_PROJECT).await.unwrap();
+    fixture.repo.create_project("other-project").await.unwrap();
+    let network_admin = "compute.network-admin";
+    let (key, secret) = fixture
+        .account_credentials("network-admin", Some(network_admin))
+        .await;
+    let submitter = fixture
+        .repo
+        .verify_access_key(&key, &secret)
+        .await
+        .unwrap()
+        .stable_identity();
+    let bearer = fixture.exchange(&key, &secret).await;
+    let peer = fixture.account_token("peer", Some(network_admin)).await;
+    let viewer = fixture
+        .account_token("viewer", Some("project.viewer"))
+        .await;
+
+    let operations = Operations::new(fixture.store.clone());
+    let firewall = format!("projects/{ADMIN_PROJECT}/firewalls/default-ingress");
+    for kind in [
+        FirewallMutationKind::Create,
+        FirewallMutationKind::Update,
+        FirewallMutationKind::Delete,
+    ] {
+        let plan = operations
+            .plan_create_firewall(
+                OperationAccess {
+                    target: firewall.clone(),
+                    submitter: submitter.clone(),
+                    firewall_mutation: kind,
+                },
+                None,
+            )
+            .unwrap();
+        assert!(
+            fixture
+                .store
+                .txn(plan.compares, plan.ops, vec![])
+                .await
+                .unwrap()
+                .succeeded
+        );
+        let path = format!("/v1/{}", plan.result.name);
+        for (caller, status) in [
+            (&bearer, StatusCode::OK),
+            (&peer, StatusCode::FORBIDDEN),
+            (&viewer, StatusCode::OK),
+        ] {
+            let response = fixture
+                .request(Method::GET, &path, Some(caller), None)
+                .await;
+            assert_eq!(response.status(), status);
+            if status == StatusCode::OK {
+                let public = json_body(response).await;
+                assert_eq!(public, serde_json::to_value(&plan.result).unwrap());
+            }
+        }
+    }
+
+    let generic = operations
+        .create(
+            &firewall,
+            Some(json!({
+                "firewall_mutation": "update", "submitter": submitter,
+            })),
+        )
+        .await
+        .unwrap();
+    let path = format!("/v1/{}", generic.name);
+    assert_eq!(
+        fixture
+            .request(Method::GET, &path, Some(&bearer), None)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        fixture
+            .request(Method::GET, &path, Some(&viewer), None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    let foreign = operations
+        .plan_create_firewall(
+            OperationAccess {
+                target: "projects/other-project/firewalls/default-ingress".into(),
+                submitter: submitter.clone(),
+                firewall_mutation: FirewallMutationKind::Delete,
+            },
+            None,
+        )
+        .unwrap();
+    assert!(
+        fixture
+            .store
+            .txn(foreign.compares, foreign.ops, vec![])
+            .await
+            .unwrap()
+            .succeeded
+    );
+    let path = format!("/v1/{}", foreign.result.name);
+    assert_eq!(
+        fixture
+            .request(Method::GET, &path, Some(&bearer), None)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let original = operations
+        .plan_create_firewall(
+            OperationAccess {
+                target: firewall.clone(),
+                submitter,
+                firewall_mutation: FirewallMutationKind::Update,
+            },
+            None,
+        )
+        .unwrap();
+    assert!(
+        fixture
+            .store
+            .txn(original.compares, original.ops, vec![])
+            .await
+            .unwrap()
+            .succeeded
+    );
+    operations
+        .update(
+            &original.result.name,
+            None,
+            cv_api::OperationUpdate::Succeeded(json!({})),
+        )
+        .await
+        .unwrap();
+    let account = format!("{ADMIN_PROJECT}/network-admin");
+    fixture.repo.delete_service_account(&account).await.unwrap();
+    let replacement = fixture
+        .account_token("network-admin", Some(network_admin))
+        .await;
+    let path = format!("/v1/{}", original.result.name);
+    assert_eq!(
+        fixture
+            .request(Method::GET, &path, Some(&bearer), None)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        fixture
+            .request(Method::GET, &path, Some(&replacement), None)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        fixture
+            .request(Method::GET, &path, Some(&viewer), None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    let iam = auth::IamAuth {
+        repo: fixture.repo.clone(),
+        tokens: fixture.tokens.clone(),
+    };
+    let replacement = cv_api::TokenVerifier::verify(&iam, &replacement)
+        .await
+        .unwrap();
+    let replacement_uid = replacement.as_iam_principal().unwrap().stable_identity();
+    let (grants, _) = fixture
+        .repo
+        .authorize(
+            &replacement.as_iam_principal().unwrap(),
+            ResourceName::parse(&original.result.name).unwrap(),
+            &["operations:operations.get"],
+            cv_iam::AuthorizationContext::FirewallOperation {
+                target: ResourceName::parse("projects/other-project/firewalls/default-ingress")
+                    .unwrap(),
+                submitter: &replacement_uid,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(grants.is_empty());
+}

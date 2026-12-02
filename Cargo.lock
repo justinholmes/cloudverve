@@ -590,6 +590,7 @@ dependencies = [
  "futures",
  "hyper-util",
  "prost",
+ "prost-build",
  "protoc-bin-vendored",
  "rcgen",
  "rustls",
@@ -682,6 +683,18 @@ dependencies = [
  "tonic-prost-build",
  "tracing",
  "turmoil",
+]
+
+[[package]]
+name = "cv-net"
+version = "0.1.0"
+dependencies = [
+ "cv-iam",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "uuid",
 ]
 
 [[package]]

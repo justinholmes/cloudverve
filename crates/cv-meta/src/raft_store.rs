@@ -297,7 +297,7 @@ impl RaftStore {
 
     async fn propose_until(&self, command: Command, until: Instant) -> CommandResult {
         command.validate_client()?;
-        crate::raft::network::check_command_size(&command, self.node.max_command_bytes)?;
+        command.check_size(self.max_command_bytes())?;
         let command = &command;
         self.route_to_leader(until, "write", |id, peer| async move {
             if id == self.node_id {
@@ -526,24 +526,7 @@ impl MetaStore for RaftStore {
         failure: Vec<Op>,
     ) -> Result<TxnResult, MetaError> {
         crate::apply::validate_txn(&compares, &success, &failure)?;
-        let command = if compares
-            .iter()
-            .any(|compare| matches!(compare, Compare::BeforeDeadline(_)))
-        {
-            Command::TimedTxn {
-                compares,
-                success,
-                failure,
-                // Reserve the largest encoded timestamp. The leader overwrites this value.
-                as_of_ms: u64::MAX,
-            }
-        } else {
-            Command::Txn {
-                compares,
-                success,
-                failure,
-            }
-        };
+        let command = Command::transaction(compares, success, failure);
         match self.propose(command).await? {
             CommandResponse::Txn(result) => Ok(result),
             response => Err(unexpected(response)),

@@ -2,7 +2,7 @@ use cv_meta::MetaStore;
 
 use crate::{
     eval::{account_impersonation, delegation_grants, scoped_permissions},
-    resource::permission_in_scope,
+    resource::{network_key, permission_in_scope},
     role,
     roles::{Condition, RoleGrant},
     AuthorizationContext, ImportPair, Provenance,
@@ -22,6 +22,11 @@ const ASSUMPTION_PERMISSIONS: &[&str] = &[
 const CLONE_CREATE: &str = "compute:disks.create";
 const CLONE_SOURCE: &str = "compute:disks.use-snapshot";
 
+#[derive(Deserialize)]
+struct StoredNetwork<'a> {
+    name: &'a str,
+}
+
 struct AuthorizationPolicies<'a> {
     target: ResourceName<'a>,
     policies: Vec<(ResourceName<'a>, Policy)>,
@@ -36,11 +41,17 @@ impl AuthorizationPolicies<'_> {
         wanted: &[&str],
         context: AuthorizationContext<'_>,
     ) -> BTreeSet<String> {
-        let policies: Vec<_> = self
-            .policies
-            .iter()
-            .map(|(name, policy)| (*name, policy))
-            .collect();
+        self.grants_with_policy(principal, wanted, context, None)
+    }
+
+    fn grants_with_policy(
+        &self,
+        principal: &Principal,
+        wanted: &[&str],
+        context: AuthorizationContext<'_>,
+        replacement: Option<(ResourceName<'_>, &Policy)>,
+    ) -> BTreeSet<String> {
+        let policies: Vec<_> = self.policy_bindings(replacement).collect();
         scoped_permissions(
             principal,
             self.target,
@@ -51,18 +62,38 @@ impl AuthorizationPolicies<'_> {
         )
     }
 
+    fn policy_bindings<'a>(
+        &'a self,
+        replacement: Option<(ResourceName<'a>, &'a Policy)>,
+    ) -> impl Iterator<Item = (ResourceName<'a>, &'a Policy)> + 'a {
+        self.policies.iter().map(move |(scope, policy)| {
+            let policy = replacement
+                .filter(|(target, _)| target == scope)
+                .map_or(policy, |(_, replacement)| replacement);
+            (*scope, policy)
+        })
+    }
+
     fn delegation_grants<'a>(
         &'a self,
         principal: &'a Principal,
         delegating: bool,
     ) -> Vec<(RoleGrant, Option<&'a ImportPair>)> {
-        self.policies
-            .iter()
+        self.delegation_grants_with_policy(principal, delegating, None)
+    }
+
+    fn delegation_grants_with_policy<'a>(
+        &'a self,
+        principal: &'a Principal,
+        delegating: bool,
+        replacement: Option<(ResourceName<'a>, &'a Policy)>,
+    ) -> Vec<(RoleGrant, Option<&'a ImportPair>)> {
+        self.policy_bindings(replacement)
             .flat_map(|(scope, policy)| {
                 delegation_grants(
                     principal,
                     self.target,
-                    *scope,
+                    scope,
                     policy,
                     self.root_bound,
                     delegating,
@@ -71,14 +102,14 @@ impl AuthorizationPolicies<'_> {
             .collect()
     }
 
-    fn replace(&mut self, target: ResourceName<'_>, proposed: &Policy) {
-        if let Some((_, policy)) = self.policies.iter_mut().find(|(scope, _)| *scope == target) {
-            *policy = proposed.clone();
-        }
-    }
-
-    fn has_grant(&self, principal: &Principal, permission: &str, delegating: bool) -> bool {
-        self.delegation_grants(principal, delegating)
+    fn has_grant(
+        &self,
+        principal: &Principal,
+        permission: &str,
+        delegating: bool,
+        replacement: Option<(ResourceName<'_>, &Policy)>,
+    ) -> bool {
+        self.delegation_grants_with_policy(principal, delegating, replacement)
             .iter()
             .any(|(grant, _)| grant.permission == permission)
     }
@@ -181,26 +212,29 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
     }
 
     /// Authorize the VM mutation and each attached resource, pinning the grant revisions.
-    /// Network grants are checked at the network's parent project.
+    /// Each network must exist in the VM project and its record must stay live through commit.
     pub async fn authorize_vm_attachments(
         &self,
         principal: &Principal,
         vm: ResourceName<'_>,
         creating: bool,
         disks: &[ResourceName<'_>],
-        network_projects: &[ResourceName<'_>],
+        networks: &[ResourceName<'_>],
     ) -> Result<Vec<Compare>> {
         if vm.kind() != ResourceKind::Vm
             || disks.iter().any(|disk| disk.kind() != ResourceKind::Disk)
-            || network_projects
+            || networks
                 .iter()
-                .any(|network| network.kind() != ResourceKind::Project)
+                .any(|network| network.kind() != ResourceKind::Network)
         {
             return Err(invalid_argument("invalid VM attachment resource"));
         }
         if disks
             .iter()
             .any(|disk| !same_disk_attachment_scope(vm, *disk))
+            || networks
+                .iter()
+                .any(|network| network.project() != vm.project())
         {
             return Err(denied());
         }
@@ -220,9 +254,9 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         for (resource, permission) in std::iter::once((vm_scope, privilege))
             .chain(disks.iter().map(|disk| (*disk, "compute:disks.use")))
             .chain(
-                network_projects
+                networks
                     .iter()
-                    .map(|project| (*project, "compute:networks.use")),
+                    .map(|network| (*network, "compute:networks.use")),
             )
         {
             let policies = self.authorization_policies(resource).await?;
@@ -231,6 +265,19 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
                 return Err(denied());
             }
             fences.extend(policies.disk_fences);
+        }
+        for &network in networks {
+            let key = network_key(network).map_err(invalid_argument)?;
+            let entry = self
+                .store
+                .get(&key)
+                .await?
+                .ok_or_else(|| IamError::NotFound("Network not found".into()))?;
+            let stored: StoredNetwork<'_> = serde_json::from_slice(&entry.value)?;
+            if stored.name != network.as_str() {
+                return Err(IamError::Internal);
+            }
+            fences.push(Compare::ModRevision(key, entry.mod_revision));
         }
         self.check_iam_epoch(epoch).await?;
         Ok(fences)
@@ -285,35 +332,12 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             .ok_or_else(|| invalid_argument("policy target does not exist"))?;
         let previous = policy_memberships(old);
         let new = policy_memberships(&plan.result);
-        let additions: Vec<_> = new.difference(&previous).collect();
+        let additions = new.difference(&previous);
         let available = policies.delegation_grants(principal, true);
-        let recipients = if target.kind() == ResourceKind::Org {
-            // Root policy writers hold org.admin, which can issue keys for every
-            // appointee and enable disabled accounts. Root selectors are forbidden.
-            additions
-                .iter()
-                .filter_map(|(_, member, _)| match member {
-                    Member::ServiceAccount { .. } => Some(Principal::new(
-                        (*member).clone(),
-                        vec![],
-                        Provenance::Native,
-                    )),
-                    _ => None,
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|_| IamError::Internal)?
-        } else if additions.iter().any(|(_, member, _)| {
-            matches!(member, Member::Authenticated)
-                || matches!(member, Member::ServiceAccount { .. }) && !principal.matches(member)
-        }) {
-            self.assumable_accounts(principal, None).await?
-        } else {
-            Vec::new()
-        };
-
+        let mut import_delegates = Vec::new();
         let changes_clone_authority =
             matches!(target.kind(), ResourceKind::Disk | ResourceKind::Project)
-                && additions.iter().any(|(name, _, _)| {
+                && additions.clone().any(|(name, _, _)| {
                     role(name).is_some_and(|role| {
                         role.permissions.iter().any(|permission| {
                             permission_in_scope(permission, target.kind())
@@ -324,17 +348,16 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
                         })
                     })
                 });
-        for (name, member, pair) in additions {
+        for &(name, member, pair) in additions {
             let delegated = role(name).ok_or(IamError::Internal)?;
             let grants: Vec<_> = delegated
                 .grants
                 .iter()
                 .copied()
                 .filter(|grant| permission_in_scope(grant.permission, target.kind()))
-                .map(|grant| (grant, *pair))
+                .map(|grant| (grant, pair))
                 .collect();
-            let uncovered = grants.iter().any(|&grant| !holds(&available, grant));
-            if uncovered {
+            if !subset(&grants, &available) {
                 // Importer bindings live on the project policy, but authority to
                 // delegate a pair follows the target key's enclosing key ring.
                 // This grants delegation only, so it cannot be used to give
@@ -343,11 +366,11 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
                     return Err(denied());
                 };
                 if principal.matches(member)
-                    || recipients.iter().any(|recipient| recipient.matches(member))
                     || !self.can_delegate_import_pair(principal, pair).await?
                 {
                     return Err(denied());
                 }
+                import_delegates.push(member);
             }
             if target.kind() != ResourceKind::Org {
                 let gates: Vec<_> = grants
@@ -360,24 +383,31 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
                     return Err(denied());
                 }
             }
-            for recipient in recipients.iter().filter(|recipient| {
-                recipient.member() != principal.member() && recipient.matches(member)
-            }) {
-                let current = policies.delegation_grants(recipient, false);
-                if current.iter().any(|&grant| !holds(&available, grant)) {
+            if let (ResourceKind::Org, Member::ServiceAccount { .. }) = (target.kind(), member) {
+                // A root policy writer can issue credentials for each account appointee.
+                let recipient = Principal::new(member.clone(), vec![], Provenance::Native)
+                    .map_err(|_| IamError::Internal)?;
+                if recipient.member() != principal.member()
+                    && !subset(&policies.delegation_grants(&recipient, false), &available)
+                {
                     return Err(denied());
                 }
-                self.check_attachment_delegation(principal, recipient, target, &current, &grants)
-                    .await?;
             }
         }
-        if changes_clone_authority {
+        if target.kind() != ResourceKind::Org {
             let fences = self
-                .check_clone_delegation(principal, target, &plan.result)
+                .check_delegation_closure(
+                    principal,
+                    target,
+                    &plan.result,
+                    changes_clone_authority,
+                    &import_delegates,
+                )
                 .await?;
             plan.fence_authorization(&fences)?;
         }
         plan.fence_authorization(&policies.disk_fences)?;
+        self.check_iam_epoch(epoch).await?;
         Ok(plan)
     }
 
@@ -400,11 +430,22 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             .contains(permission))
     }
 
-    async fn assumable_accounts(
+    /// Compare the effective before and after grants of every account the caller
+    /// can assume in the proposed state. All reads share the plan's IAM epoch.
+    pub(super) async fn check_delegation_closure(
         &self,
-        principal: &Principal,
-        replacement: Option<(ResourceName<'_>, &Policy)>,
-    ) -> Result<Vec<Principal>> {
+        caller: &Principal,
+        target: ResourceName<'_>,
+        proposed: &Policy,
+        changes_clone_authority: bool,
+        import_delegates: &[&Member],
+    ) -> Result<Vec<Compare>> {
+        let projects: HashSet<_> = self
+            .list_projects()
+            .await?
+            .into_iter()
+            .map(|project| project.id)
+            .collect();
         let records = self
             .store
             .range(b"/iam/service-accounts/", usize::MAX)
@@ -413,106 +454,179 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             .into_iter()
             .map(|entry| serde_json::from_slice::<AccountRecord>(&entry.value))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let mut candidates = Vec::new();
+        let mut accounts = Vec::new();
         for record in &records {
             let account = &record.account;
             let id = account.id();
-            if self
-                .store
-                .get(&project_key(service_account_project(&id)?))
-                .await?
-                .is_none()
-            {
+            if !projects.contains(service_account_project(&id)?) {
                 continue;
             }
-            let target = ResourceName::parse(&account.name).map_err(invalid_argument)?;
-            let mut policies = self.authorization_policies(target).await?;
-            if let Some((scope, policy)) = replacement {
-                policies.replace(scope, policy);
-            }
-            let member = Member::ServiceAccount {
-                account: id,
-                uid: Some(account.uid.clone()),
-            };
-            let identity = Principal::new(member, vec![], Provenance::Native)
-                .map_err(|_| IamError::Internal)?;
-            if identity.member() != principal.member() {
-                candidates.push((identity, account.disabled, policies));
-            }
+            let identity = Principal::new(
+                Member::ServiceAccount {
+                    account: id,
+                    uid: Some(account.uid.clone()),
+                },
+                vec![],
+                Provenance::Native,
+            )
+            .map_err(|_| IamError::Internal)?;
+            accounts.push(AssumptionTarget {
+                identity,
+                disabled: account.disabled,
+                policies: self
+                    .authorization_policies(
+                        ResourceName::parse(&account.name).map_err(invalid_argument)?,
+                    )
+                    .await?,
+            });
         }
 
-        let mut reachable = vec![principal.clone()];
-        loop {
-            let size = reachable.len();
-            candidates.retain(|(identity, disabled, policies)| {
-                let ctx = AuthorizationContext::None;
-                let can_assume = reachable.iter().any(|actor| {
-                    !policies
-                        .grants(actor, ASSUMPTION_PERMISSIONS, ctx)
-                        .is_empty()
-                });
-                let can_enable = !disabled
-                    || reachable.iter().any(|actor| {
-                        !policies
-                            .grants(actor, &["iam:service-accounts.enable"], ctx)
-                            .is_empty()
-                    });
-                if can_assume && can_enable {
-                    reachable.push(identity.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-            if reachable.len() == size {
-                return Ok(reachable);
+        let replacement = Some((target, proposed));
+        let after = assumption_closure(caller, &accounts, replacement);
+        if after.iter().skip(1).any(|identity| {
+            import_delegates
+                .iter()
+                .any(|member| identity.matches(member))
+        }) {
+            return Err(denied());
+        }
+        let before = assumption_closure(caller, &accounts, None);
+        let mut fences = if changes_clone_authority {
+            self.check_clone_delegation(caller, target, proposed, &before, &after)
+                .await?
+        } else {
+            Vec::new()
+        };
+        if after.len() == 1 {
+            return Ok(fences);
+        }
+        let before: HashSet<_> = before.iter().map(|actor| actor.member()).collect();
+        // Stored binding scopes delimit effective grants, including descendant
+        // grants without a resource-level policy. Resolve UID-bound policies
+        // through the live account and disk records.
+        let (entries, _) = self
+            .store
+            .range(b"/iam/policies/projects/", usize::MAX)
+            .await?;
+        let mut scopes = BTreeSet::from([ORGANIZATION_ROOT, target.as_str()]);
+        for entry in &entries {
+            let name = entry
+                .key
+                .strip_prefix(b"/iam/policies/")
+                .ok_or(IamError::Internal)?;
+            scopes.insert(std::str::from_utf8(name).map_err(|_| IamError::Internal)?);
+        }
+        let mut stored_scopes = Vec::new();
+        for name in scopes {
+            let scope = ResourceName::parse(name).map_err(|_| IamError::Internal)?;
+            if scope.kind() != ResourceKind::ServiceAccount
+                && (scope.kind() != ResourceKind::Disk || scope == target)
+                && scope
+                    .project()
+                    .is_none_or(|project| projects.contains(project))
+            {
+                stored_scopes.push(self.authorization_policies(scope).await?);
             }
         }
+        let scopes = stored_scopes
+            .iter()
+            .chain(accounts.iter().map(|account| &account.policies));
+        let affected: Vec<_> = after
+            .into_iter()
+            .skip(1)
+            .filter(|identity| {
+                !before.contains(identity.member())
+                    || scopes.clone().any(|scope| {
+                        scope.policies.iter().any(|(name, _)| *name == target)
+                            && grants_changed(scope, identity, replacement)
+                    })
+            })
+            .collect();
+
+        if affected.is_empty() {
+            return Ok(fences);
+        }
+
+        let mut disk_names = Vec::new();
+        for project in &projects {
+            disk_names.extend(self.disk_policy_targets(project).await?);
+        }
+        let mut disk_scopes = Vec::new();
+        for name in &disk_names {
+            let disk = ResourceName::parse(name).map_err(|_| IamError::Internal)?;
+            if disk == target {
+                continue;
+            }
+            let policies = self.authorization_policies(disk).await?;
+            if policies
+                .policies
+                .iter()
+                .any(|(scope, policy)| *scope == disk && !policy.bindings.is_empty())
+            {
+                disk_scopes.push(policies);
+            }
+        }
+        for scope in scopes.chain(&disk_scopes) {
+            let available = scope.delegation_grants(caller, true);
+            if affected.iter().any(|identity| {
+                let effective = scope.delegation_grants_with_policy(identity, false, replacement);
+                effective.into_iter().any(|grant| {
+                    // A VM grant cannot make existing disk use outside its
+                    // project or zone usable by an already assumable account.
+                    let unrelated_disk_use = target.kind() == ResourceKind::Vm
+                        && grant.0.permission == "compute:disks.use"
+                        && before.contains(identity.member())
+                        && !same_disk_attachment_scope(target, scope.target);
+                    !unrelated_disk_use && !holds(&available, grant)
+                })
+            }) {
+                return Err(denied());
+            }
+            fences.extend(scope.disk_fences.iter().cloned());
+        }
+        Ok(fences)
     }
 
-    /// Compare clone authority held by each identity the caller can use, under
-    /// the current and proposed policies. Both grants must belong to one identity.
+    /// Both clone grants must belong to the same identity. Compare the authority
+    /// of the caller and the accounts they can assume before and after the write.
     async fn check_clone_delegation(
         &self,
         caller: &Principal,
         target: ResourceName<'_>,
         proposed: &Policy,
+        before: &[&Principal],
+        after: &[&Principal],
     ) -> Result<Vec<Compare>> {
         let project = target.policy_ancestors().next().unwrap_or(target);
-        let mut destination = self.authorization_policies(project).await?;
-        let caller_can_create = destination.has_grant(caller, CLONE_CREATE, true);
-        if caller_can_create && destination.has_grant(caller, CLONE_SOURCE, true) {
+        let destination = self.authorization_policies(project).await?;
+        let caller_can_create = destination.has_grant(caller, CLONE_CREATE, true, None);
+        if caller_can_create && destination.has_grant(caller, CLONE_SOURCE, true, None) {
             return Ok(Vec::new());
         }
 
-        let before = self.assumable_accounts(caller, None).await?;
+        let replacement = Some((target, proposed));
         let before: Vec<_> = before
-            .into_iter()
-            .filter(|actor| destination.has_grant(actor, CLONE_CREATE, false))
-            .collect();
-        let had_project_sources = before
             .iter()
-            .any(|actor| destination.has_grant(actor, CLONE_SOURCE, false));
-        destination.replace(target, proposed);
-        let after = self
-            .assumable_accounts(caller, Some((target, proposed)))
-            .await?;
-        let after: Vec<_> = after
-            .into_iter()
-            .filter(|actor| destination.has_grant(actor, CLONE_CREATE, false))
+            .copied()
+            .filter(|actor| destination.has_grant(actor, CLONE_CREATE, false, None))
             .collect();
-        if after.is_empty() {
+        let after: Vec<_> = after
+            .iter()
+            .copied()
+            .filter(|actor| destination.has_grant(actor, CLONE_CREATE, false, replacement))
+            .collect();
+        if after.is_empty()
+            || before
+                .iter()
+                .any(|actor| destination.has_grant(actor, CLONE_SOURCE, false, None))
+        {
             return Ok(Vec::new());
         }
-        if !had_project_sources
-            && after
-                .iter()
-                .any(|actor| destination.has_grant(actor, CLONE_SOURCE, false))
+        if after
+            .iter()
+            .any(|actor| destination.has_grant(actor, CLONE_SOURCE, false, replacement))
         {
             return Err(denied());
-        }
-        if had_project_sources {
-            return Ok(Vec::new());
         }
 
         let names = if target.kind() == ResourceKind::Disk {
@@ -524,18 +638,17 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         let mut fences = Vec::new();
         for name in &names {
             let disk = ResourceName::parse(name).map_err(|_| IamError::Internal)?;
-            let mut source = self.authorization_policies(disk).await?;
-            if caller_can_create && source.has_grant(caller, CLONE_SOURCE, true)
+            let source = self.authorization_policies(disk).await?;
+            if caller_can_create && source.has_grant(caller, CLONE_SOURCE, true, None)
                 || before
                     .iter()
-                    .any(|actor| source.has_grant(actor, CLONE_SOURCE, false))
+                    .any(|actor| source.has_grant(actor, CLONE_SOURCE, false, None))
             {
                 continue;
             }
-            source.replace(target, proposed);
             if after
                 .iter()
-                .any(|actor| source.has_grant(actor, CLONE_SOURCE, false))
+                .any(|actor| source.has_grant(actor, CLONE_SOURCE, false, replacement))
             {
                 return Err(denied());
             }
@@ -543,84 +656,52 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         }
         Ok(fences)
     }
+}
 
-    /// VM attachments combine grants on separate resources. A new VM grant to an
-    /// assumable recipient must not unlock that recipient's broader disk or network
-    /// grants, and a new disk or network grant must not unlock broader VM grants.
-    async fn check_attachment_delegation(
-        &self,
-        caller: &Principal,
-        recipient: &Principal,
-        target: ResourceName<'_>,
-        current: &[(RoleGrant, Option<&ImportPair>)],
-        additions: &[(RoleGrant, Option<&ImportPair>)],
-    ) -> Result<()> {
-        let mut new_grants = additions
-            .iter()
-            .copied()
-            .filter(|&grant| !holds(current, grant));
-        let adds_vm = new_grants
-            .clone()
-            .any(|(grant, _)| vm_attachment_permission(grant.permission, target.kind()));
-        let adds_disk_use = new_grants
-            .clone()
-            .any(|(grant, _)| grant.permission == "compute:disks.use");
-        let adds_network_use =
-            new_grants.any(|(grant, _)| grant.permission == "compute:networks.use");
-        if !adds_vm && !adds_disk_use && !adds_network_use {
-            return Ok(());
-        }
+struct AssumptionTarget<'a> {
+    identity: Principal,
+    disabled: bool,
+    policies: AuthorizationPolicies<'a>,
+}
 
-        let (entries, _) = self
-            .store
-            .range(b"/iam/policies/projects/", usize::MAX)
-            .await?;
-        for entry in entries {
-            let name = entry
-                .key
-                .strip_prefix(b"/iam/policies/")
-                .ok_or(IamError::Internal)?;
-            let name = std::str::from_utf8(name).map_err(|_| IamError::Internal)?;
-            let resource = ResourceName::parse(name).map_err(|_| IamError::Internal)?;
-            let kind = resource.kind();
-            let same_disk_scope = same_disk_attachment_scope(target, resource);
-            let adds_use = adds_network_use || adds_disk_use && same_disk_scope;
-            if !(kind == ResourceKind::Project || adds_use && kind == ResourceKind::Vm) {
-                continue;
-            }
-            let policies = self.authorization_policies(resource).await?;
-            let available = policies.delegation_grants(caller, true);
-            if policies
-                .delegation_grants(recipient, false)
-                .into_iter()
-                .any(|grant| {
-                    let permission = grant.0.permission;
-                    (adds_vm
-                        && (permission == "compute:networks.use"
-                            || same_disk_scope && permission == "compute:disks.use")
-                        || adds_use && vm_attachment_permission(permission, kind))
-                        && !holds(&available, grant)
+fn assumption_closure<'a>(
+    caller: &'a Principal,
+    accounts: &'a [AssumptionTarget<'_>],
+    replacement: Option<(ResourceName<'_>, &Policy)>,
+) -> Vec<&'a Principal> {
+    let mut reachable = vec![caller];
+    let mut candidates: Vec<_> = accounts
+        .iter()
+        .filter(|account| account.identity.member() != caller.member())
+        .collect();
+    loop {
+        let size = reachable.len();
+        candidates.retain(|account| {
+            let can = |permissions| {
+                reachable.iter().any(|actor| {
+                    !account
+                        .policies
+                        .grants_with_policy(
+                            actor,
+                            permissions,
+                            AuthorizationContext::None,
+                            replacement,
+                        )
+                        .is_empty()
                 })
+            };
+            if can(ASSUMPTION_PERMISSIONS)
+                && (!account.disabled || can(&["iam:service-accounts.enable"]))
             {
-                return Err(denied());
+                reachable.push(&account.identity);
+                false
+            } else {
+                true
             }
+        });
+        if reachable.len() == size {
+            return reachable;
         }
-        if adds_vm {
-            let project = target.project().expect("VM grants have a project");
-            for name in self.disk_policy_targets(project).await? {
-                let disk = ResourceName::parse(&name).map_err(|_| IamError::Internal)?;
-                if !same_disk_attachment_scope(target, disk) {
-                    continue;
-                }
-                let policies = self.authorization_policies(disk).await?;
-                if policies.has_grant(recipient, "compute:disks.use", false)
-                    && !policies.has_grant(caller, "compute:disks.use", true)
-                {
-                    return Err(denied());
-                }
-            }
-        }
-        Ok(())
     }
 }
 
@@ -635,9 +716,21 @@ fn same_disk_attachment_scope(left: ResourceName<'_>, right: ResourceName<'_>) -
             || zone(left) == zone(right))
 }
 
-fn vm_attachment_permission(permission: &str, target: ResourceKind) -> bool {
-    permission == "compute:vms.update"
-        || permission == "compute:vms.create" && target == ResourceKind::Project
+fn grants_changed(
+    policies: &AuthorizationPolicies<'_>,
+    identity: &Principal,
+    replacement: Option<(ResourceName<'_>, &Policy)>,
+) -> bool {
+    let before = policies.delegation_grants(identity, false);
+    let after = policies.delegation_grants_with_policy(identity, false, replacement);
+    !subset(&after, &before) || !subset(&before, &after)
+}
+
+fn subset(
+    required: &[(RoleGrant, Option<&ImportPair>)],
+    available: &[(RoleGrant, Option<&ImportPair>)],
+) -> bool {
+    required.iter().all(|&grant| holds(available, grant))
 }
 
 fn holds(
@@ -657,7 +750,9 @@ fn covers(
 ) -> bool {
     held.permission == required.permission
         && match (held.condition, required.condition) {
-            (Condition::Any, _) | (Condition::OrgOperation, Condition::OwnCreation) => true,
+            (Condition::Any, _)
+            | (Condition::OrgOperation, Condition::OwnCreation)
+            | (Condition::ProjectOperation, Condition::OwnFirewallOperation) => true,
             (Condition::ImportJob | Condition::ImportKey, _) => {
                 held.condition == required.condition && held_pair == required_pair
             }

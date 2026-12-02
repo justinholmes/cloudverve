@@ -1,6 +1,7 @@
 //! Revisioned metadata storage with transactions, leases, and watches.
 
 mod apply;
+mod command;
 mod mem;
 mod types;
 mod watch;
@@ -35,6 +36,18 @@ pub trait MetaStore: Send + Sync {
     /// The in-memory store uses the standard Raft budget for preflight.
     fn max_command_bytes(&self) -> usize {
         DEFAULT_MAX_COMMAND_BYTES
+    }
+
+    /// Validates both branches and checks the exact Raft command size before a write.
+    fn preflight_txn(
+        &self,
+        compares: &[Compare],
+        success: &[Op],
+        failure: &[Op],
+    ) -> Result<(), MetaError> {
+        apply::validate_txn(compares, success, failure)?;
+        command::Command::transaction(compares.to_vec(), success.to_vec(), failure.to_vec())
+            .check_size(self.max_command_bytes())
     }
 
     /// Gets the current entry for an exact key.

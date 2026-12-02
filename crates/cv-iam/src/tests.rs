@@ -284,6 +284,9 @@ fn predefined_roles_match_spec_table() {
             let qualifier = terms.next().unwrap();
             let condition = match qualifier.trim_start() {
                 value if value.starts_with("(organization operations)") => Condition::OrgOperation,
+                value if value.starts_with("(the caller's own firewall") => {
+                    Condition::OwnFirewallOperation
+                }
                 value if value.starts_with("(the caller's own") => Condition::OwnCreation,
                 value if value.starts_with("(project operations)") => Condition::ProjectOperation,
                 value if value.starts_with("(only uploads") => Condition::OwnUpload,

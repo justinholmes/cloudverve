@@ -2,8 +2,8 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use cv_api::{
-    auth::invalid_bearer, ApiError, AuthenticatedPrincipal, PolicyDecision, PolicySource,
-    TokenVerifier,
+    auth::invalid_bearer, ApiError, AuthenticatedPrincipal, OperationAccess, PolicyDecision,
+    PolicySource, TokenVerifier,
 };
 use cv_iam::{AuthorizationContext, IamError, IamRepo, Principal, Provenance, ResourceName};
 use cv_meta::{Compare, MetaStore};
@@ -121,6 +121,29 @@ impl PolicySource for IamAuth {
                 operation,
                 &["operations:operations.get"],
                 AuthorizationContext::Creation { submitter },
+            )
+            .await,
+        )
+    }
+
+    async fn can_read_firewall_operation(
+        &self,
+        caller: &AuthenticatedPrincipal,
+        operation: &str,
+        access: &OperationAccess,
+    ) -> PolicyDecision {
+        let Ok(target) = ResourceName::parse(&access.target) else {
+            return PolicyDecision::Deny;
+        };
+        decision(
+            self.authorize(
+                caller,
+                operation,
+                &["operations:operations.get"],
+                AuthorizationContext::FirewallOperation {
+                    target,
+                    submitter: &access.submitter,
+                },
             )
             .await,
         )

@@ -24,5 +24,6 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 tokio = { version = "1", features = ["io-util", "macros", "rt"] }
 
 [build-dependencies]
+prost-build = "0.14"
 protoc-bin-vendored = "3"
 tonic-prost-build = "0.14"
