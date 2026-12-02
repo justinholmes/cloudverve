@@ -39,6 +39,13 @@ pub enum Reconciliation<T> {
     NotApplied,
 }
 
+/// Information retained by the journal before an effect is reconciled.
+pub enum EffectState<T> {
+    New,
+    Pending,
+    Completed(T),
+}
+
 #[derive(Serialize, Deserialize)]
 struct Record<T> {
     arguments: [u8; 32],
@@ -86,6 +93,7 @@ struct Journal<T> {
     attempts: HashMap<Key, ResultWatch<T>>,
     capacity: usize,
     write_failed: bool,
+    retry_uncertain: bool,
 }
 
 /// A durable local journal for one command result schema and one agent process
@@ -98,6 +106,20 @@ impl<T: Clone + DeserializeOwned + Serialize + Send + Sync + 'static> Idempotenc
     /// Opens the journal in an existing trusted directory. Store the directory
     /// on local storage that supports atomic rename, file locks and fsync.
     pub fn open(path: &Path, capacity: usize) -> io::Result<Self> {
+        Self::open_with_reconciliation(path, capacity, false)
+    }
+
+    /// Recheck pending outcomes after uncertain attempts without restarting the agent.
+    /// Every attempt must provide a reconciliation hook that establishes safe retry.
+    pub fn open_reconciling(path: &Path, capacity: usize) -> io::Result<Self> {
+        Self::open_with_reconciliation(path, capacity, true)
+    }
+
+    fn open_with_reconciliation(
+        path: &Path,
+        capacity: usize,
+        retry_uncertain: bool,
+    ) -> io::Result<Self> {
         let name = path.file_name().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "journal file name is required")
         })?;
@@ -164,6 +186,7 @@ impl<T: Clone + DeserializeOwned + Serialize + Send + Sync + 'static> Idempotenc
                 attempts: HashMap::new(),
                 capacity,
                 write_failed: false,
+                retry_uncertain,
             })),
         })
     }
@@ -184,6 +207,41 @@ impl<T: Clone + DeserializeOwned + Serialize + Send + Sync + 'static> Idempotenc
         R: Future<Output = Result<Reconciliation<T>, Status>> + Send,
         E: Future<Output = Execution<T>> + Send,
     {
+        self.execute_inner(scope, key, arguments, false, move |_| reconcile(), execute)
+            .await
+    }
+
+    /// Inspect durable effects before every dispatch, including completed
+    /// commands whose reply may need rebinding to a new authorized attempt.
+    pub async fn execute_effect<R, E>(
+        &self,
+        scope: Scope,
+        key: &str,
+        arguments: &[u8],
+        reconcile: impl FnOnce(EffectState<T>) -> R + Send + 'static,
+        execute: impl FnOnce() -> E + Send + 'static,
+    ) -> Result<T, Status>
+    where
+        R: Future<Output = Result<Reconciliation<T>, Status>> + Send,
+        E: Future<Output = Execution<T>> + Send,
+    {
+        self.execute_inner(scope, key, arguments, true, reconcile, execute)
+            .await
+    }
+
+    async fn execute_inner<R, E>(
+        &self,
+        scope: Scope,
+        key: &str,
+        arguments: &[u8],
+        reconcile_completed: bool,
+        reconcile: impl FnOnce(EffectState<T>) -> R + Send + 'static,
+        execute: impl FnOnce() -> E + Send + 'static,
+    ) -> Result<T, Status>
+    where
+        R: Future<Output = Result<Reconciliation<T>, Status>> + Send,
+        E: Future<Output = Execution<T>> + Send,
+    {
         if key.is_empty() || key.len() > 128 {
             return Err(Status::invalid_argument("invalid command idempotency key"));
         }
@@ -194,29 +252,34 @@ impl<T: Clone + DeserializeOwned + Serialize + Send + Sync + 'static> Idempotenc
             let start = shared
                 .lock()
                 .expect("command journal lock poisoned")
-                .start(&key, arguments)?;
+                .start(&key, arguments, reconcile_completed)?;
             Ok::<_, Status>(match start {
                 Start::Watch(result) => result,
                 Start::Execute {
                     output,
                     result,
-                    recover,
+                    previous,
                 } => {
                     tokio::spawn(async move {
-                        let execution = if recover {
-                            match reconcile().await {
-                                Ok(Reconciliation::Completed(outcome)) => {
-                                    Execution::Completed(outcome)
+                        let execution =
+                            if reconcile_completed || !matches!(previous, EffectState::New) {
+                                match reconcile(previous).await {
+                                    Ok(Reconciliation::Completed(outcome)) => {
+                                        Execution::Completed(outcome)
+                                    }
+                                    Ok(Reconciliation::NotApplied) => execute().await,
+                                    Err(error) => Execution::Uncertain(error),
                                 }
-                                Ok(Reconciliation::NotApplied) => execute().await,
-                                Err(error) => Execution::Uncertain(error),
-                            }
-                        } else {
-                            execute().await
-                        };
+                            } else {
+                                execute().await
+                            };
                         let outcome = match execution {
                             Execution::Uncertain(error) => {
-                                drop(shared);
+                                let mut journal =
+                                    shared.lock().expect("command journal lock poisoned");
+                                if journal.retry_uncertain {
+                                    journal.attempts.remove(&key);
+                                }
                                 Err(error)
                             }
                             Execution::Completed(outcome) => spawn_blocking(move || {
@@ -249,34 +312,39 @@ enum Start<T> {
     Execute {
         output: watch::Sender<AttemptResult<T>>,
         result: ResultWatch<T>,
-        recover: bool,
+        previous: EffectState<T>,
     },
 }
 
 #[allow(clippy::result_large_err)]
 impl<T: Clone + Serialize> Journal<T> {
-    fn start(&mut self, key: &Key, arguments: [u8; 32]) -> Result<Start<T>, Status> {
-        let recover = if let Some(record) = self.records.get(key) {
+    fn start(
+        &mut self,
+        key: &Key,
+        arguments: [u8; 32],
+        reconcile_completed: bool,
+    ) -> Result<Start<T>, Status> {
+        let previous = if let Some(record) = self.records.get(key) {
             if record.arguments != arguments {
                 return Err(Status::already_exists(
                     "idempotency key reused with different arguments",
                 ));
             }
             match &record.outcome {
-                Outcome::Done(value) => {
+                Outcome::Done(value) if !reconcile_completed => {
                     return Ok(Start::Watch(watch::channel(Some(Ok(value.clone()))).1))
                 }
                 Outcome::Failed(error) => {
                     return Ok(Start::Watch(watch::channel(Some(Err(error.replay()))).1))
                 }
-                Outcome::Pending => (),
+                Outcome::Done(value) => EffectState::Completed(value.clone()),
+                Outcome::Pending => EffectState::Pending,
             }
-            true
         } else {
             if self.records.len() >= self.capacity {
                 return Err(Status::resource_exhausted("command journal is full"));
             }
-            false
+            EffectState::New
         };
         if self.write_failed {
             return Err(uncertain());
@@ -284,7 +352,7 @@ impl<T: Clone + Serialize> Journal<T> {
         if let Some(result) = self.attempts.get(key) {
             return Ok(Start::Watch(result.clone()));
         }
-        if !recover {
+        if matches!(previous, EffectState::New) {
             self.records.insert(
                 key.clone(),
                 Record {
@@ -299,7 +367,7 @@ impl<T: Clone + Serialize> Journal<T> {
         Ok(Start::Execute {
             output,
             result,
-            recover,
+            previous,
         })
     }
 

@@ -1,0 +1,817 @@
+//! Storage command and service identity contracts for the M4 fabric.
+
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use cv_fabric::{
+    transport::{self, BoundPeer, FabricEndpoint, MAX_MESSAGE_BYTES},
+    ClientTls, CredentialKind, PeerIdentity,
+};
+use cv_kms::WrappedDek;
+use cv_storage_model::{DrbdResource, DrbdRole, ExportEvidence, Geometry, NvmetConfig, SecretRef};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use tonic::{metadata::MetadataValue, Request, Status};
+use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::keys::KeyDeliveryRequest;
+
+use crate::model::{DiskUid, IoLimits, NodeBoot};
+
+#[allow(clippy::result_large_err)]
+pub mod wire {
+    tonic::include_proto!("cloudverve.storage.v1");
+}
+
+macro_rules! sensitive_field {
+    ($ty:path, $field:ident) => {
+        impl std::fmt::Debug for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(concat!(stringify!($ty), "([redacted])"))
+            }
+        }
+
+        impl Drop for $ty {
+            fn drop(&mut self) {
+                self.$field.zeroize();
+            }
+        }
+    };
+}
+
+sensitive_field!(wire::ExecuteRequest, command);
+sensitive_field!(wire::ValidateDrbdRequest, candidate);
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandBinding {
+    pub disk_uid: DiskUid,
+    pub membership_revision: u64,
+    pub attachment_generation: u64,
+    pub primary_epoch: u64,
+    pub recipient: NodeBoot,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageCommand {
+    pub operation: String,
+    pub step: String,
+    /// Stable step component from M6.3's CommittedStep::effect_step_id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_step_id: Option<String>,
+    /// Stable discriminator for multiple effects of the same action on one
+    /// disk in a step. Omit when that action has only one effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_effect_id: Option<String>,
+    pub binding: CommandBinding,
+    pub deadline_unix_ms: u64,
+    pub action: StorageAction,
+}
+
+impl StorageCommand {
+    pub fn effect_step_id(&self) -> &str {
+        self.effect_step_id.as_deref().unwrap_or(&self.step)
+    }
+
+    pub fn node_effect_id(&self) -> &str {
+        self.node_effect_id
+            .as_deref()
+            .unwrap_or(self.effect_step_id())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageReceipt {
+    pub operation: String,
+    pub step: String,
+    pub binding: CommandBinding,
+    pub observation: StorageObservation,
+}
+
+impl StorageReceipt {
+    pub fn matches(&self, command: &StorageCommand) -> bool {
+        self.binding == command.binding
+            && self.operation == command.operation
+            && self.step == command.step
+            && self.observation.matches(command)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum StorageAction {
+    Inspect {
+        volume_group: String,
+    },
+    PrepareBacking(BackingVolume),
+    RemoveBacking(BackingVolume),
+    ResizeBacking(BackingVolume),
+    InitializeDrbd(DrbdResource),
+    AdjustDrbd(DrbdResource),
+    Promote(DrbdResource),
+    Demote(DrbdResource),
+    RemoveDrbd(DrbdResource),
+    Fence(TargetChange),
+    Export(TargetChange),
+    Format {
+        volume: CryptVolume,
+        drbd_resource: Option<DrbdResource>,
+    },
+    Map(MapRequest),
+    Unmap(MapRequest),
+    Resize(MapRequest),
+    SetLimits(IoLimits),
+    PresentVm {
+        vm_uid: Uuid,
+        limits: IoLimits,
+    },
+    Measure,
+    Capture {
+        snapshot_uid: Uuid,
+        barrier: Uuid,
+    },
+    Copy {
+        source_uid: Uuid,
+        bytes: u64,
+    },
+    Exclude {
+        peer: NodeBoot,
+        endpoint: SocketAddr,
+    },
+    Retire,
+}
+
+impl StorageAction {
+    /// Stable action component of a node effect identity. Variant arguments
+    /// are fingerprinted separately so retries cannot change them.
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Inspect { .. } => "inspect",
+            Self::PrepareBacking(_) => "prepare-backing",
+            Self::RemoveBacking(_) => "remove-backing",
+            Self::ResizeBacking(_) => "resize-backing",
+            Self::InitializeDrbd(_) => "initialize-drbd",
+            Self::AdjustDrbd(_) => "adjust-drbd",
+            Self::Promote(_) => "promote",
+            Self::Demote(_) => "demote",
+            Self::RemoveDrbd(_) => "remove-drbd",
+            Self::Fence(_) => "fence",
+            Self::Export(_) => "export",
+            Self::Format { .. } => "format",
+            Self::Map(_) => "map",
+            Self::Unmap(_) => "unmap",
+            Self::Resize(_) => "resize",
+            Self::SetLimits(_) => "set-limits",
+            Self::PresentVm { .. } => "present-vm",
+            Self::Measure => "measure",
+            Self::Capture { .. } => "capture",
+            Self::Copy { .. } => "copy",
+            Self::Exclude { .. } => "exclude",
+            Self::Retire => "retire",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackingVolume {
+    pub volume_group: String,
+    pub thin_pool: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetChange {
+    pub config: NvmetConfig,
+    /// Explicitly names the subsystem to attest, including after deletion.
+    pub subsystem_nqn: String,
+    pub drbd_resource: Option<DrbdResource>,
+    /// The validated backing to install in the stable device-mapper table.
+    pub serving_device: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CryptVolume {
+    pub device: PathBuf,
+    pub luks_uuid: Uuid,
+    pub envelope: WrappedDek,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MapRequest {
+    pub luks_uuid: Uuid,
+    pub envelope: WrappedDek,
+    pub visible_bytes: u64,
+    pub path: AttachmentPath,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum AttachmentPath {
+    NvmeTcp(NvmePaths),
+    DrbdDiskless(DrbdResource),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NvmePaths {
+    pub subsystem_nqn: String,
+    pub namespace_uuid: Uuid,
+    pub nsid: u32,
+    pub geometry: Geometry,
+    pub host_nqn: String,
+    pub host_id: Uuid,
+    pub host_secret: SecretRef,
+    pub tls_required: bool,
+    pub targets: Vec<NvmeTarget>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NvmeTarget {
+    pub endpoint: SocketAddr,
+    pub controller_secret: SecretRef,
+    pub tls_psk: Option<SecretRef>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MappedDisk {
+    pub device: PathBuf,
+    pub visible_bytes: u64,
+    pub binding: CommandBinding,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StorageObservation {
+    OwnedBacking(Option<u64>),
+    Drbd(DrbdObservation),
+    DrbdAbsent,
+    Fenced {
+        subsystem_nqn: String,
+        generation: u64,
+    },
+    Exported {
+        subsystem_nqn: String,
+        generation: u64,
+        #[serde(default)]
+        evidence: Option<ExportEvidence>,
+    },
+    Formatted {
+        luks_uuid: Uuid,
+    },
+    Mapped(MappedDisk),
+    Unmapped,
+    VmDeviceReady {
+        vm_uid: Uuid,
+    },
+    LimitsApplied(IoLimits),
+    Measured {
+        read_bytes: u64,
+        write_bytes: u64,
+        read_ios: u64,
+        write_ios: u64,
+    },
+    Captured {
+        snapshot_uid: Uuid,
+        barrier: Uuid,
+    },
+    Copied {
+        bytes: u64,
+    },
+    Excluded {
+        peer: NodeBoot,
+        endpoint: SocketAddr,
+    },
+    Retired,
+}
+
+impl StorageObservation {
+    pub fn matches(&self, command: &StorageCommand) -> bool {
+        use StorageAction as A;
+        use StorageObservation as O;
+        match (&command.action, self) {
+            (A::Inspect { .. }, O::OwnedBacking(_))
+            | (A::RemoveBacking(_), O::OwnedBacking(None))
+            | (A::InitializeDrbd(_) | A::AdjustDrbd(_), O::Drbd(_))
+            | (A::RemoveDrbd(_), O::DrbdAbsent)
+            | (A::Unmap(_), O::Unmapped)
+            | (A::Measure, O::Measured { .. })
+            | (A::Retire, O::Retired) => true,
+            (
+                A::PrepareBacking(volume) | A::ResizeBacking(volume),
+                O::OwnedBacking(Some(bytes)),
+            ) => *bytes == volume.size_bytes,
+            (A::Promote(resource), O::Drbd(state)) => state.primary && state.can_serve(resource),
+            (A::Demote(_), O::Drbd(state)) => !state.primary,
+            (
+                A::Fence(change),
+                O::Fenced {
+                    subsystem_nqn,
+                    generation,
+                },
+            ) => {
+                change.subsystem_nqn == *subsystem_nqn
+                    && command.binding.attachment_generation == *generation
+            }
+            (
+                A::Export(change),
+                O::Exported {
+                    subsystem_nqn,
+                    generation,
+                    evidence: Some(evidence),
+                },
+            ) => {
+                change.subsystem_nqn == *subsystem_nqn
+                    && command.binding.attachment_generation == *generation
+                    && evidence.namespace.disk_uid == command.binding.disk_uid
+                    && change
+                        .config
+                        .subsystems
+                        .iter()
+                        .find(|sub| sub.nqn == *subsystem_nqn)
+                        .is_some_and(|sub| {
+                            let mut expected_hosts: Vec<_> =
+                                sub.hosts.iter().map(|host| &host.nqn).collect();
+                            expected_hosts.sort_unstable();
+                            evidence.allowed_hosts.iter().eq(expected_hosts)
+                                && sub.namespaces.first().is_some_and(|ns| {
+                                    ns.enabled
+                                        && ns.disk_uid == evidence.namespace.disk_uid
+                                        && ns.nsid == evidence.namespace.nsid
+                                        && ns.geometry == evidence.namespace.geometry
+                                })
+                        })
+            }
+            (A::Format { volume, .. }, O::Formatted { luks_uuid }) => {
+                volume.luks_uuid == *luks_uuid
+            }
+            (A::Map(request) | A::Resize(request), O::Mapped(disk)) => {
+                disk.binding == command.binding && disk.visible_bytes == request.visible_bytes
+            }
+            (A::SetLimits(expected), O::LimitsApplied(actual)) => expected == actual,
+            (A::PresentVm { vm_uid, .. }, O::VmDeviceReady { vm_uid: observed }) => {
+                vm_uid == observed
+            }
+            (
+                A::Capture {
+                    snapshot_uid,
+                    barrier,
+                },
+                O::Captured {
+                    snapshot_uid: uid,
+                    barrier: receipt,
+                },
+            ) => snapshot_uid == uid && barrier == receipt,
+            (A::Copy { bytes, .. }, O::Copied { bytes: copied }) => bytes == copied,
+            (
+                A::Exclude { peer, endpoint },
+                O::Excluded {
+                    peer: excluded,
+                    endpoint: actual,
+                },
+            ) => peer == excluded && endpoint == actual,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DrbdObservation {
+    #[serde(default)]
+    pub local_node_id: Option<u8>,
+    pub primary: bool,
+    pub quorum: bool,
+    pub io_suspended: bool,
+    pub local_disk_state: String,
+    pub peers: Vec<DrbdPeerObservation>,
+}
+
+impl DrbdObservation {
+    pub fn can_serve(&self, resource: &DrbdResource) -> bool {
+        let Some(local) = resource
+            .nodes
+            .iter()
+            .find(|node| Some(node.node_id) == self.local_node_id)
+        else {
+            return false;
+        };
+        if !self.quorum || self.io_suspended || self.peers.iter().any(|peer| peer.primary) {
+            return false;
+        }
+        match local.role {
+            DrbdRole::Diskful => self.local_disk_state == "UpToDate",
+            DrbdRole::Tiebreaker => false,
+            DrbdRole::Consumer => {
+                self.local_disk_state == "Diskless"
+                    && resource
+                        .nodes
+                        .iter()
+                        .filter(|node| node.node_id != local.node_id)
+                        .all(|node| {
+                            self.peers.iter().any(|peer| {
+                                peer.node_id == node.node_id
+                                    && peer.connected
+                                    && match node.role {
+                                        DrbdRole::Diskful => peer.disk_state == "UpToDate",
+                                        DrbdRole::Tiebreaker => peer.disk_state == "Diskless",
+                                        DrbdRole::Consumer => false,
+                                    }
+                            })
+                        })
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DrbdPeerObservation {
+    pub node_id: u8,
+    pub connected: bool,
+    pub primary: bool,
+    pub disk_state: String,
+    pub generation: Option<String>,
+}
+
+#[tonic::async_trait]
+pub trait IntentAuthority: Send + Sync {
+    /// Read the current committed step, including the exact action and binding.
+    async fn validate(&self, command: &StorageCommand) -> Result<(), Status>;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StorageMethod {
+    Execute,
+    ValidateDrbd,
+    ReleaseKey,
+}
+
+impl StorageMethod {
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::Execute => "/cloudverve.storage.v1.NodeStorage/Execute",
+            Self::ValidateDrbd => "/cloudverve.storage.v1.NodeStorage/ValidateDrbd",
+            Self::ReleaseKey => "/cloudverve.storage.v1.StorageKeys/Release",
+        }
+    }
+
+    pub const fn audience(self) -> &'static str {
+        match self {
+            Self::Execute | Self::ValidateDrbd => "cv:node-agent",
+            Self::ReleaseKey => "cv:control",
+        }
+    }
+
+    pub const fn permission(self) -> &'static str {
+        match self {
+            Self::Execute => "system:commands.execute-storage",
+            Self::ValidateDrbd => "system:commands.validate-drbd",
+            Self::ReleaseKey => "system:storage-keys.release",
+        }
+    }
+
+    pub const fn credential_kind(self) -> CredentialKind {
+        match self {
+            Self::Execute | Self::ValidateDrbd => CredentialKind::Command,
+            Self::ReleaseKey => CredentialKind::Node,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ServiceCall<'a> {
+    pub transport: &'a BoundPeer,
+    pub peer: &'a PeerIdentity,
+    pub method: StorageMethod,
+    pub token: &'a str,
+    pub delegation: Option<&'a str>,
+    pub recipient: &'a NodeBoot,
+    pub request: ServiceRequest<'a>,
+}
+
+#[derive(Clone, Copy)]
+pub enum ServiceRequest<'a> {
+    Execute(&'a StorageCommand),
+    ValidateDrbd(&'a DrbdResource),
+    ReleaseKey(&'a KeyDeliveryRequest),
+}
+
+impl ServiceRequest<'_> {
+    pub const fn method(self) -> StorageMethod {
+        match self {
+            Self::Execute(_) => StorageMethod::Execute,
+            Self::ValidateDrbd(_) => StorageMethod::ValidateDrbd,
+            Self::ReleaseKey(_) => StorageMethod::ReleaseKey,
+        }
+    }
+}
+
+/// Certified transport evidence. Dispatch always rechecks this evidence and
+/// the exact decoded request with the endpoint's own service authority.
+pub struct VerifiedCallerContext {
+    transport: BoundPeer,
+    peer: PeerIdentity,
+    token: Zeroizing<String>,
+    delegation: Option<Zeroizing<String>>,
+    recipient: String,
+}
+
+impl VerifiedCallerContext {
+    #[allow(clippy::result_large_err)]
+    pub fn from_request<T>(request: &Request<T>, local: &str) -> Result<Self, Status> {
+        let (token, delegation) = service_headers(request)?;
+        Ok(Self {
+            transport: BoundPeer::from_request(request, local)?,
+            peer: PeerIdentity::from_request(request)?,
+            token: Zeroizing::new(token.to_owned()),
+            delegation: delegation.map(|value| Zeroizing::new(value.to_owned())),
+            recipient: local.into(),
+        })
+    }
+
+    pub fn peer(&self) -> &PeerIdentity {
+        &self.peer
+    }
+
+    pub fn deadline(&self) -> tokio::time::Instant {
+        self.transport.deadline()
+    }
+
+    pub async fn authorize(
+        &self,
+        authority: &dyn ServiceAuthority,
+        recipient: &NodeBoot,
+        request: ServiceRequest<'_>,
+    ) -> Result<AuthorizedCaller, Status> {
+        self.transport.ensure_current()?;
+        if recipient.node_id != self.recipient {
+            return Err(Status::permission_denied("storage recipient mismatch"));
+        }
+        let method = request.method();
+        self.peer.require_kind(method.credential_kind())?;
+        if method != StorageMethod::ValidateDrbd && self.delegation.is_none() {
+            return Err(Status::permission_denied("storage delegation required"));
+        }
+        let call = ServiceCall {
+            transport: &self.transport,
+            peer: &self.peer,
+            method,
+            token: &self.token,
+            delegation: self.delegation.as_ref().map(|value| value.as_str()),
+            recipient,
+            request,
+        };
+        let caller = tokio::time::timeout_at(self.deadline(), authority.authorize(call))
+            .await
+            .map_err(|_| Status::deadline_exceeded("storage authorization deadline elapsed"))??;
+        self.transport.ensure_current()?;
+        if caller.account_uid.is_nil()
+            || caller.instance_id.is_nil()
+            || caller.assignment_id.is_nil()
+            || self.transport.assignment_id()?.as_deref() != Some(&caller.assignment_id.to_string())
+        {
+            return Err(Status::unauthenticated(
+                "storage caller assignment mismatch",
+            ));
+        }
+        Ok(caller)
+    }
+}
+
+/// The scope uses the stable account UID and instance registration established
+/// by service authentication. It survives certificate and token rotation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuthorizedCaller {
+    pub account_uid: Uuid,
+    pub instance_id: Uuid,
+    pub assignment_id: Uuid,
+}
+
+/// Adapter for the shared 0007 verifier and authoritative per-method IAM.
+/// Node commands also require the registry's current command decision.
+#[tonic::async_trait]
+pub trait ServiceAuthority: Send + Sync {
+    async fn authorize(&self, call: ServiceCall<'_>) -> Result<AuthorizedCaller, Status>;
+}
+
+#[allow(clippy::result_large_err)]
+pub fn service_headers<T>(request: &Request<T>) -> Result<(&str, Option<&str>), Status> {
+    let value = |key| {
+        let mut values = request.metadata().get_all(key).into_iter();
+        let first = values.next().map(|value| value.to_str()).transpose();
+        match (first, values.next()) {
+            (Ok(value), None) => Ok(value),
+            _ => Err(Status::unauthenticated("invalid service credentials")),
+        }
+    };
+    let token = value("authorization")?
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|value| !value.is_empty() && !value.bytes().any(|byte| byte.is_ascii_whitespace()))
+        .ok_or_else(|| Status::unauthenticated("service token required"))?;
+    Ok((token, value("cv-delegation")?))
+}
+
+#[allow(clippy::result_large_err)]
+pub fn remaining(deadline_unix_ms: u64) -> Result<Duration, Status> {
+    let deadline = UNIX_EPOCH
+        .checked_add(Duration::from_millis(deadline_unix_ms))
+        .ok_or_else(|| Status::invalid_argument("invalid storage deadline"))?;
+    deadline
+        .duration_since(SystemTime::now())
+        .ok()
+        .filter(|budget| !budget.is_zero())
+        .ok_or_else(|| Status::deadline_exceeded("storage command deadline elapsed"))
+}
+
+#[allow(clippy::result_large_err)]
+pub fn encode(value: &impl Serialize) -> Result<Vec<u8>, Status> {
+    serde_json::to_vec(value).map_err(|_| Status::internal("could not encode storage payload"))
+}
+
+#[allow(clippy::result_large_err)]
+pub fn decode<T: DeserializeOwned>(value: &[u8]) -> Result<T, Status> {
+    serde_json::from_slice(value).map_err(|_| Status::invalid_argument("invalid storage payload"))
+}
+
+#[derive(Clone)]
+pub struct StorageEndpoint {
+    pub fabric: FabricEndpoint,
+    pub assignment_id: Uuid,
+}
+
+#[tonic::async_trait]
+pub trait StorageEndpoints: Send + Sync {
+    /// Resolve the boot and its current assignment in the client's trust domain.
+    async fn resolve(&self, node: &NodeBoot) -> Result<StorageEndpoint, Status>;
+}
+
+#[tonic::async_trait]
+pub trait StorageTokens: Send + Sync {
+    /// Build credentials using the same client certificate as the TLS resolver.
+    async fn credentials(
+        &self,
+        assignment_id: Uuid,
+        request: ServiceRequest<'_>,
+    ) -> Result<RpcCredentials, Status>;
+}
+
+pub struct RpcCredentials {
+    pub authorization: MetadataValue<tonic::metadata::Ascii>,
+    pub delegation: Option<MetadataValue<tonic::metadata::Ascii>>,
+}
+
+pub fn authenticated_request<T>(
+    body: T,
+    sender: &str,
+    target: &str,
+    budget: Duration,
+    credentials: RpcCredentials,
+) -> Request<T> {
+    let mut request = transport::request(body, sender, target, budget);
+    let mut authorization = credentials.authorization;
+    authorization.set_sensitive(true);
+    request
+        .metadata_mut()
+        .insert("authorization", authorization);
+    if let Some(mut delegation) = credentials.delegation {
+        delegation.set_sensitive(true);
+        request.metadata_mut().insert("cv-delegation", delegation);
+    }
+    request
+}
+
+pub struct StorageFabric {
+    sender: String,
+    tls: ClientTls,
+    endpoints: Arc<dyn StorageEndpoints>,
+    tokens: Arc<dyn StorageTokens>,
+}
+
+impl StorageFabric {
+    #[allow(clippy::result_large_err)]
+    pub fn new(
+        sender: String,
+        tls: ClientTls,
+        endpoints: Arc<dyn StorageEndpoints>,
+        tokens: Arc<dyn StorageTokens>,
+    ) -> Result<Self, Status> {
+        if !cv_fabric::valid_node_id(&sender) {
+            return Err(Status::invalid_argument("invalid fabric sender"));
+        }
+        Ok(Self {
+            sender,
+            tls,
+            endpoints,
+            tokens,
+        })
+    }
+
+    async fn connect(
+        &self,
+        node: &NodeBoot,
+        request: ServiceRequest<'_>,
+    ) -> Result<
+        (
+            wire::node_storage_client::NodeStorageClient<tonic::transport::Channel>,
+            RpcCredentials,
+        ),
+        Status,
+    > {
+        let endpoint = self.endpoints.resolve(node).await?;
+        if endpoint.fabric.node_id != node.node_id || endpoint.assignment_id.is_nil() {
+            return Err(Status::permission_denied(
+                "storage endpoint does not match recipient",
+            ));
+        }
+        let tls = self
+            .tls
+            .for_node_assignment(
+                &node.node_id,
+                "node-agent",
+                &endpoint.assignment_id.to_string(),
+            )
+            .map_err(|_| Status::unavailable("invalid storage TLS endpoint"))?;
+        let channel = endpoint
+            .fabric
+            .channel_with_tls(tls)
+            .map_err(|_| Status::unavailable("could not open storage channel"))?;
+        let credentials = self
+            .tokens
+            .credentials(endpoint.assignment_id, request)
+            .await?;
+        Ok((
+            wire::node_storage_client::NodeStorageClient::new(channel)
+                .max_decoding_message_size(MAX_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_MESSAGE_BYTES),
+            credentials,
+        ))
+    }
+
+    pub async fn execute(
+        &self,
+        node: &NodeBoot,
+        command: StorageCommand,
+    ) -> Result<StorageReceipt, Status> {
+        remaining(command.deadline_unix_ms)?;
+        if command.binding.recipient != *node {
+            return Err(Status::permission_denied("storage recipient mismatch"));
+        }
+        let (mut client, credentials) = self
+            .connect(node, ServiceRequest::Execute(&command))
+            .await?;
+        let budget = remaining(command.deadline_unix_ms)?.min(transport::RPC_TIMEOUT);
+        let request = authenticated_request(
+            wire::ExecuteRequest {
+                command: encode(&command)?,
+            },
+            &self.sender,
+            &node.node_id,
+            budget,
+            credentials,
+        );
+        let response = client.execute(request).await?.into_inner();
+        let receipt: StorageReceipt = decode(&response.receipt)?;
+        if !receipt.matches(&command) {
+            return Err(Status::data_loss(
+                "storage receipt does not match the command",
+            ));
+        }
+        Ok(receipt)
+    }
+
+    pub async fn validate_drbd(
+        &self,
+        node: &NodeBoot,
+        candidate: &DrbdResource,
+        deadline_unix_ms: u64,
+    ) -> Result<(), Status> {
+        remaining(deadline_unix_ms)?;
+        let (mut client, credentials) = self
+            .connect(node, ServiceRequest::ValidateDrbd(candidate))
+            .await?;
+        let budget = remaining(deadline_unix_ms)?.min(transport::RPC_TIMEOUT);
+        client
+            .validate_drbd(authenticated_request(
+                wire::ValidateDrbdRequest {
+                    candidate: encode(candidate)?,
+                    deadline_unix_ms,
+                    recipient: encode(node)?,
+                },
+                &self.sender,
+                &node.node_id,
+                budget,
+                credentials,
+            ))
+            .await?;
+        Ok(())
+    }
+}

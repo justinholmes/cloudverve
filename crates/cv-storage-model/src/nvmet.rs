@@ -151,6 +151,22 @@ impl Port {
 }
 
 impl NvmetConfig {
+    /// Node commands must attest a live namespace for every granted ACL.
+    /// Offline fenced namespaces can stay in the full-node configuration.
+    pub fn validate_node_exports(&self) -> Result<(), StorageError> {
+        self.validate()?;
+        if self
+            .subsystems
+            .iter()
+            .any(|sub| !sub.hosts.is_empty() && sub.namespaces.iter().any(|ns| !ns.enabled))
+        {
+            return Err(StorageError::Invalid(
+                "a node export requires an enabled namespace",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), StorageError> {
         self.validate_structure()?;
         let mut disk_uids = BTreeSet::new();
@@ -423,7 +439,7 @@ fn valid_group(id: u32) -> bool {
     (1..=128).contains(&id)
 }
 
-pub(crate) fn valid_nqn(nqn: &str) -> bool {
+pub fn valid_nqn(nqn: &str) -> bool {
     nqn.len() <= 223
         && nqn.split_once(':').is_some_and(|(authority, suffix)| {
             authority
@@ -434,4 +450,23 @@ pub(crate) fn valid_nqn(nqn: &str) -> bool {
         && nqn
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_.-:".contains(&byte))
+}
+
+/// Checks a DH-HMAC-CHAP key interchange value before passing it to the kernel.
+pub fn valid_dhchap_value(value: &str) -> bool {
+    let Some((hash, payload)) = value
+        .strip_prefix("DHHC-1:")
+        .and_then(|value| value.strip_suffix(':'))
+        .and_then(|value| value.split_once(':'))
+    else {
+        return false;
+    };
+    matches!(
+        (hash, payload.len()),
+        ("00", 48 | 72 | 92) | ("01", 48) | ("02", 72) | ("03", 92)
+    ) && payload
+        .trim_end_matches('=')
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"+/".contains(&byte))
+        && payload.len() - payload.trim_end_matches('=').len() <= 2
 }

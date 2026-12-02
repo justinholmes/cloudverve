@@ -1795,3 +1795,222 @@ fn drbd_rejects_metacharacters_in_peer_secrets() {
         assert!(resource.render().is_empty(), "{ch:?}");
     }
 }
+
+#[test]
+fn node_export_stages_credentials_only_after_the_fence_and_before_the_mapper() {
+    use crate::{apply::apply_node_fixture, NodeApply};
+
+    let target = Target::new();
+    let mut granted = secured();
+    granted.subsystems[0].fence_generation = 2;
+    let calls = std::cell::Cell::new(0);
+    let run = |cfg: &NvmetConfig, keys: &dyn crate::SecretSource| {
+        apply_node_fixture(
+            target.path(),
+            target.state(),
+            cfg,
+            keys,
+            NodeApply {
+                nqn: SUBSYSTEM,
+                deletion: None,
+                deadline: std::time::Instant::now() + Duration::from_secs(5),
+                prepare_namespace: &mut |_| {
+                    assert_attr(
+                        target.path(),
+                        Path::new("hosts").join(HOST).join("dhchap_key"),
+                        &test_key(&SecretRef("initiator".into())).unwrap(),
+                    );
+                    assert_attr(
+                        target.path(),
+                        Path::new("hosts").join(HOST).join("dhchap_ctrl_key"),
+                        &test_key(&SecretRef("controller".into())).unwrap(),
+                    );
+                    assert!(target
+                        .path()
+                        .join("ports/1/subsystems")
+                        .join(SUBSYSTEM)
+                        .symlink_metadata()
+                        .is_err());
+                    calls.set(calls.get() + 1);
+                    Ok(())
+                },
+            },
+        )
+    };
+    assert!(matches!(
+        run(&granted, &test_key),
+        Err(StorageError::FenceRequired(_))
+    ));
+    assert_eq!(
+        calls.get(),
+        0,
+        "failed fence check must leave mapper inactive"
+    );
+
+    let mut fenced = granted.clone();
+    fenced.subsystems[0].hosts.clear();
+    fenced.subsystems[0].fence_generation = 1;
+    run(&fenced, &test_key).unwrap();
+    verify_fence(target.path(), target.state(), SUBSYSTEM, 1).unwrap();
+    assert!(matches!(
+        run(&granted, &|_: &SecretRef| None),
+        Err(StorageError::Secret)
+    ));
+    assert_eq!(
+        calls.get(),
+        0,
+        "failed credential staging must leave mapper inactive"
+    );
+    run(&granted, &test_key).unwrap();
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn node_deletion_attests_commanded_generation_after_interrupted_drain() {
+    use crate::{
+        apply::{apply_fixture_authenticated, apply_node_fixture, failpoints},
+        DeletionFence, NodeApply,
+    };
+
+    let target = Target::new();
+    let granted = secured();
+    let disk_uid = granted.subsystems[0].namespaces[0].disk_uid;
+    apply_fixture_authenticated(target.path(), target.state(), &granted, &test_key, |_| {
+        Ok(())
+    })
+    .unwrap();
+
+    let remove = || {
+        apply_node_fixture(
+            target.path(),
+            target.state(),
+            &NvmetConfig::default(),
+            &test_key,
+            NodeApply {
+                nqn: SUBSYSTEM,
+                deletion: Some(DeletionFence {
+                    nqn: SUBSYSTEM,
+                    disk_uid,
+                    generation: 4,
+                }),
+                deadline: std::time::Instant::now() + Duration::from_secs(5),
+                prepare_namespace: &mut |_| panic!("deletion must not prepare a mapper"),
+            },
+        )
+    };
+    failpoints::fail("persist", target.state().join("nvmet-state"), 1);
+    assert!(remove().is_err());
+    assert!(verify_fence(target.path(), target.state(), SUBSYSTEM, 4).is_err());
+    remove().unwrap();
+    assert_eq!(
+        verify_fence(target.path(), target.state(), SUBSYSTEM, 4)
+            .unwrap()
+            .generation,
+        4
+    );
+    assert!(verify_fence(target.path(), target.state(), SUBSYSTEM, 0).is_err());
+    assert!(remove().is_ok());
+}
+
+#[test]
+fn dormant_sibling_restores_the_same_acl_generation_after_reboot() {
+    use crate::{
+        apply::{apply_fixture_authenticated, apply_node_fixture},
+        NodeApply,
+    };
+
+    let target = Target::new();
+    let granted = secured();
+    apply_fixture_authenticated(target.path(), target.state(), &granted, &test_key, |_| {
+        Ok(())
+    })
+    .unwrap();
+    fs::remove_dir_all(target.path()).unwrap();
+    fs::create_dir(target.path()).unwrap();
+
+    let run = |nqn: &str, config: &NvmetConfig| {
+        apply_node_fixture(
+            target.path(),
+            target.state(),
+            config,
+            &test_key,
+            NodeApply {
+                nqn,
+                deletion: None,
+                deadline: std::time::Instant::now() + Duration::from_secs(5),
+                prepare_namespace: &mut |_| Ok(()),
+            },
+        )
+    };
+    let mut first = granted.clone();
+    first.subsystems[0].nqn = STALE.into();
+    first.subsystems[0].hosts.clear();
+    first.subsystems[0].namespaces[0].disk_uid = uuid::Uuid::from_u128(2);
+    first.ports[0].subsystems = vec![STALE.into()];
+    run(STALE, &first).unwrap();
+    assert!(fs::read_to_string(target.state().join("nvmet-state"))
+        .unwrap()
+        .contains(&format!("{SUBSYSTEM}\tdormant\t")));
+
+    // The next boot-bound full-node snapshot restores the original grant.
+    first.subsystems.push(granted.subsystems[0].clone());
+    first.ports[0].subsystems = vec![SUBSYSTEM.into()];
+    run(SUBSYSTEM, &first).unwrap();
+    assert_link(
+        target.path(),
+        &subsystem(SUBSYSTEM).join("allowed_hosts").join(HOST),
+        &Path::new("hosts").join(HOST),
+    );
+}
+
+#[test]
+fn node_export_rejects_disabled_namespace_before_changing_a_live_export() {
+    use crate::{
+        apply::{apply_fixture_authenticated, apply_node_fixture},
+        NodeApply,
+    };
+
+    let target = Target::new();
+    let mut config = secured();
+    apply_fixture_authenticated(
+        target.path(),
+        target.state(),
+        &config,
+        &test_key,
+        |_| Ok(()),
+    )
+    .unwrap();
+    let state_path = target.state().join("nvmet-state");
+    let state_before = fs::read(&state_path).unwrap();
+    config.subsystems[0].namespaces[0].enabled = false;
+
+    let result = apply_node_fixture(
+        target.path(),
+        target.state(),
+        &config,
+        &test_key,
+        NodeApply {
+            nqn: SUBSYSTEM,
+            deletion: None,
+            deadline: std::time::Instant::now() + Duration::from_secs(5),
+            prepare_namespace: &mut |_| panic!("disabled export must fail preflight"),
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(StorageError::Invalid(
+            "a node export requires an enabled namespace"
+        ))
+    ));
+    assert_eq!(fs::read(state_path).unwrap(), state_before);
+    assert_attr(
+        target.path(),
+        subsystem(SUBSYSTEM).join("namespaces/1/enable"),
+        "1",
+    );
+    assert_link(
+        target.path(),
+        &Path::new("ports/1/subsystems").join(SUBSYSTEM),
+        &subsystem(SUBSYSTEM),
+    );
+}

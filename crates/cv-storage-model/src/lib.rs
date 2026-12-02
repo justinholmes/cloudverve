@@ -11,7 +11,11 @@ use std::{io, path::PathBuf};
 #[path = "../tests/storage.rs"]
 mod tests;
 
-pub use apply::{apply, verify_fence, AppliedFence, ApplyOperation, ApplyReport, SecretSource};
+pub use apply::{
+    apply, apply_node, verify_export, verify_export_until, verify_fence, verify_fence_until,
+    AppliedFence, ApplyOperation, ApplyReport, DeletionFence, ExportEvidence, NamespaceEvidence,
+    NodeApply, SecretSource,
+};
 pub use drbd::{
     DrbdBacking, DrbdNode, DrbdPeer, DrbdPeerSecret, DrbdResource, DrbdRole, DrbdVolume,
     OnNoQuorum, Protocol, Quorum,
@@ -24,6 +28,8 @@ pub use nvmet::{
 /// Validation and configfs reconciliation failures.
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
+    #[error("storage apply deadline elapsed")]
+    Deadline,
     #[error("invalid storage configuration: {0}")]
     Invalid(&'static str),
     #[error("shared configfs object cannot be changed: {0:?}")]

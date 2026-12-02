@@ -754,14 +754,18 @@ dependencies = [
  "cv-config",
  "cv-fabric",
  "cv-iam",
+ "cv-kms",
  "cv-meta",
  "cv-node-inventory",
  "cv-node-pki",
  "cv-registry",
+ "cv-storage",
+ "cv-storage-model",
  "cv-tls",
  "futures",
  "hyper-util",
  "rcgen",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
@@ -776,6 +780,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -874,16 +879,29 @@ name = "cv-storage"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "aws-lc-sys",
  "cv-api",
+ "cv-bao",
+ "cv-fabric",
  "cv-iam",
  "cv-kms",
  "cv-meta",
  "cv-node-inventory",
  "cv-registry",
+ "cv-storage-model",
+ "prost",
+ "protoc-bin-vendored",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -896,6 +914,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

@@ -1,6 +1,9 @@
 //! Block storage metadata, atomic admission, and the operation journal.
 
 pub mod admission;
+pub mod fabric;
+mod key_hpke;
+pub mod keys;
 pub mod model;
 pub mod operation;
 pub mod placement;

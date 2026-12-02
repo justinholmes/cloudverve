@@ -5,7 +5,8 @@ use serde::Deserialize;
 
 use crate::{
     root::{invalid, optional, Root},
-    CommandRunner, Component, ComponentStatus, Error, InterfaceAddress,
+    storage::StorageInventory,
+    CommandRunner, Component, ComponentStatus, Error, InterfaceAddress, Role,
 };
 
 pub trait NetlinkProbe {
@@ -88,6 +89,16 @@ pub trait ComponentProbe {
         root: &Path,
         kernel_version: &str,
     ) -> Result<ComponentStatus, Error>;
+
+    /// Returns storage qualification observed on this host, when available.
+    fn storage(
+        &self,
+        _roles: &[Role],
+        _root: &Path,
+        _kernel_version: &str,
+    ) -> Result<Option<StorageInventory>, Error> {
+        Ok(None)
+    }
 }
 
 pub struct SystemComponentProbe<'a> {
@@ -180,5 +191,75 @@ impl ComponentProbe for SystemComponentProbe<'_> {
             Component::Xdp => self.xdp(kernel_version),
             Component::Nftables => self.version("nft"),
         }
+    }
+
+    fn storage(
+        &self,
+        roles: &[Role],
+        root: &Path,
+        kernel_version: &str,
+    ) -> Result<Option<StorageInventory>, Error> {
+        if !roles
+            .iter()
+            .any(|role| matches!(role, Role::Compute | Role::Storage))
+        {
+            return Ok(None);
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Qualification {
+            boot_id: String,
+            kernel_version: String,
+            inventory: StorageInventory,
+        }
+
+        let root = Root::from_canonical(root)?;
+        let path = root
+            .path()
+            .join("run/cloudverve/storage-qualification.json");
+        let Some(stat) = optional(root.stat(&path))? else {
+            return Ok(None);
+        };
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+            || stat.st_uid != 0
+            || stat.st_mode & 0o022 != 0
+            || stat.st_size < 0
+            || stat.st_size as usize > crate::MAX_INVENTORY_BYTES
+        {
+            return Err(invalid(&path, "storage qualification file"));
+        }
+        let qualification: Qualification =
+            serde_json::from_str(&root.read_bounded(&path, crate::MAX_INVENTORY_BYTES)?)
+                .map_err(|_| invalid(&path, "storage qualification"))?;
+        let boot = root.read(&root.path().join("proc/sys/kernel/random/boot_id"))?;
+        if qualification.boot_id != boot.trim() || qualification.kernel_version != kernel_version {
+            return Ok(None);
+        }
+        let mut storage = qualification.inventory;
+        let present = |name| {
+            module(root.path(), name)
+                .map(|status| matches!(status, ComponentStatus::Present { .. }))
+        };
+        let drbd9 = matches!(module(root.path(), "drbd")?, ComponentStatus::Present { version: Some(version) }
+            if version.starts_with("9."));
+        let multipath = root
+            .optional_read(
+                &root
+                    .path()
+                    .join("sys/module/nvme_core/parameters/multipath"),
+            )?
+            .is_some_and(|value| value.trim() == "Y");
+        storage.drbd_ready &= roles.contains(&Role::Storage)
+            && drbd9
+            && matches!(self.version("drbdadm")?, ComponentStatus::Present { .. });
+        storage.nvme_tcp_target &= roles.contains(&Role::Storage) && present("nvmet_tcp")?;
+        storage.nvme_tcp_initiator &=
+            roles.contains(&Role::Compute) && multipath && present("nvme_tcp")?;
+        storage.nvme_tcp_tls &= storage.nvme_tcp_target || storage.nvme_tcp_initiator;
+        storage.drbd_diskless_consumer &= roles.contains(&Role::Compute) && drbd9;
+        if !roles.contains(&Role::Storage) {
+            storage.pools.clear();
+        }
+        Ok(Some(storage))
     }
 }

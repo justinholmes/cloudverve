@@ -13,6 +13,11 @@ cv-iam = { path = "../cv-iam" }
 cv-node-inventory = { path = "../cv-node-inventory" }
 cv-node-pki = { path = "../cv-node-pki" }
 cv-registry = { path = "../cv-registry" }
+cv-kms = { path = "../cv-kms" }
+cv-storage = { path = "../cv-storage" }
+cv-storage-model = { path = "../cv-storage-model" }
+rustix = { version = "1", features = ["fs"] }
+zeroize = "1"
 cv-tls = { path = "../cv-tls" }
 futures = "0.3"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }

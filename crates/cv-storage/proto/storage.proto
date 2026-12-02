@@ -1,0 +1,28 @@
+syntax = "proto3";
+package cloudverve.storage.v1;
+
+// Payloads contain the typed, versioned storage contracts. Transport limits
+// apply before deserialization and secret-bearing payloads are cleared on drop.
+service NodeStorage {
+  rpc Execute (ExecuteRequest) returns (ExecuteReply);
+  rpc ValidateDrbd (ValidateDrbdRequest) returns (ValidateDrbdReply);
+}
+
+service StorageKeys {
+  rpc Release (ReleaseRequest) returns (ReleaseReply);
+}
+
+message ExecuteRequest { bytes command = 1; }
+message ExecuteReply { bytes receipt = 1; }
+message ValidateDrbdRequest {
+  bytes candidate = 1;
+  uint64 deadline_unix_ms = 2;
+  bytes recipient = 3;
+}
+message ValidateDrbdReply {}
+message ReleaseRequest { bytes request = 1; }
+message ReleaseReply {
+  reserved 1;
+  bytes encapsulated_key = 2;
+  bytes ciphertext = 3;
+}
