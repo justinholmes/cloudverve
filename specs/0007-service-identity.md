@@ -3,71 +3,87 @@
 - **Status** — Draft
 - **Milestone** — M4 (applies to every later milestone)
 
-Every cloudverve component authenticates to every other component twice: with its mutually authenticated TLS certificate, and with a short-lived OIDC JWT for its own service account, bound to that certificate. Authorization uses cloudverve IAM roles granted to the service account. No component trusts another because of its network location, its host or a role recorded outside IAM.
+Authenticate every internal cloudverve call with mTLS and a short-lived OIDC access JWT for the calling service account, bound to the TLS client leaf. Authorize the call through cloudverve IAM and the method's target and assignment checks. Only Raft replication uses certificate-only RPC authentication. The token exchange itself authenticates the client by mTLS.
 
-## Principles
+## System project and client registrations
 
-- **Two factors on every call.** The transport proves *which host and credential* is calling (mTLS, specs 0002 and 0004). The token proves *which service account* is calling, and IAM decides *what it may do*.
-- **One identity system.** Component identities are cloudverve service accounts (spec 0003 principal `sa:{project}/{name}`) in the IAM model that also serves tenants. Revocation, disabling and credential epochs work the same way.
-- **Tokens are useless without the key.** Every service token is bound to the TLS client certificate it was issued for. A token presented over a connection with a different certificate is rejected.
-- **No ambient authority.** A certificate alone authorizes nothing beyond requesting a token and the exceptions listed below.
+- Atomically reserve `cv-system` for service identity during bootstrap, before enabling ordinary project creation and its first-owner grant. Stop an upgrade before enabling service identity if a tenant reservation or tombstone already exists for that name.
+- Require `org.admin` to manage system registrations, accounts and bindings. Reject tenant policy references to system principals. Reject key issuance and impersonation for system accounts. Grant system roles only to explicit live UID-bound system accounts. Apply 0003's root-promotion credential epoch and last-usable-admin checks to system account and binding changes. [System role scopes and delegation](0003-naming.md#roles)
+- Register each component instance with a unique OAuth `client_id`, its regional trust domain, exact node DNS SAN, component-specific issuing CA, service-account UID and operator-assigned instance record. Bind the leaf to that registration and assignment with CA-signed instance and assignment identifiers. Use fresh identifiers for a replacement assignment even when it reuses a node ID. Isolate each instance's private key and issuance and renewal credentials from co-located services. Reject ambiguous registrations.
+- Give controllers with different grants distinct accounts. Keep per-instance registrations and assignments even where instances share an account. Use distinct credentials for non-replication MetaStore clients and reserve meta-peer credentials for replication.
+- Seed the per-control-instance IAM registrations and grants before cutover. At cutover require both credentials on every enabled service route.
 
-## Service accounts
+## Token exchange
 
-- Component service accounts live in the reserved system project `cv-system` [design]. Tenants can't create, modify, bind or impersonate principals in `cv-system`. Only `org.admin` can manage its policy.
-- Each component kind has one service account. Instances of a component on different hosts share the account, and each instance's tokens are bound to its own host certificate.
+Use the configured cloudverve issuer and its M2 discovery and JWKS. Publish `tls_client_auth` in `token_endpoint_auth_methods_supported`. Set `tls_client_certificate_bound_access_tokens` to `true`. Advertise the mTLS token endpoint as `mtls_endpoint_aliases.token_endpoint`. [cloudverve issuer](0001-v1-architecture.md#9-identity-iam-and-keys) · [RFC 8705 §§2–3 and §5](https://www.rfc-editor.org/rfc/rfc8705.html#section-2)
 
-| Component | Service account | Typical roles |
-| --- | --- | --- |
-| Control plane (API, controllers, schedulers) | `sa:cv-system/control` | per controller, as defined by each milestone |
-| Node agent | `sa:cv-system/node-agent` | report its own node's facts to the registry |
-| Registry service | `sa:cv-system/registry` | write the node registry |
-| KMS and Secrets services | `sa:cv-system/kms`, `sa:cv-system/secrets` | use their OpenBao identities (spec 0002) |
-| Storage agent functions | `sa:cv-system/storage-agent` | storage commands on its own node |
-| Network agent functions | `sa:cv-system/network-agent` | network commands on its own node |
-
-- Component roles are predefined in spec 0003's role table under the `system.` prefix (for example `system.node-agent`) and are bindable only in `cv-system` or at `org`. Each role's permissions are the minimum its component needs, defined by the milestone that introduces the calls.
-
-## Token issuance
-
-- The issuer is cloudverve's token service (`cv-token` in the control plane), with the issuer URL, discovery and JWKS of spec 0002/M2. The control plane signs its own service tokens in process.
-- A component obtains a token with the OAuth 2.0 client-credentials grant over mTLS (RFC 8705 `tls_client_auth`): the client authenticates with its certificate only. No shared secrets exist for components.
-- The token endpoint maps the certificate to the component's service account. The mapping is operator-controlled: a certificate's credential kind (spec 0004: node, meta-peer, command) and node ID select the service account and must match an enabled binding in `cv-system`.
-- Tokens:
-  - `typ` = `at+jwt`, `iss` = the cloudverve issuer, `sub` = the service-account principal, plus `cv_uid` and `cv_epoch` as for every service account (spec 0003);
-  - `aud` = the target component's audience (`cv:control`, `cv:node-agent`, `cv:registry`, …); one audience per token;
-  - `cnf` = `{ "x5t#S256": <base64url SHA-256 of the client certificate DER> }`;
-  - `cv_node` = the node ID from the certificate;
-  - lifetime 10 minutes [design]; clients refresh at 2/3 of the lifetime.
-- The issuer refuses tokens for disabled, deleted or epoch-mismatched accounts and for retired nodes.
+- Require `grant_type=client_credentials`, the registered `client_id` and exactly one allowlisted `resource` URI that maps to the requested internal audience. Restrict each client registration to its allowed resources.
+- Authenticate the client against its registration using the verified TLS leaf and chain. Use `tls_client_auth_san_dns` for the registered node DNS SAN. Reject forwarded certificate headers and secret-based authentication for system clients.
+- Issue only for a live registration and assignment and an enabled account with the registered UID and current credential epoch. Apply the same client registration, resource and liveness checks to in-process issuance using the caller's actual certificate and proof of possession of its private key.
+- Set `cnf.x5t#S256` to the unpadded base64url encoding of SHA-256 over the authenticated TLS leaf's DER bytes. Set `cv_node` to the node ID derived from that leaf. [RFC 8705 §3.1](https://www.rfc-editor.org/rfc/rfc8705.html#section-3.1)
 
 ## Verification on every call
 
-A server accepts a call only if all of these hold:
+1. Verify mTLS with the configured trust roots and the credential kind required by the method. Derive region and node from the verified trust domain and node DNS SAN. Require the leaf to be time-valid and resolve to one live instance registration.
+2. Require exactly one access token in the `Authorization: Bearer` header or gRPC metadata. Verify its EdDSA signature with the configured cloudverve issuer's JWKS and require `typ=at+jwt` and an exact issuer match.
+3. Require one JSON string `aud` equal to the endpoint's configured internal audience. Reject audience arrays, including a one-element array. Reserve internal audiences independently of the tenant API audience. Reject system tokens on bearer-only routes.
+4. Require `iat`, `nbf` and `exp` as integer timestamps with `0 < exp − iat ≤ 600 s` and `nbf < exp`. With at most 60 seconds of clock skew, reject a future `iat` or `nbf` and enforce `exp`.
+5. Require a canonical `sa:cv-system/…` subject with `cv_uid` and `cv_epoch` and no `cv_federated_issuer` claim. Match the subject and UID to the TLS registration and the current enabled account, and match the epoch to the live account's credential epoch.
+6. Match `cv_node` to the node derived from TLS and `cnf.x5t#S256` to the presented client leaf.
+7. Authorize the decoded method using the caller's IAM grants and the current target and assignment conditions. Require an explicit caller, audience, permission, target and condition before enabling any RPC.
 
-1. The TLS connection is mutually authenticated against the configured trust roots, with the credential kind required by the service (spec 0004).
-2. The request carries exactly one bearer token, which verifies under the issuer's current JWKS: signature, `typ`, `iss`, `aud` = this service, `exp`/`nbf` with 60 s leeway, and `cnf.x5t#S256` = the thumbprint of the client certificate on this connection.
-3. `cv_node` equals the node ID in the client certificate.
-4. The service account is live (`cv_uid` and `cv_epoch` match the current record, and the account is enabled). Servers may cache this check for at most 30 seconds [design], and must invalidate on the IAM epoch change.
-5. IAM authorizes the method's permission for the service account on the target resource, including any per-node scoping rule the method defines (for example, an agent may report only for its own node).
+Check retirement of the assignment and withdrawal of its credential registration against authoritative state on every RPC, including on established connections. Fence removal of one control assignment on its next RPC, including when other instances still use the same account. Cache account and policy decisions for at most 30 seconds from authoritative observation. Invalidate those decisions on relevant revisions and discard them on an IAM watch gap. Obtain fresh state after a gap or expiry. Check the credential epoch independently of the IAM policy revision. Compare both authorization and assignment revisions at mutation commit and reauthorize before retrying if either revision changed.
 
-Failures return `UNAUTHENTICATED` (1–4) or `PERMISSION_DENIED` (5), with generic messages.
+A TLS handshake failure ends the connection. Return gRPC `UNAUTHENTICATED` or HTTP 401 for invalid credentials, `PERMISSION_DENIED` or 403 for insufficient grants, and `UNAVAILABLE` or 503 when the required authoritative state is unavailable. Use generic error messages on service routes. Use the OAuth `invalid_client` error for rejected client authentication at the mTLS token endpoint. [RFC 8705 §2](https://www.rfc-editor.org/rfc/rfc8705.html#section-2)
 
-## Exceptions
+## Internal RPC authorization
 
-- **Raft replication** (AppendEntries, Vote, PreVote, InstallSnapshot) between MetaStore peers uses mTLS with meta-peer credentials and the peer allowlist only (spec 0004), so consensus never depends on the token service. MetaStore `Forward`, admin and every other MetaStore client call require a token.
-- **Token acquisition** itself is authenticated by the client certificate only.
-- **Bootstrap:** before the first control node has an issuer, operator tooling acts in process on that node (spec 0004 bootstrap order). No network service accepts certificate-only calls beyond these exceptions.
+| Caller | Audience | RPC and required permission | Target and conditions |
+| --- | --- | --- | --- |
+| Registered node agent | `cv:registry` | Register (`system:nodes.register`), renew (`system:nodes.renew`), publish inventory (`system:nodes.publish-inventory`) and report event (`system:nodes.report-event`) | Evaluate at `projects/cv-system`. Match the admitted region and node from TLS and require the current registration generation wherever 0004 requires it. |
+| Registered control instance | `cv:node-agent` | `Ping` (`system:commands.ping`) and `Describe` (`system:commands.describe`) | Evaluate at `projects/cv-system`. Check the current control assignment, receiving node, target eligibility and method-specific command credential. |
+| Registered regional registry instance | `cv:meta` | Forward registry writes (`system:registries.write`) and registry lease operations (`system:registries.manage-leases`) | Evaluate at `projects/cv-system`. Restrict keys, ranges and leases to that regional registry's records and enforce applicable assignment and generation checks. |
 
-## Relationship to existing rules
+Apply the role binding scopes in 0003, including inheritance from `org`. Keep `org:nodes.*` operator permission checks at `org`. Use `cv:control` for internal control endpoints as their RPCs are specified. [Permissions and roles](0003-naming.md#permissions) · [Fabric and registry](0004-node-agent-and-fabric.md#fabric)
 
-- The spec 0004 command-authorization rule "the caller's node holds the `control` role" becomes "the caller presents a valid `sa:cv-system/control` token and IAM grants the command permission". The registry role assignment remains for placement and eligibility, not for authorization.
-- Tenant-facing APIs are unchanged: tenants keep using user and tenant service-account tokens (spec M2). Components calling tenant-facing APIs on behalf of a tenant carry the tenant's authority as defined by the calling milestone, never their own system role.
+### MetaStore
+
+- Apply the meta-peer exception only to `AppendEntries`, `Vote`, `PreVote` and `InstallSnapshot`. Require the separate client credential and `cv:meta` token for all other MetaStore calls. Preserve 0004's sender, recipient and membership checks by binding both credential kinds to their Raft member identity. For pre-admission `Probe`, use the configured enrollment identity described below.
+- Scope MetaStore client grants in the IAM registration by cluster, RPC action and allowed target. Require `ReadIndex` callers to be committed members of the target cluster and hold an explicit grant for that cluster. Require a separate `Probe` grant for the enrolling client and the exact target member and endpoint. Keep ordinary agents out of raw MetaStore access.
+- Authorize each decoded `Admin` action against the client's explicit grant for that action on the cluster or affected members. Check `Status` independently of `AddLearner`, `Promote`, `Remove` and `UpdateAddress`. Keep the operator authorization requirement for membership mutations and deny any unlisted action or target.
+- Authorize `Forward` after decoding the command. Verify that both the forwarding registration and the originating authority cover the operation, every key and complete key range, every comparison, both transaction branches and each lease and its attached keys. For relay calls, verify an issuer-signed delegation of the originating authority scoped to the exact command and receiving MetaStore. Limit lease grants, attachments, renewals and revocations to the authorized scope. Reject client forwarding of Raft-internal commands. Recheck the origin's authorization and assignment revisions at commit.
+
+## Bootstrap and failover
+
+1. Unseal OpenBao, provision trust and distinct instance credentials, and initialize the configured voters with the operator's membership configuration using Raft replication. At the elected leader, idempotently seed the `cv-system` reservation, issuer trust, control assignments, system accounts, instance registrations and initial grants through the local state machine.
+2. Have the leader obtain a current-term quorum read barrier through Raft replication and wait until the barrier's committed revision is locally applied. Use that locally committed state for first issuance and for each authoritative liveness check on network `ReadIndex`, `Forward` and `Admin`. On leadership change, reacquire the barrier before issuing tokens or serving those RPCs. Route leader-bound clients to the elected leader. Never use token-protected RPCs to establish the issuer's or MetaStore's own authorization state.
+3. Provision a fresh learner with operator-authenticated enrollment configuration containing the expected issuer verification keys, regional trust roots, allowed enrolling client registrations and the learner's own member identity and endpoint. Limit this configuration to the enrollment window and the exact `Probe` target. Have the leader issue a certificate-bound `cv:meta` token for each `Probe` from locally applied, quorum-fresh state. Bind it to the exact target member and endpoint and the enrollment attempt. Have the learner verify mTLS, the service token and its `Probe` scope against the provisioned trust before it has replicated IAM state. Reject expired enrollments and reuse of a `Probe` token's `jti`. Switch to committed membership and IAM checks once applied and retire the enrollment configuration. Require the same leader-validated `Probe` scope on calls to a non-leader after admission.
+4. Open service traffic only after the reservation, trust, registrations and grants are committed and the required authorization state is verifiable. Fail closed on loss of the freshness guarantee. Raft replication can continue during issuer outage.
+
+## Tenant delegation
+
+- Present the caller's own certificate-bound service token for the recipient at each downstream hop. For tenant work, also carry a separate cloudverve-issuer-signed delegation in `cv-delegation` request metadata.
+- Issue delegation only after checking that the initiating principal's authorized operation on the committed resource UID permits the downstream action. Identify a service-account initiator by its UID and credential epoch. For asynchronous work, verify the initiating principal and scope from the authorized committed operation.
+- Bind the signed delegation to the initiating principal, exact downstream action, resource UID, calling client registration and exact recipient instance or assignment. Give it an expiry within the authorization's lifetime. At every hop verify the service token and independently verify the delegation signature, expiry, scope and originating authority against current state. Reject missing delegation and principal, action, resource, caller or recipient substitution.
+- Preserve 0005's compute-role, registry-session and live attachment checks and 0006's project service-agent KMS grants and recipient-assignment checks. OpenBao retains its separate 0002 backend credentials and policies. [Workload identity](0005-tenant-networking.md#metadata-and-dns) · [Block storage keys](0006-block-storage.md#snapshots-clones-and-encryption) · [OpenBao policies](0002-keys-on-openbao.md#openbao-policies)
+
+## Rotation and outages
+
+- Cache service tokens in memory by issuer, client ID, audience and leaf thumbprint. Coalesce refreshes near two-thirds of the token lifetime with jitter and bounded backoff.
+- On leaf renewal, exchange against the new leaf and switch the token and channel together.
+- Publish new signing keys on all issuer replicas before signing with them. Retain retiring keys through the longest outstanding token lifetime plus clock skew. Bound JWKS cache age with a configured maximum. Rate-limit JWKS refresh per issuer on unknown `kid`. Reject an unknown signing key after refresh and fail closed when cached keys expire and current keys are unavailable.
+- During issuer outage, accept an existing token only while every verification and freshness check still passes.
 
 ## Verification
 
-- A call with a valid certificate and no token, an expired token, a token for another audience, a token issued for a different certificate (`cnf` mismatch), a token whose `cv_node` differs from the certificate, or a token for a disabled account is rejected, for every RPC family.
-- A valid token without the IAM permission is denied; granting the permission allows the call; revoking it takes effect within the cache bound.
-- Tenants can't bind, impersonate or create principals in `cv-system`.
-- Raft replication continues while the token service is unavailable; every other call fails closed.
-- Token refresh happens before expiry under load, with no failed calls in a 1-hour soak.
+- Exercise missing, expired, future-issued and not-yet-valid tokens, excess lifetime, wrong issuer, algorithm or type, malformed claims, different audience, single- and multi-element audience arrays, and system tokens on tenant bearer-only routes.
+- Exercise RFC 8705 discovery and exchange with a valid registration, invalid client IDs, absent or multiple resources, unregistered resources, forwarded certificate headers and client secrets. Apply the same negative registration and liveness tests to in-process issuance.
+- Reject same-host credential substitution, cross-region duplicate node IDs, wrong assignment or generation, mismatched certificate thumbprints or `cv_node`, and disabled, recreated or epoch-mismatched accounts. Reject the old leaf after replacing an assignment that reused the node ID.
+- Deny an RPC lacking its exact grant and verify that granting it permits the authorized scope. Test distinct MetaStore grants for `ReadIndex`, `Probe` and each `Admin` action. Deny unauthorized operations, key ranges, transaction comparisons or branches, leases and origins in `Forward`, and deny ordinary agents raw access.
+- Race first-owner creation against the system reservation and stop upgrades with either a tenant reservation or tombstone. Deny tenant policy references, system-account keys and impersonation, and system-role bindings to selectors or stale UIDs.
+- Exercise lost IAM watches, cache expiry and revocation, retirement and credential withdrawal on open channels, and changes to authorization or assignment revisions between admission and commit. Verify that withdrawing one control registration preserves other authorized instances sharing its account.
+- Exercise cold bootstrap, first issuance, authenticated learner `Probe` before IAM replication, and leader failover without recursive calls to token-protected RPCs. Deny a `Probe` from an unregistered client or for a different or stale enrollment.
+- Reject missing delegation and substitution of the principal, action, resource UID, caller or recipient. Exercise the 0005 and 0006 workload checks with both service authentication and valid delegation.
+- Exercise leaf and signing-key rollover, unknown-`kid` refresh throttling and issuer outage. Verify continued replication and service calls only while their respective authentication and freshness conditions hold. Run a one-hour refresh soak under load without failed calls.
+- Replay a mutation with a fresh token and the same 0004 idempotency key. Observe one side effect and reject changed arguments.
+- Verify the TLS connection failure and gRPC and HTTP error mappings for invalid credentials, missing grants and unavailable authoritative state.

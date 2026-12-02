@@ -9,14 +9,14 @@ Every cloudverve host runs one node agent, `cv-node`. It registers the host with
 
 - The operator assigns each host a region and node ID before issuance. The ID is unique within the region and immutable for the life of the assignment. It follows the 0003 rule for 1–63-byte IDs and the `cv-node-pki` rules, which reject `cloudverve-fabric` and all-numeric DNS labels. [Identifier rules](0003-naming.md#resource-names)
 - Bootstrap and renewal credentials may obtain certificates only for that assignment. The leaf has the node ID as its CN and exactly two DNS SANs, `cloudverve-fabric` and the node ID. Each regional fabric uses trust roots scoped to that region. Synchronize host wall clocks for certificate validation. [Node PKI](0002-keys-on-openbao.md#node-pki)
-- Mutually authenticate every fabric connection. The server derives the sender's node ID from the verified client leaf and checks any claimed sender against it. Check the request's target against the receiving node. The client verifies the expected server node ID even when dialing an IP address.
-- Bind numeric Raft member IDs to certificate node IDs through operator-controlled membership. Authorize each MetaStore RPC before dispatch, including `AppendEntries`, `Vote`, `PreVote`, `InstallSnapshot`, `Forward`, `ReadIndex`, `Admin` and `Probe`.
+- Mutually authenticate every fabric connection. Derive the sender's region and node ID from the verified TLS trust domain and client leaf and check any claimed sender against them. Check the request's target against the receiving node. The client verifies the expected server region and node ID even when dialing an IP address.
+- Bind numeric Raft member IDs to certificate node IDs through operator-controlled membership. Authorize each MetaStore RPC before dispatch. Apply the meta-peer certificate and membership checks to `AppendEntries`, `Vote`, `PreVote` and `InstallSnapshot`. Require distinct service credentials and apply the action and target checks for `Forward`, `ReadIndex`, `Admin` and `Probe`. [MetaStore service identity](0007-service-identity.md#metastore)
 
 ## Bootstrap
 
-Unseal OpenBao, issue node identities, then initialize the configured MetaStore voters using the operator's membership configuration. Once MetaStore is available, the registry service seeds the operator-assigned control records from deployment configuration before accepting agent registrations. [0001 §11](0001-v1-architecture.md#11-decisions) · [0002 Node PKI](0002-keys-on-openbao.md#node-pki)
+Unseal OpenBao, issue node and instance credentials, then initialize the configured MetaStore voters using the operator's membership configuration. Seed the operator-assigned control records, instance registrations and grants at the elected leader in the 0007 bootstrap sequence before accepting service traffic or agent registrations. [0001 §11](0001-v1-architecture.md#11-decisions) · [0002 Node PKI](0002-keys-on-openbao.md#node-pki) · [0007 bootstrap](0007-service-identity.md#bootstrap-and-failover)
 
-Configure each agent with trust roots and an ordered list of control addresses and expected node IDs. Retry across that list with bounded backoff.
+Configure each agent with regional trust roots and an ordered list of control addresses and expected regions and node IDs. Retry across that list with bounded backoff.
 
 ## Registry
 
@@ -49,11 +49,11 @@ Inventory values come from the host's own interfaces (`/proc`, `/sys`, component
 
 ## Fabric
 
-- The fabric is gRPC over TLS from `cv-tls` (TLS 1.3, hybrid post-quantum key exchange, session resumption disabled, mutual authentication with the node CA).
-- **Agent → control plane.** Register, request lease renewal, publish inventory and report events. Event reports cannot modify registry fields. Workload milestones define additional methods and their service credential requirements. [M5 workload identity](0005-tenant-networking.md#metadata-and-dns)
+- The fabric is gRPC over TLS from `cv-tls` (TLS 1.3, hybrid post-quantum key exchange, session resumption disabled and mutual authentication under the applicable regional trust roots). Require 0007's certificate-bound service token on each service RPC. [Service-token verification](0007-service-identity.md#verification-on-every-call)
+- **Agent → control plane.** Register, request lease renewal, publish inventory and report events. Authorize each action with its `system:nodes.*` permission at `projects/cv-system`. Match reports to the admitted assignment from TLS and enforce the applicable registration generation. Event reports cannot modify registry fields. Workload milestones define additional methods and their service credential requirements. [Internal RPC authorization](0007-service-identity.md#internal-rpc-authorization) · [M5 workload identity](0005-tenant-networking.md#metadata-and-dns)
 - **Control plane → agent.** Later milestones define commands for the host's roles. M4 defines the service, authentication, timeouts, a `Ping` call and a `Describe` call (node ID, version, roles, uptime).
-- On every control-plane call to an agent, verify the caller's current operator-assigned `control` role, the authenticated credential's authority to issue the method and the target's eligibility to execute it. Deny the call if authorization cannot be established. Role removal applies to calls on already-open connections. Protect command private keys and their issuance and renewal credentials from other services on co-located hosts. Credentials issued to other services on the same node carry no command authority.
-- Requests carry a deadline. Mutating commands carry an idempotency key scoped to the authenticated caller, target and method. Record the key and arguments before executing. Reject key reuse with different arguments, coalesce identical requests in progress and return the recorded result for completed requests that pass applicable workload revision checks. Reconcile uncertain outcomes across agent restarts before repeating a side effect.
+- On every control-plane call to an agent, require a valid `cv:node-agent` token for the registered control instance and the IAM permission for the command at `projects/cv-system`. Check the live operator-assigned control assignment, the receiving node, the target's eligibility and the method-specific command credential. Fence removal of that assignment or withdrawal of its credential registration on the next RPC, including on already-open connections. Keep command private keys and their issuance and renewal credentials isolated from co-located services. [Control instance authorization](0007-service-identity.md#internal-rpc-authorization)
+- Requests carry a deadline. Mutating commands carry an idempotency key scoped to the caller's account UID and instance registration, target and method across token and leaf rotations. Record the key and arguments before executing. Reject key reuse with different arguments, coalesce identical requests in progress and return the recorded result for completed requests that pass applicable authorization and workload revision checks. Reconcile uncertain outcomes across agent restarts before repeating a side effect.
 - Limit each RPC message to 4 MiB.
 
 ## Agent restarts and upgrades
@@ -67,10 +67,14 @@ Inventory values come from the host's own interfaces (`/proc`, `/sys`, component
 
 - Verify valid A→B traffic and deny wrong-sender and wrong-recipient requests across RPC families, including each MetaStore method. Check server identity when dialing by IP and deny MetaStore methods that the authenticated caller lacks permission to use.
 - Deny issuance and renewal for identities outside the credential's assignment and accept a renewed leaf for the same assignment. Verify that deletion fences outstanding credentials. Deny self-promotion and direct registry writes by agents, and preserve operator fields on registration retries.
-- Verify command denial on an open connection after removal of the `control` role. Deny calls from co-located services without command authority and calls with an unauthorized method or ineligible target.
+- Verify command denial on an open connection after removal of its control assignment or credential registration. Deny calls from co-located services without command authority and calls with an unauthorized method or ineligible target.
 - Bootstrap the first control node from the configured membership and operator assignments. Exercise failover across configured control endpoints.
 - Check the exact `org.node-viewer` and `org.node-admin` grants at `org`. Deny project bindings of either role and verify that `project.owner` alone cannot perform any of the five operator actions.
 - Race a restart against lease expiry and a stale publisher. Verify that a running workload survives, the stale generation is fenced and continuous liveness depends on the replacement committing before expiry. Verify that the leased keys reappear when the agent registers after expiry.
 - After a second inventory write, let the current lease expire and verify that both leased keys disappear at one revision, the node record survives and placement excludes the node. Verify that placement also excludes a cordoned node and a node unready for the requested role.
 - Parse inventory from a real Linux host and from fixture `/proc` and `/sys` trees. Verify atomic rejection of oversized inventory and enforcement of the RPC size limit.
-- Retry a mutating command with identical and different arguments. Restart after an uncertain outcome and verify reconciliation before any side effect is repeated.
+- Retry a mutating command with a fresh token and the same idempotency key. Verify that identical arguments produce one side effect and that changed arguments are rejected. Restart after an uncertain outcome and verify reconciliation before any side effect is repeated.
+
+## Revisions
+
+2026-12-02 — Applied 0007 service identity to fabric bootstrap and RPC authorization, with IAM command grants and per-instance fencing.
