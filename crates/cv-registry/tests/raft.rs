@@ -23,7 +23,7 @@ fn config(root: &Path) -> MetaConfig {
     let ca_key = KeyPair::generate().unwrap();
     let ca_pem = ca_params.self_signed(&ca_key).unwrap().pem();
     let issuer = Issuer::new(ca_params, ca_key);
-    let mut leaf = CertificateParams::new(vec!["localhost".into()]).unwrap();
+    let mut leaf = CertificateParams::new(vec!["cloudverve-fabric".into(), NODE.into()]).unwrap();
     leaf.distinguished_name.push(DnType::CommonName, NODE);
     leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     leaf.extended_key_usages = vec![
@@ -50,7 +50,8 @@ fn config(root: &Path) -> MetaConfig {
         "node_id": 1,
         "listen": "127.0.0.1:0",
         "data_dir": root.join("raft"),
-        "peers": { "1": "localhost:1234" },
+        "peers": { "1": { "addr": "localhost:1234", "node_id": NODE } },
+        "peer_identities": [NODE],
         "tls": paths,
     }))
     .unwrap()

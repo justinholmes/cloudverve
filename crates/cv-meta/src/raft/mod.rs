@@ -34,7 +34,7 @@ pub use admin::{ClusterMember, ClusterStatus};
 pub use log_store::RedbLogStore;
 pub use snapshot::SnapshotData;
 pub use state_machine::{RedbSnapshotBuilder, RedbStateMachine};
-pub use types::{Command, CommandResponse, CommandResult, Lease, TypeConfig};
+pub use types::{Command, CommandResponse, CommandResult, Lease, MemberNode, TypeConfig};
 
 #[cfg(test)]
 mod tests;

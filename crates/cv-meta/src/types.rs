@@ -133,10 +133,13 @@ pub enum MetaError {
     /// A request argument is invalid.
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
-    /// The store is temporarily unable to serve the operation.
+    /// A retryable availability failure. Retry writes only when safe to repeat.
     #[error("metadata store unavailable: {0}")]
     Unavailable(String),
     /// The storage backend failed.
     #[error("metadata storage failure: {0}")]
     Storage(String),
+    /// Access was denied. Retrying the same request with the same authority will not help.
+    #[error("metadata permission denied: {0}")]
+    PermissionDenied(String),
 }

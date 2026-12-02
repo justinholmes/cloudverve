@@ -6,7 +6,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use openraft::{async_runtime::watch::WatchReceiver, BasicNode};
+use openraft::async_runtime::watch::WatchReceiver;
 use serde::{Deserialize, Serialize};
 use tokio::{
     net::TcpListener,
@@ -19,7 +19,7 @@ use crate::{
         admin::default_promotion_max_lag,
         network::{public_address, unavailable, PeerAddress, WriteAttempt, WriteFailure},
         node::{self, Node},
-        Command, CommandResponse, CommandResult,
+        Command, CommandResponse, CommandResult, MemberNode,
     },
     tls::TlsPaths,
     Compare, KeyValue, LeaseId, MetaError, MetaStore, Op, Revision, TxnResult, WatchStream,
@@ -38,10 +38,18 @@ pub struct MetaConfig {
     pub listen: SocketAddr,
     /// Directory containing the node's durable Raft log and applied state.
     pub data_dir: PathBuf,
-    /// Initial voters, mapped to advertised `host:port` or `https://host:port` endpoints.
-    /// Each host must match its node certificate, and endpoints must be distinct.
+    /// Initial voters, keyed by Raft ID, with distinct endpoints and certificate node IDs.
     #[serde(default, with = "peer_ids")]
-    pub peers: BTreeMap<u64, String>,
+    pub peers: BTreeMap<u64, MemberNode>,
+    /// Required non-empty allowlist of certificate node IDs for Raft traffic.
+    /// Remove a departed voter's identity on every node to revoke its Raft authority.
+    #[serde(deserialize_with = "deserialize_peer_identities")]
+    pub peer_identities: BTreeSet<String>,
+    /// Certificate node IDs authorized to mutate membership over Admin RPCs.
+    /// Defaults to empty. List every control node that may relay operator commands
+    /// and configure the same allowlist on every potential leader.
+    #[serde(default)]
+    pub admin_identities: BTreeSet<String>,
     /// Certificate and private key files for this node.
     pub tls: TlsPaths,
     /// Log entries between snapshots. Defaults to 10,000.
@@ -67,7 +75,7 @@ pub struct MetaConfig {
     /// Timeout in milliseconds for peer RPCs and client operations. Defaults to 5,000.
     #[serde(default = "rpc_timeout_ms")]
     pub rpc_timeout_ms: u64,
-    /// Maximum encoded protobuf message size. Defaults to 4 MiB.
+    /// Maximum encoded protobuf message size, capped at the default of 4 MiB.
     ///
     /// Use the same wire limit on all peers.
     #[serde(default = "default_max_rpc_message_bytes")]
@@ -99,6 +107,23 @@ pub struct MetaConfig {
     /// Maximum number of log entries a learner may lag behind at promotion. Defaults to 64.
     #[serde(default = "default_promotion_max_lag")]
     pub promotion_max_lag: u64,
+}
+
+fn deserialize_peer_identities<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeSet<String>, D::Error> {
+    let identities = BTreeSet::deserialize(deserializer)?;
+    validate_peer_identities(&identities).map_err(serde::de::Error::custom)?;
+    Ok(identities)
+}
+
+pub(crate) fn validate_peer_identities(identities: &BTreeSet<String>) -> Result<(), MetaError> {
+    if identities.is_empty() || !identities.iter().all(|id| cv_fabric::valid_node_id(id)) {
+        return Err(MetaError::InvalidArgument(
+            "peer_identities must contain valid fabric node IDs".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn snapshot_every() -> u64 {
@@ -169,7 +194,7 @@ mod peer_ids {
     use super::*;
 
     pub(super) fn serialize<S: serde::Serializer>(
-        peers: &BTreeMap<u64, String>,
+        peers: &BTreeMap<u64, MemberNode>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         serializer.collect_map(peers.iter().map(|(id, address)| (id.to_string(), address)))
@@ -177,11 +202,11 @@ mod peer_ids {
 
     pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<BTreeMap<u64, String>, D::Error> {
+    ) -> Result<BTreeMap<u64, MemberNode>, D::Error> {
         use serde::de::Error;
 
         let mut peers = BTreeMap::new();
-        for (id, address) in BTreeMap::<String, String>::deserialize(deserializer)? {
+        for (id, address) in BTreeMap::<String, MemberNode>::deserialize(deserializer)? {
             let id = id.parse::<u64>().map_err(D::Error::custom)?;
             if peers.insert(id, address).is_some() {
                 return Err(D::Error::custom(format!("duplicate Raft peer ID {id}")));
@@ -200,12 +225,11 @@ mod peer_ids {
 /// [`MetaError::Unavailable`] with an unknown outcome. It may still commit.
 /// The store retries only before submission or after an explicit pre-append
 /// rejection. API-level idempotency IDs are planned for milestone M2.
-/// Peer RPCs check the recipient node ID over mTLS. Binding certificates to Raft node IDs
-/// is tracked in M4 (#5).
+/// Peer RPCs authenticate the Raft sender and recipient over mutual TLS.
 pub struct RaftStore {
     pub(crate) node: Node,
     node_id: u64,
-    peers: BTreeMap<u64, BasicNode>,
+    peers: BTreeMap<u64, MemberNode>,
 }
 
 impl RaftStore {
@@ -226,22 +250,26 @@ impl RaftStore {
                 "Raft data directory is empty".into(),
             ));
         }
-        let mut peers = BTreeMap::new();
         let mut endpoints = BTreeSet::new();
-        for (&id, address) in &config.peers {
-            let key = PeerAddress::parse(address)?.duplicate_key();
+        let mut identities = BTreeSet::new();
+        for member in config.peers.values() {
+            let key = PeerAddress::parse(&member.addr)?.duplicate_key();
             if !endpoints.insert(key.clone()) {
                 return Err(MetaError::InvalidArgument(format!(
                     "duplicate Raft peer endpoint {key}"
                 )));
             }
-            peers.insert(id, BasicNode::new(address));
+            if !cv_fabric::valid_node_id(&member.node_id) || !identities.insert(&member.node_id) {
+                return Err(MetaError::InvalidArgument(
+                    "initial Raft peers require valid and unique fabric node IDs".into(),
+                ));
+            }
         }
         let node = Node::start(&config, listener).await?;
-        Ok(Self::from_node(node, peers))
+        Ok(Self::from_node(node, config.peers))
     }
 
-    pub(crate) fn from_node(node: Node, peers: BTreeMap<u64, BasicNode>) -> Self {
+    pub(crate) fn from_node(node: Node, peers: BTreeMap<u64, MemberNode>) -> Self {
         Self {
             node_id: *node.raft.node_id(),
             node,
@@ -284,7 +312,7 @@ impl RaftStore {
         command.validate_client()?;
         crate::raft::network::check_command_size(&command, self.node.max_command_bytes)?;
         let command = &command;
-        self.route_to_leader(until, "write", |id, address| async move {
+        self.route_to_leader(until, "write", |id, peer| async move {
             if id == self.node_id {
                 node::write(
                     &self.node.raft,
@@ -296,10 +324,7 @@ impl RaftStore {
                 )
                 .await
             } else {
-                self.node
-                    .network
-                    .forward(id, &address, command, until)
-                    .await
+                self.node.network.forward(id, &peer, command, until).await
             }
         })
         .await
@@ -309,7 +334,7 @@ impl RaftStore {
         &self,
         until: Instant,
         operation: &str,
-        mut attempt: impl FnMut(u64, String) -> Fut,
+        mut attempt: impl FnMut(u64, MemberNode) -> Fut,
     ) -> Result<T, MetaError>
     where
         Fut: Future<Output = WriteAttempt<T>>,
@@ -324,9 +349,9 @@ impl RaftStore {
                 let current = metrics.borrow_and_update();
                 let known = current.current_leader.and_then(|id| {
                     current
-                        .membership_config
+                        .committed_membership_config
                         .get_node(&id)
-                        .map(|node| (id, node.addr.clone()))
+                        .map(|node| (id, node.clone()))
                 });
                 let progress = (
                     current.vote,
@@ -348,12 +373,20 @@ impl RaftStore {
                 attempted.clear();
             }
 
-            let target = redirect
-                .take()
+            // A remote redirect can name a Raft ID. Resolve its endpoint and identity from
+            // locally committed membership before opening a connection.
+            let redirected = redirect.take().and_then(|id| {
+                metrics
+                    .borrow_watched()
+                    .committed_membership_config
+                    .get_node(&id)
+                    .map(|peer| (id, peer.clone()))
+            });
+            let target = redirected
                 .into_iter()
                 .chain(known)
                 .find(|target| attempted.insert(target.clone()));
-            let Some((id, address)) = target else {
+            let Some((id, peer)) = target else {
                 match timeout_at(until, metrics.changed()).await {
                     Ok(Ok(())) => continue,
                     Ok(Err(error)) => return Err(unavailable(error)),
@@ -361,13 +394,18 @@ impl RaftStore {
                 }
             };
 
-            let result = attempt(id, address).await;
+            let result = attempt(id, peer).await;
             match result {
                 Ok(result) => return result,
                 Err(WriteFailure::Rejected(forward)) => {
-                    let address = forward.leader_node.map(|node| node.addr);
-                    let leader = address.as_deref().and_then(public_address);
-                    redirect = forward.leader_id.zip(address);
+                    redirect = forward.leader_id;
+                    let leader = redirect.and_then(|id| {
+                        metrics
+                            .borrow_watched()
+                            .committed_membership_config
+                            .get_node(&id)
+                            .and_then(|peer| public_address(&peer.addr))
+                    });
                     last_error = MetaError::NotLeader { leader };
                 }
                 Err(WriteFailure::NotSent(error)) => last_error = unavailable(error),
@@ -395,11 +433,18 @@ impl RaftStore {
                 let result = match node::read_index(&node.raft, remaining()).await {
                     Ok(_) => return Ok(()),
                     Err(WriteFailure::Rejected(forward)) => {
-                        match (forward.leader_id, forward.leader_node) {
-                            (Some(id), Some(peer)) => {
-                                node.network.read_index(id, &peer.addr, remaining()).await
+                        let target = forward.leader_id.and_then(|id| {
+                            metrics
+                                .borrow_watched()
+                                .committed_membership_config
+                                .get_node(&id)
+                                .map(|peer| (id, peer.clone()))
+                        });
+                        match target {
+                            Some((id, peer)) => {
+                                node.network.read_index(id, &peer, remaining()).await
                             }
-                            _ => Err(MetaError::NotLeader { leader: None }),
+                            None => Err(MetaError::NotLeader { leader: None }),
                         }
                     }
                     Err(error) => Err(error.into_meta_error()),
@@ -415,6 +460,7 @@ impl RaftStore {
                             .map_err(unavailable)?;
                         return Ok(());
                     }
+                    Err(error @ MetaError::PermissionDenied(_)) => return Err(error),
                     Err(error) => {
                         // ReadIndex does not submit a mutation, so a failed read can be repeated.
                         last_error = error;

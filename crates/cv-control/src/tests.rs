@@ -543,6 +543,109 @@ async fn disabled_service_account_token_rejected() {
     assert_eq!(json_body(rejected).await, json_body(missing).await);
 }
 
+#[derive(Default)]
+struct DenyLiveReads {
+    inner: MemStore,
+    deny: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl MetaStore for DenyLiveReads {
+    async fn get(&self, key: &[u8]) -> Result<Option<cv_meta::KeyValue>, cv_meta::MetaError> {
+        if self.deny.load(std::sync::atomic::Ordering::Relaxed)
+            && key.starts_with(b"/iam/service-accounts/")
+        {
+            return Err(cv_meta::MetaError::PermissionDenied(
+                "internal fabric identity detail".into(),
+            ));
+        }
+        self.inner.get(key).await
+    }
+
+    async fn range(
+        &self,
+        prefix: &[u8],
+        limit: usize,
+    ) -> Result<(Vec<cv_meta::KeyValue>, cv_meta::Revision), cv_meta::MetaError> {
+        self.inner.range(prefix, limit).await
+    }
+
+    async fn put(
+        &self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+        lease: Option<cv_meta::LeaseId>,
+    ) -> Result<cv_meta::Revision, cv_meta::MetaError> {
+        self.inner.put(key, value, lease).await
+    }
+
+    async fn delete(&self, key: Vec<u8>) -> Result<cv_meta::Revision, cv_meta::MetaError> {
+        self.inner.delete(key).await
+    }
+
+    async fn txn(
+        &self,
+        compares: Vec<cv_meta::Compare>,
+        success: Vec<cv_meta::Op>,
+        failure: Vec<cv_meta::Op>,
+    ) -> Result<cv_meta::TxnResult, cv_meta::MetaError> {
+        self.inner.txn(compares, success, failure).await
+    }
+
+    async fn lease_grant(&self, ttl_s: u32) -> Result<cv_meta::LeaseId, cv_meta::MetaError> {
+        self.inner.lease_grant(ttl_s).await
+    }
+
+    async fn lease_keepalive(&self, id: cv_meta::LeaseId) -> Result<u32, cv_meta::MetaError> {
+        self.inner.lease_keepalive(id).await
+    }
+
+    async fn lease_keepalive_if(
+        &self,
+        id: cv_meta::LeaseId,
+        compare: cv_meta::Compare,
+    ) -> Result<Option<u32>, cv_meta::MetaError> {
+        self.inner.lease_keepalive_if(id, compare).await
+    }
+
+    async fn lease_revoke(&self, id: cv_meta::LeaseId) -> Result<(), cv_meta::MetaError> {
+        self.inner.lease_revoke(id).await
+    }
+
+    async fn watch(
+        &self,
+        prefix: &[u8],
+        from: cv_meta::Revision,
+    ) -> Result<cv_meta::WatchStream, cv_meta::MetaError> {
+        self.inner.watch(prefix, from).await
+    }
+}
+
+#[tokio::test]
+async fn live_principal_permission_denied_returns_generic_403() {
+    let store = Arc::new(DenyLiveReads::default());
+    let fixture = Fixture::new(store.clone(), 900);
+    let token = fixture.admin_token().await;
+    let path = format!("/v1/projects/{ADMIN_PROJECT}");
+    let response = fixture
+        .request(Method::GET, &path, Some(&token), None)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    store.deny.store(true, std::sync::atomic::Ordering::Relaxed);
+    let response = fixture
+        .request(Method::GET, &path, Some(&token), None)
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(!response.headers().contains_key("www-authenticate"));
+    assert_eq!(
+        json_body(response).await,
+        json!({
+            "error": {"code": 403, "status": "PERMISSION_DENIED", "message": "Permission denied"}
+        })
+    );
+}
+
 #[test]
 fn token_endpoint_saturation_429() {
     let runtime = tokio::runtime::Builder::new_current_thread()

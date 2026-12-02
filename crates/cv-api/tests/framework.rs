@@ -17,7 +17,7 @@ use cv_api::{
     router, ApiError, ApiState, AuthenticatedPrincipal, OperationUpdate, Operations,
     PolicyDecision, PolicySource, TokenVerifier, GET_OPERATION_PERMISSION,
 };
-use cv_meta::{MemStore, MetaStore};
+use cv_meta::{MemStore, MetaError, MetaStore};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -31,14 +31,16 @@ struct ExampleVerifier(AtomicUsize);
 
 #[async_trait]
 impl TokenVerifier for ExampleVerifier {
-    async fn verify(&self, token: &str) -> Option<AuthenticatedPrincipal> {
+    async fn verify(&self, token: &str) -> Result<AuthenticatedPrincipal, ApiError> {
         self.0.fetch_add(1, Ordering::Relaxed);
-        (token == TOKEN).then(|| AuthenticatedPrincipal {
-            credential_epoch: 0,
-            groups: vec![],
-            provenance: cv_iam::Provenance::Native,
-            member: MEMBER.into(),
-        })
+        (token == TOKEN)
+            .then(|| AuthenticatedPrincipal {
+                credential_epoch: 0,
+                groups: vec![],
+                provenance: cv_iam::Provenance::Native,
+                member: MEMBER.into(),
+            })
+            .ok_or_else(cv_api::auth::invalid_bearer)
     }
 }
 
@@ -104,6 +106,24 @@ async fn error_body_shape() {
             json!({"error": {"code": code, "status": status, "message": "example error"}})
         );
     }
+}
+
+#[tokio::test]
+async fn metadata_permission_denied_returns_generic_403() {
+    let error = MetaError::PermissionDenied("internal fabric identity detail".into());
+    let expected = ApiError::PermissionDenied("Permission denied".into());
+    #[cfg(feature = "iam")]
+    assert_eq!(
+        ApiError::from(cv_iam::IamError::from(error.clone())),
+        expected
+    );
+    assert_eq!(ApiError::from(error), expected);
+    let response = expected.into_response();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        response_json(response).await,
+        json!({"error": {"code": 403, "status": "PERMISSION_DENIED", "message": "Permission denied"}})
+    );
 }
 
 #[tokio::test]

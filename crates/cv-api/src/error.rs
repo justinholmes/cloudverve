@@ -111,6 +111,7 @@ impl IntoResponse for ApiError {
 impl From<MetaError> for ApiError {
     fn from(error: MetaError) -> Self {
         match error {
+            MetaError::PermissionDenied(_) => Self::PermissionDenied("Permission denied".into()),
             MetaError::NotLeader { .. }
             | MetaError::Unavailable(_)
             | MetaError::Compacted { .. }

@@ -19,44 +19,49 @@ async fn rpc_to_wrong_node_id_rejected() {
     let other = cfg.node_id + 1;
     let failures = [
         client
-            .append_entries(targeted(Payload::default(), other))
+            .append_entries(targeted(Payload::default(), cfg.node_id, other))
             .await
             .unwrap_err(),
         client
-            .vote(targeted(Payload::default(), other))
+            .vote(targeted(Payload::default(), cfg.node_id, other))
             .await
             .unwrap_err(),
         client
-            .pre_vote(targeted(Payload::default(), other))
+            .pre_vote(targeted(Payload::default(), cfg.node_id, other))
             .await
             .unwrap_err(),
         client
-            .install_snapshot(targeted(stream::empty::<SnapshotFrame>(), other))
+            .install_snapshot(targeted(
+                stream::empty::<SnapshotFrame>(),
+                cfg.node_id,
+                other,
+            ))
             .await
             .unwrap_err(),
         client
-            .forward(targeted(Payload::default(), other))
+            .forward(targeted(Payload::default(), cfg.node_id, other))
             .await
             .unwrap_err(),
         client
-            .admin(targeted(Payload::default(), other))
+            .admin(targeted(Payload::default(), cfg.node_id, other))
             .await
             .unwrap_err(),
         client
-            .read_index(targeted(ReadIndexRequest {}, other))
+            .read_index(targeted(ReadIndexRequest {}, cfg.node_id, other))
             .await
             .unwrap_err(),
         client
-            .probe(targeted(ProbeRequest {}, other))
+            .probe(targeted(ProbeRequest {}, cfg.node_id, other))
             .await
             .unwrap_err(),
         client.forward(Payload::default()).await.unwrap_err(),
     ];
     assert!(failures
         .iter()
-        .all(|status| status.code() == tonic::Code::FailedPrecondition));
+        .all(|status| status.code() == tonic::Code::FailedPrecondition
+            && status.message() == "RPC recipient mismatch"));
     let reply = client
-        .probe(targeted(ProbeRequest {}, cfg.node_id))
+        .probe(targeted(ProbeRequest {}, cfg.node_id, cfg.node_id))
         .await
         .unwrap();
     assert_eq!(reply.into_inner().node_id, cfg.node_id);
@@ -65,13 +70,14 @@ async fn rpc_to_wrong_node_id_rejected() {
 
 #[tokio::test]
 async fn duplicate_detected_across_case_and_root_dot() {
-    let (_root, cfg, raft, state, _) = rpc_fixture().await;
+    let (_root, mut cfg, raft, state, _) = rpc_fixture().await;
+    cfg.admin_identities.insert("node-1".into());
     let (io, stop, server) = serve_duplex(&cfg, &raft, &state);
     let mut client = connect_duplex(io, &cfg).await;
     bootstrap(&raft, &cfg).await;
     let request = AdminRequest::AddLearner {
         id: 2,
-        addr: "https://LOCALHOST.:01234".into(),
+        member: member(2, "https://LOCALHOST.:01234"),
     };
     let result = send_admin(&mut client, cfg.node_id, &request).await;
     assert!(
@@ -83,7 +89,9 @@ async fn duplicate_detected_across_case_and_root_dot() {
 #[tokio::test]
 async fn address_with_userinfo_rejected() {
     let (_root, mut cfg, raft, state, _) = rpc_fixture().await;
-    cfg.peers.insert(1, "legacy:secret@LOCALHOST.:01234".into());
+    cfg.peers
+        .insert(1, member(1, "legacy:secret@LOCALHOST.:01234"));
+    cfg.admin_identities.insert("node-1".into());
     let (io, stop, server) = serve_duplex(&cfg, &raft, &state);
     let mut client = connect_duplex(io, &cfg).await;
     // Bootstrap through OpenRaft directly to simulate membership persisted by an older release.
@@ -92,11 +100,11 @@ async fn address_with_userinfo_rejected() {
     for request in [
         AdminRequest::AddLearner {
             id: 2,
-            addr: address.into(),
+            member: member(2, address),
         },
         AdminRequest::UpdateAddress {
             id: 1,
-            addr: address.into(),
+            member: member(1, address),
         },
     ] {
         let result = send_admin(&mut client, cfg.node_id, &request).await;
@@ -118,7 +126,7 @@ async fn send_admin(
     request: &AdminRequest,
 ) -> WriteAttempt<AdminResponse> {
     let reply = client
-        .admin(targeted(encode(request).unwrap(), id))
+        .admin(targeted(encode(request).unwrap(), id, id))
         .await
         .unwrap();
     crate::raft::decode(&reply.into_inner().data).unwrap()
@@ -132,7 +140,7 @@ async fn new_nodes(voters: u64, count: u64) -> (TempDir, Vec<(MetaConfig, TcpLis
     for node_id in 1..=count {
         let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
         if node_id <= voters {
-            peers.insert(node_id, listener.local_addr().unwrap().to_string());
+            peers.insert(node_id, member(node_id, listener.local_addr().unwrap()));
         }
         listeners.push(listener);
     }
@@ -147,6 +155,8 @@ async fn new_nodes(voters: u64, count: u64) -> (TempDir, Vec<(MetaConfig, TcpLis
                 peers.clone(),
             );
             cfg.promotion_max_lag = 0;
+            cfg.peer_identities = (1..=count).map(|id| format!("node-{id}")).collect();
+            cfg.admin_identities = peers.values().map(|peer| peer.node_id.clone()).collect();
             (cfg, listener)
         })
         .collect();
@@ -190,7 +200,11 @@ async fn concurrent_membership_changes_serialized() {
     leader.initialize().await.unwrap();
     for learner in &nodes[1..] {
         leader
-            .add_learner(id(learner), learner.local_addr().to_string())
+            .add_learner(
+                id(learner),
+                learner.local_addr().to_string(),
+                format!("node-{}", id(learner)),
+            )
             .await
             .unwrap();
     }
@@ -249,13 +263,15 @@ async fn update_address_requires_identity_match() {
     let moved = (leader + 1) % cluster.nodes.len();
     let target = id(&cluster.nodes[moved]);
     let old_address = cluster.nodes[moved].local_addr().to_string();
-    let error = cluster.nodes[(leader + 2) % 3]
-        .update_address(target, outsider.local_addr().to_string())
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(error, MetaError::InvalidArgument(message) if message.contains("does not identify Raft node"))
-    );
+    for expected in [format!("node-{target}"), "node-4".into()] {
+        let error = cluster.nodes[(leader + 2) % 3]
+            .update_address(target, outsider.local_addr().to_string(), expected)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, MetaError::InvalidArgument(message) if message.contains("does not identify Raft node"))
+        );
+    }
     assert_eq!(
         cluster.nodes[leader].status().await.unwrap().members[&target].addr,
         old_address
@@ -270,7 +286,11 @@ async fn update_address_requires_identity_match() {
     cluster.nodes.remove(moved).shutdown().await.unwrap();
     cluster.nodes.insert(moved, start((cfg, listener)).await);
     cluster.nodes[leader]
-        .update_address(target, format!("https://{new_address}"))
+        .update_address(
+            target,
+            format!("https://{new_address}"),
+            format!("node-{target}"),
+        )
         .await
         .unwrap();
     let revision = cluster.nodes[leader]
@@ -315,12 +335,16 @@ async fn add_learner_catch_up_then_promote_to_voter() {
         .put(b"membership".to_vec(), b"value".to_vec(), None)
         .await
         .unwrap();
-    follower.add_learner(4, &learner_addr).await.unwrap();
+    follower
+        .add_learner(4, &learner_addr, "node-4")
+        .await
+        .unwrap();
     let added = follower.status().await.unwrap();
     assert_eq!(
         added.members[&4],
         ClusterMember {
             addr: learner_addr.clone(),
+            node_id: "node-4".into(),
             voter: false
         }
     );
@@ -336,6 +360,7 @@ async fn add_learner_catch_up_then_promote_to_voter() {
         promoted.members[&4],
         ClusterMember {
             addr: learner_addr,
+            node_id: "node-4".into(),
             voter: true
         }
     );
@@ -394,21 +419,29 @@ async fn remove_voter_cluster_keeps_quorum() {
 #[tokio::test(flavor = "multi_thread")]
 async fn restart_during_membership_change_recovers() {
     let (_root, configs) = new_nodes(1, 3).await;
+    let admin_identities: BTreeSet<_> = configs
+        .iter()
+        .map(|(cfg, _)| format!("node-{}", cfg.node_id))
+        .collect();
     let mut restart = Vec::new();
     let mut nodes = Vec::new();
     for (mut cfg, listener) in configs {
-        cfg.peers.clear();
-        restart.push(cfg.clone());
-        if cfg.node_id == 1 {
-            cfg.peers.insert(1, cfg.listen.to_string());
-        }
+        // All three control nodes can relay operator commands after promotion.
+        cfg.admin_identities = admin_identities.clone();
+        let mut reopened = cfg.clone();
+        reopened.peers.clear();
+        restart.push(reopened);
         nodes.push(start((cfg, listener)).await);
     }
     let leader = &nodes[0];
     leader.initialize().await.unwrap();
     for learner in &nodes[1..] {
         leader
-            .add_learner(id(learner), learner.local_addr().to_string())
+            .add_learner(
+                id(learner),
+                learner.local_addr().to_string(),
+                format!("node-{}", id(learner)),
+            )
             .await
             .unwrap();
     }
@@ -512,7 +545,7 @@ async fn promote_lagging_learner_rejected() {
     let leader = start(configs.pop().unwrap()).await;
     leader.initialize().await.unwrap();
     leader
-        .add_learner(2, learner.local_addr().to_string())
+        .add_learner(2, learner.local_addr().to_string(), "node-2")
         .await
         .unwrap();
     wait_matched(&leader, &[2]).await;
@@ -533,7 +566,8 @@ async fn promote_lagging_learner_rejected() {
 
 #[tokio::test]
 async fn admin_grpc_checks_membership_and_last_voter_without_tcp() {
-    let (_root, cfg, raft, state, _) = rpc_fixture().await;
+    let (_root, mut cfg, raft, state, _) = rpc_fixture().await;
+    cfg.admin_identities.insert("node-1".into());
     let (io, stop, server) = serve_duplex(&cfg, &raft, &state);
     let mut client = connect_duplex(io, &cfg).await;
     bootstrap(&raft, &cfg).await;
@@ -541,6 +575,7 @@ async fn admin_grpc_checks_membership_and_last_voter_without_tcp() {
     let reply = client
         .admin(targeted(
             encode(&AdminRequest::Remove(1)).unwrap(),
+            cfg.node_id,
             cfg.node_id,
         ))
         .await
@@ -553,10 +588,10 @@ async fn admin_grpc_checks_membership_and_last_voter_without_tcp() {
 
     let add = AdminRequest::AddLearner {
         id: 2,
-        addr: "missing-port.invalid".into(),
+        member: member(2, "missing-port.invalid"),
     };
     let reply = client
-        .admin(targeted(encode(&add).unwrap(), cfg.node_id))
+        .admin(targeted(encode(&add).unwrap(), cfg.node_id, cfg.node_id))
         .await
         .unwrap();
     let result: WriteAttempt<AdminResponse> =
@@ -568,6 +603,7 @@ async fn admin_grpc_checks_membership_and_last_voter_without_tcp() {
     let reply = client
         .admin(targeted(
             encode(&AdminRequest::Status).unwrap(),
+            cfg.node_id,
             cfg.node_id,
         ))
         .await
@@ -583,10 +619,178 @@ async fn admin_grpc_checks_membership_and_last_voter_without_tcp() {
         BTreeMap::from([(
             1,
             ClusterMember {
-                addr: cfg.peers[&1].clone(),
+                addr: cfg.peers[&1].addr.clone(),
+                node_id: "node-1".into(),
                 voter: true
             }
         )])
     );
     finish_server(stop, server).await;
+}
+
+#[tokio::test]
+async fn member_without_admin_identity_cannot_mutate_membership() {
+    use openraft::impls::ChangeMembers;
+
+    let root = tempfile::tempdir().unwrap();
+    let certs = Certificates::new(root.path(), "cluster-ca");
+    let cfg = local_config(root.path(), &certs, 1);
+    assert!(cfg.admin_identities.is_empty());
+    let member_cert = certs.node(root.path(), "node-2");
+    let (_, client_tls) = tls::configs(&cfg.tls).unwrap();
+    let network = Network::new(client_tls, 1, WAIT, WAIT, cfg.max_rpc_message_bytes);
+    let (raft, state) = raft_without_listener(&cfg.data_dir, 1, network).await;
+    bootstrap(&raft, &cfg).await;
+    raft.change_membership(
+        ChangeMembers::AddNodes(BTreeMap::from([(2, member(2, "no-endpoint"))])),
+        false,
+    )
+    .await
+    .unwrap();
+    let before = raft
+        .wait(Some(WAIT))
+        .metrics(
+            |metrics| metrics.committed_membership_config.get_node(&2).is_some(),
+            "commit test learner",
+        )
+        .await
+        .unwrap();
+    let (io, stop, server) = serve_duplex(&cfg, &raft, &state);
+    let mut client = connect_duplex_as(io, &cfg, &member_cert).await;
+    assert!(matches!(
+        crate::raft::decode::<WriteAttempt<AdminResponse>>(
+            &client
+                .admin(targeted(encode(&AdminRequest::Status).unwrap(), 2, 1))
+                .await
+                .unwrap()
+                .into_inner()
+                .data
+        )
+        .unwrap(),
+        Ok(Ok(AdminResponse::Status(_)))
+    ));
+
+    for request in [
+        AdminRequest::AddLearner {
+            id: 3,
+            member: member(3, "peer.invalid:443"),
+        },
+        AdminRequest::Promote(BTreeSet::from([2])),
+        AdminRequest::Remove(2),
+        AdminRequest::UpdateAddress {
+            id: 2,
+            member: member(2, "peer.invalid:443"),
+        },
+    ] {
+        let error = client
+            .admin(targeted(encode(&request).unwrap(), 2, cfg.node_id))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::PermissionDenied);
+        assert_eq!(
+            error.message(),
+            "membership mutation requires operator authorization"
+        );
+    }
+    assert_eq!(
+        raft.metrics().borrow_watched().committed_membership_config,
+        before.committed_membership_config
+    );
+    finish_server(stop, server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn configured_admin_identity_can_add_learner() {
+    let (root, mut configs) = new_nodes(2, 3).await;
+    let learner = start(configs.pop().unwrap()).await;
+    let mut nodes = Vec::new();
+    for cfg in configs {
+        nodes.push(start(cfg).await);
+    }
+    let cluster = Cluster { nodes, _root: root };
+    cluster.nodes[0].initialize().await.unwrap();
+    let leader = cluster.leader().await;
+    let operator = &cluster.nodes[1 - leader];
+    let addr = learner.local_addr().to_string();
+    let learner_id = id(&learner);
+    for (id, expected) in [(learner_id, "wrong-node"), (4, "node-3")] {
+        let error = operator.add_learner(id, &addr, expected).await.unwrap_err();
+        assert!(matches!(
+            error,
+            MetaError::InvalidArgument(message) if message.contains("does not identify Raft node")
+        ));
+        assert!(!operator.status().await.unwrap().members.contains_key(&id));
+    }
+    operator
+        .add_learner(learner_id, &addr, "node-3")
+        .await
+        .unwrap();
+    let member = &operator.status().await.unwrap().members[&learner_id];
+    assert_eq!(member.node_id, "node-3");
+    assert!(!member.voter);
+    wait_matched(&cluster.nodes[leader], &[learner_id]).await;
+    learner.shutdown().await.unwrap();
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forwarded_admin_from_unlisted_relay_rejected() {
+    let (root, configs) = new_nodes(2, 2).await;
+    let mut nodes = Vec::new();
+    for (mut cfg, listener) in configs {
+        cfg.admin_identities.clear();
+        cfg.rpc_timeout_ms = 5_000;
+        nodes.push(start((cfg, listener)).await);
+    }
+    let cluster = Cluster { nodes, _root: root };
+    cluster.nodes[0].initialize().await.unwrap();
+    let leader = cluster.leader().await;
+    let relay = &cluster.nodes[1 - leader];
+    let before = relay.status().await.unwrap();
+    assert_eq!(before.leader, Some(id(&cluster.nodes[leader])));
+
+    let error = relay.remove(id(relay)).await.unwrap_err();
+    assert!(matches!(error, MetaError::PermissionDenied(_)));
+    assert_eq!(relay.status().await.unwrap().members, before.members);
+    cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_learner_catches_up_from_leader() {
+    let (_root, mut configs) = new_nodes(1, 2).await;
+    let (mut learner_cfg, listener) = configs.pop().unwrap();
+    learner_cfg.peers.clear();
+    let learner = start((learner_cfg, listener)).await;
+    let leader = start(configs.pop().unwrap()).await;
+    leader.initialize().await.unwrap();
+    for index in 0..8 {
+        leader.put(vec![index], vec![index], None).await.unwrap();
+    }
+    assert!(leader
+        .node()
+        .raft
+        .metrics()
+        .borrow_watched()
+        .purged
+        .is_none());
+
+    leader
+        .add_learner(2, learner.local_addr().to_string(), "node-2")
+        .await
+        .unwrap();
+    wait_matched(&leader, &[2]).await;
+    learner
+        .node()
+        .raft
+        .wait(Some(WAIT))
+        .metrics(
+            |metrics| metrics.snapshot.is_some(),
+            "the leader answered the empty learner's snapshot request",
+        )
+        .await
+        .unwrap();
+    let entry = learner.get(&[7]).await.unwrap().unwrap();
+    assert_eq!(entry.value, vec![7]);
+    learner.shutdown().await.unwrap();
+    leader.shutdown().await.unwrap();
 }

@@ -12,7 +12,7 @@ mod raft_store;
 #[cfg(feature = "raft")]
 mod tls;
 #[cfg(feature = "raft")]
-pub use raft::{ClusterMember, ClusterStatus};
+pub use raft::{ClusterMember, ClusterStatus, MemberNode};
 #[cfg(feature = "raft")]
 pub use raft_store::{MetaConfig, RaftStore};
 #[cfg(feature = "raft")]

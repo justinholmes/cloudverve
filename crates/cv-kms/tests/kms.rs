@@ -192,12 +192,12 @@ struct Verifier;
 
 #[async_trait]
 impl TokenVerifier for Verifier {
-    async fn verify(&self, token: &str) -> Option<AuthenticatedPrincipal> {
+    async fn verify(&self, token: &str) -> Result<AuthenticatedPrincipal, ApiError> {
         let principal = match token {
             "owner" | "viewer" | "signer" | "reader" | "admin" => user(token),
-            _ => return None,
+            _ => return Err(cv_api::auth::invalid_bearer()),
         };
-        Some(AuthenticatedPrincipal {
+        Ok(AuthenticatedPrincipal {
             member: principal.member().to_string(),
             credential_epoch: 0,
             groups: vec![],

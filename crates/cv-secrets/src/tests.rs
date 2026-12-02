@@ -386,13 +386,13 @@ struct TestVerifier;
 
 #[async_trait]
 impl TokenVerifier for TestVerifier {
-    async fn verify(&self, token: &str) -> Option<AuthenticatedPrincipal> {
+    async fn verify(&self, token: &str) -> Result<AuthenticatedPrincipal> {
         let member = match token {
             "admin" => ADMIN,
             "reader" => ACCESSOR,
-            _ => return None,
+            _ => return Err(cv_api::auth::invalid_bearer()),
         };
-        Some(AuthenticatedPrincipal {
+        Ok(AuthenticatedPrincipal {
             member: member.into(),
             credential_epoch: 0,
             groups: vec![],

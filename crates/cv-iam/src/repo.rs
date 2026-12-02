@@ -88,6 +88,7 @@ impl From<MetaError> for IamError {
     fn from(error: MetaError) -> Self {
         tracing::error!(%error, "IAM metadata operation failed");
         match error {
+            MetaError::PermissionDenied(_) => Self::PermissionDenied("Permission denied".into()),
             MetaError::NotLeader { .. } | MetaError::Unavailable(_) => Self::Unavailable,
             _ => Self::Internal,
         }
@@ -166,7 +167,10 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
     pub async fn resolve_live_principal(&self, claimed: &Principal) -> Result<Principal> {
         self.live_principal_preconditions(claimed)
             .await
-            .map_err(|_| IamError::Unauthenticated)?;
+            .map_err(|error| match error {
+                IamError::PermissionDenied(_) => error,
+                _ => IamError::Unauthenticated,
+            })?;
         Ok(claimed.clone())
     }
 

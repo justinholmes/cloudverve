@@ -34,7 +34,7 @@ impl AuthenticatedPrincipal {
 #[async_trait]
 pub trait TokenVerifier: Send + Sync {
     /// Checks the token and its claims before returning the authenticated member.
-    async fn verify(&self, token: &str) -> Option<AuthenticatedPrincipal>;
+    async fn verify(&self, token: &str) -> Result<AuthenticatedPrincipal, ApiError>;
 }
 
 #[async_trait]
@@ -114,7 +114,7 @@ pub async fn authenticate(
     next: Next,
 ) -> Result<Response, ApiError> {
     let token = bearer_token(request.headers()).ok_or_else(invalid_bearer)?;
-    let principal = verifier.verify(token).await.ok_or_else(invalid_bearer)?;
+    let principal = verifier.verify(token).await?;
     request.extensions_mut().insert(principal);
     Ok(next.run(request).await)
 }

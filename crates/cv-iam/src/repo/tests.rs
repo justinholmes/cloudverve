@@ -1285,6 +1285,7 @@ async fn appointment_txn_size_bounded_with_10k_accounts() {
         "listen": "127.0.0.1:0",
         "data_dir": "unused",
         "peers": {},
+        "peer_identities": ["node-1"],
         "tls": {"ca": "ca.pem", "cert": "cert.pem", "key": "key.pem"},
     }))
     .unwrap()

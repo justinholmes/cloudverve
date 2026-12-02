@@ -1,7 +1,10 @@
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use cv_api::{ApiError, AuthenticatedPrincipal, PolicyDecision, PolicySource, TokenVerifier};
+use cv_api::{
+    auth::invalid_bearer, ApiError, AuthenticatedPrincipal, PolicyDecision, PolicySource,
+    TokenVerifier,
+};
 use cv_iam::{AuthorizationContext, IamError, IamRepo, Principal, Provenance, ResourceName};
 use cv_meta::{Compare, MetaStore};
 use cv_token::{Claims, Expectations, TokenType};
@@ -32,7 +35,7 @@ fn claims_principal(claims: Claims) -> Option<Principal> {
 
 #[async_trait]
 impl TokenVerifier for IamAuth {
-    async fn verify(&self, token: &str) -> Option<AuthenticatedPrincipal> {
+    async fn verify(&self, token: &str) -> Result<AuthenticatedPrincipal, ApiError> {
         let claims = cv_token::verify(
             &self.tokens.verification_keys,
             token,
@@ -43,10 +46,17 @@ impl TokenVerifier for IamAuth {
                 leeway: Duration::from_secs(60),
             },
         )
-        .ok()?;
-        let principal = claims_principal(claims)?;
-        let live = self.repo.resolve_live_principal(&principal).await.ok()?;
-        Some(AuthenticatedPrincipal {
+        .map_err(|_| invalid_bearer())?;
+        let principal = claims_principal(claims).ok_or_else(invalid_bearer)?;
+        let live =
+            self.repo
+                .resolve_live_principal(&principal)
+                .await
+                .map_err(|error| match error {
+                    IamError::Unauthenticated => invalid_bearer(),
+                    other => other.into(),
+                })?;
+        Ok(AuthenticatedPrincipal {
             member: live.member().to_string(),
             credential_epoch: live.credential_epoch(),
             provenance: live.provenance().clone(),
@@ -76,7 +86,10 @@ impl IamAuth {
 fn decision(grants: Result<(BTreeSet<String>, Vec<Compare>), IamError>) -> PolicyDecision {
     match grants {
         Ok((grants, _)) if !grants.is_empty() => PolicyDecision::Allow,
-        Ok(_) | Err(IamError::NotFound(_) | IamError::InvalidArgument(_)) => PolicyDecision::Deny,
+        Ok(_)
+        | Err(
+            IamError::NotFound(_) | IamError::InvalidArgument(_) | IamError::PermissionDenied(_),
+        ) => PolicyDecision::Deny,
         Err(IamError::Unauthenticated) => PolicyDecision::Unauthenticated,
         Err(_) => PolicyDecision::Unavailable,
     }
