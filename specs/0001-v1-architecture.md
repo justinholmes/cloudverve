@@ -42,7 +42,7 @@ Windows guests, GPUs, confidential VMs, managed databases, managed Kubernetes, m
 | `storage` | Hosts DRBD resources, the kernel NVMe/TCP target and RustFS with dedicated drives, and runs the node agent's storage functions. |
 | `lb` | Runs an XDP direct server return (DSR) load balancer with Maglev L4 selection and announces service addresses through BGP ECMP. |
 
-Operators assign any combination of roles per node. Dedicated, hyperconverged and mixed clusters are supported. Node registration, leased inventory, mTLS node identity and the agent-to-control-plane RPC fabric are detailed in a later spec (milestone M4). See [Build vs adopt](#12-build-vs-adopt) for the service, kernel and library boundaries.
+Operators assign any combination of roles per node. Dedicated, hyperconverged and mixed clusters are supported. M4 defines node registration, leased inventory, mTLS node identity and the agent-to-control-plane RPC fabric. [Node agent and fabric](0004-node-agent-and-fabric.md) · [Build vs adopt](#12-build-vs-adopt)
 
 ## 6. Control-plane state (MetaStore)
 
@@ -151,7 +151,7 @@ If any of gates 2–4 fails, implement the affected capability through a co-loca
 
 Attaching a disk or network requires permission to create or update the VM and `use` permission on the attached resource. [Resource-specific authorization](0003-naming.md#resource-specific-authorization)
 
-**Placement.** Filter for feasibility, score candidates across resources including disk IOPS and throughput budgets and optional replica locality, then make a relaxed randomized selection. Support zones and placement groups. Commit optimistically at the node and retry on contention. Return `RESOURCE_EXHAUSTED` with reason `insufficient-capacity` and identify the exhausted placement constraint. Group hosts into CPU-compatibility pools for migration. Placement is detailed in a later spec (milestone M7).
+**Placement.** Filter for current liveness, leased inventory, operator approval, role readiness and workload feasibility. Score candidates across resources including disk IOPS and throughput budgets and optional replica locality, then make a relaxed randomized selection. Support zones and placement groups. Commit optimistically at the node and retry on contention. Return `RESOURCE_EXHAUSTED` with reason `insufficient-capacity` and identify the exhausted placement constraint. Group hosts into CPU-compatibility pools for migration. Placement is detailed in a later spec (milestone M7). [Node inventory and eligibility](0004-node-agent-and-fabric.md#inventory)
 
 **Live migration.** Use pre-copy with `downtime_ms`, maintenance-event metadata and a drain orchestrator. Migrate only between hosts in the same CPU-compatibility pool. The destination reconnects through NVMe/TCP multipath for the disk handoff. Live migration and maintenance are detailed in a later spec (milestone M11).
 
@@ -165,9 +165,9 @@ Attaching a disk or network requires permission to create or update the VM and `
 2. **Overcommit.** Default CPU overcommit is up to 4:1 and operator-configurable. RAM is 1:1. Admit thin-provisioned disks against physical capacity with headroom for snapshots, rebuilds and metadata. Alert on pool data and metadata usage at 70% and 85% to give operators time to act.
 3. **Bootstrap and out-of-band access.** Bring up dependencies before their consumers in this order.
 
-   1. OpenBao, including unseal.
-   2. MetaStore voters.
-   3. The rest of the control plane.
+   1. Start and unseal OpenBao, then issue operator-assigned node identities. [Node PKI](0002-keys-on-openbao.md#node-pki)
+   2. Initialize the configured MetaStore voters.
+   3. Start the rest of the control plane and seed the assigned control records before accepting agent registrations. [Fabric bootstrap](0004-node-agent-and-fabric.md#bootstrap)
    4. Storage nodes with DRBD, `nvmet` and RustFS.
    5. Load balancers, with BGP announcement after health checks pass.
    6. Compute nodes.

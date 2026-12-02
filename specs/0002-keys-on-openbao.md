@@ -82,6 +82,8 @@ A cold unwrap checks the wrapping version's state before calling Transit. After 
 
 ## Node PKI
 
+The operator assigns the host's region and node ID before issuance. Scope bootstrap and renewal credentials to that assignment and reject signing requests for any other identity. When the assignment is retired, fence its outstanding bootstrap and renewal credentials and issued leaves. [Node identity](0004-node-agent-and-fabric.md#node-identity) · [Node registry](0004-node-agent-and-fabric.md#registry)
+
 A node that has no valid cached identity uses AppRole with its `role_id` and a single-use [design], response-wrapped `secret_id` supplied in a file with mode `0600` [design]. It generates an ECDSA P-256 [design] private key on the node and submits a certificate signing request (CSR) to its configured OpenBao PKI role. The CSR uses the node ID as its common name and requests subject alternative names for `cloudverve-fabric` and the node ID. The private key stays on the node. Once issued, the node certificate authenticates the node to OpenBao through cert auth for normal operation and renewal. [OpenBao AppRole](https://openbao.org/docs/auth/approle/)
 
 The node caches its certificate and private key on disk with mode `0600` [design], replaces the cache atomically and syncs its parent directory. Certificates are valid for 72 hours [design]. Renewal starts at 2/3 [design] of the certificate lifetime and atomically swaps the client and server certificate resolvers without restarting the node. The OpenBao address, trust CA and mount names are configured. An example endpoint is `https://openbao.example.internal`.
