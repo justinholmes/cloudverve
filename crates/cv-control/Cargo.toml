@@ -22,6 +22,7 @@ cv-secrets = { path = "../cv-secrets" }
 cv-tls = { path = "../cv-tls" }
 cv-token = { path = "../cv-token" }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
+secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -39,7 +40,10 @@ rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 cv-bao = { path = "../cv-bao", features = ["test-support"] }
+cv-node-inventory = { path = "../cv-node-inventory" }
+hyper-util = { version = "0.1", features = ["tokio"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tempfile = "3"
 aws-lc-rs = "1"
 tower = { version = "0.5", features = ["util"] }
+tokio-stream = "0.1"

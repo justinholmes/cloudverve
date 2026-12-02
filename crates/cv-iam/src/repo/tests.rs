@@ -2052,6 +2052,44 @@ fn system_seed() -> (crate::SystemBootstrap, crate::SystemControlSeed) {
 }
 
 #[tokio::test]
+async fn system_bootstrap_reports_changed_original_seed_fields() {
+    let repo = IamRepo::new(MemStore::new());
+    let (settings, seed) = system_seed();
+    repo.bootstrap_system_identity(&settings, std::slice::from_ref(&seed))
+        .await
+        .unwrap();
+    let before = repo.authorization_precondition().await.unwrap();
+    let mut issuer = settings.clone();
+    issuer.issuer.push_str("/changed");
+    let mut trust = settings.clone();
+    trust.trust.clear();
+    let mut registration = seed.clone();
+    registration.instance.client_id = "control-replacement".into();
+    let mut account = seed.clone();
+    account.account = "replacement".into();
+    let mut resource = seed.clone();
+    resource
+        .instance
+        .resources
+        .insert(crate::ServiceResource::Control);
+    for (settings, seed, field) in [
+        (&issuer, &seed, "issuer"),
+        (&trust, &seed, "issuing CA trust"),
+        (&settings, &registration, "control client IDs"),
+        (&settings, &account, "control accounts"),
+        (&settings, &resource, "resource grants"),
+    ] {
+        let result = repo
+            .bootstrap_system_identity(settings, std::slice::from_ref(seed))
+            .await;
+        assert!(
+            matches!(result, Err(IamError::FailedPrecondition(message)) if message.contains(field))
+        );
+        assert_eq!(repo.authorization_precondition().await.unwrap(), before);
+    }
+}
+
+#[tokio::test]
 async fn system_bootstrap_reuses_matching_account_and_policy() {
     use crate::{ServiceResource, SYSTEM_PROJECT, SYSTEM_PROJECT_RESOURCE};
     let repo = IamRepo::new(MemStore::new());

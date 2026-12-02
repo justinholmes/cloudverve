@@ -299,6 +299,15 @@ impl RaftStore {
         self.node.raft.metrics().borrow_watched().current_leader == Some(self.node_id)
     }
 
+    /// Checks whether the locally observed leader is a remote member with a committed endpoint.
+    pub fn has_known_remote_leader(&self) -> bool {
+        let metrics = self.node.raft.metrics();
+        let current = metrics.borrow_watched();
+        current.current_leader.is_some_and(|id| {
+            id != self.node_id && current.committed_membership_config.get_node(&id).is_some()
+        })
+    }
+
     /// Reads the committed, locally applied state without a quorum freshness check.
     /// Use this for startup readiness, never for authentication or authorization.
     pub fn applied_entry(&self, key: &[u8]) -> Result<Option<KeyValue>, MetaError> {

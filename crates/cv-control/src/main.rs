@@ -1,6 +1,7 @@
 mod auth;
 mod bootstrap;
 mod config;
+mod node_pki_cli;
 mod nodes;
 mod system_management;
 mod tokens;
@@ -34,7 +35,7 @@ use cv_token::FileKeyProvider;
 use tokio::time::{interval, timeout, MissedTickBehavior};
 
 use auth::IamAuth;
-use bootstrap::{init_admin, init_system, Destination};
+use bootstrap::{init_admin, init_system, Destination, NodeBootstrap};
 use config::{Config, KmsBackend, SecretsSettings};
 use nodes::{FabricRegistry, RegionalRegistry};
 use tokens::Tokens;
@@ -45,6 +46,8 @@ const ADMIN_ACCOUNT: &str = "admin";
 #[derive(Parser)]
 #[command(about = "Cloudverve control plane")]
 struct Args {
+    #[command(subcommand)]
+    command: Option<node_pki_cli::Command>,
     /// Read settings from this TOML file before applying CV_CONTROL__ overrides.
     #[arg(long)]
     config: Option<PathBuf>,
@@ -69,7 +72,26 @@ struct Args {
 async fn main() -> Result<(), Box<dyn Error>> {
     tracing_subscriber::fmt().with_writer(io::stderr).init();
     let args = Args::parse();
+    if let Some(command) = args.command {
+        return command.run().await;
+    }
     let config = Config::load(args.config.as_deref())?;
+    let bootstrap = config
+        .bootstrap
+        .map(|settings| {
+            settings.validate(
+                config.meta.as_ref(),
+                config
+                    .registry
+                    .as_ref()
+                    .map(|registry| (registry.region.as_str(), registry.node_id.as_str())),
+                config.service_identity.as_ref(),
+            )
+        })
+        .transpose()?;
+    if let (Some(_), Some(registry), Some(meta)) = (&bootstrap, &config.registry, &config.meta) {
+        registry.check_meta_isolation(&meta.tls)?;
+    }
     let service_region = config
         .service_identity
         .as_ref()
@@ -86,7 +108,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Arc::new(FileKeyProvider::open(&config.signing_key_dir)?),
     )?;
     let kms = config.kms.map(|kms| kms.connect()).transpose()?;
-    let http = BoundListener::bind(config.listen, config.tls).await?;
     let raft = match config.meta {
         Some(config) => Some(Arc::new(RaftStore::start(config).await?)),
         None => None,
@@ -99,15 +120,27 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     };
     let result = async {
-        let service =
-            prepare_service(config.service_identity, &mut tokens, local, raft.as_deref()).await?;
+        let service = prepare_service(
+            config.service_identity,
+            &mut tokens,
+            local,
+            raft.as_deref(),
+            bootstrap.as_ref(),
+        )
+        .await?;
+        let http = BoundListener::bind(config.listen, config.tls).await?;
+        let issuer_retirement = bootstrap.and_then(|bootstrap| bootstrap.issuer_retirement);
         let fabric = match config.registry {
-            Some(settings) => Some(FabricRegistry::bind(settings, store.clone()).await?),
+            Some(settings) => Some(
+                FabricRegistry::bind(settings, store.clone(), issuer_retirement.clone()).await?,
+            ),
             None => None,
         };
         let registry = match (&fabric, service_region) {
             (Some(fabric), _) => Some(fabric.repo.clone()),
-            (None, Some(region)) => Some(Arc::new(RegistryRepo::new(store.clone(), region)?)),
+            (None, Some(region)) => Some(Arc::new(
+                RegistryRepo::new(store.clone(), region)?.with_issuer_retirement(issuer_retirement),
+            )),
             (None, None) => None,
         };
         serve(
@@ -152,6 +185,7 @@ async fn prepare_service(
     tokens: &mut Tokens,
     local: Arc<dyn MetaStore>,
     raft: Option<&RaftStore>,
+    bootstrap: Option<&NodeBootstrap>,
 ) -> Result<Option<ServiceEndpoint>, Box<dyn Error>> {
     let service = settings
         .map(|settings| {
@@ -165,7 +199,7 @@ async fn prepare_service(
             )
         })
         .transpose()?;
-    init_system(local, raft, service.as_ref()).await?;
+    init_system(local, raft, service.as_ref(), bootstrap).await?;
     if let Some(service) = service {
         tokens.advertise_mtls(service.endpoint())?;
         let listener = service.bind().await?;

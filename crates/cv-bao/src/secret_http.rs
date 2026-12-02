@@ -29,6 +29,7 @@ pub(super) async fn request(
     body: Option<&[u8]>,
     tls: &Arc<rustls::ClientConfig>,
     limit: usize,
+    wrap_ttl: Option<&'static str>,
 ) -> Result<(StatusCode, Zeroizing<Vec<u8>>)> {
     if !matches!(url.scheme(), "https" | "http") {
         return Err(BaoError::InvalidPath);
@@ -48,12 +49,17 @@ pub(super) async fn request(
         ""
     };
     let body = body.unwrap_or_default();
-    let head = format!(
+    let mut head = format!(
         "{method} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n{content_type}Content-Length: {}\r\n",
         &url[Position::BeforePath..Position::AfterQuery],
         &url[Position::BeforeHost..Position::AfterPort],
         body.len(),
     );
+    if let Some(ttl) = wrap_ttl {
+        head.push_str("X-Vault-Wrap-TTL: ");
+        head.push_str(ttl);
+        head.push_str("\r\n");
+    }
     if url.scheme() == "https" {
         let name = ServerName::try_from(host.to_owned()).map_err(|_| BaoError::InvalidPath)?;
         let connector = TlsConnector::from(tls.clone());

@@ -36,6 +36,8 @@ pub enum RegistryError {
     WrongRegion,
     #[error("node is already admitted")]
     AlreadyAdmitted,
+    #[error("node bootstrap assignments differ from committed configuration")]
+    BootstrapConflict,
     #[error("node is not admitted")]
     NotAdmitted,
     #[error("node assignment is retired")]
@@ -66,6 +68,10 @@ pub enum RegistryError {
     Encoding(#[from] serde_json::Error),
     #[error("could not prepare node credential revocation")]
     PkiRevocation(#[source] Box<dyn Error + Send + Sync>),
+    #[error("the issuer has not fenced this node assignment")]
+    IssuerNotFenced,
+    #[error("the issuer retirement fence could not be verified")]
+    IssuerUnavailable(#[source] Box<dyn Error + Send + Sync>),
     #[error(transparent)]
     Store(#[from] MetaError),
 }
@@ -79,6 +85,15 @@ pub trait PkiRevocation: Send + Sync {
         &self,
         assignment: &NodeAssignment,
     ) -> Result<Vec<Op>, Box<dyn Error + Send + Sync>>;
+}
+
+/// Verifies an irreversible signing fence before MetaStore retires an assignment.
+#[async_trait::async_trait]
+pub trait IssuerRetirement: Send + Sync {
+    async fn fenced(
+        &self,
+        assignment: &NodeAssignment,
+    ) -> Result<bool, Box<dyn Error + Send + Sync>>;
 }
 
 /// Durable PKI revocation fence shared by the credentials for an assignment.
@@ -117,6 +132,7 @@ pub struct RegistryRepo<S: MetaStore + ?Sized> {
     region: String,
     lease_ttl_s: u32,
     pki: Option<Arc<dyn PkiRevocation>>,
+    issuer_retirement: Option<Arc<dyn IssuerRetirement>>,
 }
 
 impl<S: MetaStore + ?Sized> RegistryRepo<S> {
@@ -130,6 +146,7 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
             region,
             lease_ttl_s: DEFAULT_LEASE_TTL_S,
             pki: None,
+            issuer_retirement: None,
         })
     }
 
@@ -147,11 +164,31 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
         self
     }
 
+    pub fn with_issuer_retirement(mut self, issuer: Option<Arc<dyn IssuerRetirement>>) -> Self {
+        self.issuer_retirement = issuer;
+        self
+    }
+
     pub async fn admit(
         &self,
         assignment: &NodeAssignment,
         operator: OperatorFields,
     ) -> Result<(), RegistryError> {
+        let (compares, ops) = self.plan_admission(assignment, operator)?;
+        if self.store.txn(compares, ops, vec![]).await?.succeeded {
+            return Ok(());
+        }
+        if self.is_retired(assignment).await? {
+            return Err(RegistryError::Retired);
+        }
+        Err(RegistryError::AlreadyAdmitted)
+    }
+
+    fn plan_admission(
+        &self,
+        assignment: &NodeAssignment,
+        operator: OperatorFields,
+    ) -> Result<(Vec<Compare>, Vec<Op>), RegistryError> {
         let keys = self.assignment_keys(assignment)?;
         if !valid_id(&operator.zone) {
             return Err(RegistryError::InvalidZone);
@@ -180,13 +217,53 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
                 lease: None,
             },
         ];
-        if self.store.txn(compares, ops, vec![]).await?.succeeded {
-            return Ok(());
+        Ok((compares, ops))
+    }
+
+    /// Plan the original operator assignments and their readiness marker for the system seed transaction.
+    /// Restart uses the marker and preserves subsequent operator mutations and retirements.
+    pub async fn plan_bootstrap_assignments(
+        &self,
+        nodes: &BTreeMap<String, (NodeAssignment, OperatorFields)>,
+    ) -> Result<Option<cv_iam::IamMutation<()>>, RegistryError> {
+        let marker = Self::bootstrap_marker(&self.region);
+        if Self::bootstrap_applied(nodes, self.store.get(&marker).await?.as_ref())? {
+            return Ok(None);
         }
-        if self.is_retired(assignment).await? {
-            return Err(RegistryError::Retired);
+        let mut compares = vec![Compare::Missing(marker.clone())];
+        let mut ops = Vec::new();
+        for (assignment, operator) in nodes.values() {
+            let (node_compares, node_ops) = self.plan_admission(assignment, operator.clone())?;
+            compares.extend(node_compares);
+            ops.extend(node_ops);
         }
-        Err(RegistryError::AlreadyAdmitted)
+        ops.push(Op::Put {
+            key: marker.clone(),
+            value: serde_json::to_vec(nodes)?,
+            lease: None,
+        });
+        Ok(Some(cv_iam::IamMutation {
+            compares,
+            ops,
+            result: (),
+        }))
+    }
+
+    pub fn bootstrap_marker(region: &str) -> Vec<u8> {
+        format!("node-bootstrap/{region}").into_bytes()
+    }
+
+    pub fn bootstrap_applied(
+        nodes: &BTreeMap<String, (NodeAssignment, OperatorFields)>,
+        entry: Option<&KeyValue>,
+    ) -> Result<bool, RegistryError> {
+        let Some(entry) = entry else {
+            return Ok(false);
+        };
+        if entry.value != serde_json::to_vec(nodes)? {
+            return Err(RegistryError::BootstrapConflict);
+        }
+        Ok(true)
     }
 
     /// Registers a session or takes over the observed generation with a fresh lease.
@@ -488,6 +565,15 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
             let (node, compare) = current.ok_or(RegistryError::NotAdmitted)?;
             if node.assignment.assignment_id() != assignment_id {
                 return Err(RegistryError::AssignmentMismatch);
+            }
+            if let Some(issuer) = &self.issuer_retirement {
+                if !issuer
+                    .fenced(&node.assignment)
+                    .await
+                    .map_err(RegistryError::IssuerUnavailable)?
+                {
+                    return Err(RegistryError::IssuerNotFenced);
+                }
             }
             let mut ops = match &self.pki {
                 Some(pki) => pki

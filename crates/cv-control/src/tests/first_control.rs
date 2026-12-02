@@ -1,0 +1,555 @@
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+use cv_control::listener::TlsFiles;
+use cv_fabric::{transport, ClientTls, CredentialKind};
+use cv_iam::ServiceResource;
+use cv_meta::{MetaConfig, TlsPaths};
+use cv_node_inventory::{Component, ComponentStatus, Cpu, Inventory, Memory};
+use cv_registry::{
+    service::{
+        rpc::{registry_client::RegistryClient, RegisterRequest, Session},
+        RegistryService,
+    },
+    IssuerRetirement, NodeAssignment, RegistryError, Role,
+};
+use hyper_util::rt::TokioIo;
+use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
+use rustls::{pki_types::ServerName, RootCertStore};
+use tokio::sync::mpsc;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::transport::{Endpoint, Server};
+
+use super::*;
+
+const REGION: &str = "region-one";
+const CONTROL: &str = "control-one";
+const COMPUTE_A: &str = "compute-one";
+const COMPUTE_B: &str = "compute-two";
+
+#[derive(Default)]
+struct TestIssuerFence(AtomicBool);
+
+#[async_trait::async_trait]
+impl IssuerRetirement for TestIssuerFence {
+    async fn fenced(&self, _: &NodeAssignment) -> Result<bool, Box<dyn Error + Send + Sync>> {
+        Ok(self.0.load(Ordering::SeqCst))
+    }
+}
+
+fn assignments() -> [NodeAssignment; 3] {
+    [CONTROL, COMPUTE_A, COMPUTE_B]
+        .map(|node| NodeAssignment::new(REGION, node, Uuid::new_v4()).unwrap())
+}
+
+fn deployment(assignments: &[NodeAssignment; 3]) -> Value {
+    let nodes = assignments
+        .iter()
+        .zip(["control", "compute", "compute"])
+        .map(|(assignment, role)| {
+            json!({
+                "node_id": assignment.node_id(),
+                "assignment_id": assignment.assignment_id().to_string(),
+                "zone": "zone-one",
+                "roles": [role],
+                "labels": {"pool": "initial"},
+                "schedulable": true,
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({ "region": REGION, "nodes": nodes })
+}
+
+struct Ca {
+    issuer: Issuer<'static, KeyPair>,
+    pem: PathBuf,
+    roots: RootCertStore,
+    fingerprint: String,
+}
+
+impl Ca {
+    fn new(directory: &Path, name: &str) -> Self {
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.distinguished_name.push(DnType::CommonName, name);
+        let key = KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let pem = directory.join(format!("{name}.pem"));
+        fs::write(&pem, cert.pem()).unwrap();
+        let roots = cv_tls::load_roots(&pem).unwrap();
+        Self {
+            issuer: Issuer::new(params, key),
+            pem,
+            roots,
+            fingerprint: cv_token::certificate_thumbprint(cert.der().as_ref()),
+        }
+    }
+
+    fn leaf(
+        &self,
+        directory: &Path,
+        label: &str,
+        assignment: &NodeAssignment,
+        kind: CredentialKind,
+        component: &str,
+        instance: Uuid,
+    ) -> TlsFiles {
+        let node = assignment.node_id();
+        let mut params = CertificateParams::new(vec![node.into(), kind.san().into()]).unwrap();
+        params.distinguished_name.push(DnType::CommonName, node);
+        params
+            .distinguished_name
+            .push(DnType::OrganizationalUnitName, component);
+        params.distinguished_name.push(
+            DnType::CustomDnType(vec![2, 5, 4, 5]),
+            assignment.assignment_id().to_string(),
+        );
+        params.distinguished_name.push(
+            DnType::CustomDnType(vec![0, 9, 2342, 19200300, 100, 1, 1]),
+            instance.to_string(),
+        );
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let key = KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &self.issuer).unwrap();
+        let files = TlsFiles {
+            cert: directory.join(format!("{label}.pem")),
+            key: directory.join(format!("{label}.key")),
+        };
+        fs::write(&files.cert, cert.pem()).unwrap();
+        fs::write(&files.key, key.serialize_pem()).unwrap();
+        fs::set_permissions(&files.key, fs::Permissions::from_mode(0o600)).unwrap();
+        files
+    }
+}
+
+fn inventory() -> Vec<u8> {
+    Inventory {
+        cpu: Cpu {
+            model: None,
+            sockets: 1,
+            cores: 1,
+            threads: 1,
+            numa_nodes: 1,
+            flags: Default::default(),
+        },
+        memory: Memory {
+            total_bytes: 1024,
+            allocatable_bytes: 1024,
+        },
+        kernel_version: "test".into(),
+        block_devices: vec![],
+        network_interfaces: vec![],
+        components: [Component::CloudHypervisor, Component::Nftables]
+            .map(|component| (component, ComponentStatus::Present { version: None }))
+            .into(),
+        storage: None,
+    }
+    .to_json()
+    .unwrap()
+}
+
+fn service_settings(
+    registry: &TlsFiles,
+    command: &Ca,
+    control: &NodeAssignment,
+    instance: Uuid,
+) -> ServiceIdentitySettings {
+    serde_json::from_value(json!({
+        "listen": "127.0.0.1:8444",
+        "endpoint": "https://control-one/v1/token",
+        "registry_region": REGION,
+        "tls": registry,
+        "issuing_cas": [{"region": REGION, "component": "control", "cert": command.pem}],
+        "controls": [{
+            "account": "controller",
+            "instance": {
+                "client_id": "control-one",
+                "tls_client_auth_san_dns": CONTROL,
+                "identity": {
+                    "trust": {"region": REGION, "component": "control", "issuer_sha256": command.fingerprint},
+                    "node_id": CONTROL,
+                    "instance_id": instance.to_string(),
+                    "assignment_id": control.assignment_id().to_string(),
+                },
+                "resources": ["urn:cloudverve:node-agent"],
+            },
+        }],
+    })).unwrap()
+}
+
+#[test]
+fn production_configuration_requires_service_identity() {
+    let settings: config::Settings = serde_json::from_value(json!({
+        "profile": "production",
+        "meta": { "mode": "raft", "raft": {
+            "node_id": 1, "listen": "127.0.0.1:7443", "data_dir": "/var/lib/cloudverve/meta",
+            "initial_members": {"1": CONTROL}, "cluster_token": "startup-test",
+            "peer_identities": [CONTROL], "tls": {"ca": "ca.pem", "cert": "cert.pem", "key": "key.pem"}
+        }},
+        "token_ttl_secs": 900
+    })).unwrap();
+    assert!(
+        matches!(Config::try_from(settings), Err(config::ConfigError::Invalid(message))
+        if message.contains("service_identity is required"))
+    );
+}
+
+#[tokio::test]
+async fn first_control_bootstraps_three_node_lifecycle() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let assignments = assignments();
+    let control = &assignments[0];
+    let clock = ManualClock::new();
+    let mut fixture = Fixture::new(Arc::new(MemStore::with_clock(clock.clone())), 900);
+    let fence = Arc::new(TestIssuerFence::default());
+    let repo = Arc::new(
+        RegistryRepo::new(fixture.store.clone(), REGION)
+            .unwrap()
+            .with_issuer_retirement(Some(fence.clone())),
+    );
+
+    let fabric = Ca::new(root, "fabric-ca");
+    let command = Ca::new(root, "command-ca");
+    let instance = Uuid::new_v4();
+    let registry = fabric.leaf(
+        root,
+        "registry",
+        control,
+        CredentialKind::Node,
+        "registry",
+        Uuid::new_v4(),
+    );
+    let control_tls = command.leaf(
+        root,
+        "command",
+        control,
+        CredentialKind::Command,
+        "control",
+        instance,
+    );
+    let settings = service_settings(&registry, &command, control, instance);
+    let bootstrap = serde_json::from_value::<bootstrap::Settings>(deployment(&assignments))
+        .unwrap()
+        .validate(None, Some((REGION, CONTROL)), Some(&settings))
+        .unwrap();
+    let issuer = ServiceTokens::new(
+        settings,
+        ISSUER.into(),
+        fixture.key.clone(),
+        fixture.store.clone(),
+        [(REGION.into(), fixture.store.clone())].into(),
+    )
+    .unwrap();
+    let exchange = || {
+        issuer.issue_in_process(
+            cv_tls::client_config(
+                fabric.roots.clone(),
+                Some(cv_tls::load_cert_resolver(&control_tls.cert, &control_tls.key).unwrap()),
+            ),
+            ServerName::try_from(CONTROL).unwrap(),
+            CONTROL,
+            ServiceResource::NodeAgent,
+        )
+    };
+    assert!(repo.list().await.unwrap().is_empty());
+    assert!(exchange().await.is_err());
+    assert!(matches!(
+        init_system(fixture.store.clone(), None, None, Some(&bootstrap)).await,
+        Err(bootstrap::SystemBootstrapError::MissingServiceIdentity)
+    ));
+    let project = b"/iam/projects/cv-system";
+    fixture
+        .store
+        .put(project.to_vec(), b"tenant collision".to_vec(), None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        init_system(fixture.store.clone(), None, Some(&issuer), Some(&bootstrap)).await,
+        Err(bootstrap::SystemBootstrapError::Iam(
+            cv_iam::IamError::FailedPrecondition(_)
+        ))
+    ));
+    let marker = RegistryRepo::<dyn MetaStore>::bootstrap_marker(REGION);
+    assert!(fixture.store.get(&marker).await.unwrap().is_none());
+    assert!(repo.list().await.unwrap().is_empty());
+    fixture.store.delete(project.to_vec()).await.unwrap();
+    init_system(fixture.store.clone(), None, Some(&issuer), Some(&bootstrap))
+        .await
+        .unwrap();
+    let revision = fixture
+        .store
+        .get(&marker)
+        .await
+        .unwrap()
+        .unwrap()
+        .mod_revision;
+    for key in [
+        project.as_slice(),
+        b"/iam/system/bootstrap",
+        b"/iam/system/clients/control-one",
+        b"/iam/policies/projects/cv-system",
+        b"nodes/control-one",
+    ] {
+        assert_eq!(
+            fixture.store.get(key).await.unwrap().unwrap().mod_revision,
+            revision
+        );
+    }
+    assert_eq!(repo.list().await.unwrap().len(), 3);
+    assert!(repo
+        .record(CONTROL)
+        .await
+        .unwrap()
+        .operator
+        .roles
+        .contains(&Role::Control));
+    assert_eq!(exchange().await.unwrap().token_type, "Bearer");
+
+    let tls = transport::server_tls(
+        cv_tls::load_cert_resolver(&registry.cert, &registry.key).unwrap(),
+        fabric.roots.clone(),
+    )
+    .unwrap();
+    let (connections, incoming) = mpsc::channel::<io::Result<_>>(2);
+    let rpc = RegistryService::new(CONTROL.into(), repo.clone())
+        .unwrap()
+        .into_rpc();
+    let server = tokio::spawn(
+        Server::builder()
+            .add_service(rpc)
+            .serve_with_incoming(ReceiverStream::new(incoming)),
+    );
+    let mut clients = Vec::new();
+    for compute in &assignments[1..] {
+        let name = compute.node_id();
+        let files = fabric.leaf(
+            root,
+            name,
+            compute,
+            CredentialKind::Node,
+            "node-agent",
+            Uuid::new_v4(),
+        );
+        let client_tls = ClientTls::new(
+            fabric.roots.clone(),
+            cv_tls::load_cert_resolver(&files.cert, &files.key).unwrap(),
+            vec![b"h2".to_vec()],
+        );
+        let connector = TlsConnector::from(client_tls.for_node(CONTROL).unwrap());
+        let acceptor = TlsAcceptor::from(tls.clone());
+        let connections = connections.clone();
+        let channel = Endpoint::from_static("http://control-one")
+            .connect_with_connector(tower::service_fn(move |_| {
+                let (connector, acceptor, connections) =
+                    (connector.clone(), acceptor.clone(), connections.clone());
+                async move {
+                    let (client, server) = tokio::io::duplex(32 * 1024);
+                    let (client, server) = tokio::try_join!(
+                        connector.connect(ServerName::try_from(CONTROL).unwrap(), client),
+                        acceptor.accept(server),
+                    )?;
+                    connections
+                        .send(Ok(server))
+                        .await
+                        .map_err(io::Error::other)?;
+                    Ok::<_, io::Error>(TokioIo::new(client))
+                }
+            }))
+            .await
+            .unwrap();
+        let mut client = RegistryClient::new(channel);
+        let request = transport::request(
+            RegisterRequest {
+                expected_generation: 0,
+                request_id: Uuid::new_v4().to_string(),
+                fabric_address: "192.0.2.11:8443".into(),
+                version: "test".into(),
+                inventory_json: inventory(),
+            },
+            name,
+            CONTROL,
+            transport::RPC_TIMEOUT,
+        );
+        assert_eq!(
+            client
+                .register(request)
+                .await
+                .unwrap()
+                .into_inner()
+                .generation,
+            1
+        );
+        clients.push(client);
+    }
+    let placements = || async {
+        repo.list()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|status| status.placement_eligible(Role::Compute))
+            .map(|status| status.record.assignment.node_id().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(placements().await, [COMPUTE_A, COMPUTE_B]);
+
+    fixture.bootstrap().await;
+    let operator = "user:operator@example.internal";
+    let mut policy = fixture.repo.get_iam_policy("org").await.unwrap();
+    policy.bindings.push(Binding {
+        role: "org.node-admin".into(),
+        members: vec![operator.parse().unwrap()],
+        import_pair: None,
+    });
+    fixture.repo.set_iam_policy("org", policy).await.unwrap();
+    fixture.app = app(
+        fixture.store.clone(),
+        fixture.repo.clone(),
+        fixture.tokens.clone(),
+        None,
+        None,
+        Some(repo.clone()),
+        false,
+    );
+    let token = cv_token::mint(
+        fixture.key.as_ref(),
+        &Claims::new(ISSUER, operator, AUDIENCE),
+        TokenType::Access,
+    )
+    .unwrap();
+    let response = fixture
+        .request(
+            Method::POST,
+            "/v1/org/nodes/compute-one:cordon",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(repo.get(COMPUTE_A).await.unwrap().unwrap().alive);
+    assert_eq!(placements().await, [COMPUTE_B]);
+
+    clock.advance(Duration::from_secs(10));
+    clients[1]
+        .renew(transport::request(
+            Session { generation: 1 },
+            COMPUTE_B,
+            CONTROL,
+            transport::RPC_TIMEOUT,
+        ))
+        .await
+        .unwrap();
+    clock.advance(Duration::from_secs(5));
+    let expired = repo.get(COMPUTE_A).await.unwrap().unwrap();
+    assert!(!expired.alive && expired.inventory.is_none());
+    assert_eq!(expired.record.operator.labels["pool"], "initial");
+    assert_eq!(placements().await, [COMPUTE_B]);
+    clock.advance(Duration::from_secs(10));
+    assert!(placements().await.is_empty());
+    assert!(repo.record(COMPUTE_B).await.unwrap().agent.is_some());
+
+    assert!(matches!(
+        repo.delete(COMPUTE_B, assignments[2].assignment_id()).await,
+        Err(RegistryError::IssuerNotFenced)
+    ));
+    assert!(repo.get(COMPUTE_B).await.unwrap().is_some());
+    fence.0.store(true, Ordering::SeqCst);
+    repo.delete(COMPUTE_B, assignments[2].assignment_id())
+        .await
+        .unwrap();
+    init_system(fixture.store, None, Some(&issuer), Some(&bootstrap))
+        .await
+        .unwrap();
+    assert!(!repo.record(COMPUTE_A).await.unwrap().operator.schedulable);
+    assert!(repo.get(COMPUTE_B).await.unwrap().is_none());
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "Controller: requires a TCP loopback listener for the first Raft voter"]
+async fn first_control_raft_genesis_seeds_once() {
+    let assignments = assignments();
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ca::new(dir.path(), "meta-ca");
+    let files = ca.leaf(
+        dir.path(),
+        "peer",
+        &assignments[0],
+        CredentialKind::MetaPeer,
+        "meta-peer",
+        Uuid::new_v4(),
+    );
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap();
+    drop(socket);
+    let config: MetaConfig = serde_json::from_value(json!({
+        "node_id": 1,
+        "listen": addr,
+        "data_dir": dir.path().join("raft"),
+        "initial_members": {"1": CONTROL},
+        "cluster_token": "first-control-test",
+        "peers": {"1": {"addr": addr, "node_id": CONTROL}},
+        "peer_identities": [CONTROL],
+        "tls": TlsPaths { ca: ca.pem, cert: files.cert, key: files.key }
+    }))
+    .unwrap();
+    let service_ca = Ca::new(dir.path(), "registry-ca");
+    let command = Ca::new(dir.path(), "command-ca");
+    let control = &assignments[0];
+    let registry = service_ca.leaf(
+        dir.path(),
+        "registry",
+        control,
+        CredentialKind::Node,
+        "registry",
+        Uuid::new_v4(),
+    );
+    let instance = Uuid::new_v4();
+    let config_service = || service_settings(&registry, &command, control, instance);
+    let fixture = Fixture::memory();
+    let settings = serde_json::from_value::<bootstrap::Settings>(deployment(&assignments))
+        .unwrap()
+        .validate(
+            Some(&config),
+            Some((REGION, CONTROL)),
+            Some(&config_service()),
+        )
+        .unwrap();
+    for attempt in 0..2 {
+        let raft = RaftStore::start(config.clone()).await.unwrap();
+        let local: Arc<dyn MetaStore> = Arc::new(raft.leader_local());
+        let issuer = ServiceTokens::new(
+            config_service(),
+            ISSUER.into(),
+            fixture.key.clone(),
+            local.clone(),
+            [(REGION.into(), local.clone())].into(),
+        )
+        .unwrap();
+        timeout(
+            Duration::from_secs(20),
+            init_system(local.clone(), Some(&raft), Some(&issuer), Some(&settings)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let repo = RegistryRepo::new(local, REGION).unwrap();
+        assert_eq!(repo.list().await.unwrap().len(), 3);
+        assert_eq!(
+            repo.record(CONTROL).await.unwrap().operator.schedulable,
+            attempt == 0
+        );
+        repo.cordon(CONTROL).await.unwrap();
+        drop(repo);
+        drop(issuer);
+        raft.shutdown().await.unwrap();
+    }
+}

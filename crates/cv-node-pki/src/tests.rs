@@ -19,7 +19,7 @@ use time::OffsetDateTime;
 
 use super::*;
 
-const NODE: &str = "node.example.internal";
+const NODE: &str = "node-one";
 const START: u64 = 1_800_000_000;
 const TTL: u64 = 72 * 60 * 60;
 const RENEWAL_AGE: u64 = 48 * 60 * 60;
@@ -66,6 +66,18 @@ impl MockBao {
         request.params.not_before = OffsetDateTime::from_unix_timestamp(issued_at as i64).unwrap();
         request.params.not_after = request.params.not_before + time::Duration::seconds(TTL as i64);
         request.params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        request
+            .params
+            .distinguished_name
+            .push(DnType::OrganizationalUnitName, "node-agent");
+        request.params.distinguished_name.push(
+            DnType::CustomDnType(vec![2, 5, 4, 5]),
+            Uuid::from_u128(1).to_string(),
+        );
+        request.params.distinguished_name.push(
+            DnType::CustomDnType(vec![0, 9, 2342, 19200300, 100, 1, 1]),
+            Uuid::from_u128(2).to_string(),
+        );
         request.params.extended_key_usages = vec![
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
@@ -115,10 +127,16 @@ impl SigningSession for MockSession {
         &self,
         mount: &str,
         role: &str,
-        csr: &str,
-        ttl: &str,
+        request: &AssignmentCsr<'_>,
     ) -> Result<IssuedCertificate> {
-        assert_eq!((mount, role, ttl), ("pki/fabric", "fabric-node", "72h"));
+        assert_eq!(
+            (mount, role, request.ttl),
+            ("pki/fabric", "fabric-node", "72h")
+        );
+        assert_eq!(request.common_name, NODE);
+        assert_eq!(request.alt_names, format!("{FABRIC_NAME},{NODE}"));
+        assert_eq!(request.serial_number, Uuid::from_u128(1).to_string());
+        assert_eq!(request.user_ids, Uuid::from_u128(2).to_string());
         self.bao
             .events
             .lock()
@@ -129,7 +147,7 @@ impl SigningSession for MockSession {
                 Event::BootstrapSign
             });
         self.bao.check_reachable()?;
-        let mut issued = self.bao.sign_csr(csr, self.bao.now.load(Relaxed));
+        let mut issued = self.bao.sign_csr(request.csr, self.bao.now.load(Relaxed));
         if let Some(extra) = *self.bao.extra_chain_pem.lock().unwrap() {
             issued.ca_chain.push(extra.into());
         }
@@ -191,6 +209,8 @@ impl Fixture {
     async fn load(&self, bootstrap: bool) -> Result<NodeIdentity> {
         let cfg = NodePkiConfig {
             node_id: NODE.into(),
+            assignment_id: Uuid::from_u128(1),
+            instance_id: Uuid::from_u128(2),
             cache_path: self.cache(),
             node_ca_pem: self.trust(),
             openbao: OpenBaoConfig {

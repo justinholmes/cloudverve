@@ -80,6 +80,8 @@ starts use the persisted Raft membership. For example,
 
 ## Bootstrap and token exchange
 
+For a cold regional deployment, follow the [first-control bootstrap order](BOOTSTRAP.md).
+
 Start with `--init-admin --secret-file /run/cloudverve/admin-credential`.
 Bootstrap creates `org`, `projects/first-project`, and
 `projects/first-project/service-accounts/admin` in one transaction. The account
@@ -157,7 +159,7 @@ issuer_sha256 = "<base64url SHA-256 of the issuing CA certificate DER, without p
 ```
 
 Provision each instance's key and leaf under the configured issuing CA for its
-region and component. Use the fabric CN and DNS SAN profile, TLS client
+region and component. Use the credential kind's CN and DNS SAN profile, TLS client
 authentication, and CA-signed subject attributes `organizationalUnitName`
 for the component, `uid` (OID `0.9.2342.19200300.100.1.1`) for the instance
 UUID, and `serialNumber` for the assignment UUID. Use separate issuing keys

@@ -18,8 +18,8 @@ issuance and renewal access with the control-plane service user.
 Registry retirement fences the assignment on the registry and command services.
 If the node had Raft membership, remove it. Remove every retired node's certificate
 node ID from `meta.peer_identities` on all MetaStore nodes and restart them with the
-updated configuration. M4.5 (#70) covers issuer-side retirement enforcement,
-command-CA key isolation, and seeding operator assignments before registration.
+updated configuration. Follow the [regional bootstrap and retirement procedure](../cv-control/BOOTSTRAP.md)
+for OpenBao provisioning, credential scopes and retiring an assignment.
 
 The built-in diagnostics are side-effect free. Workload mutations can use the
 durable `cv_node::idempotency` journal. Open the journal in a trusted directory on

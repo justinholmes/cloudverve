@@ -12,8 +12,14 @@ use rustls::{
     sign::CertifiedKey,
     RootCertStore, SignatureScheme,
 };
+use uuid::Uuid;
 use webpki::{EndEntityCert, KeyUsage, ALL_VERIFICATION_ALGS};
-use x509_parser::{certificate::X509Certificate, parse_x509_certificate, prelude::GeneralName};
+use x509_parser::{
+    certificate::X509Certificate,
+    oid_registry::{OID_USERID, OID_X509_SERIALNUMBER},
+    parse_x509_certificate,
+    prelude::GeneralName,
+};
 
 use crate::{Error, IssuedCertificate, Jitter, Result};
 
@@ -43,6 +49,29 @@ pub(crate) struct Identity {
 }
 
 impl Identity {
+    pub(crate) fn for_assignment(self, assignment_id: Uuid, instance_id: Uuid) -> Result<Self> {
+        let leaf = parse_der_cert(&self.certified.cert[0])?;
+        let subject = leaf.subject();
+        let assignment = assignment_id.to_string();
+        let instance = instance_id.to_string();
+        if !subject
+            .iter_by_oid(&OID_X509_SERIALNUMBER)
+            .map(|attribute| attribute.as_str().ok())
+            .eq([Some(assignment.as_str())])
+            || !subject
+                .iter_by_oid(&OID_USERID)
+                .map(|attribute| attribute.as_str().ok())
+                .eq([Some(instance.as_str())])
+            || !subject
+                .iter_organizational_unit()
+                .map(|attribute| attribute.as_str().ok())
+                .eq([Some("node-agent")])
+        {
+            return Err(Error::InvalidIdentity);
+        }
+        Ok(self)
+    }
+
     pub fn new(
         chain: Vec<CertificateDer<'static>>,
         key: &[u8],

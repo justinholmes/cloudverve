@@ -6,6 +6,7 @@ license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
+async-trait = "0.1"
 cv-fabric = { path = "../cv-fabric" }
 cv-iam = { path = "../cv-iam" }
 cv-meta = { path = "../cv-meta", default-features = false }

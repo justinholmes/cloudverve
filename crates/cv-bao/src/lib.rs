@@ -7,6 +7,7 @@ mod auth;
 mod error;
 pub mod kv;
 pub mod pki;
+pub mod pki_admin;
 mod secret_http;
 pub mod transit;
 
@@ -61,15 +62,7 @@ impl BaoClient {
                 "test token requires the loopback test client",
             ));
         }
-        if cfg.addr.scheme() != "https"
-            || !cfg.addr.has_host()
-            || !cfg.addr.username().is_empty()
-            || cfg.addr.password().is_some()
-            || cfg.addr.query().is_some()
-            || cfg.addr.fragment().is_some()
-        {
-            return Err(BaoError::Configuration("expected an HTTPS API address"));
-        }
+        validate_https(&cfg.addr)?;
 
         let roots = cv_tls::load_roots(&cfg.ca_pem)
             .map_err(|_| BaoError::Configuration("invalid CA certificate"))?;
@@ -263,15 +256,7 @@ impl Transport {
         body: Option<Bytes>,
         status_handling: StatusHandling,
     ) -> std::result::Result<Zeroizing<Vec<u8>>, Rejection> {
-        let token = token
-            .map(|token| {
-                let storage = Zeroizing::new(token.expose_secret().as_bytes().to_vec());
-                let mut header = HeaderValue::from_maybe_shared(Bytes::from_owner(storage))
-                    .map_err(|_| BaoError::Decode)?;
-                header.set_sensitive(true);
-                Ok::<_, BaoError>(header)
-            })
-            .transpose()?;
+        let token = token.map(sensitive_header).transpose()?;
         let (status, body) = if status_handling.secret_body() {
             tokio::time::timeout(
                 self.timeout,
@@ -282,6 +267,7 @@ impl Transport {
                     body.as_deref(),
                     &self.tls,
                     self.max_response_bytes,
+                    None,
                 ),
             )
             .await
@@ -334,6 +320,27 @@ impl Transport {
         }
         Ok((status, buffer.bytes))
     }
+}
+
+fn validate_https(addr: &Url) -> Result<()> {
+    if addr.scheme() != "https"
+        || !addr.has_host()
+        || !addr.username().is_empty()
+        || addr.password().is_some()
+        || addr.query().is_some()
+        || addr.fragment().is_some()
+    {
+        return Err(BaoError::Configuration("expected an HTTPS API address"));
+    }
+    Ok(())
+}
+
+fn sensitive_header(token: &SecretString) -> Result<HeaderValue> {
+    let storage = Zeroizing::new(token.expose_secret().as_bytes().to_vec());
+    let mut header =
+        HeaderValue::from_maybe_shared(Bytes::from_owner(storage)).map_err(|_| BaoError::Decode)?;
+    header.set_sensitive(true);
+    Ok(header)
 }
 
 struct ResponseBuffer {
@@ -453,6 +460,27 @@ mod tests;
 #[cfg(feature = "test-support")]
 pub mod test_support {
     use super::*;
+
+    pub async fn post_secret<T: DeserializeOwned>(
+        client: &BaoClient,
+        path: &[&str],
+        token: Option<&SecretString>,
+        body: &impl Serialize,
+    ) -> Result<T> {
+        let transport = &client.inner.transport;
+        let url = transport.url(path.iter().copied())?;
+        let response = transport
+            .request(
+                Method::POST,
+                url,
+                token,
+                Some(encode(body)?),
+                StatusHandling::Secret,
+            )
+            .await
+            .map_err(|error| error.error)?;
+        decode(&response)
+    }
 
     pub fn loopback_client(addr: Url, token: SecretString) -> Result<BaoClient> {
         if addr.scheme() != "http"

@@ -10,11 +10,12 @@ use cv_fabric::{
     transport::{parse_address, FabricEndpoint},
     valid_node_id,
 };
-use cv_iam::resource::valid_id;
+use cv_iam::resource::{valid_id, valid_uuid};
 use cv_node_inventory::{InventoryConfig, ProbeCommands, Role};
 use cv_node_pki::{AppRoleConfig, NodePkiConfig, OpenBaoConfig, FABRIC_NODE_ROLE};
 use serde::{Deserialize, Serialize};
 use url::Url;
+use uuid::Uuid;
 
 pub const DEFAULT_RENEW_INTERVAL_MS: u32 = 5_000;
 
@@ -112,6 +113,8 @@ pub struct Pki {
     timeout_seconds: u64,
     pki_mount: String,
     pki_role: String,
+    assignment_id: String,
+    instance_id: String,
     cert_auth_mount: String,
     approle: Option<AppRole>,
 }
@@ -125,6 +128,8 @@ impl Default for Pki {
             timeout_seconds: 5,
             pki_mount: "pki".into(),
             pki_role: FABRIC_NODE_ROLE.into(),
+            assignment_id: String::new(),
+            instance_id: String::new(),
             cert_auth_mount: "cert".into(),
             approle: None,
         }
@@ -197,11 +202,22 @@ impl Settings {
                 "trust_roots, PKI cache, PKI CA and a positive PKI timeout are required".into(),
             );
         }
+        self.pki.identifiers()?;
         Ok(())
     }
 }
 
 impl Pki {
+    fn identifiers(&self) -> Result<(Uuid, Uuid), Box<dyn Error>> {
+        let parse = |id: &str| {
+            Uuid::parse_str(id)
+                .ok()
+                .filter(|uuid| valid_uuid(id) && !uuid.is_nil())
+                .ok_or("PKI requires canonical non-nil assignment_id and instance_id")
+        };
+        Ok((parse(&self.assignment_id)?, parse(&self.instance_id)?))
+    }
+
     pub fn into_config(
         self,
         node_id: String,
@@ -211,8 +227,11 @@ impl Pki {
         if addr.scheme() != "https" {
             return Err("PKI requires an HTTPS address".into());
         }
+        let (assignment_id, instance_id) = self.identifiers()?;
         Ok(NodePkiConfig {
             node_id,
+            assignment_id,
+            instance_id,
             cache_path: self.cache_path,
             node_ca_pem,
             openbao: OpenBaoConfig {
@@ -263,6 +282,8 @@ mod tests {
             addr = "https://pki.example.internal"
             ca_pem = "pki-ca.pem"
             cache_path = "identity.pem"
+            assignment_id = "d2db141e-95c2-42ba-9bc2-aca90970166b"
+            instance_id = "9d289dc1-589f-4497-9d9c-1b1042b76795"
 
             [inventory]
             reserved_block_devices = ["/dev/vdb"]
