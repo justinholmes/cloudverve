@@ -1,6 +1,7 @@
 //! Certificate-bound service authentication and authorization for internal RPCs.
 
 mod client;
+mod client_connection;
 mod issuer;
 mod trust;
 mod verify;

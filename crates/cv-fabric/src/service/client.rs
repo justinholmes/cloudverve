@@ -24,7 +24,6 @@ use tokio::{
     sync::Mutex,
     time::{timeout, Instant},
 };
-use tokio_rustls::TlsConnector;
 use tonic::{
     body::Body,
     codegen::http::{self, header::AUTHORIZATION},
@@ -35,6 +34,7 @@ use tower::{service_fn, Service, ServiceExt};
 use url::Url;
 
 use super::{
+    client_connection,
     issuer::{issuer_client, response_bytes, ISSUER_TIMEOUT},
     IssuerKeys,
     ServiceAuthError::{self, InvalidCredentials, Unavailable},
@@ -49,7 +49,7 @@ const MAX_EXCHANGE_BYTES: usize = 16 * 1024;
 /// An immutable leaf and its private key. Pin a generation when dialing either
 /// the token exchange or the destination so a resolver cannot rotate under it.
 pub struct ServiceCredential {
-    identity: Arc<SingleCertAndKey>,
+    identity: Arc<CertifiedKey>,
     leaf: CertificateDer<'static>,
     peer: PeerIdentity,
     thumbprint: String,
@@ -67,7 +67,7 @@ impl ServiceCredential {
             thumbprint: certificate_thumbprint(leaf.as_ref()),
             leaf,
             peer,
-            identity: Arc::new(SingleCertAndKey::from(key)),
+            identity: Arc::new(key),
         })
     }
 
@@ -80,11 +80,18 @@ impl ServiceCredential {
     }
 
     pub fn tls(&self, roots: RootCertStore) -> Arc<ClientConfig> {
-        cv_tls::client_config(roots, Some(self.identity.clone()))
+        cv_tls::client_config(
+            roots,
+            Some(Arc::new(SingleCertAndKey::from(self.identity.clone()))),
+        )
     }
 
     pub fn fabric_tls(&self, roots: RootCertStore) -> ClientTls {
-        ClientTls::new(roots, self.identity.clone(), vec![b"h2".to_vec()])
+        ClientTls::new(
+            roots,
+            Arc::new(SingleCertAndKey::from(self.identity.clone())),
+            vec![b"h2".to_vec()],
+        )
     }
 }
 
@@ -300,11 +307,6 @@ impl ServiceTokenManager {
         if now >= claims.exp {
             return Err(InvalidCredentials);
         }
-        if now < claims.iat.max(claims.nbf) {
-            // Verification already bounded the issuer's clock lead. Keep the
-            // current token and retry until the new one is locally usable.
-            return Err(Unavailable);
-        }
         let age = Instant::now();
         let lifetime = Duration::from_secs((claims.exp - claims.iat) as u64);
         let remaining = Duration::from_secs((claims.exp - now) as u64);
@@ -465,16 +467,20 @@ impl Destination {
             .map_err(|_| InvalidCredentials)?;
         let server_name =
             ServerName::try_from(self.endpoint.node_id.clone()).map_err(|_| InvalidCredentials)?;
-        let tls = TlsConnector::from(config);
+        let credential = credential.identity.clone();
         let connector = service_fn(move |_| {
-            let (tls, server_name, stream) = (tls.clone(), server_name.clone(), dial());
+            let (config, credential, server_name, stream) = (
+                config.clone(),
+                credential.clone(),
+                server_name.clone(),
+                dial(),
+            );
             async move {
                 timeout(RPC_TIMEOUT, async {
-                    let stream = tls.connect(server_name, stream.await?).await?;
-                    if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
-                        return Err(io::Error::other("fabric peer did not negotiate HTTP/2"));
-                    }
-                    Ok(TokioIo::new(stream))
+                    let stream =
+                        client_connection::connect(config, &credential, server_name, stream.await?)
+                            .await?;
+                    Ok::<_, io::Error>(TokioIo::new(stream))
                 })
                 .await?
             }

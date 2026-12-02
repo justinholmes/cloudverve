@@ -47,7 +47,7 @@ use crate::{
         node_server::{Node, NodeServer},
         DescribeReply, DescribeRequest, PingReply, PingRequest,
     },
-    transport::{server_tls, FabricEndpoint},
+    transport::FabricEndpoint,
     CredentialKind,
 };
 
@@ -509,6 +509,13 @@ fn ping() -> ServiceMethod {
         credential: CredentialKind::Command,
         component: ComponentKind::Control,
         grant: ServiceGrant::Iam("system:commands.ping".parse().unwrap()),
+    }
+}
+
+fn ping_stream() -> ServiceMethod {
+    ServiceMethod {
+        rpc: "PingStream",
+        ..ping()
     }
 }
 
@@ -1345,6 +1352,7 @@ struct Observation {
 
 struct WireNode {
     keys: Arc<IssuerKeys>,
+    verifier: ServiceVerifier,
     audience: ServiceResource,
     observations: mpsc::UnboundedSender<Observation>,
     pause: Arc<Mutex<Option<Arc<TestGate>>>>,
@@ -1401,8 +1409,24 @@ impl Node for WireNode {
         &self,
         request: Request<tonic::Streaming<PingRequest>>,
     ) -> Result<tonic::Response<Self::PingStreamStream>, tonic::Status> {
-        use futures::TryStreamExt;
-        let replies = request.into_inner().map_ok(|_| PingReply {});
+        let (metadata, extensions, messages) = request.into_parts();
+        let verifier = self.verifier.clone();
+        let replies = futures::stream::try_unfold(
+            (verifier, metadata, extensions, messages),
+            |(verifier, metadata, extensions, mut messages)| async move {
+                let Some(message) = messages.message().await? else {
+                    return Ok(None);
+                };
+                let request = Request::from_parts(metadata.clone(), extensions.clone(), message);
+                verifier
+                    .authorize(&request, ping_stream(), command_target())
+                    .await?;
+                Ok(Some((
+                    PingReply {},
+                    (verifier, metadata, extensions, messages),
+                )))
+            },
+        );
         Ok(tonic::Response::new(Box::pin(replies)))
     }
 }
@@ -1418,6 +1442,18 @@ struct WireServer {
 
 impl WireServer {
     fn start(fixture: &Fixture, audience: ServiceResource) -> Self {
+        Self::with_client_auth(
+            fixture,
+            audience,
+            cv_tls::ClientAuth::Required(fixture.trust.roots().clone()),
+        )
+    }
+
+    fn with_client_auth(
+        fixture: &Fixture,
+        audience: ServiceResource,
+        client_auth: cv_tls::ClientAuth,
+    ) -> Self {
         use futures::StreamExt;
         let roots = fixture.trust.roots().clone();
         let leaf = make_leaf(
@@ -1428,13 +1464,16 @@ impl WireServer {
             ASSIGNMENT,
             false,
         );
-        let tls = server_tls(Arc::new(SingleCertAndKey::from(leaf)), roots.clone()).unwrap();
+        let mut tls =
+            cv_tls::server_config(Arc::new(SingleCertAndKey::from(leaf)), client_auth).unwrap();
+        Arc::make_mut(&mut tls).alpn_protocols = vec![b"h2".to_vec()];
         let accept = TlsAcceptor::from(tls);
         let (incoming, rx) = mpsc::unbounded_channel();
         let (observations, seen) = mpsc::unbounded_channel();
         let pause = Arc::new(Mutex::default());
         let node = WireNode {
             keys: fixture.keys.clone(),
+            verifier: fixture.verifier.clone(),
             audience,
             observations,
             pause: pause.clone(),
@@ -1442,9 +1481,15 @@ impl WireServer {
         let streams = futures::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|stream| (stream, rx))
         })
-        .then(move |stream| {
+        .filter_map(move |stream| {
             let accept = accept.clone();
-            async move { accept.accept(stream).await }
+            async move {
+                accept
+                    .accept(stream)
+                    .await
+                    .ok()
+                    .map(Ok::<_, std::io::Error>)
+            }
         });
         let server = tokio::spawn(async move {
             tonic::transport::Server::builder()
@@ -1475,6 +1520,14 @@ impl WireServer {
         manager: &Arc<ServiceTokenManager>,
         audience: ServiceResource,
     ) -> ServiceChannel {
+        self.try_bind(manager, audience).await.unwrap()
+    }
+
+    async fn try_bind(
+        &self,
+        manager: &Arc<ServiceTokenManager>,
+        audience: ServiceResource,
+    ) -> Result<ServiceChannel, ServiceAuthError> {
         let incoming = self.incoming.clone();
         let fail_dial = self.fail_dial.clone();
         manager
@@ -1488,7 +1541,6 @@ impl WireServer {
                 })
             })
             .await
-            .unwrap()
     }
 
     async fn observed(&mut self) -> Observation {
@@ -1691,7 +1743,7 @@ async fn token_refresh_coalesces_and_rollover_pairs_the_new_leaf_and_channel() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn refresh_within_issuer_clock_skew_preserves_current_token_and_retries() {
+async fn refresh_failure_preserves_current_token_and_retries_with_clock_skew() {
     let fixture = Fixture::new().await;
     let exchange = token_exchange(&fixture);
     let manager = token_manager(&fixture, &exchange, fixture.credential.clone());
@@ -1700,17 +1752,118 @@ async fn refresh_within_issuer_clock_skew_preserves_current_token_and_retries() 
     client.describe(DescribeRequest {}).await.unwrap();
     let initial = wire.observed().await;
     exchange.lead_seconds.store(5, Ordering::Relaxed);
+    exchange.offline.store(true, Ordering::Relaxed);
     advance_for_refresh().await;
     assert_eq!(exchange.calls.load(Ordering::Relaxed), 2);
     client.describe(DescribeRequest {}).await.unwrap();
     assert_eq!(wire.observed().await.token, initial.token);
-    exchange.lead_seconds.store(0, Ordering::Relaxed);
+    exchange.offline.store(false, Ordering::Relaxed);
     tokio::time::sleep(Duration::from_millis(501)).await;
     assert_eq!(exchange.calls.load(Ordering::Relaxed), 3);
     client.describe(DescribeRequest {}).await.unwrap();
     let renewed = wire.observed().await;
     assert_eq!(renewed.leaf, initial.leaf);
     assert_ne!(renewed.token, initial.token);
+}
+
+#[tokio::test(start_paused = true)]
+async fn accepts_steady_issuer_clock_lead_at_bind_and_refresh() {
+    let fixture = Fixture::new().await;
+    let exchange = token_exchange(&fixture);
+    exchange.lead_seconds.store(60, Ordering::Relaxed);
+    let manager = token_manager(&fixture, &exchange, fixture.credential.clone());
+    let mut wire = WireServer::start(&fixture, AUDIENCE);
+    let mut client = NodeClient::new(wire.bind(&manager, AUDIENCE).await);
+    client.describe(DescribeRequest {}).await.unwrap();
+    let initial = wire.observed().await;
+    tokio::time::advance(Duration::from_secs(500)).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(exchange.calls.load(Ordering::Relaxed), 2);
+    client.describe(DescribeRequest {}).await.unwrap();
+    let current = wire.observed().await;
+    assert_ne!(current.token, initial.token);
+    // Advance past the original token's cache lifetime with the same issuer lead.
+    tokio::time::advance(Duration::from_secs(161)).await;
+    client.describe(DescribeRequest {}).await.unwrap();
+    assert_eq!(wire.observed().await.token, current.token);
+}
+
+#[tokio::test]
+async fn rejects_issuer_clock_lead_outside_verifier_skew() {
+    let fixture = Fixture::new().await;
+    let exchange = token_exchange(&fixture);
+    exchange.lead_seconds.store(120, Ordering::Relaxed);
+    let manager = token_manager(&fixture, &exchange, fixture.credential.clone());
+    let wire = WireServer::start(&fixture, AUDIENCE);
+    assert!(matches!(
+        wire.try_bind(&manager, AUDIENCE).await,
+        Err(ServiceAuthError::InvalidCredentials)
+    ));
+}
+
+#[tokio::test]
+async fn managed_connector_requires_the_server_to_authenticate_the_client_leaf() {
+    let fixture = Fixture::new().await;
+    let exchange = token_exchange(&fixture);
+    let manager = token_manager(&fixture, &exchange, fixture.credential.clone());
+    let (other_root, _) = ca("untrusted-client-ca");
+    let mut other_roots = rustls::RootCertStore::empty();
+    other_roots.add(other_root).unwrap();
+    for auth in [
+        cv_tls::ClientAuth::None,
+        cv_tls::ClientAuth::Required(other_roots),
+    ] {
+        let wire = WireServer::with_client_auth(&fixture, AUDIENCE, auth);
+        assert!(matches!(
+            wire.try_bind(&manager, AUDIENCE).await,
+            Err(ServiceAuthError::Unavailable)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn ping_stream_uses_ping_grant_and_rechecks_the_exact_decision_per_message() {
+    let fixture = Fixture::new().await;
+    let connection = fixture.connection(&fixture.credential).await;
+    let request = connection.request(&fixture.token());
+    let evidence = fixture.authorize(&request).await.unwrap();
+    let target = command_target();
+    let wrong_grant = ServiceMethod {
+        grant: ServiceGrant::Iam("system:commands.describe".parse().unwrap()),
+        ..ping_stream()
+    };
+    assert_eq!(
+        fixture
+            .verifier
+            .authorize(&request, wrong_grant, target)
+            .await
+            .unwrap_err(),
+        ServiceAuthError::Denied
+    );
+    let exchange = token_exchange(&fixture);
+    let manager = token_manager(&fixture, &exchange, fixture.credential.clone());
+    let wire = WireServer::start(&fixture, AUDIENCE);
+    let mut client = NodeClient::new(wire.bind(&manager, AUDIENCE).await);
+    let (send, requests) = futures::channel::mpsc::unbounded();
+    send.unbounded_send(PingRequest {}).unwrap();
+    let mut replies = client.ping_stream(requests).await.unwrap().into_inner();
+    assert!(replies.message().await.unwrap().is_some());
+
+    // A valid unary Ping decision cannot authorize the next stream message.
+    *fixture.commands.override_reply.lock().unwrap() = Some(RegistryCommandDecision {
+        query: CommandQuery::for_call(evidence.caller(), ping(), target)
+            .unwrap()
+            .unwrap(),
+        allowed: true,
+        valid_until: Instant::now() + Duration::from_secs(5),
+        revision: 5,
+        compares: vec![],
+    });
+    send.unbounded_send(PingRequest {}).unwrap();
+    assert_eq!(
+        replies.message().await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
 }
 
 #[test]

@@ -124,9 +124,10 @@ impl<'a> RpcTarget<'a> {
         if method.audience == ServiceResource::NodeAgent
             && !matches!(
                 (method.rpc, permission.as_str()),
-                ("Ping", "system:commands.ping") | ("Describe", "system:commands.describe")
+                ("Ping" | "PingStream", "system:commands.ping")
+                    | ("Describe", "system:commands.describe")
             )
-            && (matches!(method.rpc, "Ping" | "Describe")
+            && (matches!(method.rpc, "Ping" | "PingStream" | "Describe")
                 || matches!(
                     permission.as_str(),
                     "system:commands.ping" | "system:commands.describe"
