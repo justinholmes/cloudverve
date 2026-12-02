@@ -256,8 +256,21 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
                 .filter(|grant| permission_in_scope(grant.permission, target.kind()))
                 .map(|grant| (grant, *pair))
                 .collect();
-            if grants.iter().any(|&grant| !holds(&available, grant)) {
-                return Err(denied());
+            let uncovered = grants.iter().any(|&grant| !holds(&available, grant));
+            if uncovered {
+                // Importer bindings live on the project policy, but authority to
+                // delegate a pair follows the target key's enclosing key ring.
+                // This grants delegation only, so it cannot be used to give
+                // the caller (including through an assumable account) import access.
+                let Some(pair) = pair else {
+                    return Err(denied());
+                };
+                if principal.matches(member)
+                    || recipients.iter().any(|recipient| recipient.matches(member))
+                    || !self.can_delegate_import_pair(principal, pair).await?
+                {
+                    return Err(denied());
+                }
             }
             if target.kind() != ResourceKind::Org {
                 let gates: Vec<_> = grants
@@ -288,6 +301,25 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             }
         }
         Ok(plan)
+    }
+
+    async fn can_delegate_import_pair(
+        &self,
+        principal: &Principal,
+        pair: &ImportPair,
+    ) -> Result<bool> {
+        let key = ResourceName::parse(&pair.key).map_err(invalid_argument)?;
+        let ring = key
+            .policy_ancestors()
+            .last()
+            .filter(|parent| parent.kind() == ResourceKind::KeyRing)
+            .ok_or_else(|| invalid_argument("invalid import target key"))?;
+        let permission = "kms:key-rings.set-policy";
+        Ok(self
+            .authorization_policies(ring)
+            .await?
+            .grants(principal, &[permission], AuthorizationContext::None)
+            .contains(permission))
     }
 
     async fn assumable_accounts(&self, principal: &Principal) -> Result<Vec<Principal>> {

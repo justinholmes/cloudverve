@@ -28,7 +28,7 @@ use tokio::time::{interval, timeout, MissedTickBehavior};
 
 use auth::IamAuth;
 use bootstrap::{init_admin, Destination};
-use config::Config;
+use config::{Config, KmsBackend};
 use listener::BoundListener;
 use tokens::Tokens;
 
@@ -75,6 +75,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         config.token_ttl_secs,
         Arc::new(FileKeyProvider::open(&config.signing_key_dir)?),
     )?);
+    let kms = config.kms.map(|kms| kms.connect()).transpose()?;
     let listener = BoundListener::bind(config.listen, config.tls).await?;
     if let Some(raft) = config.meta {
         let raft = Arc::new(RaftStore::start(raft).await?);
@@ -82,7 +83,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             if args.init_raft {
                 raft.initialize().await?;
             }
-            serve(listener, raft.clone(), tokens, &args).await
+            serve(listener, raft.clone(), tokens, kms, &args).await
         }
         .await;
         if let Some(raft) = Arc::into_inner(raft) {
@@ -93,7 +94,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             result?;
         }
     } else {
-        serve(listener, Arc::new(MemStore::new()), tokens, &args).await?;
+        serve(listener, Arc::new(MemStore::new()), tokens, kms, &args).await?;
     }
     Ok(())
 }
@@ -102,6 +103,7 @@ async fn serve(
     listener: BoundListener,
     store: Arc<dyn MetaStore>,
     tokens: Arc<Tokens>,
+    kms: Option<KmsBackend>,
     args: &Args,
 ) -> Result<(), Box<dyn Error>> {
     let repo = Arc::new(IamRepo::from_shared(store.clone()));
@@ -123,7 +125,14 @@ async fn serve(
         )
         .await?;
     }
-    let app = app(store.clone(), repo.clone(), tokens);
+    let kms = kms.map(|backend| {
+        cv_kms::Kms::new(store.clone(), repo.clone(), backend.transit)
+            .with_clock_skew_allowance(backend.clock_skew_allowance)
+    });
+    let kms_worker = kms
+        .clone()
+        .map(|worker| tokio::spawn(async move { worker.run_worker().await }));
+    let app = app(store.clone(), repo.clone(), tokens, kms);
     let maintenance = tokio::spawn(run_maintenance(store, repo));
     let result = listener
         .serve(app, async {
@@ -132,6 +141,10 @@ async fn serve(
             }
         })
         .await;
+    if let Some(worker) = kms_worker {
+        worker.abort();
+        let _ = worker.await;
+    }
     maintenance.abort();
     let _ = maintenance.await;
     result?;
@@ -142,14 +155,20 @@ fn app(
     store: Arc<dyn MetaStore>,
     repo: Arc<IamRepo<dyn MetaStore>>,
     tokens: Arc<Tokens>,
+    kms: Option<cv_kms::Kms>,
 ) -> Router {
     let auth = Arc::new(IamAuth {
         repo: repo.clone(),
         tokens,
     });
-    cv_api::router(ApiState::new(store.clone(), auth.clone(), auth.clone()))
+    let app = cv_api::router(ApiState::new(store.clone(), auth.clone(), auth.clone()))
         .merge(iam_routes::router(store, repo, auth.clone(), auth.clone()))
-        .merge(tokens::router(auth))
+        .merge(tokens::router(auth.clone()));
+    if let Some(kms) = kms {
+        app.merge(cv_kms::routes::router(kms, auth))
+    } else {
+        app
+    }
 }
 
 async fn run_maintenance(store: Arc<dyn MetaStore>, repo: Arc<IamRepo<dyn MetaStore>>) {

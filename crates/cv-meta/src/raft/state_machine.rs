@@ -650,13 +650,31 @@ impl ApplyTables<'_> {
                 compares,
                 success,
                 failure,
-            } => apply::txn(self, compares, success, failure).map(CommandResponse::Txn),
+            } => {
+                if compares
+                    .iter()
+                    .any(|compare| matches!(compare, crate::Compare::BeforeDeadline(_)))
+                {
+                    return Err(MetaError::InvalidArgument(
+                        "missing transaction time".into(),
+                    ));
+                }
+                apply::txn(self, compares, success, failure, 0).map(CommandResponse::Txn)
+            }
+            Command::TimedTxn {
+                compares,
+                success,
+                failure,
+                as_of_ms,
+            } => apply::txn(self, compares, success, failure, as_of_ms).map(CommandResponse::Txn),
             Command::Put { key, value, lease } => {
-                apply::txn(self, vec![], vec![Op::Put { key, value, lease }], vec![])
+                apply::txn(self, vec![], vec![Op::Put { key, value, lease }], vec![], 0)
                     .map(|result| CommandResponse::Revision(result.revision))
             }
-            Command::Delete { key } => apply::txn(self, vec![], vec![Op::Delete { key }], vec![])
-                .map(|result| CommandResponse::Revision(result.revision)),
+            Command::Delete { key } => {
+                apply::txn(self, vec![], vec![Op::Delete { key }], vec![], 0)
+                    .map(|result| CommandResponse::Revision(result.revision))
+            }
             Command::LeaseGrant {
                 id,
                 ttl_s,
@@ -671,7 +689,7 @@ impl ApplyTables<'_> {
                 id,
                 compare,
                 renewed_at_ms,
-            } => apply::lease_keepalive_if(self, id, compare, |ttl_s| {
+            } => apply::lease_keepalive_if(self, id, compare, renewed_at_ms, |ttl_s| {
                 renewed_at_ms.saturating_add(u64::from(ttl_s) * 1_000)
             })
             .map(CommandResponse::ConditionalLeaseKeptAlive),

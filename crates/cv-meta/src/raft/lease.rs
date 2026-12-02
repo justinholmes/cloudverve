@@ -9,7 +9,7 @@
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime},
 };
 
 use openraft::{
@@ -34,11 +34,7 @@ const TICK: Duration = Duration::from_millis(100);
 const BATCH: usize = 1_024;
 
 fn epoch_ms() -> u64 {
-    millis(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default(),
-    )
+    crate::epoch_millis(SystemTime::now())
 }
 
 fn millis(duration: Duration) -> u64 {
@@ -111,12 +107,19 @@ impl LeaderClock {
     }
 }
 
-pub(super) fn stamp_deadline(
+pub(super) fn stamp_time(
     state: &RedbStateMachine,
     clock: &LeaderClock,
     leader: Leader,
     command: &mut Command,
 ) -> Result<(), MetaError> {
+    if let Command::TimedTxn { as_of_ms, .. } = command {
+        let anchor = clock
+            .anchor(leader)
+            .ok_or_else(|| unavailable("leadership changed"))?;
+        *as_of_ms = anchor.now_ms();
+        return Ok(());
+    }
     let (ttl_s, deadline) = match command {
         Command::LeaseGrant {
             ttl_s, deadline, ..
@@ -306,6 +309,23 @@ async fn propose(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timed_transaction_replaces_the_forwarded_time_with_the_leader_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = RedbStateMachine::open(dir.path().join("state.redb"), 8).unwrap();
+        let clock = LeaderClock::new(|| 500);
+        let mut command = Command::TimedTxn {
+            compares: vec![crate::Compare::BeforeDeadline(501)],
+            success: vec![],
+            failure: vec![],
+            as_of_ms: u64::MAX,
+        };
+        stamp_time(&state, &clock, Leader::new(1, 1), &mut command).unwrap();
+        assert!(
+            matches!(command, Command::TimedTxn { as_of_ms, .. } if (500..u64::MAX).contains(&as_of_ms))
+        );
+    }
 
     #[test]
     fn leader_clock_step_after_acquisition_has_no_effect() {

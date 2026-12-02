@@ -54,6 +54,12 @@ impl BaoClient {
 
     /// Builds a client for an AppRole or cert auth method mounted at a custom path.
     pub fn new_with_auth_mount(cfg: BaoConfig, mount: &str) -> Result<Self> {
+        #[cfg(any(test, feature = "test-support"))]
+        if matches!(cfg.auth, AuthMethod::TestToken(_)) {
+            return Err(BaoError::Configuration(
+                "test token requires the loopback test client",
+            ));
+        }
         if cfg.addr.scheme() != "https"
             || !cfg.addr.has_host()
             || !cfg.addr.username().is_empty()
@@ -126,8 +132,17 @@ impl Mount<'_> {
     }
 
     async fn read_url<T: DeserializeOwned>(&self, url: Url) -> Result<T> {
+        self.read_url_with_handling(url, StatusHandling::Standard)
+            .await
+    }
+
+    async fn read_url_with_handling<T: DeserializeOwned>(
+        &self,
+        url: Url,
+        status_handling: StatusHandling,
+    ) -> Result<T> {
         let body = self
-            .request(Method::GET, url, None, StatusHandling::Standard)
+            .request(Method::GET, url, None, status_handling)
             .await?;
         data(&body)
     }
@@ -184,7 +199,7 @@ impl Mount<'_> {
                 if let Some(token) = fresh? {
                     return session
                         .transport
-                        .request(method, url, Some(&token), None, StatusHandling::Standard)
+                        .request(method, url, Some(&token), None, status_handling)
                         .await
                         .map_err(|rejection| rejection.error);
                 }
@@ -388,3 +403,41 @@ fn data<'de, T: Deserialize<'de>>(body: &'de [u8]) -> Result<T> {
 
 #[cfg(test)]
 mod tests;
+
+/// Socket-test helpers for disposable loopback dev servers.
+#[cfg(feature = "test-support")]
+pub mod test_support {
+    use super::*;
+
+    pub fn loopback_client(addr: Url, token: SecretString) -> Result<BaoClient> {
+        if addr.scheme() != "http"
+            || !matches!(addr.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+            || !addr.username().is_empty()
+            || addr.password().is_some()
+            || addr.query().is_some()
+            || addr.fragment().is_some()
+        {
+            return Err(BaoError::Configuration("expected a loopback test server"));
+        }
+        let tls = cv_tls::client_config(rustls::RootCertStore::empty(), None);
+        let transport = Transport::new(
+            addr,
+            Transport::builder(Duration::from_secs(5), tls),
+            DEFAULT_MAX_RESPONSE_BYTES,
+        )?;
+        Ok(BaoClient {
+            inner: Arc::new(Session::new(
+                transport,
+                AuthMethod::TestToken(token),
+                "approle",
+            )),
+        })
+    }
+
+    pub async fn enable_transit(client: &BaoClient, mount: &str) -> Result<()> {
+        client
+            .mount("sys/mounts")?
+            .update(&[mount], &serde_json::json!({"type": "transit"}))
+            .await
+    }
+}

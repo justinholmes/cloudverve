@@ -133,3 +133,11 @@ fn range_start<'a>(
         None => Ok(Included(prefix)),
     }
 }
+
+fn epoch_millis(time: std::time::SystemTime) -> u64 {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}

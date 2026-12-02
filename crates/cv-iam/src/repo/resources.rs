@@ -243,7 +243,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             .store
             .get(&import_job_record(job.as_str()))
             .await?
-            .ok_or_else(|| IamError::NotFound("import job not found".into()))?;
+            .ok_or_else(|| IamError::PermissionDenied("Permission denied".into()))?;
         let recorded: ImportPair = serde_json::from_slice(&entry.value)?;
         self.require_permissions(
             principal,
@@ -264,6 +264,14 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         if !pair.valid_at(key.project()) {
             return Err(invalid_argument("invalid import job and target key pair"));
         }
+        let mut compares = self
+            .require_permissions(
+                principal,
+                key,
+                &["kms:keys.import"],
+                AuthorizationContext::Import { pair },
+            )
+            .await?;
         let entry = self
             .store
             .get(&import_job_record(&pair.job))
@@ -273,14 +281,6 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         if recorded != *pair {
             return Err(IamError::PermissionDenied("Permission denied".into()));
         }
-        let mut compares = self
-            .require_permissions(
-                principal,
-                key,
-                &["kms:keys.import"],
-                AuthorizationContext::Import { pair: &recorded },
-            )
-            .await?;
         compares.extend([
             Compare::ModRevision(entry.key, entry.mod_revision),
             self.import_target_precondition(pair).await?,

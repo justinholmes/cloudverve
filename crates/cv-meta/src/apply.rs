@@ -67,11 +67,15 @@ pub(crate) fn txn(
     compares: Vec<Compare>,
     success: Vec<Op>,
     failure: Vec<Op>,
+    as_of_ms: u64,
 ) -> Result<TxnResult, MetaError> {
     validate_txn(&compares, &success, &failure)?;
-    let mut succeeded = true;
+    let deadline_elapsed = compares.iter().any(
+        |compare| matches!(compare, Compare::BeforeDeadline(deadline) if as_of_ms >= *deadline),
+    );
+    let mut succeeded = !deadline_elapsed;
     for compare in compares {
-        if !matches(storage, compare)? {
+        if !succeeded || !matches(storage, compare, as_of_ms)? {
             succeeded = false;
             break;
         }
@@ -79,6 +83,7 @@ pub(crate) fn txn(
     let revision = apply_ops(storage, if succeeded { success } else { failure })?;
     Ok(TxnResult {
         succeeded,
+        deadline_elapsed,
         revision,
     })
 }
@@ -92,7 +97,11 @@ pub(crate) fn validate_txn(
     success.iter().chain(failure).try_for_each(validate_op)
 }
 
-fn matches(storage: &impl ApplyStorage, compare: Compare) -> Result<bool, MetaError> {
+fn matches(
+    storage: &impl ApplyStorage,
+    compare: Compare,
+    as_of_ms: u64,
+) -> Result<bool, MetaError> {
     Ok(match compare {
         Compare::Exists(key) => storage.get(&key)?.is_some(),
         Compare::Missing(key) => storage.get(&key)?.is_none(),
@@ -100,6 +109,7 @@ fn matches(storage: &impl ApplyStorage, compare: Compare) -> Result<bool, MetaEr
             storage.get(&key)?.map_or(0, |entry| entry.mod_revision) == revision
         }
         Compare::Value(key, value) => storage.get(&key)?.is_some_and(|entry| entry.value == value),
+        Compare::BeforeDeadline(deadline) => as_of_ms < deadline,
     })
 }
 
@@ -204,10 +214,11 @@ pub(crate) fn lease_keepalive_if<S: ApplyStorage>(
     storage: &mut S,
     id: LeaseId,
     compare: Compare,
+    as_of_ms: u64,
     deadline: impl FnOnce(u32) -> S::Deadline,
 ) -> Result<Option<u32>, MetaError> {
     validate_compare(&compare)?;
-    if !matches(storage, compare)? {
+    if !matches(storage, compare, as_of_ms)? {
         return Ok(None);
     }
     lease_keepalive(storage, id, deadline).map(Some)
@@ -299,6 +310,7 @@ pub(crate) fn validate_value(value: &[u8]) -> Result<(), MetaError> {
 
 pub(crate) fn validate_compare(compare: &Compare) -> Result<(), MetaError> {
     match compare {
+        Compare::BeforeDeadline(_) => Ok(()),
         Compare::Exists(key) | Compare::Missing(key) | Compare::ModRevision(key, _) => {
             validate_key(key)
         }

@@ -48,6 +48,7 @@ pub struct KeyMetadata {
     /// Automatic rotation interval in seconds.
     #[serde(default)]
     pub auto_rotate_period: u64,
+    #[serde(default)]
     pub keys: BTreeMap<u32, KeyVersion>,
 }
 
@@ -250,6 +251,19 @@ impl Transit<'_> {
 
     pub async fn read_key(&self, name: &str) -> Result<KeyMetadata> {
         self.0.read(&["keys", name]).await
+    }
+
+    /// Permanently deletes an abandoned backing key after deletion is enabled.
+    pub async fn delete_key(&self, name: &str) -> Result<()> {
+        self.0
+            .request(
+                Method::DELETE,
+                append(self.0.url.clone(), ["keys", name])?,
+                None,
+                StatusHandling::Standard,
+            )
+            .await
+            .map(|_| ())
     }
 
     pub async fn rotate(&self, name: &str) -> Result<()> {
@@ -504,12 +518,16 @@ impl Transit<'_> {
     }
 
     pub async fn wrapping_key(&self) -> Result<String> {
-        let data: PublicKey = self.0.read(&["wrapping_key"]).await?;
+        let url = append(self.0.url.clone(), ["wrapping_key"])?;
+        let data: PublicKey = self
+            .0
+            .read_url_with_handling(url, StatusHandling::TransitImport)
+            .await?;
         Ok(data.public_key)
     }
 
     pub async fn import(&self, name: &str, input: &ImportKey<'_>) -> Result<()> {
-        self.0.update(&["keys", name, "import"], input).await
+        self.update_import(&["keys", name, "import"], input).await
     }
 
     /// Adds a BYOK version to an existing imported key.
@@ -525,15 +543,26 @@ impl Transit<'_> {
             ciphertext: &'a [u8],
             hash_function: ImportHash,
         }
+        self.update_import(
+            &["keys", name, "import_version"],
+            &Request {
+                ciphertext,
+                hash_function,
+            },
+        )
+        .await
+    }
+
+    async fn update_import(&self, path: &[&str], input: &impl Serialize) -> Result<()> {
         self.0
-            .update(
-                &["keys", name, "import_version"],
-                &Request {
-                    ciphertext,
-                    hash_function,
-                },
+            .request(
+                Method::POST,
+                append(self.0.url.clone(), path.iter().copied())?,
+                Some(encode(input)?),
+                StatusHandling::TransitImport,
             )
             .await
+            .map(|_| ())
     }
 }
 
@@ -562,4 +591,25 @@ fn decode_base64(value: &SecretString) -> Result<SecretBytes> {
         .decode_slice(text, &mut bytes)
         .map_err(|_| BaoError::Decode)?;
     Ok(SecretBox::new(bytes[..size].into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hmac_metadata_can_omit_the_keys_map() {
+        let metadata: KeyMetadata = serde_json::from_value(serde_json::json!({
+            "name": "mac",
+            "type": "hmac",
+            "latest_version": 2,
+            "min_decryption_version": 2,
+            "min_encryption_version": 2,
+            "deletion_allowed": false,
+            "min_available_version": 2
+        }))
+        .unwrap();
+        assert_eq!(metadata.min_available_version, 2);
+        assert!(metadata.keys.is_empty());
+    }
 }

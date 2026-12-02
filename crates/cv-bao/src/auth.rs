@@ -33,7 +33,7 @@ pub enum AuthMethod {
     },
     /// Obtain the client identity from an in-memory resolver at each TLS handshake.
     CertResolver(Arc<dyn ResolvesClientCert>),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     TestToken(SecretString),
 }
 
@@ -175,7 +175,7 @@ impl Session {
             AuthMethod::Cert { .. } | AuthMethod::CertResolver(_) => {
                 self.authenticate(&serde_json::json!({})).await
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             AuthMethod::TestToken(token) => Ok(Lease {
                 token: Arc::new(token.clone()),
                 expires: None,

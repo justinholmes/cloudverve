@@ -52,7 +52,7 @@ impl Fixture {
         let tokens =
             Arc::new(Tokens::new(ISSUER.into(), AUDIENCE.into(), ttl, key.clone()).unwrap());
         let repo = Arc::new(IamRepo::from_shared(store.clone()));
-        let app = app(store.clone(), repo.clone(), tokens.clone());
+        let app = app(store.clone(), repo.clone(), tokens.clone(), None);
         Self {
             store,
             repo,
@@ -68,7 +68,7 @@ impl Fixture {
 
     fn restart(&self) -> Self {
         let repo = Arc::new(IamRepo::from_shared(self.store.clone()));
-        let app = app(self.store.clone(), repo.clone(), self.tokens.clone());
+        let app = app(self.store.clone(), repo.clone(), self.tokens.clone(), None);
         Self {
             store: self.store.clone(),
             repo,
@@ -2660,4 +2660,42 @@ async fn bootstrap_rotation_reuses_one_credential_under_iam_writes() {
         fixture.repo.verify_access_key(&old_id, &old_secret).await,
         Err(cv_iam::IamError::Unauthenticated)
     ));
+}
+
+#[tokio::test]
+async fn control_mounts_kms_routes_with_shared_iam() {
+    let fixture = Fixture::memory();
+    let token = fixture.admin_token().await;
+    let client = cv_bao::test_support::loopback_client(
+        "http://127.0.0.1:8200".parse().unwrap(),
+        "test-session".into(),
+    )
+    .unwrap();
+    let transit =
+        Arc::new(cv_kms::BaoTransit::new(client.clone(), client, "transit".into()).unwrap());
+    let kms = cv_kms::Kms::new(fixture.store.clone(), fixture.repo.clone(), transit);
+    let router = app(fixture.store, fixture.repo, fixture.tokens, Some(kms));
+    let path = format!("/v1/projects/{ADMIN_PROJECT}/regions/east/kms/key-rings");
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post(&path)
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"key-ring-id":"ring"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        json_body(response).await["name"],
+        format!("projects/{ADMIN_PROJECT}/regions/east/kms/key-rings/ring")
+    );
+
+    let response = router
+        .oneshot(Request::get(&path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
