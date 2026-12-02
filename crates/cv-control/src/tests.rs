@@ -1,4 +1,6 @@
 #[cfg(unix)]
+mod first_control;
+#[cfg(unix)]
 mod follower;
 
 use std::{

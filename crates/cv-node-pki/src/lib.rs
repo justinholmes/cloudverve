@@ -13,11 +13,13 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use cv_bao::{pki::IssuedCertificate, AuthMethod, BaoClient, BaoConfig};
-use cv_fabric::CredentialKind;
+use cv_bao::{
+    pki::{AssignmentCsr, IssuedCertificate},
+    AuthMethod, BaoClient, BaoConfig,
+};
+use cv_fabric::{valid_node_id, FABRIC_NAME};
 use rustls::{
     client::ResolvesClientCert,
-    pki_types::DnsName,
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
     RootCertStore, SignatureScheme,
@@ -25,6 +27,7 @@ use rustls::{
 use secrecy::SecretString;
 use tokio::{task::JoinHandle, time::sleep};
 use url::Url;
+use uuid::Uuid;
 
 use certificate::{Identity, CERTIFICATE_TTL_HOURS};
 
@@ -37,6 +40,8 @@ const CLOCK_RECHECK: Duration = Duration::from_secs(30 * 60);
 pub struct NodePkiConfig {
     /// A DNS name used as the subject common name and as a DNS SAN.
     pub node_id: String,
+    pub assignment_id: Uuid,
+    pub instance_id: Uuid,
     /// File in an existing, operator-controlled directory on local storage.
     pub cache_path: PathBuf,
     /// PEM trust anchors for issued and cached node certificate chains.
@@ -70,6 +75,8 @@ pub struct AppRoleConfig {
 pub enum Error {
     #[error("node ID must be a DNS name distinct from the reserved fabric service names")]
     InvalidNodeId,
+    #[error("node PKI requires non-nil assignment and instance UUIDs")]
+    InvalidAssignment,
     #[error("node identity needs bootstrap with a fresh response-wrapped AppRole secret_id")]
     NeedsBootstrap,
     #[error("unable to load node CA trust anchors")]
@@ -147,24 +154,22 @@ impl NodeIdentity {
         clock: Clock,
         jitter: Jitter,
     ) -> Result<Self> {
-        DnsName::try_from(cfg.node_id.as_str()).map_err(|_| Error::InvalidNodeId)?;
-        if [
-            CredentialKind::Node,
-            CredentialKind::MetaPeer,
-            CredentialKind::Command,
-        ]
-        .into_iter()
-        .any(|kind| cfg.node_id.eq_ignore_ascii_case(kind.san()))
-        {
+        if !valid_node_id(&cfg.node_id) {
             return Err(Error::InvalidNodeId);
+        }
+        if cfg.assignment_id.is_nil() || cfg.instance_id.is_nil() {
+            return Err(Error::InvalidAssignment);
         }
         let path = cfg.cache_path.clone();
         let node_id = cfg.node_id.clone();
         let ca_path = cfg.node_ca_pem.clone();
+        let assignment_id = cfg.assignment_id;
+        let instance_id = cfg.instance_id;
         let cache_clock = Arc::clone(&clock);
         let (roots, cached) = tokio::task::spawn_blocking(move || {
             let roots = certificate::load_roots(&ca_path)?;
-            let cached = cache::load(&path, &node_id, &roots, cache_clock().as_secs());
+            let cached = cache::load(&path, &node_id, &roots, cache_clock().as_secs())
+                .and_then(|identity| identity.for_assignment(assignment_id, instance_id));
             Ok::<_, Error>((roots, cached))
         })
         .await
@@ -264,8 +269,7 @@ trait SigningSession: Sync + Send + 'static {
         &self,
         mount: &str,
         role: &str,
-        csr: &str,
-        ttl: &str,
+        request: &AssignmentCsr<'_>,
     ) -> impl Future<Output = Result<IssuedCertificate>> + Send;
 }
 
@@ -278,10 +282,9 @@ impl SigningSession for BaoClient {
         &self,
         mount: &str,
         role: &str,
-        csr: &str,
-        ttl: &str,
+        request: &AssignmentCsr<'_>,
     ) -> Result<IssuedCertificate> {
-        Ok(self.pki(mount)?.issue(role, csr, Some(ttl)).await?)
+        Ok(self.pki(mount)?.issue_assignment(role, request).await?)
     }
 }
 
@@ -292,12 +295,20 @@ async fn issue(
     clock: &Clock,
 ) -> Result<Identity> {
     let (csr, key) = certificate::create_request(&cfg.node_id)?;
-    let ttl = format!("{CERTIFICATE_TTL_HOURS}h");
+    let request = AssignmentCsr {
+        csr: &csr,
+        common_name: &cfg.node_id,
+        alt_names: &format!("{FABRIC_NAME},{}", cfg.node_id),
+        serial_number: &cfg.assignment_id.to_string(),
+        user_ids: &cfg.instance_id.to_string(),
+        ttl: &format!("{CERTIFICATE_TTL_HOURS}h"),
+    };
     let issued = session
-        .sign(&cfg.pki_mount, &cfg.pki_role, &csr, &ttl)
+        .sign(&cfg.pki_mount, &cfg.pki_role, &request)
         .await?;
     let chain = certificate::issued_chain(&issued)?;
-    let identity = Identity::new(chain, key.as_ref(), &cfg.node_id, roots, clock().as_secs())?;
+    let identity = Identity::new(chain, key.as_ref(), &cfg.node_id, roots, clock().as_secs())?
+        .for_assignment(cfg.assignment_id, cfg.instance_id)?;
 
     let path = cfg.cache_path.clone();
     let certified = Arc::clone(&identity.certified);

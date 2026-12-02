@@ -9,6 +9,7 @@ use super::*;
 
 const RESERVATION: &[u8] = b"/iam/system/reserved";
 const BOOTSTRAP: &[u8] = b"/iam/system/bootstrap";
+const CONTROL_ROLE: &str = "system.control";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -106,16 +107,107 @@ pub struct SystemControlSeed {
     pub instance: InstanceSpec,
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SystemBootstrap {
     pub issuer: String,
     pub trust: BTreeSet<TrustIdentity>,
 }
 
+#[derive(Deserialize, Serialize)]
+struct BootstrapRecord {
+    #[serde(flatten)]
+    settings: SystemBootstrap,
+    control_seed: Option<ControlSeedDigest>,
+}
+
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+struct ControlSeedDigest {
+    registrations: [u8; 32],
+    accounts: [u8; 32],
+    grants: [u8; 32],
+    full: [u8; 32],
+}
+
+impl ControlSeedDigest {
+    fn new(settings: &SystemBootstrap, controls: &[SystemControlSeed]) -> Result<Self> {
+        let mut controls: Vec<_> = controls.iter().collect();
+        controls.sort_by_key(|seed| &seed.instance.client_id);
+        let registrations = digest(
+            &controls
+                .iter()
+                .map(|seed| &seed.instance)
+                .collect::<Vec<_>>(),
+        )?;
+        let accounts = digest(
+            &controls
+                .iter()
+                .map(|seed| &seed.account)
+                .collect::<Vec<_>>(),
+        )?;
+        let members = controls
+            .iter()
+            .map(|seed| &seed.account)
+            .collect::<BTreeSet<_>>();
+        let role = crate::role(CONTROL_ROLE).expect("predefined control role");
+        let grants = digest(&(SYSTEM_PROJECT_RESOURCE, role.name, &role.grants, members))?;
+        let full = digest(&(settings, registrations, accounts, grants))?;
+        Ok(Self {
+            registrations,
+            accounts,
+            grants,
+            full,
+        })
+    }
+}
+
+fn digest(value: &impl Serialize) -> Result<[u8; 32]> {
+    Ok(
+        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &serde_json::to_vec(value)?)
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 has a 32-byte digest"),
+    )
+}
+
+fn check_bootstrap_record(
+    entry: &KeyValue,
+    settings: &SystemBootstrap,
+    expected: &ControlSeedDigest,
+) -> Result<()> {
+    let stored: BootstrapRecord = serde_json::from_slice(&entry.value)?;
+    let Some(original) = stored.control_seed else {
+        return Err(seed_conflict("the original control seed digest is missing"));
+    };
+    if stored.settings == *settings && original == *expected {
+        return Ok(());
+    }
+    let changed = [
+        (stored.settings.issuer != settings.issuer, "issuer"),
+        (stored.settings.trust != settings.trust, "issuing CA trust"),
+        (
+            original.registrations != expected.registrations,
+            "control client IDs, registrations or resource grants",
+        ),
+        (original.accounts != expected.accounts, "control accounts"),
+        (original.grants != expected.grants, "control IAM grants"),
+    ];
+    let fields = changed
+        .into_iter()
+        .filter_map(|(changed, field)| changed.then_some(field))
+        .collect::<Vec<_>>();
+    if fields.is_empty() {
+        return Err(seed_conflict("the original control seed digest differs"));
+    }
+    Err(seed_conflict(format!(
+        "{} differ from the original seed",
+        fields.join(", ")
+    )))
+}
+
 /// Startup readiness on a Raft replica. Only committed, locally applied metadata
 /// may be supplied here. Issuance separately requires a leader quorum barrier.
 pub fn system_bootstrap_applied(
-    bootstrap: Option<&SystemBootstrap>,
+    bootstrap: Option<(&SystemBootstrap, &[SystemControlSeed])>,
     get: impl Fn(&[u8]) -> std::result::Result<Option<KeyValue>, MetaError>,
 ) -> Result<bool> {
     let Some(marker) = get(RESERVATION)? else {
@@ -128,12 +220,12 @@ pub fn system_bootstrap_applied(
         return Err(system_collision());
     }
     match (bootstrap, get(BOOTSTRAP)?) {
-        (Some(bootstrap), Some(entry)) => {
-            if serde_json::from_slice::<SystemBootstrap>(&entry.value)? != *bootstrap {
-                return Err(IamError::FailedPrecondition(
-                    "system issuer trust differs from bootstrap".into(),
-                ));
-            }
+        (Some((bootstrap, controls)), Some(entry)) => {
+            check_bootstrap_record(
+                &entry,
+                bootstrap,
+                &ControlSeedDigest::new(bootstrap, controls)?,
+            )?;
             Ok(true)
         }
         (Some(_), None) => Ok(false),
@@ -209,25 +301,47 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         bootstrap: &SystemBootstrap,
         controls: &[SystemControlSeed],
     ) -> Result<()> {
+        self.bootstrap_system_identity_with(bootstrap, controls, None)
+            .await
+    }
+
+    /// Commit the service identity seed and an accompanying bootstrap mutation atomically.
+    pub async fn bootstrap_system_identity_with(
+        &self,
+        bootstrap: &SystemBootstrap,
+        controls: &[SystemControlSeed],
+        extra: Option<IamMutation<()>>,
+    ) -> Result<()> {
         let epoch = self.iam_epoch().await?;
-        if let Some(entry) = self.store.get(BOOTSTRAP).await? {
-            if serde_json::from_slice::<SystemBootstrap>(&entry.value)? != *bootstrap {
-                return Err(IamError::FailedPrecondition(
-                    "system issuer trust differs from bootstrap".into(),
-                ));
-            }
+        let control_seed = ControlSeedDigest::new(bootstrap, controls)?;
+        let (mut compares, mut ops) = if let Some(entry) = self.store.get(BOOTSTRAP).await? {
+            check_bootstrap_record(&entry, bootstrap, &control_seed)?;
             if self.system_reservation().await?.is_some() {
                 return Err(system_collision());
             }
+            (
+                vec![Compare::ModRevision(entry.key, entry.mod_revision)],
+                vec![],
+            )
+        } else {
+            let record = BootstrapRecord {
+                settings: bootstrap.clone(),
+                control_seed: Some(control_seed),
+            };
+            let seed = self.plan_system_seed(&record, controls).await;
+            if matches!(seed, Err(IamError::FailedPrecondition(_))) {
+                // A concurrent seed can appear between reads. Retry from the new epoch.
+                self.check_iam_epoch(epoch).await?;
+            }
+            seed?
+        };
+        if let Some(extra) = extra {
+            compares.extend(extra.compares);
+            ops.extend(extra.ops);
+        }
+        if ops.is_empty() {
             return self.check_iam_epoch(epoch).await;
         }
-
-        let seed = self.plan_system_seed(bootstrap, controls).await;
-        if matches!(seed, Err(IamError::FailedPrecondition(_))) {
-            // A concurrent seed can appear between reads. Retry from the new epoch.
-            self.check_iam_epoch(epoch).await?;
-        }
-        let (compares, ops) = seed?;
         let plan = epoch.fence_mutation(IamMutation {
             compares,
             ops,
@@ -238,7 +352,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             Err(IamError::Aborted(_)) => {
                 self.check_iam_epoch(epoch).await?;
                 Err(seed_conflict(
-                    "metadata changed without advancing the IAM epoch",
+                    "node assignments or bootstrap metadata conflict with the seed",
                 ))
             }
             Err(error) => Err(error),
@@ -247,7 +361,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
 
     async fn plan_system_seed(
         &self,
-        bootstrap: &SystemBootstrap,
+        bootstrap: &BootstrapRecord,
         controls: &[SystemControlSeed],
     ) -> Result<(Vec<Compare>, Vec<Op>)> {
         let (mut compares, mut ops) = self.system_reservation().await?.unwrap_or_default();
@@ -261,7 +375,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
                     "bootstrap instances must be control credentials",
                 ));
             }
-            validate_instance(bootstrap, &seed.instance)?;
+            validate_instance(&bootstrap.settings, &seed.instance)?;
             let record = match accounts.entry(&seed.account) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
@@ -378,7 +492,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         let current = policy
             .bindings
             .iter()
-            .filter(|binding| binding.role == "system.control")
+            .filter(|binding| binding.role == CONTROL_ROLE)
             .flat_map(|binding| &binding.members)
             .collect::<Vec<_>>();
         let mut missing = Vec::new();
@@ -400,7 +514,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         }
         if !missing.is_empty() {
             policy.bindings.push(Binding {
-                role: "system.control".into(),
+                role: CONTROL_ROLE.into(),
                 members: missing,
                 import_pair: None,
             });

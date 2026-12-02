@@ -6,6 +6,11 @@ The node requests a 72-hour leaf certificate. It accepts at most five minutes of
 
 Fabric mTLS depends on `cv-tls` (M3.6) disabling TLS session resumption so each new connection performs fresh certificate authentication through the node resolvers.
 
+Set the assignment UUID and instance UUID to the deployment values. The node
+checks both CA-signed attributes and the `node-agent` component on every issued
+or cached identity. [Regional bootstrap](../cv-control/BOOTSTRAP.md) describes
+the OpenBao roles, trust bundles, and retirement workflow.
+
 ## Re-bootstrap after expiry
 
 An outage that outlasts both the node certificate and its OpenBao session prevents cert-auth recovery. The expired identity stops resolving for new TLS handshakes. Boot with the expired cache returns `NeedsBootstrap` and requires a fresh response-wrapped AppRole `secret_id`.

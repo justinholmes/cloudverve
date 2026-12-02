@@ -107,6 +107,7 @@ pub struct Settings {
     secrets: Option<SecretsSettings>,
     registry: Option<crate::nodes::Settings>,
     service_identity: Option<ServiceIdentitySettings>,
+    bootstrap: Option<crate::bootstrap::Settings>,
 }
 
 impl Default for Settings {
@@ -124,6 +125,7 @@ impl Default for Settings {
             secrets: None,
             registry: None,
             service_identity: None,
+            bootstrap: None,
         }
     }
 }
@@ -140,6 +142,7 @@ pub struct Config {
     pub secrets: Option<SecretsSettings>,
     pub registry: Option<crate::nodes::Settings>,
     pub service_identity: Option<ServiceIdentitySettings>,
+    pub bootstrap: Option<crate::bootstrap::Settings>,
 }
 
 #[derive(Debug, Error)]
@@ -175,6 +178,23 @@ impl TryFrom<Settings> for Config {
         };
         if !(1..=3600).contains(&settings.token_ttl_secs) {
             return Err(Invalid("token_ttl_secs must be between 1 and 3600"));
+        }
+        if settings.service_identity.is_none()
+            && (matches!(settings.profile, Profile::Production)
+                || settings.registry.is_some()
+                || settings.bootstrap.is_some())
+        {
+            return Err(Invalid(
+                "service_identity is required for production and registry bootstrap",
+            ));
+        }
+        if matches!(settings.profile, Profile::Production)
+            && settings
+                .bootstrap
+                .as_ref()
+                .is_none_or(|bootstrap| bootstrap.pki_retirement.is_none())
+        {
+            return Err(Invalid("production node services require bootstrap assignments and the issuer retirement verifier"));
         }
         let address = settings.listen.ok_or(Invalid("listen is required"))?;
         let listen = if let Ok(address) = address.parse::<SocketAddr>() {
@@ -217,6 +237,7 @@ impl TryFrom<Settings> for Config {
             secrets: settings.secrets,
             registry: settings.registry,
             service_identity: settings.service_identity,
+            bootstrap: settings.bootstrap,
         })
     }
 }

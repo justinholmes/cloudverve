@@ -23,7 +23,8 @@ use cv_fabric::{
     CredentialKind, PeerIdentity,
 };
 use cv_iam::{
-    ComponentKind, IamError, IamRepo, ServiceResource, SystemBootstrap, SystemControlSeed,
+    ComponentKind, IamError, IamMutation, IamRepo, ServiceResource, SystemBootstrap,
+    SystemControlSeed,
 };
 use cv_meta::MetaStore;
 use cv_registry::RegistryRepo;
@@ -144,13 +145,17 @@ impl ServiceTokens {
         &self.endpoint
     }
 
-    pub fn bootstrap_settings(&self) -> &SystemBootstrap {
-        &self.bootstrap
+    pub fn bootstrap_settings(&self) -> (&SystemBootstrap, &[SystemControlSeed]) {
+        (&self.bootstrap, &self.controls)
     }
 
     pub async fn bootstrap(&self) -> Result<(), IamError> {
+        self.bootstrap_with(None).await
+    }
+
+    pub async fn bootstrap_with(&self, extra: Option<IamMutation<()>>) -> Result<(), IamError> {
         self.repo
-            .bootstrap_system_identity(&self.bootstrap, &self.controls)
+            .bootstrap_system_identity_with(&self.bootstrap, &self.controls, extra)
             .await
     }
 

@@ -18,7 +18,8 @@ use cv_fabric::transport;
 use cv_iam::{resource::valid_uuid, ORGANIZATION_ROOT};
 use cv_meta::MetaStore;
 use cv_registry::{
-    service::RegistryService, NodeStatus, RegistryError, RegistryRepo, DEFAULT_LEASE_TTL_S,
+    service::RegistryService, IssuerRetirement, NodeStatus, RegistryError, RegistryRepo,
+    DEFAULT_LEASE_TTL_S,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -31,12 +32,37 @@ pub type RegionalRegistry = Arc<RegistryRepo<dyn MetaStore>>;
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub region: String,
-    node_id: String,
+    pub node_id: String,
     listen: SocketAddr,
     trust_roots: PathBuf,
     identity: TlsFiles,
     #[serde(default = "default_ttl")]
     lease_ttl_seconds: u32,
+}
+
+impl Settings {
+    pub fn check_meta_isolation(&self, meta: &cv_meta::TlsPaths) -> Result<(), Box<dyn Error>> {
+        let roots = cv_tls::load_roots(&self.trust_roots)?;
+        let peers = cv_tls::load_roots(&meta.ca)?;
+        if roots.roots.iter().any(|root| {
+            peers
+                .roots
+                .iter()
+                .any(|peer| root.subject_public_key_info == peer.subject_public_key_info)
+        }) {
+            return Err("MetaStore peers and the registry require distinct issuing CA keys".into());
+        }
+        let registry = cv_tls::load_cert_chain(&self.identity.cert)?;
+        let peer = cv_tls::load_cert_chain(&meta.cert)?;
+        let (_, registry) = x509_parser::parse_x509_certificate(registry[0].as_ref())
+            .map_err(|_| "invalid registry certificate")?;
+        let (_, peer) = x509_parser::parse_x509_certificate(peer[0].as_ref())
+            .map_err(|_| "invalid MetaStore peer certificate")?;
+        if registry.public_key().raw == peer.public_key().raw {
+            return Err("MetaStore peers and the registry require distinct leaf keys".into());
+        }
+        Ok(())
+    }
 }
 
 fn default_ttl() -> u32 {
@@ -54,10 +80,12 @@ impl FabricRegistry {
     pub async fn bind(
         settings: Settings,
         store: Arc<dyn MetaStore>,
+        issuer_retirement: Option<Arc<dyn IssuerRetirement>>,
     ) -> Result<Self, Box<dyn Error>> {
         let repo = Arc::new(
             RegistryRepo::new(store, settings.region)?
-                .with_lease_ttl(settings.lease_ttl_seconds)?,
+                .with_lease_ttl(settings.lease_ttl_seconds)?
+                .with_issuer_retirement(issuer_retirement),
         );
         let service = RegistryService::new(settings.node_id, repo.clone())?;
         let roots = cv_tls::load_roots(&settings.trust_roots)?;
@@ -224,6 +252,8 @@ fn api_error(error: RegistryError) -> ApiError {
             ApiError::NotFound("Node not found".into())
         }
         RegistryError::AssignmentMismatch => ApiError::FailedPrecondition(error.to_string()),
+        RegistryError::IssuerNotFenced => ApiError::FailedPrecondition(error.to_string()),
+        RegistryError::IssuerUnavailable(_) => ApiError::Unavailable(error.to_string()),
         RegistryError::AuthorizationChanged => {
             ApiError::Aborted("Authorization or node record changed".into())
         }

@@ -5,7 +5,7 @@ Revisioned metadata storage with transactions, leases, and prefix watches.
 ## Membership and registry access
 
 Only control-plane processes are MetaStore members. Use the distinct OpenBao PKI
-role `meta-peer` to issue each member's `meta.tls.cert`. The leaf must have the node
+role `meta-peer-{assignment-id}` to issue each member's `meta.tls.cert`. The leaf must have the node
 ID as its CN and exactly the DNS SANs `cloudverve-meta` and the node ID. Keep
 `meta.tls.key` readable only by the control-plane service user and scope the
 issuance and renewal credentials to that service. Every MetaStore RPC checks the

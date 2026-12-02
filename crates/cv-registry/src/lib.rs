@@ -13,5 +13,6 @@ pub use model::{
     OperatorFields, RegistrationRequest, Role,
 };
 pub use repo::{
-    AssignmentRevocations, PkiRevocation, RegistryError, RegistryRepo, DEFAULT_LEASE_TTL_S,
+    AssignmentRevocations, IssuerRetirement, PkiRevocation, RegistryError, RegistryRepo,
+    DEFAULT_LEASE_TTL_S,
 };
