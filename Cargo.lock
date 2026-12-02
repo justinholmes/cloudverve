@@ -753,6 +753,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cv-storage"
+version = "0.1.0"
+dependencies = [
+ "cv-api",
+ "cv-iam",
+ "cv-kms",
+ "cv-node-inventory",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "cv-storage-model"
 version = "0.1.0"
 dependencies = [

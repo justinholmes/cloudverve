@@ -51,6 +51,7 @@ pub fn request(expected_generation: u64, id: u128) -> RegistrationRequest {
             components: [Component::CloudHypervisor, Component::Nftables]
                 .map(|component| (component, ComponentStatus::Present { version: None }))
                 .into(),
+            storage: None,
         },
     }
 }

@@ -50,8 +50,8 @@ impl CmekResolver {
 
 pub(super) fn service_agent(resource: ResourceName<'_>) -> Result<Principal> {
     let service = match resource.kind() {
-        ResourceKind::Vm | ResourceKind::Disk => "compute",
-        ResourceKind::Bucket => "storage",
+        ResourceKind::Vm => "compute",
+        ResourceKind::Disk | ResourceKind::Bucket => "storage",
         ResourceKind::Secret | ResourceKind::SecretVersion => "secrets",
         _ => return Err(invalid("Invalid envelope resource")),
     };

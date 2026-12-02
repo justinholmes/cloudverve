@@ -314,3 +314,110 @@ fn real_host_smoke() {
     }));
     assert!(inventory.validate_size().is_ok());
 }
+
+#[test]
+fn storage_qualification_roundtrips_in_the_leased_inventory_payload() {
+    use cv_node_inventory::storage::{
+        DataPathProfile, DiskfulMedia, MeasuredIo, MediaKind, PoolQualification, PoolUsage,
+        ReplicationMode, StorageInventory, ThinPoolUsage, WorkloadMeasurement,
+    };
+
+    let mut inventory = collect_with_probes(
+        &fixture_config(),
+        &ROLES,
+        &FixtureNetlink,
+        &FixtureComponents::default(),
+    )
+    .unwrap();
+    let legacy = inventory.to_json().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Inventory>(&legacy)
+            .unwrap()
+            .storage,
+        None
+    );
+
+    let profile = DataPathProfile {
+        kernel_version: inventory.kernel_version.clone(),
+        pool_configuration: "thin-pool-profile-a".into(),
+        data_path_configuration: "data-path-profile-a".into(),
+        link_interface: "eth0".into(),
+        link_mbps: 10_000,
+        link_mtu: 1_500,
+        replication: ReplicationMode::DrbdProtocolC,
+        flush: true,
+        fua: true,
+    };
+    let measured = MeasuredIo {
+        iops: 7_000,
+        mbps: 350,
+    };
+    let workload = WorkloadMeasurement {
+        fio_version: "3.38".into(),
+        io_engine: "io_uring".into(),
+        direct_io: true,
+        block_size_bytes: 4_096,
+        io_depth: 32,
+        jobs: 4,
+        working_set_bytes: 1 << 30,
+        read_percent: 50,
+        warmup_seconds: 30,
+        duration_seconds: 60,
+        read: measured,
+        write: measured,
+    };
+    let qualification = PoolQualification {
+        pool_id: "pool-a".into(),
+        media: DiskfulMedia {
+            kind: MediaKind::Nvme,
+            power_loss_protection: true,
+        },
+        profile: profile.clone(),
+        thin_pool: ThinPoolUsage {
+            data: PoolUsage {
+                total_bytes: 1 << 40,
+                used_bytes: 1 << 37,
+            },
+            metadata: PoolUsage {
+                total_bytes: 1 << 30,
+                used_bytes: 1 << 29,
+            },
+        },
+        measured_at_unix_ms: 100,
+        valid_until_unix_ms: 200,
+        sustained_read: measured,
+        sustained_write: measured,
+        random_4k: vec![workload.clone()],
+        sequential: vec![WorkloadMeasurement {
+            block_size_bytes: 1 << 20,
+            ..workload.clone()
+        }],
+        mixed_workload: vec![workload],
+        rebuild: measured,
+        copy: measured,
+    };
+    assert!(qualification.is_current("pool-a", &profile, 100));
+    assert!(qualification.is_current("pool-a", &profile, 199));
+    assert!(!qualification.is_current("pool-a", &profile, 99));
+    assert!(!qualification.is_current("pool-a", &profile, 200));
+    assert!(!qualification.is_current("pool-b", &profile, 100));
+    let mut changed = profile.clone();
+    changed.link_mbps = 1_000;
+    assert!(!qualification.is_current("pool-a", &changed, 100));
+    let mut changed = profile;
+    changed.data_path_configuration = "data-path-profile-b".into();
+    assert!(!qualification.is_current("pool-a", &changed, 100));
+
+    inventory.storage = Some(StorageInventory {
+        drbd_ready: true,
+        nvme_tcp_target: true,
+        nvme_tcp_initiator: false,
+        nvme_tcp_tls: false,
+        drbd_diskless_consumer: true,
+        pools: vec![qualification],
+    });
+    assert_eq!(
+        serde_json::from_slice::<Inventory>(&inventory.to_json().unwrap()).unwrap(),
+        inventory,
+    );
+}

@@ -22,7 +22,9 @@ use epoch::IamEpoch;
 mod resources;
 pub use credentials::{AccessKeyMetadata, PreparedAccessKey};
 pub use epoch::IamEpochRetries;
-pub use resources::{BucketNamespace, BucketOwnership, UploadAction, UploadRecord};
+pub use resources::{
+    disk_record_key, BucketNamespace, BucketOwnership, UploadAction, UploadRecord,
+};
 #[cfg(test)]
 mod tests;
 
@@ -383,22 +385,17 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
 
     /// Read the stored policy for authorization, retaining the binding UIDs.
     async fn read_policy(&self, resource: &str) -> Result<Policy> {
+        let target = ResourceName::parse(resource).map_err(invalid_argument)?;
+        if target.kind() == ResourceKind::Disk {
+            self.require_project(resource_project(resource)?).await?;
+            return Ok(self.read_disk_policy(target).await?.0);
+        }
         let key = self.policy_location(resource).await?;
         let entry = self.store.get(&key).await?;
         if resource != ORGANIZATION_ROOT {
             self.require_project(resource_project(resource)?).await?;
         }
-        let revision = entry.as_ref().map_or(0, |entry| entry.mod_revision);
-        let mut policy = match entry {
-            Some(entry) => serde_json::from_slice(&entry.value)?,
-            None => Policy {
-                version: Policy::VERSION,
-                bindings: vec![],
-                etag: String::new(),
-            },
-        };
-        policy.etag = etag(revision);
-        Ok(policy)
+        decode_policy(entry.as_ref())
     }
 
     async fn protect_root_admins(&self, removes: impl Fn(&Member) -> bool) -> Result<()> {
@@ -481,9 +478,20 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         if root.is_none() {
             self.require_project(resource_project(resource)?).await?;
         }
-        let key = self.policy_location(resource).await?;
+        let (key, compares) = if resource_name.kind() == ResourceKind::Disk {
+            let (entry, record) = self.disk_policy_entry(resource_name).await?;
+            if entry.mod_revision != revision {
+                return Err(iam_changed());
+            }
+            (
+                entry.key.clone(),
+                vec![record, Compare::ModRevision(entry.key, revision)],
+            )
+        } else {
+            let key = self.policy_location(resource).await?;
+            (key.clone(), vec![Compare::ModRevision(key, revision)])
+        };
         let mut accounts = self.policy_accounts(&policy).await?;
-        let compares = vec![Compare::ModRevision(key.clone(), revision)];
 
         for member in policy
             .bindings
@@ -746,6 +754,12 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
 
     async fn policy_location(&self, resource: &str) -> Result<Vec<u8>> {
         let resource = ResourceName::parse(resource).map_err(invalid_argument)?;
+        if matches!(
+            resource.kind(),
+            ResourceKind::Disk | ResourceKind::DiskSnapshot
+        ) {
+            return Err(invalid_argument("resource has no policy at this location"));
+        }
         if let Some((project, name)) = resource
             .account()
             .filter(|_| resource.kind() == ResourceKind::ServiceAccount)
@@ -906,6 +920,23 @@ fn account_key(account_id: &str) -> Vec<u8> {
 
 fn policy_key(resource: &str) -> Vec<u8> {
     format!("/iam/policies/{resource}").into_bytes()
+}
+
+fn empty_policy() -> Policy {
+    Policy {
+        version: Policy::VERSION,
+        bindings: vec![],
+        etag: String::new(),
+    }
+}
+
+fn decode_policy(entry: Option<&KeyValue>) -> Result<Policy> {
+    let mut policy = match entry {
+        Some(entry) => serde_json::from_slice(&entry.value)?,
+        None => empty_policy(),
+    };
+    policy.etag = etag(entry.map_or(0, |entry| entry.mod_revision));
+    Ok(policy)
 }
 
 fn service_account_policy_key(uid: &str) -> Vec<u8> {

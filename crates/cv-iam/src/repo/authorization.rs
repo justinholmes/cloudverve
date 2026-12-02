@@ -19,10 +19,14 @@ const ASSUMPTION_PERMISSIONS: &[&str] = &[
     "iam:service-accounts.sign-jwt",
     "iam:service-account-keys.create",
 ];
+const CLONE_CREATE: &str = "compute:disks.create";
+const CLONE_SOURCE: &str = "compute:disks.use-snapshot";
+
 struct AuthorizationPolicies<'a> {
     target: ResourceName<'a>,
     policies: Vec<(ResourceName<'a>, Policy)>,
     root_bound: bool,
+    disk_fences: Vec<Compare>,
 }
 
 impl AuthorizationPolicies<'_> {
@@ -66,6 +70,18 @@ impl AuthorizationPolicies<'_> {
             })
             .collect()
     }
+
+    fn replace(&mut self, target: ResourceName<'_>, proposed: &Policy) {
+        if let Some((_, policy)) = self.policies.iter_mut().find(|(scope, _)| *scope == target) {
+            *policy = proposed.clone();
+        }
+    }
+
+    fn has_grant(&self, principal: &Principal, permission: &str, delegating: bool) -> bool {
+        self.delegation_grants(principal, delegating)
+            .iter()
+            .any(|(grant, _)| grant.permission == permission)
+    }
 }
 
 impl<S: MetaStore + ?Sized> IamRepo<S> {
@@ -82,14 +98,26 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             false
         };
         let mut policies = vec![(root, root_policy)];
+        let mut disk_fences = Vec::new();
         let scopes = target.policy_ancestors().chain(
             (!matches!(
                 target.kind(),
-                ResourceKind::Org | ResourceKind::OrgOperation | ResourceKind::ServiceAccountKey
+                ResourceKind::Org
+                    | ResourceKind::OrgOperation
+                    | ResourceKind::ServiceAccountKey
+                    | ResourceKind::DiskSnapshot
             ))
             .then_some(target),
         );
         for scope in scopes {
+            if scope.kind() == ResourceKind::Disk {
+                self.require_project(scope.project().expect("disk has a project"))
+                    .await?;
+                let (policy, fences) = self.read_disk_policy(scope).await?;
+                policies.push((scope, policy));
+                disk_fences.extend(fences);
+                continue;
+            }
             match self.read_policy(scope.as_str()).await {
                 Ok(snapshot) => policies.push((scope, snapshot)),
                 Err(IamError::NotFound(_)) => {}
@@ -100,6 +128,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             target,
             policies,
             root_bound,
+            disk_fences,
         })
     }
 
@@ -112,13 +141,13 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         context: AuthorizationContext<'_>,
     ) -> Result<(BTreeSet<String>, Vec<Compare>)> {
         let epoch = self.iam_epoch().await?;
-        let grants = self
-            .authorization_policies(target)
-            .await?
-            .grants(principal, wanted, context);
+        let policies = self.authorization_policies(target).await?;
+        let grants = policies.grants(principal, wanted, context);
         self.live_principal_preconditions(principal).await?;
         self.check_iam_epoch(epoch).await?;
-        Ok((grants, vec![epoch.compare()]))
+        let mut fences = policies.disk_fences;
+        fences.push(epoch.compare());
+        Ok((grants, fences))
     }
 
     /// Checks an unconditional role binding to the exact principal at a valid scope.
@@ -146,6 +175,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         });
         let mut fences = self.live_principal_preconditions(principal).await?;
         self.check_iam_epoch(epoch).await?;
+        fences.extend(policies.disk_fences);
         fences.push(epoch.compare());
         Ok((granted, fences))
     }
@@ -168,6 +198,12 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         {
             return Err(invalid_argument("invalid VM attachment resource"));
         }
+        if disks
+            .iter()
+            .any(|disk| !same_disk_attachment_scope(vm, *disk))
+        {
+            return Err(denied());
+        }
         let privilege = if creating {
             "compute:vms.create"
         } else {
@@ -180,6 +216,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         };
         let epoch = self.iam_epoch().await?;
         self.live_principal_preconditions(principal).await?;
+        let mut fences = vec![epoch.compare()];
         for (resource, permission) in std::iter::once((vm_scope, privilege))
             .chain(disks.iter().map(|disk| (*disk, "compute:disks.use")))
             .chain(
@@ -188,17 +225,15 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
                     .map(|project| (*project, "compute:networks.use")),
             )
         {
-            let grants = self.authorization_policies(resource).await?.grants(
-                principal,
-                &[permission],
-                AuthorizationContext::None,
-            );
+            let policies = self.authorization_policies(resource).await?;
+            let grants = policies.grants(principal, &[permission], AuthorizationContext::None);
             if grants.is_empty() {
                 return Err(denied());
             }
+            fences.extend(policies.disk_fences);
         }
         self.check_iam_epoch(epoch).await?;
-        Ok(vec![epoch.compare()])
+        Ok(fences)
     }
 
     /// Plan a policy replacement. Each added grant must be covered by the caller's
@@ -222,26 +257,26 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             ResourceKind::Secret => "secrets:secrets.set-policy",
             _ => return Err(invalid_argument("resource has no writable policy")),
         };
-        let policies = self.authorization_policies(target).await?;
-        self.live_principal_preconditions(principal).await?;
-        let ctx = AuthorizationContext::None;
-        let disk_project = (target.kind() == ResourceKind::Disk).then(|| {
+        let write_scope = if target.kind() == ResourceKind::Disk {
             target
                 .policy_ancestors()
                 .next()
                 .expect("disk has a project")
-        });
-        let allowed = if let Some(project) = disk_project {
-            self.authorization_policies(project)
-                .await?
-                .grants(principal, &[set], ctx)
         } else {
-            policies.grants(principal, &[set], ctx)
+            target
         };
-        if !allowed.contains(set) {
+        let write_policies = self.authorization_policies(write_scope).await?;
+        self.live_principal_preconditions(principal).await?;
+        let ctx = AuthorizationContext::None;
+        if !write_policies.grants(principal, &[set], ctx).contains(set) {
             return Err(denied());
         }
-        let plan = self.plan_set_iam_policy(resource, proposed, epoch).await?;
+        let policies = if write_scope == target {
+            write_policies
+        } else {
+            self.authorization_policies(target).await?
+        };
+        let mut plan = self.plan_set_iam_policy(resource, proposed, epoch).await?;
         let old = policies
             .policies
             .iter()
@@ -271,11 +306,24 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             matches!(member, Member::Authenticated)
                 || matches!(member, Member::ServiceAccount { .. }) && !principal.matches(member)
         }) {
-            self.assumable_accounts(principal).await?
+            self.assumable_accounts(principal, None).await?
         } else {
             Vec::new()
         };
 
+        let changes_clone_authority =
+            matches!(target.kind(), ResourceKind::Disk | ResourceKind::Project)
+                && additions.iter().any(|(name, _, _)| {
+                    role(name).is_some_and(|role| {
+                        role.permissions.iter().any(|permission| {
+                            permission_in_scope(permission, target.kind())
+                                && (matches!(
+                                    *permission,
+                                    CLONE_CREATE | CLONE_SOURCE | "iam:service-accounts.enable"
+                                ) || ASSUMPTION_PERMISSIONS.contains(permission))
+                        })
+                    })
+                });
         for (name, member, pair) in additions {
             let delegated = role(name).ok_or(IamError::Internal)?;
             let grants: Vec<_> = delegated
@@ -319,16 +367,17 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
                 if current.iter().any(|&grant| !holds(&available, grant)) {
                     return Err(denied());
                 }
-                self.check_attachment_delegation(
-                    principal,
-                    recipient,
-                    target.kind(),
-                    &current,
-                    &grants,
-                )
-                .await?;
+                self.check_attachment_delegation(principal, recipient, target, &current, &grants)
+                    .await?;
             }
         }
+        if changes_clone_authority {
+            let fences = self
+                .check_clone_delegation(principal, target, &plan.result)
+                .await?;
+            plan.fence_authorization(&fences)?;
+        }
+        plan.fence_authorization(&policies.disk_fences)?;
         Ok(plan)
     }
 
@@ -351,7 +400,11 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             .contains(permission))
     }
 
-    async fn assumable_accounts(&self, principal: &Principal) -> Result<Vec<Principal>> {
+    async fn assumable_accounts(
+        &self,
+        principal: &Principal,
+        replacement: Option<(ResourceName<'_>, &Policy)>,
+    ) -> Result<Vec<Principal>> {
         let records = self
             .store
             .range(b"/iam/service-accounts/", usize::MAX)
@@ -373,7 +426,10 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
                 continue;
             }
             let target = ResourceName::parse(&account.name).map_err(invalid_argument)?;
-            let policies = self.authorization_policies(target).await?;
+            let mut policies = self.authorization_policies(target).await?;
+            if let Some((scope, policy)) = replacement {
+                policies.replace(scope, policy);
+            }
             let member = Member::ServiceAccount {
                 account: id,
                 uid: Some(account.uid.clone()),
@@ -414,6 +470,80 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         }
     }
 
+    /// Compare clone authority held by each identity the caller can use, under
+    /// the current and proposed policies. Both grants must belong to one identity.
+    async fn check_clone_delegation(
+        &self,
+        caller: &Principal,
+        target: ResourceName<'_>,
+        proposed: &Policy,
+    ) -> Result<Vec<Compare>> {
+        let project = target.policy_ancestors().next().unwrap_or(target);
+        let mut destination = self.authorization_policies(project).await?;
+        let caller_can_create = destination.has_grant(caller, CLONE_CREATE, true);
+        if caller_can_create && destination.has_grant(caller, CLONE_SOURCE, true) {
+            return Ok(Vec::new());
+        }
+
+        let before = self.assumable_accounts(caller, None).await?;
+        let before: Vec<_> = before
+            .into_iter()
+            .filter(|actor| destination.has_grant(actor, CLONE_CREATE, false))
+            .collect();
+        let had_project_sources = before
+            .iter()
+            .any(|actor| destination.has_grant(actor, CLONE_SOURCE, false));
+        destination.replace(target, proposed);
+        let after = self
+            .assumable_accounts(caller, Some((target, proposed)))
+            .await?;
+        let after: Vec<_> = after
+            .into_iter()
+            .filter(|actor| destination.has_grant(actor, CLONE_CREATE, false))
+            .collect();
+        if after.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !had_project_sources
+            && after
+                .iter()
+                .any(|actor| destination.has_grant(actor, CLONE_SOURCE, false))
+        {
+            return Err(denied());
+        }
+        if had_project_sources {
+            return Ok(Vec::new());
+        }
+
+        let names = if target.kind() == ResourceKind::Disk {
+            vec![target.as_str().into()]
+        } else {
+            self.disk_policy_targets(project.project().expect("clone has a project"))
+                .await?
+        };
+        let mut fences = Vec::new();
+        for name in &names {
+            let disk = ResourceName::parse(name).map_err(|_| IamError::Internal)?;
+            let mut source = self.authorization_policies(disk).await?;
+            if caller_can_create && source.has_grant(caller, CLONE_SOURCE, true)
+                || before
+                    .iter()
+                    .any(|actor| source.has_grant(actor, CLONE_SOURCE, false))
+            {
+                continue;
+            }
+            source.replace(target, proposed);
+            if after
+                .iter()
+                .any(|actor| source.has_grant(actor, CLONE_SOURCE, false))
+            {
+                return Err(denied());
+            }
+            fences.extend(source.disk_fences);
+        }
+        Ok(fences)
+    }
+
     /// VM attachments combine grants on separate resources. A new VM grant to an
     /// assumable recipient must not unlock that recipient's broader disk or network
     /// grants, and a new disk or network grant must not unlock broader VM grants.
@@ -421,21 +551,23 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         &self,
         caller: &Principal,
         recipient: &Principal,
-        target: ResourceKind,
+        target: ResourceName<'_>,
         current: &[(RoleGrant, Option<&ImportPair>)],
         additions: &[(RoleGrant, Option<&ImportPair>)],
     ) -> Result<()> {
-        let new_grants = additions
+        let mut new_grants = additions
             .iter()
             .copied()
             .filter(|&grant| !holds(current, grant));
         let adds_vm = new_grants
             .clone()
-            .any(|(grant, _)| vm_attachment_permission(grant.permission, target));
-        let adds_use = new_grants
-            .into_iter()
-            .any(|(grant, _)| attachment_use_permission(grant.permission));
-        if !adds_vm && !adds_use {
+            .any(|(grant, _)| vm_attachment_permission(grant.permission, target.kind()));
+        let adds_disk_use = new_grants
+            .clone()
+            .any(|(grant, _)| grant.permission == "compute:disks.use");
+        let adds_network_use =
+            new_grants.any(|(grant, _)| grant.permission == "compute:networks.use");
+        if !adds_vm && !adds_disk_use && !adds_network_use {
             return Ok(());
         }
 
@@ -451,10 +583,9 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             let name = std::str::from_utf8(name).map_err(|_| IamError::Internal)?;
             let resource = ResourceName::parse(name).map_err(|_| IamError::Internal)?;
             let kind = resource.kind();
-            if !(kind == ResourceKind::Project
-                || adds_vm && kind == ResourceKind::Disk
-                || adds_use && kind == ResourceKind::Vm)
-            {
+            let same_disk_scope = same_disk_attachment_scope(target, resource);
+            let adds_use = adds_network_use || adds_disk_use && same_disk_scope;
+            if !(kind == ResourceKind::Project || adds_use && kind == ResourceKind::Vm) {
                 continue;
             }
             let policies = self.authorization_policies(resource).await?;
@@ -464,7 +595,9 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
                 .into_iter()
                 .any(|grant| {
                     let permission = grant.0.permission;
-                    (adds_vm && attachment_use_permission(permission)
+                    (adds_vm
+                        && (permission == "compute:networks.use"
+                            || same_disk_scope && permission == "compute:disks.use")
                         || adds_use && vm_attachment_permission(permission, kind))
                         && !holds(&available, grant)
                 })
@@ -472,12 +605,34 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
                 return Err(denied());
             }
         }
+        if adds_vm {
+            let project = target.project().expect("VM grants have a project");
+            for name in self.disk_policy_targets(project).await? {
+                let disk = ResourceName::parse(&name).map_err(|_| IamError::Internal)?;
+                if !same_disk_attachment_scope(target, disk) {
+                    continue;
+                }
+                let policies = self.authorization_policies(disk).await?;
+                if policies.has_grant(recipient, "compute:disks.use", false)
+                    && !policies.has_grant(caller, "compute:disks.use", true)
+                {
+                    return Err(denied());
+                }
+            }
+        }
         Ok(())
     }
 }
 
-fn attachment_use_permission(permission: &str) -> bool {
-    matches!(permission, "compute:disks.use" | "compute:networks.use")
+fn same_disk_attachment_scope(left: ResourceName<'_>, right: ResourceName<'_>) -> bool {
+    fn zone(resource: ResourceName<'_>) -> Option<&str> {
+        resource.as_str().split('/').nth(3)
+    }
+
+    left.project() == right.project()
+        && (left.kind() == ResourceKind::Project
+            || right.kind() == ResourceKind::Project
+            || zone(left) == zone(right))
 }
 
 fn vm_attachment_permission(permission: &str, target: ResourceKind) -> bool {

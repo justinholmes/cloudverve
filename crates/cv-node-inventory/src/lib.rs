@@ -4,6 +4,7 @@ mod command;
 mod host;
 mod probe;
 mod root;
+pub mod storage;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -51,6 +52,8 @@ pub struct Inventory {
     pub network_interfaces: Vec<NetworkInterface>,
     pub kernel_version: String,
     pub components: BTreeMap<Component, ComponentStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<storage::StorageInventory>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -259,6 +262,7 @@ pub fn collect_with_probes(
         network_interfaces,
         kernel_version,
         components,
+        storage: None,
     };
     inventory.validate_size()?;
     Ok(inventory)
