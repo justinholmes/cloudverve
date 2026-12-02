@@ -19,6 +19,7 @@ mod authorization;
 mod credentials;
 mod epoch;
 use epoch::IamEpoch;
+pub mod network_retirement;
 mod resources;
 mod system;
 pub use credentials::{AccessKeyMetadata, PreparedAccessKey};
@@ -312,6 +313,17 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         Ok(Compare::Exists(self.require_project(id).await?.key))
     }
 
+    /// Pins the live owning project used to plan a child-resource mutation.
+    pub async fn project_revision_precondition(&self, id: &str) -> Result<Compare> {
+        check_project_id(id)?;
+        let entry = self.require_project(id).await?;
+        let project: Project = serde_json::from_slice(&entry.value)?;
+        if project.id != id || project.name != format!("projects/{id}") {
+            return Err(IamError::Internal);
+        }
+        Ok(Compare::ModRevision(entry.key, entry.mod_revision))
+    }
+
     /// Removes the named secret's policy in the same transaction as its metadata.
     pub fn remove_secret_policy(resource: ResourceName<'_>) -> Result<Op> {
         if resource.kind() != ResourceKind::Secret {
@@ -356,18 +368,19 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             if service_account_project(account).ok() == Some(id))
         })
         .await?;
-        epoch.fence_mutation(IamMutation {
-            compares: vec![Compare::Exists(key.clone())],
-            ops: vec![
-                Op::Delete { key },
-                Op::Put {
-                    key: tombstone_key(id),
-                    value: vec![],
-                    lease: None,
-                },
-            ],
-            result: (),
-        })
+        let mut plan = network_retirement::plan_project_retirement(self.store.as_ref(), id).await?;
+        plan.compares.push(Compare::Exists(key.clone()));
+        plan.ops.extend([
+            Op::Delete { key },
+            Op::Put {
+                key: tombstone_key(id),
+                value: vec![],
+                lease: None,
+            },
+        ]);
+        let plan = epoch.fence_mutation(plan)?;
+        self.store.preflight_txn(&plan.compares, &plan.ops, &[])?;
+        Ok(plan)
     }
 
     /// Get the policy or an empty policy with the revision-zero etag.

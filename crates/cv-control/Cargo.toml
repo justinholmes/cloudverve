@@ -17,6 +17,7 @@ cv-fabric = { path = "../cv-fabric" }
 cv-iam = { path = "../cv-iam" }
 cv-kms = { path = "../cv-kms" }
 cv-meta = { path = "../cv-meta" }
+cv-net = { path = "../cv-net" }
 cv-registry = { path = "../cv-registry" }
 cv-secrets = { path = "../cv-secrets" }
 cv-tls = { path = "../cv-tls" }

@@ -688,6 +688,15 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
     }
 
     pub async fn get(&self, node_id: &str) -> Result<Option<NodeStatus>, RegistryError> {
+        Ok(self.get_fenced(node_id).await?.map(|(status, _)| status))
+    }
+
+    /// Read a node and pin the registry record, lease marker and inventory used
+    /// by a service to admit new work.
+    pub async fn get_fenced(
+        &self,
+        node_id: &str,
+    ) -> Result<Option<(NodeStatus, [Compare; 3])>, RegistryError> {
         let keys = NodeKeys::new(node_id)?;
         loop {
             let (children, revision) = self.store.range(&keys.children, usize::MAX).await?;
@@ -701,7 +710,15 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
             let node = self.decode_node(&entry)?;
             let alive = children.iter().find(|entry| entry.key == keys.alive);
             let inventory = children.iter().find(|entry| entry.key == keys.inventory);
-            return node.into_status(alive, inventory).map(Some);
+            let fences = [
+                Compare::ModRevision(keys.node, entry.mod_revision),
+                Compare::ModRevision(keys.alive, alive.map_or(0, |entry| entry.mod_revision)),
+                Compare::ModRevision(
+                    keys.inventory,
+                    inventory.map_or(0, |entry| entry.mod_revision),
+                ),
+            ];
+            return Ok(Some((node.into_status(alive, inventory)?, fences)));
         }
     }
 

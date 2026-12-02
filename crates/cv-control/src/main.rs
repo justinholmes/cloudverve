@@ -25,6 +25,7 @@ use cv_api::{
 };
 use cv_control::{
     listener::BoundListener,
+    network::{network_routes, NetworkRepo, NetworkSettings},
     service_tokens::{ServiceIdentitySettings, ServiceTokens},
 };
 use cv_iam::IamRepo;
@@ -148,6 +149,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 http,
                 fabric,
                 service,
+                network: config.network,
             },
             store,
             Arc::new(tokens),
@@ -173,6 +175,7 @@ struct Endpoints {
     http: BoundListener,
     fabric: Option<FabricRegistry>,
     service: Option<ServiceEndpoint>,
+    network: Option<NetworkSettings>,
 }
 
 struct ServiceEndpoint {
@@ -261,8 +264,28 @@ async fn serve(
         http,
         fabric,
         service,
+        network,
     } = endpoints;
-    let app = app(
+    let network = if let Some(settings) = network {
+        if registry
+            .as_ref()
+            .is_some_and(|registry| registry.region() != settings.region)
+        {
+            return Err(ApiError::InvalidArgument(
+                "Network and registry regions must match".into(),
+            )
+            .into());
+        }
+        let network = Arc::new(NetworkRepo::new(store.clone(), settings).await?);
+        let auth = Arc::new(IamAuth {
+            repo: repo.clone(),
+            tokens: tokens.clone(),
+        });
+        Some(network_routes(network, auth.clone(), auth))
+    } else {
+        None
+    };
+    let mut app = app(
         store.clone(),
         repo.clone(),
         tokens,
@@ -271,6 +294,9 @@ async fn serve(
         registry,
         service.is_some(),
     );
+    if let Some(network) = network {
+        app = app.merge(network);
+    }
     let kms_worker = kms.map(|worker| tokio::spawn(async move { worker.run_worker().await }));
     let maintenance = tokio::spawn(run_maintenance(store, repo, secrets));
     let http = async {

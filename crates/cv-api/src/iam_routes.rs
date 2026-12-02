@@ -442,6 +442,8 @@ async fn delete_project(
     )?;
     state
         .delete(&principal, &target, mutation, || {
+            // The IAM plan retires regional network allocations in the same
+            // transaction as the project tombstone and deletion receipt.
             state.repo.plan_delete_project(&project)
         })
         .await
