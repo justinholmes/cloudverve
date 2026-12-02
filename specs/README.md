@@ -6,7 +6,7 @@
 | 0002 | [Keys on OpenBao](0002-keys-on-openbao.md) | Accepted | [M3](0001-v1-architecture.md#15-delivery-milestones) |
 | 0003 | [Resource, identity and permission naming](0003-naming.md) | Accepted | [M2](0001-v1-architecture.md#15-delivery-milestones) |
 | 0004 | [Node agent and fabric](0004-node-agent-and-fabric.md) | Draft | M4 |
-| 0005 | [Tenant networking](0005-tenant-networking.md) | Draft | [M5](0001-v1-architecture.md#15-delivery-milestones) |
+| 0005 | [Tenant networking](0005-tenant-networking.md) | Accepted | [M5](0001-v1-architecture.md#15-delivery-milestones) |
 
 ## Lifecycle
 

@@ -1,6 +1,6 @@
 # 0005 · Tenant networking
 
-- **Status** — Draft
+- **Status** — Accepted
 - **Milestone** — M5
 
 **Provenance.** [spec] marks requirements from 0001. [design] marks M5 choices and defaults. The model, API and agent contracts below are [design] unless marked otherwise.
@@ -76,6 +76,8 @@ Allow one firewall generation in flight per project [design] and return `FAILED_
 
 Send outbound traffic via the local node gateway with source NAT [spec]. The project namespace answers for each subnet gateway IP using a node-local gateway MAC and routes traffic between subnets in that project. For off-project egress, source NAT to a distinct node transit address for each local project [design]. Reserve each transit address exclusively until both NAT stages, routes and reverse mappings for its previous owner have been withdrawn. The node gateway source NATs transit traffic to the configured uplink address [design]. Reverse both translations for replies, using the transit link and address to select the project before the tenant connection lookup. Enforce forwarding and source checks at each transition. Admit only replies to active NAT mappings from the uplink for delivery to tenants and block tenant egress to infrastructure, service addresses and other projects' transit or attachment paths.
 
+Each uplink NAT tuple `(protocol, gateway address, gateway port)` has one project owner at a time. Make teardown and the flush of all associated conntrack entries at both NAT stages atomic with respect to packet delivery and allocation by blocking traffic and new claims until teardown completes and quarantine is recorded. Drop replies during quarantine and wait at least twice the longest configured conntrack idle timeout for that protocol across both NAT stages [design], measured from teardown completion, before another project can claim the tuple. Persist tuple ownership and quarantine deadlines across restarts.
+
 ### Compute agent commands
 
 Implement the Linux networking functions in `cv-net` and wire them into the compute role of `cv-node` [spec]. Use the M4 command service, certificate-bound callers, current role and method authorization, deadlines, idempotency journal and 4 MiB message limit. Derive configuration from committed intent in MetaStore through the control plane. Reject stale revisions and commands for foreign assignments. Keep control of both local and remote topology updates with the authorized controller. [0004 fabric](0004-node-agent-and-fabric.md#fabric) · [0001 workspace](0001-v1-architecture.md#13-repository-and-process)
@@ -120,3 +122,9 @@ Persist the firewall mutation kind, canonical target and stable submitter identi
 | Restart and IAM | Restart the agent after kernel commit and before acknowledgement with active VM flows and rules. Verify survival, adoption and idempotent reconciliation. Reboot a node and verify default-drop before reactivation. Exercise the exact project role grants, both VM attach checks, cross-project denial, and denial of unauthorized or stale fabric commands. |
 
 Run traffic through the real Linux data plane during partition, detach, reassignment and restart with a same-host peer active. After withdrawal and an agent restart, replay the old attach. Send a routed packet from a valid but wrong endpoint, race a node join against firewall completion and restore a snapshot predating withdrawal. Assert at most one live attachment per VM NIC and zero stale metadata responses or cross-project deliveries throughout.
+
+Force two projects to request the same uplink UDP tuple for the same remote peer. Race the second project's claim with teardown and verify the claim stays blocked and both NAT stages have flushed the associated conntrack state when teardown completes. Inject a delayed reply during quarantine, including after an agent restart, and verify it is dropped and the second project's claim remains blocked. After the deadline, verify that the second project can acquire the tuple and receive replies to its new flow.
+
+## Revisions
+
+2026-12-02 — Accepted after specifying uplink NAT tuple ownership, atomic conntrack teardown and quarantine before cross-project reuse.
