@@ -1142,6 +1142,7 @@ async fn project_owner_liveness_is_fenced_in_the_creation_transaction() {
     let owner = claimed_account(&repo).await;
     let mut plan = repo
         .plan_create_project("fenced-project", Some(owner.member()))
+        .await
         .unwrap();
     plan.compares.extend(
         repo.project_owner_preconditions(owner.member())
@@ -1158,4 +1159,161 @@ async fn project_owner_liveness_is_fenced_in_the_creation_transaction() {
         repo.get_project("fenced-project").await,
         Err(IamError::NotFound(_))
     ));
+}
+
+#[tokio::test]
+async fn appointment_txn_size_bounded_with_10k_accounts() {
+    use crate::{ORGANIZATION_ADMIN, ORGANIZATION_ROOT};
+    use cv_meta::{raft::Command, MetaConfig};
+
+    fn appointment_command(plan: &super::IamMutation<Policy>) -> Command {
+        Command::Txn {
+            compares: plan.compares.clone(),
+            success: plan.ops.clone(),
+            failure: vec![],
+        }
+    }
+
+    let repo = IamRepo::new(MemStore::new());
+    let bootstrap = repo
+        .plan_bootstrap_owner(PROJECT, "admin", false, false)
+        .await
+        .unwrap();
+    let ((key, secret), _) = repo.commit(bootstrap, super::iam_changed()).await.unwrap();
+    let admin = repo.verify_access_key(&key, &secret).await.unwrap();
+    repo.create_service_account(PROJECT, "appointee")
+        .await
+        .unwrap();
+
+    let mut root = repo.get_iam_policy(ORGANIZATION_ROOT).await.unwrap();
+    root.bindings
+        .push(binding(ORGANIZATION_ADMIN, "sa:sample-project/appointee"));
+    let small = repo
+        .plan_policy_write(&admin, ORGANIZATION_ROOT, root.clone())
+        .await
+        .unwrap();
+    let small_size = postcard::experimental::serialized_size(&appointment_command(&small)).unwrap();
+
+    for index in 0..10_000 {
+        repo.create_service_account(
+            PROJECT,
+            &format!("account-{index:05}-with-a-canonical-service-account-name"),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        repo.list_service_accounts(PROJECT).await.unwrap().len(),
+        10_002
+    );
+    let large = repo
+        .plan_policy_write(&admin, ORGANIZATION_ROOT, root)
+        .await
+        .unwrap();
+    assert!(matches!(
+        large.compares.as_slice(),
+        [cv_meta::Compare::ModRevision(policy, _), cv_meta::Compare::Value(epoch, value)]
+            if policy == b"/iam/policies/org" && epoch == b"/iam/epoch" && value.len() == 8
+    ));
+    let max_command_bytes = serde_json::from_value::<MetaConfig>(serde_json::json!({
+        "node_id": 1,
+        "listen": "127.0.0.1:0",
+        "data_dir": "unused",
+        "peers": {},
+        "tls": {"ca": "ca.pem", "cert": "cert.pem", "key": "key.pem"},
+    }))
+    .unwrap()
+    .max_command_bytes;
+    let large_size = postcard::experimental::serialized_size(&appointment_command(&large)).unwrap();
+    assert_eq!(small_size, large_size);
+    assert!(
+        large_size < max_command_bytes,
+        "{large_size} exceeds {max_command_bytes}"
+    );
+    let (policy, _) = repo.commit(large, super::iam_changed()).await.unwrap();
+    assert!(policy.bindings.iter().flat_map(|binding| &binding.members).any(|member| {
+        matches!(member, Member::ServiceAccount { account, uid: Some(_) } if account == "sample-project/appointee")
+    }));
+}
+
+#[tokio::test]
+async fn concurrent_policy_write_invalidates_stale_decision() {
+    let repo = account_repo().await;
+    let caller = identity(DELEGATOR, vec![]);
+    let mut project = repo.get_iam_policy(RESOURCE).await.unwrap();
+    project.bindings.push(binding("project.owner", DELEGATOR));
+    let current = repo.set_iam_policy(RESOURCE, project).await.unwrap();
+    let mut proposed = current.clone();
+    proposed
+        .bindings
+        .push(binding("project.viewer", "sa:sample-project/worker"));
+    let stale = repo
+        .plan_policy_write(&caller, RESOURCE, proposed.clone())
+        .await
+        .unwrap();
+
+    let other = "projects/sample-project/buckets/unrelated";
+    let mut unrelated = repo.get_iam_policy(other).await.unwrap();
+    unrelated.bindings.push(binding(
+        "storage.object-reader",
+        "user:unrelated@example.internal",
+    ));
+    repo.set_iam_policy(other, unrelated).await.unwrap();
+
+    assert_eq!(repo.get_iam_policy(RESOURCE).await.unwrap(), current);
+    assert!(matches!(
+        repo.commit(stale, super::iam_changed()).await,
+        Err(IamError::Aborted(_))
+    ));
+    assert_eq!(repo.get_iam_policy(RESOURCE).await.unwrap(), current);
+    let fresh = repo
+        .plan_policy_write(&caller, RESOURCE, proposed)
+        .await
+        .unwrap();
+    repo.commit(fresh, super::iam_changed()).await.unwrap();
+}
+
+#[tokio::test]
+async fn account_and_key_lifecycle_advances_iam_epoch_once_per_change() {
+    async fn epoch(repo: &IamRepo<MemStore>) -> u64 {
+        let value = repo.store.get(b"/iam/epoch").await.unwrap().unwrap().value;
+        u64::from_be_bytes(value.try_into().unwrap())
+    }
+
+    let repo = IamRepo::new(MemStore::new());
+    let bootstrap = repo
+        .plan_bootstrap_owner(PROJECT, "admin", false, false)
+        .await
+        .unwrap();
+    repo.commit(bootstrap, super::iam_changed()).await.unwrap();
+    assert_eq!(epoch(&repo).await, 1);
+    let rotation = repo
+        .plan_bootstrap_owner(PROJECT, "admin", true, false)
+        .await
+        .unwrap();
+    repo.commit(rotation, super::iam_changed()).await.unwrap();
+    assert_eq!(epoch(&repo).await, 2);
+
+    repo.create_service_account(PROJECT, "worker")
+        .await
+        .unwrap();
+    assert_eq!(epoch(&repo).await, 3);
+    let (key, _) = repo.create_access_key(ACCOUNT).await.unwrap();
+    assert_eq!(epoch(&repo).await, 4);
+    for (disabled, expected) in [(true, 5), (true, 5), (false, 6)] {
+        let plan = repo
+            .plan_set_access_key_disabled(ACCOUNT, &key, disabled)
+            .await
+            .unwrap();
+        repo.commit(plan, super::iam_changed()).await.unwrap();
+        assert_eq!(epoch(&repo).await, expected);
+    }
+    repo.disable_service_account(ACCOUNT).await.unwrap();
+    assert_eq!(epoch(&repo).await, 7);
+    repo.enable_service_account(ACCOUNT).await.unwrap();
+    assert_eq!(epoch(&repo).await, 8);
+    repo.delete_access_key(&key).await.unwrap();
+    assert_eq!(epoch(&repo).await, 9);
+    repo.delete_service_account(ACCOUNT).await.unwrap();
+    assert_eq!(epoch(&repo).await, 10);
 }

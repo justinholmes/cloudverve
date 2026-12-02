@@ -16,9 +16,9 @@ pub use member::{Member, MemberParseError};
 pub use permission::{permission_registry, Permission, UnknownPermission};
 pub use policy::{Binding, ImportPair, Policy, PolicyError};
 pub use repo::{
-    AccessKeyMetadata, BucketNamespace, BucketOwnership, IamError, IamMutation, IamRepo,
-    PolicySnapshot, Project, ServiceAccount, UploadAction, UploadRecord, ORGANIZATION_ADMIN,
-    ORGANIZATION_ROOT, PROJECT_CREATOR,
+    AccessKeyMetadata, BucketNamespace, BucketOwnership, IamError, IamMutation, IamRepo, Project,
+    ServiceAccount, UploadAction, UploadRecord, ORGANIZATION_ADMIN, ORGANIZATION_ROOT,
+    PROJECT_CREATOR,
 };
 pub use resource::{ResourceKind, ResourceName};
 pub use roles::{predefined_roles, role, Role, Scope};

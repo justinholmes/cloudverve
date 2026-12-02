@@ -19,23 +19,10 @@ const ASSUMPTION_PERMISSIONS: &[&str] = &[
     "iam:service-accounts.sign-jwt",
     "iam:service-account-keys.create",
 ];
-const DELEGATION_REVISION: &[u8] = b"/iam/delegation-revision";
-
-/// Fence policy and account scans against new entries and policy changes.
-/// Individual account state is fenced by the account's own revision.
-pub(super) fn advance_delegation_revision() -> Op {
-    Op::Put {
-        key: DELEGATION_REVISION.to_vec(),
-        value: vec![],
-        lease: None,
-    }
-}
-
 struct AuthorizationPolicies<'a> {
     target: ResourceName<'a>,
-    policies: Vec<(ResourceName<'a>, PolicySnapshot)>,
+    policies: Vec<(ResourceName<'a>, Policy)>,
     root_bound: bool,
-    compares: Vec<Compare>,
 }
 
 impl AuthorizationPolicies<'_> {
@@ -48,7 +35,7 @@ impl AuthorizationPolicies<'_> {
         let policies: Vec<_> = self
             .policies
             .iter()
-            .map(|(name, snapshot)| (*name, &snapshot.policy))
+            .map(|(name, policy)| (*name, policy))
             .collect();
         scoped_permissions(
             principal,
@@ -67,26 +54,17 @@ impl AuthorizationPolicies<'_> {
     ) -> Vec<(RoleGrant, Option<&'a ImportPair>)> {
         self.policies
             .iter()
-            .flat_map(|(scope, snapshot)| {
+            .flat_map(|(scope, policy)| {
                 delegation_grants(
                     principal,
                     self.target,
                     *scope,
-                    &snapshot.policy,
+                    policy,
                     self.root_bound,
                     delegating,
                 )
             })
             .collect()
-    }
-
-    fn fences(mut self) -> Vec<Compare> {
-        self.compares.extend(
-            self.policies
-                .into_iter()
-                .flat_map(|(_, snapshot)| snapshot.compares),
-        );
-        self.compares
     }
 }
 
@@ -96,17 +74,14 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         target: ResourceName<'a>,
     ) -> Result<AuthorizationPolicies<'a>> {
         let root = ResourceName::parse(ORGANIZATION_ROOT).expect("valid organization root");
-        let snapshot = self.policy_snapshot(ORGANIZATION_ROOT).await?;
-        let mut compares = Vec::new();
-        let mut root_bound = false;
-        if let Some((project, name)) = target.account() {
-            let (bound, compare) = self
-                .root_service_account_membership(&format!("{project}/{name}"), &snapshot.policy)
-                .await?;
-            compares.push(compare);
-            root_bound = bound;
-        }
-        let mut policies = vec![(root, snapshot)];
+        let root_policy = self.read_policy(ORGANIZATION_ROOT).await?;
+        let root_bound = if let Some((project, name)) = target.account() {
+            self.root_service_account_membership(&format!("{project}/{name}"), &root_policy)
+                .await?
+        } else {
+            false
+        };
+        let mut policies = vec![(root, root_policy)];
         let scopes = target.policy_ancestors().chain(
             (!matches!(
                 target.kind(),
@@ -115,7 +90,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             .then_some(target),
         );
         for scope in scopes {
-            match self.policy_snapshot(scope.as_str()).await {
+            match self.read_policy(scope.as_str()).await {
                 Ok(snapshot) => policies.push((scope, snapshot)),
                 Err(IamError::NotFound(_)) => {}
                 Err(error) => return Err(error),
@@ -125,7 +100,6 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             target,
             policies,
             root_bound,
-            compares,
         })
     }
 
@@ -137,11 +111,14 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         wanted: &[&str],
         context: AuthorizationContext<'_>,
     ) -> Result<(BTreeSet<String>, Vec<Compare>)> {
-        let policies = self.authorization_policies(target).await?;
-        let mut compares = self.live_principal_preconditions(principal).await?;
-        let grants = policies.grants(principal, wanted, context);
-        compares.extend(policies.fences());
-        Ok((grants, compares))
+        let epoch = self.iam_epoch().await?;
+        let grants = self
+            .authorization_policies(target)
+            .await?
+            .grants(principal, wanted, context);
+        self.live_principal_preconditions(principal).await?;
+        self.check_iam_epoch(epoch).await?;
+        Ok((grants, vec![epoch.compare()]))
     }
 
     /// Authorize the VM mutation and each attached resource, pinning the grant revisions.
@@ -172,7 +149,8 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         } else {
             vm
         };
-        let mut compares = Vec::new();
+        let epoch = self.iam_epoch().await?;
+        self.live_principal_preconditions(principal).await?;
         for (resource, permission) in std::iter::once((vm_scope, privilege))
             .chain(disks.iter().map(|disk| (*disk, "compute:disks.use")))
             .chain(
@@ -181,20 +159,17 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
                     .map(|project| (*project, "compute:networks.use")),
             )
         {
-            let (grants, fences) = self
-                .authorize(
-                    principal,
-                    resource,
-                    &[permission],
-                    AuthorizationContext::None,
-                )
-                .await?;
+            let grants = self.authorization_policies(resource).await?.grants(
+                principal,
+                &[permission],
+                AuthorizationContext::None,
+            );
             if grants.is_empty() {
                 return Err(denied());
             }
-            compares.extend(fences);
         }
-        Ok(compares)
+        self.check_iam_epoch(epoch).await?;
+        Ok(vec![epoch.compare()])
     }
 
     /// Plan a policy replacement. Each added grant must be covered by the caller's
@@ -205,11 +180,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         resource: &str,
         proposed: Policy,
     ) -> Result<IamMutation<Policy>> {
-        let delegation_revision = self
-            .store
-            .get(DELEGATION_REVISION)
-            .await?
-            .map_or(0, |entry| entry.mod_revision);
+        let epoch = self.iam_epoch().await?;
         let target = ResourceName::parse(resource).map_err(invalid_argument)?;
         let set = match target.kind() {
             ResourceKind::Org => "org:policies.set",
@@ -223,7 +194,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             _ => return Err(invalid_argument("resource has no writable policy")),
         };
         let policies = self.authorization_policies(target).await?;
-        let caller = self.live_principal_preconditions(principal).await?;
+        self.live_principal_preconditions(principal).await?;
         let ctx = AuthorizationContext::None;
         let disk_project = (target.kind() == ResourceKind::Disk).then(|| {
             target
@@ -231,41 +202,47 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
                 .next()
                 .expect("disk has a project")
         });
-        let set_fences = if let Some(project) = disk_project {
-            let (grants, compares) = self.authorize(principal, project, &[set], ctx).await?;
-            if !grants.contains(set) {
-                return Err(denied());
-            }
-            compares
+        let allowed = if let Some(project) = disk_project {
+            self.authorization_policies(project)
+                .await?
+                .grants(principal, &[set], ctx)
         } else {
-            if !policies.grants(principal, &[set], ctx).contains(set) {
-                return Err(denied());
-            }
-            Vec::new()
+            policies.grants(principal, &[set], ctx)
         };
-        let mut plan = self.plan_set_iam_policy(resource, proposed).await?;
-        plan.compares.extend(set_fences);
+        if !allowed.contains(set) {
+            return Err(denied());
+        }
+        let plan = self.plan_set_iam_policy(resource, proposed, epoch).await?;
         let old = policies
             .policies
             .iter()
             .find(|(name, _)| *name == target)
-            .map(|(_, snapshot)| &snapshot.policy)
+            .map(|(_, policy)| policy)
             .ok_or_else(|| invalid_argument("policy target does not exist"))?;
         let previous = policy_memberships(old);
         let new = policy_memberships(&plan.result);
         let additions: Vec<_> = new.difference(&previous).collect();
         let available = policies.delegation_grants(principal, true);
-        let recipients = if additions.iter().any(|(_, member, _)| {
+        let recipients = if target.kind() == ResourceKind::Org {
+            // Root policy writers hold org.admin, which can issue keys for every
+            // appointee and enable disabled accounts. Root selectors are forbidden.
+            additions
+                .iter()
+                .filter_map(|(_, member, _)| match member {
+                    Member::ServiceAccount { .. } => Some(Principal::new(
+                        (*member).clone(),
+                        vec![],
+                        Provenance::Native,
+                    )),
+                    _ => None,
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|_| IamError::Internal)?
+        } else if additions.iter().any(|(_, member, _)| {
             matches!(member, Member::Authenticated)
                 || matches!(member, Member::ServiceAccount { .. }) && !principal.matches(member)
         }) {
-            let (recipients, fences) = self.assumable_accounts(principal).await?;
-            plan.compares.extend(fences);
-            plan.compares.push(Compare::ModRevision(
-                DELEGATION_REVISION.to_vec(),
-                delegation_revision,
-            ));
-            recipients
+            self.assumable_accounts(principal).await?
         } else {
             Vec::new()
         };
@@ -310,29 +287,20 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
                 .await?;
             }
         }
-        plan.compares.extend(caller);
-        plan.compares.extend(policies.fences());
         Ok(plan)
     }
 
-    async fn assumable_accounts(
-        &self,
-        principal: &Principal,
-    ) -> Result<(Vec<Principal>, Vec<Compare>)> {
+    async fn assumable_accounts(&self, principal: &Principal) -> Result<Vec<Principal>> {
         let records = self
             .store
             .range(b"/iam/service-accounts/", usize::MAX)
             .await?
             .0
             .into_iter()
-            .map(|entry| {
-                let record: AccountRecord = serde_json::from_slice(&entry.value)?;
-                Ok((record, entry.mod_revision))
-            })
-            .collect::<Result<Vec<_>>>()?;
+            .map(|entry| serde_json::from_slice::<AccountRecord>(&entry.value))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         let mut candidates = Vec::new();
-        let mut fences = Vec::new();
-        for (record, revision) in &records {
+        for record in &records {
             let account = &record.account;
             let id = account.id();
             if self
@@ -344,7 +312,6 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
                 continue;
             }
             let target = ResourceName::parse(&account.name).map_err(invalid_argument)?;
-            fences.extend(account_preconditions(&id, *revision)?);
             let policies = self.authorization_policies(target).await?;
             let member = Member::ServiceAccount {
                 account: id,
@@ -381,7 +348,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
                 }
             });
             if reachable.len() == size {
-                return Ok((reachable, fences));
+                return Ok(reachable);
             }
         }
     }

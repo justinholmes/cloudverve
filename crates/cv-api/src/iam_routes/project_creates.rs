@@ -225,7 +225,8 @@ impl ProjectCreates {
                 Ok(owner_fences) => {
                     let project = self
                         .repo
-                        .plan_create_project(&pending.project, Some(&pending.owner))?;
+                        .plan_create_project(&pending.project, Some(&pending.owner))
+                        .await?;
                     compares.extend(owner_fences);
                     compares.extend(project.compares);
                     ops.extend(project.ops);

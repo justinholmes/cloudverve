@@ -167,12 +167,15 @@ impl IamState {
         resource: &str,
         permission: &str,
     ) -> Result<Vec<Compare>, ApiError> {
-        let fence = self.account_fence(resource).await;
+        let epoch = self.repo.authorization_precondition().await;
         let mut compares = self
             .policies
             .authorize_mutation(principal, resource, permission)
             .await?;
-        compares.extend(fence?.map(|fence| fence.compare));
+        let epoch = epoch?;
+        if !compares.contains(&epoch) {
+            compares.push(epoch);
+        }
         Ok(compares)
     }
 
@@ -188,9 +191,9 @@ impl IamState {
     {
         self.idempotency
             .execute_with_revision(&mutation.scope, &mutation.request, conflict, || async {
-                let mut plan = mutation_plan(plan().await?);
-                plan.compares.extend(mutation.authorization.iter().cloned());
-                Ok(plan)
+                let mut plan = plan().await?;
+                plan.fence_authorization(&mutation.authorization)?;
+                Ok(mutation_plan(plan))
             })
             .await
             .map(|(result, _)| result)
@@ -639,14 +642,12 @@ async fn policy_action(
                     let caller = principal
                         .as_iam_principal()
                         .ok_or_else(crate::auth::invalid_bearer)?;
-                    let mut plan = mutation_plan(
-                        state
-                            .repo
-                            .plan_policy_write(&caller, resource, policy)
-                            .await?,
-                    );
-                    plan.compares.extend(mutation.authorization.iter().cloned());
-                    Ok(plan)
+                    let mut plan = state
+                        .repo
+                        .plan_policy_write(&caller, resource, policy)
+                        .await?;
+                    plan.fence_authorization(&mutation.authorization)?;
+                    Ok(mutation_plan(plan))
                 })
                 .await?;
             Ok(Json(IamMutation::policy_at_revision(policy, revision)).into_response())
@@ -689,6 +690,7 @@ async fn create_account(
             state
                 .repo
                 .plan_create_service_account(&project, &input.account_id)
+                .await
         })
         .await?;
     Ok((StatusCode::CREATED, Json(account)))
@@ -940,16 +942,13 @@ async fn create_key(
     let (key_id, _) = state
         .idempotency
         .execute_with_revision(&mutation.scope, &mutation.request, changed(), || async {
-            let IamMutation {
-                mut compares,
-                ops,
-                result: (id, secret),
-            } = state.repo.plan_create_access_key(&target.account).await?;
+            let mut plan = state.repo.plan_create_access_key(&target.account).await?;
+            plan.fence_authorization(&mutation.authorization)?;
+            let (id, secret) = plan.result;
             candidate = Some((id.clone(), secret));
-            compares.extend(mutation.authorization.iter().cloned());
             Ok(MutationPlan {
-                compares,
-                ops,
+                compares: plan.compares,
+                ops: plan.ops,
                 result: id,
             })
         })

@@ -17,6 +17,8 @@ use crate::{
 
 mod authorization;
 mod credentials;
+mod epoch;
+use epoch::IamEpoch;
 mod resources;
 pub use credentials::AccessKeyMetadata;
 pub use resources::{BucketNamespace, BucketOwnership, UploadAction, UploadRecord};
@@ -26,12 +28,6 @@ mod tests;
 pub const ORGANIZATION_ROOT: &str = "org";
 pub const ORGANIZATION_ADMIN: &str = "org.admin";
 pub const PROJECT_CREATOR: &str = "org.project-creator";
-
-/// The exact policy version used to authorize a request.
-pub struct PolicySnapshot {
-    pub policy: Policy,
-    pub compares: Vec<Compare>,
-}
 
 /// A live project.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -174,7 +170,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
     }
 
     /// Capture the account and home project versions that establish caller liveness.
-    pub async fn live_principal_preconditions(&self, claimed: &Principal) -> Result<Vec<Compare>> {
+    async fn live_principal_preconditions(&self, claimed: &Principal) -> Result<Vec<Compare>> {
         self.identity_preconditions(claimed.member(), Some(claimed.credential_epoch()))
             .await
     }
@@ -226,19 +222,23 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
     }
 
     pub async fn create_project(&self, id: &str) -> Result<Project> {
-        let plan = self.plan_create_project(id, None)?;
-        self.commit(plan, project_reserved(id))
-            .await
-            .map(|(project, _)| project)
+        let plan = self.plan_create_project(id, None).await?;
+        match self.commit(plan, iam_changed()).await {
+            Err(IamError::Aborted(_)) if self.project_id_reserved(id).await? => {
+                Err(project_reserved(id))
+            }
+            result => result.map(|(project, _)| project),
+        }
     }
 
     /// Plan a project and its initial owner binding in the same transaction.
-    pub fn plan_create_project(
+    pub async fn plan_create_project(
         &self,
         id: &str,
         owner: Option<&Member>,
     ) -> Result<IamMutation<Project>> {
         check_project_id(id)?;
+        let epoch = self.iam_epoch().await?;
         let key = project_key(id);
         let project = Project {
             id: id.into(),
@@ -257,9 +257,8 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             };
             policy.validate().map_err(invalid_argument)?;
             ops.push(put(policy_key(&format!("projects/{id}")), &policy)?);
-            ops.push(authorization::advance_delegation_revision());
         }
-        Ok(IamMutation {
+        epoch.fence_mutation(IamMutation {
             compares: vec![Compare::Missing(key), Compare::Missing(tombstone_key(id))],
             ops,
             result: project,
@@ -289,30 +288,28 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
     }
 
     pub async fn delete_project(&self, id: &str) -> Result<()> {
-        self.commit(self.plan_delete_project(id).await?, project_not_found(id))
+        match self
+            .commit(self.plan_delete_project(id).await?, iam_changed())
             .await
-            .map(|((), _)| ())
+        {
+            Err(IamError::Aborted(_)) if self.store.get(&project_key(id)).await?.is_none() => {
+                Err(project_not_found(id))
+            }
+            result => result.map(|((), _)| ()),
+        }
     }
 
     pub async fn plan_delete_project(&self, id: &str) -> Result<IamMutation<()>> {
         check_project_id(id)?;
+        let epoch = self.iam_epoch().await?;
         let key = project_key(id);
-        let mut compares = vec![Compare::Exists(key.clone())];
-        compares.extend(
-            self.protect_root_admins(|member| match member {
-                Member::ServiceAccount {
-                    account: account_id,
-                    ..
-                } => service_account_project(account_id).ok() == Some(id),
-                Member::WorkloadIdentity { project, .. } | Member::ServiceAgent { project, .. } => {
-                    project == id
-                }
-                _ => false,
-            })
-            .await?,
-        );
-        Ok(IamMutation {
-            compares,
+        self.protect_root_admins(|member| {
+            matches!(member, Member::ServiceAccount { account, .. }
+            if service_account_project(account).ok() == Some(id))
+        })
+        .await?;
+        epoch.fence_mutation(IamMutation {
+            compares: vec![Compare::Exists(key.clone())],
             ops: vec![
                 Op::Delete { key },
                 Op::Put {
@@ -329,7 +326,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
     ///
     /// Etags encode the big-endian modification revision as unpadded base64url.
     pub async fn get_iam_policy(&self, resource: &str) -> Result<Policy> {
-        let mut policy = self.policy_snapshot(resource).await?.policy;
+        let mut policy = self.read_policy(resource).await?;
         let accounts = self.policy_accounts(&policy).await?;
         for member in policy
             .bindings
@@ -343,7 +340,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             {
                 let live = accounts[account_id.as_str()]
                     .as_ref()
-                    .is_some_and(|(account, _)| account.account.uid == *uid);
+                    .is_some_and(|account| account.account.uid == *uid);
                 if !live {
                     *member = Member::Deleted {
                         account: account_id.clone(),
@@ -355,18 +352,9 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         Ok(policy)
     }
 
-    /// Read a policy and its exact revision for an authorization decision.
-    /// Stored identities already carry UIDs and may be evaluated without rendering tombstones.
-    pub async fn policy_snapshot(&self, resource: &str) -> Result<PolicySnapshot> {
-        let (key, mut compares) = if resource == ORGANIZATION_ROOT {
-            (policy_key(resource), Vec::new())
-        } else {
-            let project = resource_project(resource)?;
-            let (key, target_compare) = self.policy_location(resource).await?;
-            let mut compares = vec![Compare::Exists(project_key(project))];
-            compares.extend(target_compare);
-            (key, compares)
-        };
+    /// Read the stored policy for authorization, retaining the binding UIDs.
+    async fn read_policy(&self, resource: &str) -> Result<Policy> {
+        let key = self.policy_location(resource).await?;
         let entry = self.store.get(&key).await?;
         if resource != ORGANIZATION_ROOT {
             self.require_project(resource_project(resource)?).await?;
@@ -381,17 +369,15 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             },
         };
         policy.etag = etag(revision);
-        compares.push(Compare::ModRevision(key, revision));
-        Ok(PolicySnapshot { policy, compares })
+        Ok(policy)
     }
 
-    async fn protect_root_admins(&self, removes: impl Fn(&Member) -> bool) -> Result<Vec<Compare>> {
-        let mut root = self.policy_snapshot(ORGANIZATION_ROOT).await?;
-        if organization_admins(&root.policy).any(&removes) {
-            root.compares
-                .extend(self.require_remaining_admin(&root.policy, removes).await?);
+    async fn protect_root_admins(&self, removes: impl Fn(&Member) -> bool) -> Result<()> {
+        let root = self.read_policy(ORGANIZATION_ROOT).await?;
+        if organization_admins(&root).any(&removes) {
+            self.require_remaining_admin(&root, removes).await?;
         }
-        Ok(root.compares)
+        Ok(())
     }
 
     /// A usable administrator is a live, enabled service account with an active key
@@ -401,7 +387,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         &self,
         policy: &Policy,
         removes: impl Fn(&Member) -> bool,
-    ) -> Result<Vec<Compare>> {
+    ) -> Result<()> {
         for member in organization_admins(policy).filter(|member| !removes(member)) {
             let Member::ServiceAccount {
                 account: id,
@@ -410,15 +396,13 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             else {
                 continue;
             };
-            let Some((record, revision)) = self.find_account(id).await? else {
+            let Some((record, _)) = self.find_account(id).await? else {
                 continue;
             };
-            if record.account.is_enabled_identity(uid) {
-                if let Some(key) = self.active_access_key_precondition(&record).await? {
-                    let mut compares = account_preconditions(id, revision)?;
-                    compares.push(key);
-                    return Ok(compares);
-                }
+            if record.account.is_enabled_identity(uid)
+                && self.has_active_access_key(&record).await?
+            {
+                return Ok(());
             }
         }
         Err(IamError::FailedPrecondition(
@@ -431,7 +415,8 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
     /// This entry point is for trusted control-plane writes. Requests from a principal
     /// use `plan_policy_write` to enforce authorization and delegation.
     pub async fn set_iam_policy(&self, resource: &str, policy: Policy) -> Result<Policy> {
-        let plan = self.plan_set_iam_policy(resource, policy).await?;
+        let epoch = self.iam_epoch().await?;
+        let plan = self.plan_set_iam_policy(resource, policy, epoch).await?;
         let (policy, revision) = self
             .commit(
                 plan,
@@ -446,6 +431,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         &self,
         resource: &str,
         mut policy: Policy,
+        epoch: IamEpoch,
     ) -> Result<IamMutation<Policy>> {
         let revision = etag_revision(&policy.etag)?;
         let resource_name = ResourceName::parse(resource).map_err(invalid_argument)?;
@@ -453,7 +439,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             .validate_at(resource_name)
             .map_err(invalid_argument)?;
         let root = if resource == ORGANIZATION_ROOT {
-            let root = self.policy_snapshot(ORGANIZATION_ROOT).await?.policy;
+            let root = self.read_policy(ORGANIZATION_ROOT).await?;
             if root.etag != policy.etag {
                 return Err(IamError::Aborted(
                     "policy etag or referenced IAM state changed".into(),
@@ -463,29 +449,12 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         } else {
             None
         };
-        let (key, target_compare, project) = if root.is_some() {
-            (policy_key(resource), None, None)
-        } else {
-            let project = resource_project(resource)?;
-            self.require_project(project).await?;
-            let (key, target_compare) = self.policy_location(resource).await?;
-            (key, target_compare, Some(project))
-        };
-        let mut accounts = self.policy_accounts(&policy).await?;
-        let mut compares = vec![Compare::ModRevision(key.clone(), revision)];
-        compares.extend(target_compare);
-        let mut projects: HashSet<_> = project.into_iter().collect();
-        for (account_id, entry) in &accounts {
-            if let Some((_, revision)) = entry {
-                projects.insert(service_account_project(account_id)?);
-                compares.push(Compare::ModRevision(account_key(account_id), *revision));
-            }
+        if root.is_none() {
+            self.require_project(resource_project(resource)?).await?;
         }
-        compares.extend(
-            projects
-                .into_iter()
-                .map(|id| Compare::Exists(project_key(id))),
-        );
+        let key = self.policy_location(resource).await?;
+        let mut accounts = self.policy_accounts(&policy).await?;
+        let compares = vec![Compare::ModRevision(key.clone(), revision)];
 
         for member in policy
             .bindings
@@ -499,7 +468,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             {
                 let account = accounts[account_id.as_str()]
                     .as_ref()
-                    .map(|(record, _)| &record.account)
+                    .map(|record| &record.account)
                     .filter(|account| uid.as_ref().is_none_or(|uid| *uid == account.uid))
                     .ok_or_else(|| invalid_argument("invalid member"))?;
                 *uid = Some(account.uid.clone());
@@ -510,23 +479,18 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             .iter()
             .filter_map(|binding| binding.import_pair.as_ref())
         {
-            compares.push(self.import_target_precondition(pair).await?);
+            self.import_target_entry(pair).await?;
         }
         // A UID-less member and a UID-bearing member may resolve to the same identity.
         policy.validate().map_err(invalid_argument)?;
-        let mut ops = vec![authorization::advance_delegation_revision()];
+        let mut ops = Vec::new();
         if let Some((project, name)) = resource_name.account() {
-            let root = self.policy_snapshot(ORGANIZATION_ROOT).await?;
-            let (bound, account) = self
-                .root_service_account_membership(&format!("{project}/{name}"), &root.policy)
-                .await?;
-            compares.extend(root.compares);
-            compares.push(account);
-            if bound {
-                compares.extend(
-                    self.require_remaining_admin(&root.policy, |_| false)
-                        .await?,
-                );
+            let root = self.read_policy(ORGANIZATION_ROOT).await?;
+            if self
+                .root_service_account_membership(&format!("{project}/{name}"), &root)
+                .await?
+            {
+                self.require_remaining_admin(&root, |_| false).await?;
             }
         }
         if let Some(root) = root {
@@ -539,12 +503,11 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
                     _ => None,
                 })
                 .collect();
-            compares.extend(self.require_remaining_admin(&policy, |member| {
+            self.require_remaining_admin(&policy, |member| {
                 matches!(member, Member::ServiceAccount { account: account_id, .. } if promoted.contains(account_id))
-            }).await?);
+            }).await?;
             for account_id in promoted {
-                let Some((account, _)) = accounts.get_mut(account_id).and_then(Option::as_mut)
-                else {
+                let Some(account) = accounts.get_mut(account_id).and_then(Option::as_mut) else {
                     return Err(IamError::Internal);
                 };
                 account.root_bound = true;
@@ -555,7 +518,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         }
         policy.etag.clear();
         ops.push(put(key, &policy)?);
-        Ok(IamMutation {
+        epoch.fence_mutation(IamMutation {
             compares,
             ops,
             result: policy,
@@ -567,33 +530,32 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         project: &str,
         name: &str,
     ) -> Result<ServiceAccount> {
-        let plan = self.plan_create_service_account(project, name)?;
-        let account_id = plan.result.id();
-        match self.commit(plan, account_exists(&account_id)).await {
-            Err(error @ IamError::AlreadyExists(_)) => {
+        let plan = self.plan_create_service_account(project, name).await?;
+        match self.commit(plan, iam_changed()).await {
+            Err(error @ IamError::Aborted(_)) => {
                 self.require_project(project).await?;
+                let id = format!("{project}/{name}");
+                if self.find_account(&id).await?.is_some() {
+                    return Err(account_exists(&id));
+                }
                 Err(error)
             }
             result => result.map(|(account, _)| account),
         }
     }
 
-    pub fn plan_create_service_account(
+    pub async fn plan_create_service_account(
         &self,
         project: &str,
         name: &str,
     ) -> Result<IamMutation<ServiceAccount>> {
+        let epoch = self.iam_epoch().await?;
         let account = new_account(project, name)?;
+        self.require_project(project).await?;
         let key = account_key(&account.account.id());
-        Ok(IamMutation {
-            compares: vec![
-                Compare::Exists(project_key(project)),
-                Compare::Missing(key.clone()),
-            ],
-            ops: vec![
-                put(key, &account)?,
-                authorization::advance_delegation_revision(),
-            ],
+        epoch.fence_mutation(IamMutation {
+            compares: vec![Compare::Missing(key.clone())],
+            ops: vec![put(key, &account)?],
             result: account.account,
         })
     }
@@ -637,26 +599,20 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
 
     /// Match a service account against the supplied root policy snapshot.
     /// Account protection persists after appointment.
-    pub async fn root_service_account_membership(
+    async fn root_service_account_membership(
         &self,
         account_id: &str,
         policy: &Policy,
-    ) -> Result<(bool, Compare)> {
-        let account_id = canonical_account_id(account_id)?;
+    ) -> Result<bool> {
         let account = self.find_account(account_id).await?;
-        let revision = account.as_ref().map_or(0, |(_, revision)| *revision);
-        let privileged = account.is_some_and(|(account, _)| {
+        Ok(account.is_some_and(|(account, _)| {
             account.root_bound
                 || policy
                     .bindings
                     .iter()
                     .flat_map(|binding| &binding.members)
                     .any(|member| is_account(member, &account.account))
-        });
-        Ok((
-            privileged,
-            Compare::ModRevision(account_key(account_id), revision),
-        ))
+        }))
     }
 
     pub async fn delete_service_account(&self, account_id: &str) -> Result<()> {
@@ -665,8 +621,8 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
     }
 
     pub async fn plan_delete_service_account(&self, account_id: &str) -> Result<IamMutation<()>> {
+        let epoch = self.iam_epoch().await?;
         let account_id = canonical_account_id(account_id)?;
-        let project = service_account_project(account_id)?;
         let (record, revision) = self.require_account(account_id).await?;
         let key = account_key(account_id);
         let mut deletes = Vec::with_capacity(record.key_ids.len() + 2);
@@ -677,12 +633,9 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         deletes.push(Op::Delete {
             key: service_account_policy_key(&record.account.uid),
         });
-        let mut plan = account_mutation(project, key, revision, deletes, ());
-        plan.compares.extend(
-            self.protect_root_admins(|member| is_account(member, &record.account))
-                .await?,
-        );
-        Ok(plan)
+        self.protect_root_admins(|member| is_account(member, &record.account))
+            .await?;
+        epoch.fence_mutation(account_mutation(key, revision, deletes, ()))
     }
 
     pub async fn disable_service_account(&self, account_id: &str) -> Result<ServiceAccount> {
@@ -709,8 +662,8 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         account_id: &str,
         disabled: bool,
     ) -> Result<IamMutation<ServiceAccount>> {
+        let epoch = self.iam_epoch().await?;
         let account_id = canonical_account_id(account_id)?;
-        let project = service_account_project(account_id)?;
         let (mut record, revision) = self.require_account(account_id).await?;
         let key = account_key(account_id);
         let mut writes = Vec::new();
@@ -718,14 +671,11 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             record.account.disabled = disabled;
             writes.push(put(key.clone(), &record)?);
         }
-        let mut plan = account_mutation(project, key, revision, writes, record.account);
-        if disabled && !plan.ops.is_empty() {
-            plan.compares.extend(
-                self.protect_root_admins(|member| is_account(member, &plan.result))
-                    .await?,
-            );
+        if disabled && !writes.is_empty() {
+            self.protect_root_admins(|member| is_account(member, &record.account))
+                .await?;
         }
-        Ok(plan)
+        epoch.fence_mutation(account_mutation(key, revision, writes, record.account))
     }
 
     async fn commit<T>(&self, plan: IamMutation<T>, conflict: IamError) -> Result<(T, Revision)> {
@@ -765,26 +715,22 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             .ok_or_else(|| IamError::NotFound(format!("service account {account_id} not found")))
     }
 
-    async fn policy_location(&self, resource: &str) -> Result<(Vec<u8>, Option<Compare>)> {
+    async fn policy_location(&self, resource: &str) -> Result<Vec<u8>> {
         let resource = ResourceName::parse(resource).map_err(invalid_argument)?;
         if let Some((project, name)) = resource
             .account()
             .filter(|_| resource.kind() == ResourceKind::ServiceAccount)
         {
-            let account_id = format!("{project}/{name}");
-            let (target, revision) = self.require_account(&account_id).await?;
-            return Ok((
-                service_account_policy_key(&target.account.uid),
-                Some(Compare::ModRevision(account_key(&account_id), revision)),
-            ));
+            let (target, _) = self.require_account(&format!("{project}/{name}")).await?;
+            return Ok(service_account_policy_key(&target.account.uid));
         }
-        Ok((policy_key(resource.as_str()), None))
+        Ok(policy_key(resource.as_str()))
     }
 
     async fn policy_accounts(
         &self,
         policy: &Policy,
-    ) -> Result<HashMap<String, Option<(AccountRecord, Revision)>>> {
+    ) -> Result<HashMap<String, Option<AccountRecord>>> {
         let mut accounts = HashMap::new();
         for member in policy.bindings.iter().flat_map(|binding| &binding.members) {
             if let Member::ServiceAccount {
@@ -793,7 +739,11 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             } = member
             {
                 if let Entry::Vacant(entry) = accounts.entry(account_id.clone()) {
-                    entry.insert(self.find_account(account_id).await?);
+                    entry.insert(
+                        self.find_account(account_id)
+                            .await?
+                            .map(|(account, _)| account),
+                    );
                 }
             }
         }
@@ -835,17 +785,13 @@ fn organization_admins(policy: &Policy) -> impl Iterator<Item = &Member> {
 }
 
 fn account_mutation<T>(
-    project: &str,
     key: Vec<u8>,
     revision: Revision,
     ops: Vec<Op>,
     result: T,
 ) -> IamMutation<T> {
     IamMutation {
-        compares: vec![
-            Compare::Exists(project_key(project)),
-            Compare::ModRevision(key, revision),
-        ],
+        compares: vec![Compare::ModRevision(key, revision)],
         ops,
         result,
     }
@@ -866,6 +812,10 @@ fn new_account(project: &str, name: &str) -> Result<AccountRecord> {
         root_bound: false,
         credential_epoch: 0,
     })
+}
+
+fn iam_changed() -> IamError {
+    IamError::Aborted("IAM changed during the request".into())
 }
 
 fn account_changed() -> IamError {

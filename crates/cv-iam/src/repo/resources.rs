@@ -184,20 +184,28 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         if key.kind() != ResourceKind::Key {
             return Err(invalid_argument("invalid key name"));
         }
+        let epoch = self.iam_epoch().await?;
         let parent = key.policy_ancestors().last().expect("key has a key ring");
-        let compares = self
+        let authorization = self
             .require_permissions(principal, parent, &["kms:keys.create"], Default::default())
             .await?;
-        self.plan_new_resource(key_record(key.as_str()), key.as_str().into(), compares)
-            .await
+        let plan = self
+            .plan_new_resource(key_record(key.as_str()), key.as_str().into(), vec![])
+            .await?;
+        let mut plan = epoch.fence_mutation(plan)?;
+        plan.fence_authorization(&authorization)?;
+        Ok(plan)
     }
 
-    pub(super) async fn import_target_precondition(&self, pair: &ImportPair) -> Result<Compare> {
-        let entry = self
-            .store
+    pub(super) async fn import_target_entry(&self, pair: &ImportPair) -> Result<KeyValue> {
+        self.store
             .get(&key_record(&pair.key))
             .await?
-            .ok_or_else(|| IamError::NotFound("import target key not found".into()))?;
+            .ok_or_else(|| IamError::NotFound("import target key not found".into()))
+    }
+
+    async fn import_target_precondition(&self, pair: &ImportPair) -> Result<Compare> {
+        let entry = self.import_target_entry(pair).await?;
         Ok(Compare::ModRevision(entry.key, entry.mod_revision))
     }
 

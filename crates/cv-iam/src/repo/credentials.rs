@@ -19,8 +19,8 @@ use crate::{
 
 use super::{
     account_changed, account_key, account_mutation, canonical_account_id, invalid_argument,
-    is_account, new_account, organization_admins, policy_key, put, service_account_project,
-    AccountRecord, IamError, IamMutation, IamRepo, Result, ServiceAccount,
+    is_account, new_account, organization_admins, policy_key, put, AccountRecord, IamError,
+    IamMutation, IamRepo, Result, ServiceAccount,
 };
 
 const MAX_KEYS: usize = 10;
@@ -135,7 +135,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         expected_uid: Option<&str>,
     ) -> Result<(String, String)> {
         let account_id = canonical_account_id(account_id)?;
-        let project = service_account_project(account_id)?;
+        let mut epoch = self.iam_epoch().await?;
         let (mut account, mut revision) = self.require_account(account_id).await?;
         let uid = account.account.uid.clone();
         if expected_uid.is_some_and(|uid| !account.account.is_enabled_identity(uid)) {
@@ -143,10 +143,11 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         }
         let key = NewAccessKey::prepare(&account).await?;
         loop {
-            let plan = key.plan(project, &mut account, revision)?;
+            let plan = epoch.fence_mutation(key.plan(&mut account, revision)?)?;
             match self.commit(plan, account_changed()).await {
                 Ok(_) => return Ok((key.id, key.secret)),
                 Err(error @ IamError::Aborted(_)) => {
+                    epoch = self.iam_epoch().await?;
                     (account, revision) = self.require_account(account_id).await?;
                     if account.account.uid != uid
                         || (expected_uid.is_some() && account.account.disabled)
@@ -166,12 +167,12 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         &self,
         account_id: &str,
     ) -> Result<IamMutation<(String, String)>> {
+        let epoch = self.iam_epoch().await?;
         let account_id = canonical_account_id(account_id)?;
-        let project = service_account_project(account_id)?;
         let (mut account, revision) = self.require_account(account_id).await?;
         let key = NewAccessKey::prepare(&account).await?;
-        let IamMutation { compares, ops, .. } = key.plan(project, &mut account, revision)?;
-        Ok(IamMutation {
+        let IamMutation { compares, ops, .. } = key.plan(&mut account, revision)?;
+        epoch.fence_mutation(IamMutation {
             compares,
             ops,
             result: (key.id, key.secret),
@@ -202,7 +203,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         let mut account = new_account(project, name)?;
         account.root_bound = true;
         let member = account_member(&account.account);
-        let project_plan = self.plan_create_project(project, Some(&member))?;
+        let project_plan = self.plan_create_project(project, Some(&member)).await?;
         let NewAccessKey { id, secret, write } = NewAccessKey::prepare(&account).await?;
         account.key_ids.push(id.clone());
         let account_key = account_key(&account.account.id());
@@ -233,29 +234,27 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         owner: ServiceAccount,
         keep_existing_keys: bool,
     ) -> Result<IamMutation<(String, String)>> {
+        let epoch = self.iam_epoch().await?;
         let owner_id = owner.id();
-        let project = service_account_project(&owner_id)?;
         let (mut account, revision) = self.require_account(&owner_id).await?;
         if !account.account.is_enabled_identity(&owner.uid) {
             return Err(inactive_bootstrap_admin());
         }
         let member = account_member(&owner);
-        let root = self.policy_snapshot(ORGANIZATION_ROOT).await?;
-        if !has_binding(&root.policy, ORGANIZATION_ADMIN, &member) {
+        let root = self.read_policy(ORGANIZATION_ROOT).await?;
+        if !has_binding(&root, ORGANIZATION_ADMIN, &member) {
             return Err(inactive_bootstrap_admin());
         }
-        let mut compares = root.compares;
         let mut ops = Vec::new();
         account.advance_credential_epoch()?;
         if !keep_existing_keys {
             ops.extend(account.revoke_all_keys());
         }
         let key = NewAccessKey::prepare(&account).await?;
-        let plan = key.plan(project, &mut account, revision)?;
-        compares.extend(plan.compares);
+        let plan = key.plan(&mut account, revision)?;
         ops.extend(plan.ops);
-        Ok(IamMutation {
-            compares,
+        epoch.fence_mutation(IamMutation {
+            compares: plan.compares,
             ops,
             result: (key.id, key.secret),
         })
@@ -394,40 +393,36 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         id: &str,
         disabled: bool,
     ) -> Result<IamMutation<AccessKeyMetadata>> {
-        let (mut owner, revision) = self.require_account(account).await?;
+        let epoch = self.iam_epoch().await?;
+        let (mut owner, _) = self.require_account(account).await?;
         let (entry, mut record) = self.scoped_key(&owner, id).await?;
-        let mut compares = super::account_preconditions(account, revision)?;
-        compares.push(Compare::ModRevision(entry.key.clone(), entry.mod_revision));
+        let compares = vec![Compare::ModRevision(entry.key.clone(), entry.mod_revision)];
         let mut ops = Vec::new();
         if record.disabled != disabled {
             record.disabled = disabled;
             ops.push(put(entry.key, &record)?);
             if disabled {
                 owner.key_ids.retain(|key| key != id);
-                compares.extend(self.protect_key_removal(&owner).await?);
+                self.protect_key_removal(&owner).await?;
             }
         }
-        Ok(IamMutation {
+        epoch.fence_mutation(IamMutation {
             compares,
             ops,
             result: AccessKeyMetadata::new(&owner.account.name, id, disabled),
         })
     }
 
-    async fn protect_key_removal(&self, owner: &AccountRecord) -> Result<Vec<Compare>> {
-        let mut root = self.policy_snapshot(ORGANIZATION_ROOT).await?;
+    async fn protect_key_removal(&self, owner: &AccountRecord) -> Result<()> {
+        let root = self.read_policy(ORGANIZATION_ROOT).await?;
         let owns_removed_key = |member: &Member| is_account(member, &owner.account);
-        if organization_admins(&root.policy).any(owns_removed_key) {
-            if let Some(key) = self.active_access_key_precondition(owner).await? {
-                root.compares.push(key);
-            } else {
-                root.compares.extend(
-                    self.require_remaining_admin(&root.policy, owns_removed_key)
-                        .await?,
-                );
-            }
+        if organization_admins(&root).any(owns_removed_key)
+            && !self.has_active_access_key(owner).await?
+        {
+            self.require_remaining_admin(&root, owns_removed_key)
+                .await?;
         }
-        Ok(root.compares)
+        Ok(())
     }
 
     /// Plan revocation within the specified account's scope.
@@ -482,7 +477,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         entry: &KeyValue,
         record: &AccessKeyRecord,
     ) -> Result<IamMutation<()>> {
-        let project = service_account_project(&record.account_id)?;
+        let epoch = self.iam_epoch().await?;
         let (mut account, revision) = self
             .find_account(&record.account_id)
             .await?
@@ -496,7 +491,6 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         account.key_ids.remove(index);
         let owner_key = account_key(&record.account_id);
         let mut plan = account_mutation(
-            project,
             owner_key.clone(),
             revision,
             vec![
@@ -509,17 +503,13 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         );
         plan.compares
             .push(Compare::ModRevision(entry.key.clone(), entry.mod_revision));
-        plan.compares
-            .extend(self.protect_key_removal(&account).await?);
-        Ok(plan)
+        self.protect_key_removal(&account).await?;
+        epoch.fence_mutation(plan)
     }
 
-    pub(super) async fn active_access_key_precondition(
-        &self,
-        account: &AccountRecord,
-    ) -> Result<Option<Compare>> {
+    pub(super) async fn has_active_access_key(&self, account: &AccountRecord) -> Result<bool> {
         if account.account.disabled {
-            return Ok(None);
+            return Ok(false);
         }
         for key_id in &account.key_ids {
             let Some(entry) = self.store.get(&access_key(key_id)).await? else {
@@ -530,10 +520,10 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
                 && record.uid == account.account.uid
                 && record.account_id == account.account.id()
             {
-                return Ok(Some(Compare::ModRevision(entry.key, entry.mod_revision)));
+                return Ok(true);
             }
         }
-        Ok(None)
+        Ok(false)
     }
 }
 
@@ -596,17 +586,11 @@ impl NewAccessKey {
         Ok(Self { id, secret, write })
     }
 
-    fn plan(
-        &self,
-        project: &str,
-        account: &mut AccountRecord,
-        revision: Revision,
-    ) -> Result<IamMutation<()>> {
+    fn plan(&self, account: &mut AccountRecord, revision: Revision) -> Result<IamMutation<()>> {
         check_key_limit(account)?;
         account.key_ids.push(self.id.clone());
         let owner_key = account_key(&account.account.id());
         let mut plan = account_mutation(
-            project,
             owner_key.clone(),
             revision,
             vec![put(owner_key, account)?, self.write.clone()],
