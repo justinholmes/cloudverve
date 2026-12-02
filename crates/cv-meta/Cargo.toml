@@ -8,7 +8,7 @@ publish.workspace = true
 [features]
 default = ["raft"]
 raft = [
-    "dep:hyper-util", "dep:openraft", "dep:postcard", "dep:prost", "dep:redb",
+    "dep:cv-tls", "dep:hyper-util", "dep:openraft", "dep:postcard", "dep:prost", "dep:redb",
     "dep:rustls", "dep:serde", "dep:sha2", "dep:tempfile", "dep:tokio-rustls", "dep:tonic", "dep:tonic-prost",
     "dep:tonic-prost-build", "dep:protoc-bin-vendored",
     "tokio/fs", "tokio/io-util", "tokio/macros", "tokio/net", "tokio/rt", "tokio/time",
@@ -16,6 +16,7 @@ raft = [
 
 [dependencies]
 async-trait = "0.1"
+cv-tls = { path = "../cv-tls", optional = true }
 futures = "0.3"
 hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 openraft = { version = "=0.10.2", features = ["serde", "type-alias"], optional = true }

@@ -5,14 +5,7 @@ use std::{
 };
 
 use reqwest::Method;
-use rustls::{
-    client::{ResolvesClientCert, Resumption},
-    crypto::aws_lc_rs,
-    pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
-    sign::{CertifiedKey, SingleCertAndKey},
-    version::TLS13,
-    ClientConfig, RootCertStore,
-};
+use rustls::client::ResolvesClientCert;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -56,59 +49,6 @@ impl AuthMethod {
     fn is_cert(&self) -> bool {
         matches!(self, Self::Cert { .. } | Self::CertResolver(_))
     }
-}
-
-pub(crate) fn tls_config(ca: &Path, auth: &AuthMethod) -> Result<ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    for cert in certificates(ca)? {
-        roots
-            .add(cert)
-            .map_err(|_| BaoError::Configuration("invalid CA certificate"))?;
-    }
-
-    let mut provider = aws_lc_rs::default_provider();
-    provider.kx_groups = vec![
-        aws_lc_rs::kx_group::X25519MLKEM768,
-        aws_lc_rs::kx_group::X25519,
-    ];
-    let provider = Arc::new(provider);
-    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
-        .with_protocol_versions(&[&TLS13])
-        .map_err(|_| BaoError::Configuration("invalid TLS provider"))?
-        .with_root_certificates(roots);
-
-    match auth {
-        AuthMethod::Cert { cert, key } => {
-            let chain = certificates(cert)?;
-            let key = Zeroizing::new(
-                PrivateKeyDer::from_pem_file(key)
-                    .map_err(|_| BaoError::Configuration("invalid client private key PEM"))?,
-            );
-            let key = aws_lc_rs::sign::any_supported_type(&key)
-                .map_err(|_| BaoError::Configuration("invalid client private key"))?;
-            let identity = CertifiedKey::new(chain, key);
-            identity
-                .keys_match()
-                .map_err(|_| BaoError::Configuration("client certificate and key do not match"))?;
-            Ok(builder.with_client_cert_resolver(Arc::new(SingleCertAndKey::from(identity))))
-        }
-        AuthMethod::CertResolver(resolver) => {
-            let mut config = builder.with_client_cert_resolver(Arc::clone(resolver));
-            config.resumption = Resumption::disabled();
-            Ok(config)
-        }
-        _ => Ok(builder.with_no_client_auth()),
-    }
-}
-
-fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
-    let certs = CertificateDer::pem_file_iter(path)
-        .and_then(Iterator::collect::<std::result::Result<Vec<_>, _>>)
-        .map_err(|_| BaoError::Configuration("invalid certificate PEM"))?;
-    if certs.is_empty() {
-        return Err(BaoError::Configuration("empty certificate PEM"));
-    }
-    Ok(certs)
 }
 
 pub(crate) struct Session {

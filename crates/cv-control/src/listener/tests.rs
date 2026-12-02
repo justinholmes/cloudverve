@@ -1,7 +1,11 @@
 use std::{fs, future::pending, os::unix::fs::PermissionsExt};
 
 use axum::routing::get;
-use rustls::{pki_types::ServerName, ClientConfig, RootCertStore};
+use cv_tls::client_config;
+use rustls::{
+    pki_types::{CertificateDer, ServerName},
+    RootCertStore,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream},
     net::TcpStream,
@@ -28,13 +32,9 @@ async fn assert_https(io: impl AsyncRead + AsyncWrite + Unpin, cert: Certificate
     timeout(Duration::from_secs(5), async {
         let mut roots = RootCertStore::empty();
         roots.add(cert).unwrap();
-        let mut config = ClientConfig::builder_with_provider(crypto_provider())
-            .with_protocol_versions(&[&TLS13])
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let mut stream = TlsConnector::from(Arc::new(config))
+        let mut config = client_config(roots, None);
+        Arc::make_mut(&mut config).alpn_protocols = vec![b"http/1.1".to_vec()];
+        let mut stream = TlsConnector::from(config)
             .connect(ServerName::try_from("control.example.internal").unwrap(), io)
             .await
             .unwrap();
