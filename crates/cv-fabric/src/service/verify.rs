@@ -2,10 +2,10 @@ use std::{any::Any, collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use cv_iam::{
-    AuthorizationContext, ComponentKind, IamError, IamRepo, InstanceIdentity, Permission,
+    AuthorizationContext, ComponentKind, IamError, IamRepo, InstanceIdentity, Member, Permission,
     Principal, Provenance, ResourceKind, ResourceName, ServiceResource, SYSTEM_PROJECT,
 };
-use cv_meta_core::{Compare, MetaStore, WatchStream};
+use cv_meta_core::{Compare, MetaStore, Revision, WatchStream};
 use futures::{FutureExt, StreamExt};
 use tokio::{sync::Mutex, time::Instant};
 use tonic::Request;
@@ -19,6 +19,7 @@ use crate::{peer_certificates, CredentialKind};
 
 const POLICY_MAX_AGE: Duration = Duration::from_secs(30);
 const MAX_POLICY_ENTRIES: usize = 1024;
+const MAX_POLICY_READ_ATTEMPTS: usize = 3;
 
 /// The source of the grant required by a decoded action.
 #[derive(Clone, Copy, Debug)]
@@ -37,6 +38,16 @@ pub struct ServiceMethod {
     pub credential: CredentialKind,
     pub component: ComponentKind,
     pub grant: ServiceGrant,
+}
+
+impl ServiceMethod {
+    fn requires_command_decision(self) -> bool {
+        self.audience == ServiceResource::NodeAgent
+            || self.credential == CredentialKind::Command
+            || matches!(self.grant, ServiceGrant::Iam(permission) if matches!(
+                permission.as_str(), "system:commands.ping" | "system:commands.describe"
+            ))
+    }
 }
 
 fn own_node(permission: Permission) -> bool {
@@ -102,10 +113,24 @@ impl<'a> RpcTarget<'a> {
         {
             return Err(Denied);
         }
-        if matches!(
-            permission.as_str(),
-            "system:commands.ping" | "system:commands.describe"
-        ) && node.is_none()
+        if method.requires_command_decision()
+            && (node.is_none()
+                || method.audience != ServiceResource::NodeAgent
+                || method.credential != CredentialKind::Command
+                || instance.trust.component != ComponentKind::Control)
+        {
+            return Err(Denied);
+        }
+        if method.audience == ServiceResource::NodeAgent
+            && !matches!(
+                (method.rpc, permission.as_str()),
+                ("Ping", "system:commands.ping") | ("Describe", "system:commands.describe")
+            )
+            && (matches!(method.rpc, "Ping" | "Describe")
+                || matches!(
+                    permission.as_str(),
+                    "system:commands.ping" | "system:commands.describe"
+                ))
         {
             return Err(Denied);
         }
@@ -145,10 +170,80 @@ impl ServiceCaller {
     }
 }
 
+/// Identity and scope of one registry command authorization query.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommandQuery {
+    pub caller_assignment: String,
+    pub principal: String,
+    pub uid: String,
+    pub credential_epoch: u64,
+    pub method: &'static str,
+    pub target_region: String,
+    pub target_node: String,
+    pub target_assignment: String,
+}
+
+impl CommandQuery {
+    /// Derive the registry query from a verified caller and decoded scope.
+    pub fn for_call(
+        caller: &ServiceCaller,
+        method: ServiceMethod,
+        target: RpcTarget<'_>,
+    ) -> Result<Option<Self>, ServiceAuthError> {
+        if !method.requires_command_decision() {
+            return Ok(None);
+        }
+        let RpcTarget::Iam {
+            node: Some(node), ..
+        } = target
+        else {
+            return Err(Denied);
+        };
+        let Member::ServiceAccount {
+            account,
+            uid: Some(uid),
+        } = caller.principal.member()
+        else {
+            return Err(InvalidCredentials);
+        };
+        Ok(Some(Self {
+            caller_assignment: caller.instance.assignment_id.clone(),
+            principal: format!("sa:{account}"),
+            uid: uid.clone(),
+            credential_epoch: caller.principal.credential_epoch(),
+            method: method.rpc,
+            target_region: node.region.into(),
+            target_node: node.node_id.into(),
+            target_assignment: node.assignment_id.into(),
+        }))
+    }
+}
+
+/// A registry response bound to the original query, observation deadline and revision.
+#[derive(Clone)]
+pub struct RegistryCommandDecision {
+    pub query: CommandQuery,
+    pub allowed: bool,
+    pub valid_until: Instant,
+    pub revision: Revision,
+    pub compares: Vec<Compare>,
+}
+
+/// Supplies the registry's decision for the exact command query. The provider
+/// checks the control role and the receiving agent's live eligibility, and
+/// preserves the authoritative deadline and revision when reusing a decision.
+#[async_trait]
+pub trait RegistryCommandAuthorizer: Send + Sync {
+    async fn authorize_command(
+        &self,
+        query: &CommandQuery,
+    ) -> Result<RegistryCommandDecision, ServiceAuthError>;
+}
+
 /// Authorizes the exact decoded action against current authoritative state.
 /// Verify registration, assignment, account UID and epoch, and the requested
 /// grant and target. Return the authorization and assignment commit comparisons.
-/// Agent commands use the registry's exact, bounded command decision here.
+/// Attach the registry decision for agent commands with `with_registry_command`.
 #[async_trait]
 pub trait ServiceAuthorizer: Send + Sync {
     async fn authorize(
@@ -231,6 +326,7 @@ impl PolicyCache {
 pub struct IamServiceAuthorizer<S: MetaStore + ?Sized> {
     iam: IamRepo<S>,
     assignments: Arc<dyn AssignmentAuthorizer>,
+    commands: Option<Arc<dyn RegistryCommandAuthorizer>>,
     policy: Mutex<PolicyCache>,
 }
 
@@ -239,8 +335,14 @@ impl<S: MetaStore + ?Sized> IamServiceAuthorizer<S> {
         Self {
             iam,
             assignments,
+            commands: None,
             policy: Mutex::default(),
         }
+    }
+
+    pub fn with_registry_commands(mut self, commands: Arc<dyn RegistryCommandAuthorizer>) -> Self {
+        self.commands = Some(commands);
+        self
     }
 
     async fn check_policy(
@@ -264,26 +366,6 @@ impl<S: MetaStore + ?Sized> IamServiceAuthorizer<S> {
             audience: method.audience.audience(),
             target: resource.as_str().into(),
         };
-        let generation = {
-            let mut cache = self.policy.lock().await;
-            if cache.epoch.as_ref() != Some(epoch) {
-                cache.invalidate();
-                cache.epoch = Some(epoch.clone());
-            }
-            cache.poll_watch();
-            if cache.watch.is_none() {
-                // A fresh policy read can still serve this call without a watch.
-                cache.watch = self.iam.watch_authorization().await.ok();
-            }
-            if let Some(decision) = cache
-                .entries
-                .get(&key)
-                .filter(|entry| entry.observed.elapsed() < POLICY_MAX_AGE)
-            {
-                return Ok(decision.clone());
-            }
-            cache.generation
-        };
         let context = if permission.as_str() == "system:commands.authorize" {
             let target = node.ok_or(Denied)?;
             AuthorizationContext::AuthorizeCommand {
@@ -295,34 +377,60 @@ impl<S: MetaStore + ?Sized> IamServiceAuthorizer<S> {
         } else {
             AuthorizationContext::None
         };
-        let observed = Instant::now();
-        let (grants, fences) = self
-            .iam
-            .authorize(&caller.principal, resource, &[permission.as_str()], context)
-            .await
-            .map_err(iam_error)?;
-        if !fences.contains(epoch) {
-            return Err(Unavailable);
-        }
-        let decision = PolicyDecision {
-            observed,
-            granted: grants.contains(permission.as_str()),
-            fences,
-        };
-        let mut cache = self.policy.lock().await;
-        cache.poll_watch();
-        if cache.watch.is_some() && cache.generation == generation {
-            if cache.entries.len() >= MAX_POLICY_ENTRIES {
-                cache
-                    .entries
-                    .retain(|_, entry| entry.observed.elapsed() < POLICY_MAX_AGE);
-                if cache.entries.len() >= MAX_POLICY_ENTRIES {
-                    cache.entries.clear();
+        for _ in 0..MAX_POLICY_READ_ATTEMPTS {
+            let generation = {
+                let mut cache = self.policy.lock().await;
+                if cache.epoch.as_ref() != Some(epoch) {
+                    cache.invalidate();
+                    cache.epoch = Some(epoch.clone());
                 }
+                cache.poll_watch();
+                if cache.watch.is_none() {
+                    // A fresh policy read can still serve this call without a watch.
+                    cache.watch = self.iam.watch_authorization().await.ok();
+                }
+                if let Some(decision) = cache
+                    .entries
+                    .get(&key)
+                    .filter(|entry| entry.observed.elapsed() < POLICY_MAX_AGE)
+                {
+                    return Ok(decision.clone());
+                }
+                cache.generation
+            };
+            let observed = Instant::now();
+            let (grants, fences) = self
+                .iam
+                .authorize(&caller.principal, resource, &[permission.as_str()], context)
+                .await
+                .map_err(iam_error)?;
+            if !fences.contains(epoch) {
+                return Err(Unavailable);
             }
-            cache.entries.insert(key, decision.clone());
+            let decision = PolicyDecision {
+                observed,
+                granted: grants.contains(permission.as_str()),
+                fences,
+            };
+            let mut cache = self.policy.lock().await;
+            cache.poll_watch();
+            if cache.generation != generation {
+                continue;
+            }
+            if cache.watch.is_some() {
+                if cache.entries.len() >= MAX_POLICY_ENTRIES {
+                    cache
+                        .entries
+                        .retain(|_, entry| entry.observed.elapsed() < POLICY_MAX_AGE);
+                    if cache.entries.len() >= MAX_POLICY_ENTRIES {
+                        cache.entries.clear();
+                    }
+                }
+                cache.entries.insert(key, decision.clone());
+            }
+            return Ok(decision);
         }
-        Ok(decision)
+        Err(Unavailable)
     }
 }
 
@@ -382,7 +490,23 @@ impl<S: MetaStore + ?Sized> ServiceAuthorizer for IamServiceAuthorizer<S> {
         {
             return Err(Unavailable);
         }
-        AuthorizationDecision::allow_until(valid_until, fences)
+        let mut decision = AuthorizationDecision::allow_until(valid_until, fences)?;
+        if let Some(query) = CommandQuery::for_call(caller, method, target)? {
+            let registry = self.commands.as_ref().ok_or(Unavailable)?;
+            decision = decision.with_registry_command(registry.authorize_command(&query).await?);
+            decision.valid_until = decision.command_deadline(Some(&query))?;
+            // The registry call may have overlapped a local IAM revision change.
+            if self
+                .iam
+                .authorization_precondition()
+                .await
+                .map_err(iam_error)?
+                != epoch
+            {
+                return Err(Unavailable);
+            }
+        }
+        Ok(decision)
     }
 }
 
@@ -398,6 +522,7 @@ fn iam_error(error: IamError) -> ServiceAuthError {
 pub struct AuthorizationDecision {
     valid_until: Instant,
     compares: Vec<Compare>,
+    command: Option<RegistryCommandDecision>,
 }
 
 impl AuthorizationDecision {
@@ -412,7 +537,29 @@ impl AuthorizationDecision {
         Ok(Self {
             valid_until,
             compares,
+            command: None,
         })
+    }
+    pub fn with_registry_command(mut self, command: RegistryCommandDecision) -> Self {
+        self.command = Some(command);
+        self
+    }
+
+    fn command_deadline(&self, query: Option<&CommandQuery>) -> Result<Instant, ServiceAuthError> {
+        let Some(query) = query else {
+            return Ok(self.valid_until);
+        };
+        let command = self.command.as_ref().ok_or(Unavailable)?;
+        if !command.allowed || command.query != *query {
+            return Err(Denied);
+        }
+        let remaining = command
+            .valid_until
+            .saturating_duration_since(Instant::now());
+        if remaining.is_zero() || remaining > POLICY_MAX_AGE {
+            return Err(Unavailable);
+        }
+        Ok(self.valid_until.min(command.valid_until))
     }
 }
 
@@ -423,6 +570,7 @@ pub struct AuthorizedService {
     caller: ServiceCaller,
     valid_until: Instant,
     compares: Vec<Compare>,
+    command_revision: Option<Revision>,
 }
 
 impl AuthorizedService {
@@ -432,6 +580,10 @@ impl AuthorizedService {
 
     pub fn valid_until(&self) -> Instant {
         self.valid_until
+    }
+
+    pub fn command_revision(&self) -> Option<Revision> {
+        self.command_revision
     }
 
     pub fn compares(&self) -> &[Compare] {
@@ -494,7 +646,7 @@ impl ServiceVerifier {
             issuer: self.issuer.issuer().into(),
         };
         target.check(method, caller.instance())?;
-        let decision = self
+        let mut decision = self
             .authorizer
             .authorize(&caller, method, target, request.get_ref())
             .await?;
@@ -508,13 +660,22 @@ impl ServiceVerifier {
         if !cert.validity().is_valid() {
             return Err(InvalidCredentials);
         }
-        if Instant::now() >= decision.valid_until {
+        let query = CommandQuery::for_call(&caller, method, target)?;
+        let valid_until = decision.command_deadline(query.as_ref())?;
+        if Instant::now() >= valid_until {
             return Err(Unavailable);
         }
+        let command_revision = if let (Some(_), Some(command)) = (query, decision.command) {
+            decision.compares.extend(command.compares);
+            Some(command.revision)
+        } else {
+            None
+        };
         Ok(AuthorizedService {
             caller,
-            valid_until: decision.valid_until,
+            valid_until,
             compares: decision.compares,
+            command_revision,
         })
     }
 }

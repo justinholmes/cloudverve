@@ -11,9 +11,10 @@ pub use client::{
 pub use issuer::{HttpJwks, IssuerKeys, JwksSource};
 pub use trust::{ServiceCa, ServiceTrust};
 pub use verify::{
-    AssignmentAuthorizer, AuthorizationDecision, AuthorizedService, IamServiceAuthorizer,
-    NodeTarget, RpcTarget, ServiceAuth, ServiceAuthLayer, ServiceAuthorizer, ServiceCaller,
-    ServiceGrant, ServiceMethod, ServiceVerifier,
+    AssignmentAuthorizer, AuthorizationDecision, AuthorizedService, CommandQuery,
+    IamServiceAuthorizer, NodeTarget, RegistryCommandAuthorizer, RegistryCommandDecision,
+    RpcTarget, ServiceAuth, ServiceAuthLayer, ServiceAuthorizer, ServiceCaller, ServiceGrant,
+    ServiceMethod, ServiceVerifier,
 };
 
 /// Service routes return generic errors regardless of the failed check.

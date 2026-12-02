@@ -10,7 +10,10 @@ use cv_iam::ServiceResource;
 use cv_token::{verify_certificate_bound, Claims, VerificationKey};
 use rustls::{pki_types::CertificateDer, ClientConfig, RootCertStore};
 use serde::Deserialize;
-use tokio::{sync::Mutex, time::Instant};
+use tokio::{
+    sync::Mutex,
+    time::{sleep_until, Instant},
+};
 use url::Url;
 
 use super::ServiceAuthError::{self, InvalidCredentials, Unavailable};
@@ -130,6 +133,7 @@ pub(super) async fn response_bytes(
 struct KeyCache {
     keys: Option<(Instant, Vec<VerificationKey>)>,
     last_attempt: Option<Instant>,
+    completed: u64,
 }
 
 /// One bounded cache per configured issuer. Share it across that issuer's routes.
@@ -178,49 +182,63 @@ impl IssuerKeys {
         if !matches!(check(&[]), Err(cv_token::Error::UnknownKey)) {
             return Err(InvalidCredentials);
         }
-        if let Some(claims) = self.check_cached(check)? {
-            return Ok(claims);
-        }
+        let observed = {
+            let cache = self.cache.read().map_err(|_| Unavailable)?;
+            if let Some(claims) = self.check_cached(&cache, check)? {
+                return Ok(claims);
+            }
+            cache.completed
+        };
         let _refresh = self.refresh.lock().await;
-        if let Some(claims) = self.check_cached(check)? {
-            return Ok(claims);
+        let next_attempt = {
+            let cache = self.cache.read().map_err(|_| Unavailable)?;
+            if let Some(claims) = self.check_cached(&cache, check)? {
+                return Ok(claims);
+            }
+            // Every caller that missed before this attempt completed shares its result.
+            if cache.completed != observed {
+                return self.missing_key(&cache);
+            }
+            cache.last_attempt.map(|last| last + MIN_REFRESH_INTERVAL)
+        };
+        if let Some(next) = next_attempt {
+            sleep_until(next).await;
         }
         let started = Instant::now();
-        let due = {
-            let mut cache = self.cache.write().map_err(|_| Unavailable)?;
-            let due = cache
-                .last_attempt
-                .is_none_or(|attempt| attempt.elapsed() >= MIN_REFRESH_INTERVAL);
-            if due {
-                cache.last_attempt = Some(started);
-            }
-            due
-        };
-        if due {
-            if let Ok(Ok(keys)) = tokio::time::timeout(ISSUER_TIMEOUT, self.source.fetch()).await {
-                let mut kids = HashSet::new();
-                if !keys.is_empty()
-                    && keys.len() <= MAX_KEYS
-                    && keys.iter().all(|key| kids.insert(key.kid()))
-                {
-                    self.cache.write().map_err(|_| Unavailable)?.keys = Some((started, keys));
-                }
+        self.cache.write().map_err(|_| Unavailable)?.last_attempt = Some(started);
+        let keys = tokio::time::timeout(ISSUER_TIMEOUT, self.source.fetch())
+            .await
+            .ok()
+            .and_then(Result::ok);
+        let mut cache = self.cache.write().map_err(|_| Unavailable)?;
+        cache.completed = cache.completed.wrapping_add(1);
+        if let Some(keys) = keys {
+            let mut kids = HashSet::new();
+            if !keys.is_empty()
+                && keys.len() <= MAX_KEYS
+                && keys.iter().all(|key| kids.insert(key.kid()))
+            {
+                cache.keys = Some((started, keys));
             }
         }
-        // Valid cached keys remain available while a refresh is in progress.
-        self.check_cached(check)?
-            .ok_or_else(|| match self.cache.read() {
-                Ok(cache) if self.fresh_keys(&cache).is_some() => InvalidCredentials,
-                _ => Unavailable,
-            })
+        self.check_cached(&cache, check)?
+            .map_or_else(|| self.missing_key(&cache), Ok)
+    }
+
+    fn missing_key<T>(&self, cache: &KeyCache) -> Result<T, ServiceAuthError> {
+        Err(if self.fresh_keys(cache).is_some() {
+            InvalidCredentials
+        } else {
+            Unavailable
+        })
     }
 
     fn check_cached(
         &self,
+        cache: &KeyCache,
         check: impl FnOnce(&[VerificationKey]) -> cv_token::Result<Claims>,
     ) -> Result<Option<Claims>, ServiceAuthError> {
-        let cache = self.cache.read().map_err(|_| Unavailable)?;
-        let Some(keys) = self.fresh_keys(&cache) else {
+        let Some(keys) = self.fresh_keys(cache) else {
             return Ok(None);
         };
         match check(keys) {

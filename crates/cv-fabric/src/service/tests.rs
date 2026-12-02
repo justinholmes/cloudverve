@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -12,7 +12,10 @@ use cv_iam::{
     ComponentKind, IamRepo, InstanceIdentity, InstanceSpec, Principal, ServiceResource,
     SystemBootstrap, SystemControlSeed,
 };
-use cv_meta_core::{Compare, MemStore, MetaStore};
+use cv_meta_core::{
+    Compare, KeyValue, LeaseId, MemStore, MetaError, MetaStore, Op, Revision, TxnResult,
+    WatchStream,
+};
 use cv_token::{Claims, SigningKey, SigningKeyProvider, TokenType, VerificationKey};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -25,7 +28,11 @@ use rustls::{
 };
 use serde_json::{json, Value};
 use time::OffsetDateTime;
-use tokio::io::{duplex, DuplexStream};
+use tokio::{
+    io::{duplex, DuplexStream},
+    sync::{mpsc, Notify},
+    time::Instant,
+};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tonic::{
     transport::server::{Connected, TlsConnectInfo},
@@ -34,7 +41,15 @@ use tonic::{
 use tower::{Layer, ServiceExt};
 
 use super::*;
-use crate::CredentialKind;
+use crate::{
+    node::{
+        node_client::NodeClient,
+        node_server::{Node, NodeServer},
+        DescribeReply, DescribeRequest, PingReply, PingRequest,
+    },
+    transport::{server_tls, FabricEndpoint},
+    CredentialKind,
+};
 
 const ISSUER: &str = "https://issuer.example.internal";
 const REGION: &str = "region-one";
@@ -115,8 +130,120 @@ impl AssignmentAuthorizer for TargetState {
     }
 }
 
+#[derive(Default)]
+struct TestGate {
+    captured: Notify,
+    release: Notify,
+}
+
+struct IamStore {
+    mem: Arc<MemStore>,
+    fail_account_reads: AtomicBool,
+    pause_policy_read: Mutex<Option<Arc<TestGate>>>,
+}
+
+#[async_trait]
+impl MetaStore for IamStore {
+    async fn get(&self, key: &[u8]) -> Result<Option<KeyValue>, MetaError> {
+        if key == CONTROLLER_ACCOUNT && self.fail_account_reads.load(Ordering::Relaxed) {
+            return Err(MetaError::Unavailable("IAM account read failed".into()));
+        }
+        let result = self.mem.get(key).await;
+        if key == SYSTEM_POLICY {
+            let gate = self.pause_policy_read.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.captured.notify_one();
+                gate.release.notified().await;
+            }
+        }
+        result
+    }
+
+    async fn range(
+        &self,
+        prefix: &[u8],
+        limit: usize,
+    ) -> Result<(Vec<KeyValue>, Revision), MetaError> {
+        self.mem.range(prefix, limit).await
+    }
+
+    async fn put(
+        &self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+        lease: Option<LeaseId>,
+    ) -> Result<Revision, MetaError> {
+        self.mem.put(key, value, lease).await
+    }
+
+    async fn delete(&self, key: Vec<u8>) -> Result<Revision, MetaError> {
+        self.mem.delete(key).await
+    }
+
+    async fn txn(
+        &self,
+        compares: Vec<Compare>,
+        success: Vec<Op>,
+        failure: Vec<Op>,
+    ) -> Result<TxnResult, MetaError> {
+        self.mem.txn(compares, success, failure).await
+    }
+
+    async fn lease_grant(&self, ttl: u32) -> Result<LeaseId, MetaError> {
+        self.mem.lease_grant(ttl).await
+    }
+
+    async fn lease_keepalive(&self, id: LeaseId) -> Result<u32, MetaError> {
+        self.mem.lease_keepalive(id).await
+    }
+
+    async fn lease_keepalive_if(
+        &self,
+        id: LeaseId,
+        compare: Compare,
+    ) -> Result<Option<u32>, MetaError> {
+        self.mem.lease_keepalive_if(id, compare).await
+    }
+
+    async fn lease_revoke(&self, id: LeaseId) -> Result<(), MetaError> {
+        self.mem.lease_revoke(id).await
+    }
+
+    async fn watch(&self, prefix: &[u8], from: Revision) -> Result<WatchStream, MetaError> {
+        self.mem.watch(prefix, from).await
+    }
+}
+
+#[derive(Default)]
+struct RegistryCommands {
+    override_reply: Mutex<Option<RegistryCommandDecision>>,
+}
+
+#[async_trait]
+impl RegistryCommandAuthorizer for RegistryCommands {
+    async fn authorize_command(
+        &self,
+        query: &CommandQuery,
+    ) -> Result<RegistryCommandDecision, ServiceAuthError> {
+        Ok(self
+            .override_reply
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| RegistryCommandDecision {
+                query: query.clone(),
+                allowed: true,
+                valid_until: Instant::now() + Duration::from_secs(20),
+                revision: 3,
+                compares: vec![],
+            }))
+    }
+}
+
 struct Fixture {
     store: Arc<MemStore>,
+    iam_store: Arc<IamStore>,
+    commands: Arc<RegistryCommands>,
     assignments: Arc<TargetState>,
     trust: Arc<ServiceTrust>,
     ca: Issuer<'static, KeyPair>,
@@ -209,7 +336,12 @@ impl Fixture {
         let identity = trust.identify(&leaf, CredentialKind::Command).unwrap();
         let store = Arc::new(MemStore::new());
         store.put(TARGET_KEY.into(), vec![1], None).await.unwrap();
-        let iam = IamRepo::from_shared(store.clone());
+        let iam_store = Arc::new(IamStore {
+            mem: store.clone(),
+            fail_account_reads: AtomicBool::new(false),
+            pause_policy_read: Mutex::default(),
+        });
+        let iam = IamRepo::from_shared(iam_store.clone());
         iam.bootstrap_system_identity(
             &SystemBootstrap {
                 issuer: ISSUER.into(),
@@ -243,13 +375,19 @@ impl Fixture {
             store: store.clone(),
             unavailable: AtomicBool::new(false),
         });
+        let commands = Arc::new(RegistryCommands::default());
         let verifier = ServiceVerifier::new(
             trust.clone(),
             keys.clone(),
-            Arc::new(IamServiceAuthorizer::new(iam, assignments.clone())),
+            Arc::new(
+                IamServiceAuthorizer::new(iam, assignments.clone())
+                    .with_registry_commands(commands.clone()),
+            ),
         );
         Self {
             store,
+            iam_store,
+            commands,
             assignments,
             trust,
             ca,
@@ -655,6 +793,7 @@ async fn layer_checks_exact_grant_and_inserts_commit_fences() {
             .succeeded
     );
     let method = ServiceMethod {
+        rpc: "Write",
         grant: ServiceGrant::Iam("system:registries.write".parse().unwrap()),
         ..ping()
     };
@@ -741,35 +880,37 @@ async fn jwks_rollover_no_failed_calls() {
         .lock()
         .unwrap()
         .extend(rotated.verification_keys().unwrap());
-    tokio::time::advance(Duration::from_secs(2)).await;
     let token =
         cv_token::mint(&rotated, &fixture.claims(&fixture.leaf), TokenType::Access).unwrap();
     let second = connection.request(&token);
-    let (a, b, c) = tokio::join!(
-        fixture.authorize(&first),
-        fixture.authorize(&second),
-        fixture.authorize(&second)
-    );
+    let mut new_calls =
+        Box::pin(async { tokio::join!(fixture.authorize(&second), fixture.authorize(&second)) });
+    assert!(futures::poll!(&mut new_calls).is_pending());
+    fixture.authorize(&first).await.unwrap();
+    assert_eq!(fixture.source.calls.load(Ordering::Relaxed), 1);
+    let (a, b) = new_calls.await;
     a.unwrap();
     b.unwrap();
-    c.unwrap();
     assert_eq!(fixture.source.calls.load(Ordering::Relaxed), 2);
+
     let claims = serde_json::to_value(fixture.claims(&fixture.leaf)).unwrap();
-    for kid in ["one", "two", "three"] {
+    let unknown = ["one", "two", "three"].map(|kid| {
         let token = forge(
             &rotated,
             json!({"alg":"EdDSA", "typ":"at+jwt", "kid":kid}),
             claims.clone(),
         );
-        assert_eq!(
-            fixture
-                .authorize(&connection.request(&token))
-                .await
-                .unwrap_err(),
-            ServiceAuthError::InvalidCredentials
-        );
-    }
+        connection.request(&token)
+    });
+    let mut misses = Box::pin(futures::future::join_all(
+        unknown.iter().map(|request| fixture.authorize(request)),
+    ));
+    assert!(futures::poll!(&mut misses).is_pending());
     assert_eq!(fixture.source.calls.load(Ordering::Relaxed), 2);
+    for result in misses.await {
+        assert_eq!(result.unwrap_err(), ServiceAuthError::InvalidCredentials);
+    }
+    assert_eq!(fixture.source.calls.load(Ordering::Relaxed), 3);
 }
 
 #[tokio::test(start_paused = true)]
@@ -804,6 +945,41 @@ async fn issuer_outage_accepts_only_fully_valid_tokens() {
         .assignments
         .unavailable
         .store(false, Ordering::Relaxed);
+    fixture.authorize(&valid).await.unwrap();
+    fixture
+        .iam_store
+        .fail_account_reads
+        .store(true, Ordering::Relaxed);
+    assert_eq!(
+        fixture.authorize(&valid).await.unwrap_err(),
+        ServiceAuthError::Unavailable
+    );
+    fixture
+        .iam_store
+        .fail_account_reads
+        .store(false, Ordering::Relaxed);
+    fixture.authorize(&valid).await.unwrap();
+    let iam = IamRepo::from_shared(fixture.iam_store.clone());
+    let epoch = iam.authorization_precondition().await.unwrap();
+    let entry = fixture
+        .store
+        .get(CONTROLLER_ACCOUNT)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut account: Value = serde_json::from_slice(&entry.value).unwrap();
+    assert_eq!(account["disabled"], json!(false));
+    account["credential_epoch"] = json!(fixture.principal.credential_epoch() + 1);
+    fixture
+        .store
+        .put(entry.key, serde_json::to_vec(&account).unwrap(), None)
+        .await
+        .unwrap();
+    assert_eq!(iam.authorization_precondition().await.unwrap(), epoch);
+    assert_eq!(
+        fixture.authorize(&valid).await.unwrap_err(),
+        ServiceAuthError::InvalidCredentials
+    );
     tokio::time::advance(SHORT_JWKS_AGE).await;
     assert_eq!(
         fixture.authorize(&valid).await.unwrap_err(),
@@ -812,6 +988,7 @@ async fn issuer_outage_accepts_only_fully_valid_tokens() {
 }
 
 const SYSTEM_POLICY: &[u8] = b"/iam/policies/projects/cv-system";
+const CONTROLLER_ACCOUNT: &[u8] = b"/iam/service-accounts/cv-system/controller";
 
 async fn clear_system_grants(fixture: &Fixture) -> u64 {
     fixture
@@ -857,6 +1034,119 @@ async fn iam_watch_gap_discards_cached_policy_even_at_same_epoch() {
     assert_eq!(
         fixture.authorize(&request).await.unwrap_err(),
         ServiceAuthError::Denied
+    );
+}
+
+#[tokio::test]
+async fn watch_gap_during_policy_read_retries_before_admitting_the_rpc() {
+    let fixture = Fixture::new().await;
+    let connection = fixture.connection(&fixture.credential).await;
+    let request = connection.request(&fixture.token());
+    let gate = Arc::new(TestGate::default());
+    *fixture.iam_store.pause_policy_read.lock().unwrap() = Some(gate.clone());
+    let store = fixture.store.clone();
+    let (result, ()) = tokio::join!(fixture.authorize(&request), async {
+        gate.captured.notified().await;
+        let epoch = store.get(b"/iam/epoch").await.unwrap().unwrap();
+        store.put(epoch.key, epoch.value, None).await.unwrap();
+        let floor = clear_system_grants(&fixture).await;
+        store.compact(floor);
+        gate.release.notify_one();
+    });
+    assert_eq!(result.unwrap_err(), ServiceAuthError::Denied);
+}
+
+#[tokio::test(start_paused = true)]
+async fn command_requires_the_matching_registry_allow_and_original_deadline() {
+    let fixture = Fixture::new().await;
+    let connection = fixture.connection(&fixture.credential).await;
+    let request = connection.request(&fixture.token());
+    let iam_only = ServiceVerifier::new(
+        fixture.trust.clone(),
+        fixture.keys.clone(),
+        Arc::new(IamServiceAuthorizer::new(
+            IamRepo::from_shared(fixture.iam_store.clone()),
+            fixture.assignments.clone(),
+        )),
+    );
+    let describe = ServiceMethod {
+        rpc: "Describe",
+        grant: ServiceGrant::Iam("system:commands.describe".parse().unwrap()),
+        ..ping()
+    };
+    for method in [ping(), describe] {
+        assert_eq!(
+            iam_only
+                .authorize(&request, method, command_target())
+                .await
+                .unwrap_err(),
+            ServiceAuthError::Unavailable
+        );
+    }
+    let evidence = fixture.authorize(&request).await.unwrap();
+    let uid = match evidence.caller().principal().member() {
+        cv_iam::Member::ServiceAccount { uid: Some(uid), .. } => uid.clone(),
+        _ => panic!("expected a system account"),
+    };
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let reply = RegistryCommandDecision {
+        query: CommandQuery {
+            caller_assignment: ASSIGNMENT.into(),
+            principal: "sa:cv-system/controller".into(),
+            uid,
+            credential_epoch: fixture.principal.credential_epoch(),
+            method: "Ping",
+            target_region: REGION.into(),
+            target_node: "agent-one".into(),
+            target_assignment: OTHER_ASSIGNMENT.into(),
+        },
+        allowed: true,
+        valid_until: deadline,
+        revision: 41,
+        compares: vec![Compare::Exists(TARGET_KEY.into())],
+    };
+    *fixture.commands.override_reply.lock().unwrap() = Some(reply.clone());
+    let allowed = fixture.authorize(&request).await.unwrap();
+    assert_eq!(allowed.valid_until(), deadline);
+    assert_eq!(allowed.command_revision(), Some(41));
+    assert!(allowed.compares().contains(&reply.compares[0]));
+    assert_eq!(
+        fixture
+            .verifier
+            .authorize(&request, describe, command_target())
+            .await
+            .unwrap_err(),
+        ServiceAuthError::Denied
+    );
+    let alterations: [fn(&mut RegistryCommandDecision); 8] = [
+        |decision| decision.allowed = false,
+        |decision| decision.query.caller_assignment = OTHER_ASSIGNMENT.into(),
+        |decision| decision.query.principal = "sa:cv-system/other".into(),
+        |decision| decision.query.uid = OTHER_INSTANCE.into(),
+        |decision| decision.query.credential_epoch += 1,
+        |decision| decision.query.target_region = "region-two".into(),
+        |decision| decision.query.target_node = "agent-two".into(),
+        |decision| decision.query.target_assignment = ASSIGNMENT.into(),
+    ];
+    for alter in alterations {
+        let mut mismatched = reply.clone();
+        alter(&mut mismatched);
+        *fixture.commands.override_reply.lock().unwrap() = Some(mismatched);
+        assert_eq!(
+            fixture.authorize(&request).await.unwrap_err(),
+            ServiceAuthError::Denied
+        );
+    }
+    *fixture.commands.override_reply.lock().unwrap() = Some(reply);
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert_eq!(
+        fixture.authorize(&request).await.unwrap().valid_until(),
+        deadline
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        fixture.authorize(&request).await.unwrap_err(),
+        ServiceAuthError::Unavailable
     );
 }
 
@@ -1048,11 +1338,176 @@ async fn own_node_grant_checks_region_node_and_assignment() {
     }
 }
 
+struct Observation {
+    leaf: CertificateDer<'static>,
+    token: String,
+}
+
+struct WireNode {
+    keys: Arc<IssuerKeys>,
+    audience: ServiceResource,
+    observations: mpsc::UnboundedSender<Observation>,
+    pause: Arc<Mutex<Option<Arc<TestGate>>>>,
+}
+
+impl WireNode {
+    async fn observe<T: Sync>(&self, request: &Request<T>) -> Result<String, tonic::Status> {
+        let leaf = crate::peer_certificates(request)
+            .and_then(|certificates| certificates.first().cloned())
+            .ok_or(ServiceAuthError::InvalidCredentials)?;
+        let token = request
+            .metadata()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|header| header.strip_prefix("Bearer "))
+            .ok_or(ServiceAuthError::InvalidCredentials)?
+            .to_owned();
+        let claims = self.keys.verify(&token, self.audience, NODE, &leaf).await?;
+        let pause = self.pause.lock().unwrap().take();
+        if let Some(pause) = pause {
+            pause.captured.notify_one();
+            pause.release.notified().await;
+        }
+        self.observations.send(Observation { leaf, token }).unwrap();
+        Ok(claims.jti)
+    }
+}
+
+#[tonic::async_trait]
+impl Node for WireNode {
+    async fn ping(
+        &self,
+        request: Request<PingRequest>,
+    ) -> Result<tonic::Response<PingReply>, tonic::Status> {
+        self.observe(&request).await?;
+        Ok(tonic::Response::new(PingReply {}))
+    }
+
+    async fn describe(
+        &self,
+        request: Request<DescribeRequest>,
+    ) -> Result<tonic::Response<DescribeReply>, tonic::Status> {
+        let jti = self.observe(&request).await?;
+        Ok(tonic::Response::new(DescribeReply {
+            version: jti,
+            ..DescribeReply::default()
+        }))
+    }
+
+    type PingStreamStream =
+        std::pin::Pin<Box<dyn futures::Stream<Item = Result<PingReply, tonic::Status>> + Send>>;
+
+    async fn ping_stream(
+        &self,
+        request: Request<tonic::Streaming<PingRequest>>,
+    ) -> Result<tonic::Response<Self::PingStreamStream>, tonic::Status> {
+        use futures::TryStreamExt;
+        let replies = request.into_inner().map_ok(|_| PingReply {});
+        Ok(tonic::Response::new(Box::pin(replies)))
+    }
+}
+
+struct WireServer {
+    destination: super::client::Destination,
+    incoming: mpsc::UnboundedSender<DuplexStream>,
+    observations: mpsc::UnboundedReceiver<Observation>,
+    fail_dial: Arc<AtomicBool>,
+    pause: Arc<Mutex<Option<Arc<TestGate>>>>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl WireServer {
+    fn start(fixture: &Fixture, audience: ServiceResource) -> Self {
+        use futures::StreamExt;
+        let roots = fixture.trust.roots().clone();
+        let leaf = make_leaf(
+            &fixture.ca,
+            CredentialKind::Node,
+            "control",
+            INSTANCE,
+            ASSIGNMENT,
+            false,
+        );
+        let tls = server_tls(Arc::new(SingleCertAndKey::from(leaf)), roots.clone()).unwrap();
+        let accept = TlsAcceptor::from(tls);
+        let (incoming, rx) = mpsc::unbounded_channel();
+        let (observations, seen) = mpsc::unbounded_channel();
+        let pause = Arc::new(Mutex::default());
+        let node = WireNode {
+            keys: fixture.keys.clone(),
+            audience,
+            observations,
+            pause: pause.clone(),
+        };
+        let streams = futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|stream| (stream, rx))
+        })
+        .then(move |stream| {
+            let accept = accept.clone();
+            async move { accept.accept(stream).await }
+        });
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(NodeServer::new(node))
+                .serve_with_incoming(streams)
+                .await
+                .unwrap();
+        });
+        Self {
+            destination: super::client::Destination {
+                endpoint: FabricEndpoint {
+                    address: "127.0.0.1:1234".into(),
+                    node_id: NODE.into(),
+                },
+                roots,
+                server_kind: CredentialKind::Node,
+            },
+            incoming,
+            observations: seen,
+            fail_dial: Arc::new(AtomicBool::new(false)),
+            pause,
+            server,
+        }
+    }
+
+    async fn bind(
+        &self,
+        manager: &Arc<ServiceTokenManager>,
+        audience: ServiceResource,
+    ) -> ServiceChannel {
+        let incoming = self.incoming.clone();
+        let fail_dial = self.fail_dial.clone();
+        manager
+            .bind_with(audience, self.destination.clone(), move || {
+                std::future::ready(if fail_dial.load(Ordering::Relaxed) {
+                    Err(std::io::Error::other("dial failed"))
+                } else {
+                    let (client, server) = duplex(32 * 1024);
+                    incoming.send(server).unwrap();
+                    Ok(client)
+                })
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn observed(&mut self) -> Observation {
+        self.observations.recv().await.unwrap()
+    }
+}
+
+impl Drop for WireServer {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
 struct Exchange {
     signing: Keys,
     principal: Principal,
     calls: AtomicUsize,
     offline: AtomicBool,
+    lead_seconds: AtomicI64,
 }
 
 #[async_trait]
@@ -1071,7 +1526,7 @@ impl TokenExchange for Exchange {
         if self.offline.load(Ordering::Relaxed) {
             return Err(ServiceAuthError::Unavailable);
         }
-        let claims = Claims::certificate_bound(
+        let mut claims = Claims::certificate_bound(
             ISSUER,
             &self.principal,
             audience,
@@ -1079,18 +1534,37 @@ impl TokenExchange for Exchange {
             credential.leaf().as_ref(),
         )
         .unwrap();
+        let lead = self.lead_seconds.load(Ordering::Relaxed);
+        claims.iat += lead;
+        claims.nbf += lead;
+        claims.exp += lead;
         Ok(cv_token::mint(&self.signing, &claims, TokenType::Access).unwrap())
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn token_refresh_coalesces_and_rollover_pairs_the_new_leaf_and_channel() {
-    let fixture = Fixture::new().await;
+fn token_manager(
+    fixture: &Fixture,
+    exchange: &Arc<Exchange>,
+    credential: Arc<ServiceCredential>,
+) -> Arc<ServiceTokenManager> {
+    Arc::new(
+        ServiceTokenManager::new(
+            fixture.keys.clone(),
+            exchange.clone(),
+            CLIENT.into(),
+            credential,
+        )
+        .unwrap(),
+    )
+}
+
+fn token_exchange(fixture: &Fixture) -> Arc<Exchange> {
     let exchange = Arc::new(Exchange {
         signing: signing_key(),
         principal: fixture.principal.clone(),
         calls: AtomicUsize::new(0),
         offline: AtomicBool::new(false),
+        lead_seconds: AtomicI64::new(0),
     });
     fixture
         .source
@@ -1098,49 +1572,52 @@ async fn token_refresh_coalesces_and_rollover_pairs_the_new_leaf_and_channel() {
         .lock()
         .unwrap()
         .extend(exchange.signing.verification_keys().unwrap());
-    let manager = Arc::new(
-        ServiceTokenManager::new(
-            fixture.keys.clone(),
-            exchange.clone(),
-            CLIENT.into(),
-            fixture.credential.clone(),
-        )
-        .unwrap(),
-    );
-    let connect =
-        |credential: Arc<ServiceCredential>| async move { Ok(credential.thumbprint().to_owned()) };
-    let (a, b) = tokio::join!(
-        manager.bind(AUDIENCE, connect),
-        manager.bind(AUDIENCE, connect)
-    );
-    let (a, b) = (a.unwrap(), b.unwrap());
-    assert_eq!(exchange.calls.load(Ordering::Relaxed), 1);
-    let registry = manager
-        .bind(ServiceResource::Registry, connect)
-        .await
-        .unwrap();
-    let (_, request) = registry.request(Request::new(())).await.unwrap();
-    let token = request
-        .metadata()
-        .get("authorization")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .strip_prefix("Bearer ")
-        .unwrap();
-    fixture
-        .keys
-        .verify(token, ServiceResource::Registry, NODE, &fixture.leaf)
-        .await
-        .unwrap();
-    assert_eq!(exchange.calls.load(Ordering::Relaxed), 1);
+    exchange
+}
+
+async fn advance_for_refresh() {
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(440)).await;
     tokio::time::sleep(Duration::from_millis(1)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn token_refresh_coalesces_and_rollover_pairs_the_new_leaf_and_channel() {
+    let fixture = Fixture::new().await;
+    let exchange = token_exchange(&fixture);
+    let manager = token_manager(&fixture, &exchange, fixture.credential.clone());
+    let mut wire = WireServer::start(&fixture, AUDIENCE);
+    let (a, b) = tokio::join!(wire.bind(&manager, AUDIENCE), wire.bind(&manager, AUDIENCE));
+    let (mut client, mut other) = (NodeClient::new(a.clone()), NodeClient::new(b));
+    assert_eq!(exchange.calls.load(Ordering::Relaxed), 1);
+    let mut registry = WireServer::start(&fixture, ServiceResource::Registry);
+    NodeClient::new(registry.bind(&manager, ServiceResource::Registry).await)
+        .describe(DescribeRequest {})
+        .await
+        .unwrap();
+    let registry_observation = registry.observed().await;
+    assert_eq!(registry_observation.leaf, fixture.leaf);
+    fixture
+        .keys
+        .verify(
+            &registry_observation.token,
+            ServiceResource::Registry,
+            NODE,
+            &fixture.leaf,
+        )
+        .await
+        .unwrap();
+    assert_eq!(exchange.calls.load(Ordering::Relaxed), 1);
+    advance_for_refresh().await;
     assert_eq!(exchange.calls.load(Ordering::Relaxed), 2);
-    let (first, second) = tokio::join!(a.request(Request::new(())), b.request(Request::new(())));
+    let (first, second) = tokio::join!(
+        client.describe(DescribeRequest {}),
+        other.describe(DescribeRequest {})
+    );
     first.unwrap();
     second.unwrap();
+    assert_eq!(wire.observed().await.leaf, fixture.leaf);
+    assert_eq!(wire.observed().await.leaf, fixture.leaf);
     assert_eq!(exchange.calls.load(Ordering::Relaxed), 2);
 
     let certified = make_leaf(
@@ -1153,65 +1630,87 @@ async fn token_refresh_coalesces_and_rollover_pairs_the_new_leaf_and_channel() {
     );
     let leaf = certified.cert[0].clone();
     let replacement = Arc::new(ServiceCredential::new(certified).unwrap());
-    let replacement_manager = Arc::new(
-        ServiceTokenManager::new(
-            fixture.keys.clone(),
-            exchange.clone(),
-            CLIENT.into(),
-            replacement.clone(),
-        )
-        .unwrap(),
-    );
-    let mut next = a;
-    let failed = next
-        .renew(&replacement_manager, |_| async {
-            Err(ServiceAuthError::Unavailable)
-        })
-        .await;
-    assert_eq!(failed.unwrap_err(), ServiceAuthError::Unavailable);
+    let replacement_manager = token_manager(&fixture, &exchange, replacement);
+    wire.fail_dial.store(true, Ordering::Relaxed);
     assert_eq!(
-        next.request(Request::new(())).await.unwrap().0,
-        fixture.credential.thumbprint()
+        a.renew(&replacement_manager).await.unwrap_err(),
+        ServiceAuthError::Unavailable
     );
-    next.renew(&replacement_manager, connect).await.unwrap();
-    drop((b, registry, manager));
-    let (label, next_request) = next.request(Request::new(())).await.unwrap();
-    assert_eq!(label, replacement.thumbprint());
-    let next_token = next_request
-        .metadata()
-        .get("authorization")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .strip_prefix("Bearer ")
-        .unwrap();
+    client.describe(DescribeRequest {}).await.unwrap();
+    assert_eq!(wire.observed().await.leaf, fixture.leaf);
+    wire.fail_dial.store(false, Ordering::Relaxed);
+
+    // Keep an RPC on the original TLS connection while a clone renews.
+    let gate = Arc::new(TestGate::default());
+    *wire.pause.lock().unwrap() = Some(gate.clone());
+    let mut inflight = Box::pin(client.describe(DescribeRequest {}));
+    tokio::select! {
+        result = &mut inflight => panic!("call ran past the gate: {result:?}"),
+        _ = gate.captured.notified() => {}
+    }
+    a.renew(&replacement_manager).await.unwrap();
+    let mut clone = NodeClient::new(a.clone());
+    clone.describe(DescribeRequest {}).await.unwrap();
+    let renewed = wire.observed().await;
+    assert_eq!(renewed.leaf, leaf);
     fixture
         .keys
-        .verify(next_token, AUDIENCE, NODE, &leaf)
+        .verify(&renewed.token, AUDIENCE, NODE, &leaf)
         .await
         .unwrap();
     assert_eq!(
         fixture
             .keys
-            .verify(next_token, AUDIENCE, NODE, &fixture.leaf)
+            .verify(&renewed.token, AUDIENCE, NODE, &fixture.leaf)
             .await
             .unwrap_err(),
         ServiceAuthError::InvalidCredentials
     );
+    gate.release.notify_one();
+    inflight.await.unwrap();
+    assert_eq!(wire.observed().await.leaf, fixture.leaf);
+    client.describe(DescribeRequest {}).await.unwrap();
+    assert_eq!(wire.observed().await.leaf, leaf);
+    drop((other, registry, manager));
     assert_eq!(exchange.calls.load(Ordering::Relaxed), 3);
 
     exchange.offline.store(true, Ordering::Relaxed);
-    tokio::task::yield_now().await;
-    tokio::time::advance(Duration::from_secs(440)).await;
-    tokio::time::sleep(Duration::from_millis(1)).await;
-    next.request(Request::new(())).await.unwrap();
-    next.request(Request::new(())).await.unwrap();
+    advance_for_refresh().await;
+    client.describe(DescribeRequest {}).await.unwrap();
+    client.describe(DescribeRequest {}).await.unwrap();
     assert_eq!(exchange.calls.load(Ordering::Relaxed), 4);
     tokio::time::advance(Duration::from_secs(160)).await;
     assert_eq!(
-        next.request(Request::new(())).await.unwrap_err(),
-        ServiceAuthError::Unavailable
+        client
+            .describe(DescribeRequest {})
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unavailable
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn refresh_within_issuer_clock_skew_preserves_current_token_and_retries() {
+    let fixture = Fixture::new().await;
+    let exchange = token_exchange(&fixture);
+    let manager = token_manager(&fixture, &exchange, fixture.credential.clone());
+    let mut wire = WireServer::start(&fixture, AUDIENCE);
+    let mut client = NodeClient::new(wire.bind(&manager, AUDIENCE).await);
+    client.describe(DescribeRequest {}).await.unwrap();
+    let initial = wire.observed().await;
+    exchange.lead_seconds.store(5, Ordering::Relaxed);
+    advance_for_refresh().await;
+    assert_eq!(exchange.calls.load(Ordering::Relaxed), 2);
+    client.describe(DescribeRequest {}).await.unwrap();
+    assert_eq!(wire.observed().await.token, initial.token);
+    exchange.lead_seconds.store(0, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(501)).await;
+    assert_eq!(exchange.calls.load(Ordering::Relaxed), 3);
+    client.describe(DescribeRequest {}).await.unwrap();
+    let renewed = wire.observed().await;
+    assert_eq!(renewed.leaf, initial.leaf);
+    assert_ne!(renewed.token, initial.token);
 }
 
 #[test]
