@@ -4,14 +4,20 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, DirBuilder, OpenOptions},
     io::{self, Write},
-    os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{
+        symlink, DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+    },
     path::{Component, Path, PathBuf},
+    process::Command,
 };
 
 use sha2::{Digest, Sha256};
 
 use crate::{
-    nvmet::{Namespace, NvmetConfig, Port, SecretRef, Subsystem},
+    nvmet::{
+        valid_nqn, Geometry, HostNqn, Namespace, NamespaceBacking, NvmetConfig, Port, SecretRef,
+        Subsystem,
+    },
     state::{AclDigest, Lifecycle, State, SubsystemRecord},
     StorageError,
 };
@@ -19,6 +25,14 @@ use crate::{
 /// Retrieves a DH-HMAC-CHAP key value for the duration of an apply.
 pub trait SecretSource {
     fn resolve(&self, reference: &SecretRef) -> Option<String>;
+
+    /// Stage the assigned PSKs for this port and confirm kernel TLS readiness.
+    /// The provider binds the PSK set to every assigned host/target pair on the
+    /// port and makes it available in the kernel target keyring. A provider
+    /// that only resolves DH-HMAC-CHAP keys has no TLS provisioning capability.
+    fn prepare_tls(&self, _reference: &SecretRef, _port: &Port, _hosts: &[&HostNqn]) -> bool {
+        false
+    }
 }
 
 impl<F: Fn(&SecretRef) -> Option<String>> SecretSource for F {
@@ -39,7 +53,8 @@ pub enum ApplyOperation {
     Rmdir(PathBuf),
 }
 
-/// A fence whose completion was made durable during this apply.
+/// A drained generation. Only [verify_fence] attests a currently closed,
+/// empty-ACL export. Apply may drain a target and then restore authorized access.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppliedFence {
     pub nqn: String,
@@ -80,13 +95,43 @@ pub fn apply(
     secrets: &dyn SecretSource,
 ) -> Result<ApplyReport, StorageError> {
     desired.validate()?;
-    let root = io_at("resolve root", root, root.canonicalize())?;
-    let mut applier = Applier {
-        root,
-        fs: &RealConfigFs,
-        report: ApplyReport::default(),
-    };
+    apply_checked(root, state_dir, desired, secrets, verify_device, true)
+}
+
+#[cfg(test)]
+pub(crate) fn apply_fixture(
+    root: &Path,
+    state_dir: &Path,
+    desired: &NvmetConfig,
+    secrets: &dyn SecretSource,
+) -> Result<ApplyReport, StorageError> {
+    desired.validate_structure()?;
+    apply_checked(root, state_dir, desired, secrets, |_| Ok(()), false)
+}
+
+#[cfg(test)]
+pub(crate) fn apply_fixture_authenticated(
+    root: &Path,
+    state_dir: &Path,
+    desired: &NvmetConfig,
+    secrets: &dyn SecretSource,
+    probe_device: fn(&Namespace) -> Result<(), StorageError>,
+) -> Result<ApplyReport, StorageError> {
+    desired.validate()?;
+    apply_checked(root, state_dir, desired, secrets, probe_device, true)
+}
+
+fn apply_checked(
+    root: &Path,
+    state_dir: &Path,
+    desired: &NvmetConfig,
+    secrets: &dyn SecretSource,
+    probe_device: fn(&Namespace) -> Result<(), StorageError>,
+    authenticated: bool,
+) -> Result<ApplyReport, StorageError> {
+    let mut applier = Applier::new(root)?;
     let mut state = State::open(state_dir)?;
+    let empty_acl = empty_acl_digest();
 
     let desired_subsystems: BTreeMap<_, _> = desired
         .subsystems
@@ -101,7 +146,7 @@ pub fn apply(
         .subsystems
         .iter()
         .flat_map(|sub| &sub.hosts)
-        .map(|host| (host.nqn.as_str(), host.dhchap_key.as_ref()))
+        .map(|host| (host.nqn.as_str(), host))
         .collect();
     let desired_ports: BTreeMap<_, _> = desired
         .ports
@@ -147,22 +192,63 @@ pub fn apply(
             if subsystem.fence_generation < minimum {
                 return Err(StorageError::StaleGeneration(nqn.into()));
             }
-            if subsystem.fence_generation == minimum && record.acl_digest != Some(acl_digests[nqn])
+            if subsystem.fence_generation == minimum
+                && (matches!(record.lifecycle, Lifecycle::Retired)
+                    || record.acl_digest != Some(acl_digests[nqn]))
             {
                 return Err(StorageError::FencingGenerationReuse(nqn.into()));
+            }
+            if authenticated
+                && !subsystem.hosts.is_empty()
+                && (matches!(record.lifecycle, Lifecycle::Retired)
+                    || record.acl_digest != Some(acl_digests[nqn]))
+            {
+                if record.pending_generation.is_some() || record.acl_digest != Some(empty_acl) {
+                    return Err(StorageError::FenceRequired(nqn.into()));
+                }
+                applier.check_closed(nqn)?;
+            }
+        }
+        for ns in subsystem
+            .namespaces
+            .iter()
+            .filter(|ns| !ns.disk_uid.is_nil())
+        {
+            if state.subsystems.iter().any(|(record_nqn, record)| {
+                record
+                    .disk_uid
+                    .is_some_and(|uid| (record_nqn == nqn) != (uid == ns.disk_uid))
+            }) {
+                return Err(StorageError::Invalid("disk namespace identity changed"));
+            }
+            if ns.enabled && !subsystem.hosts.is_empty() {
+                if let Some(previous) = state.subsystems.get(nqn).and_then(|rec| rec.geometry) {
+                    applier.validate_geometry_change(nqn, ns, previous, owned.contains(nqn))?;
+                }
             }
         }
     }
     applier.protect_hosts()?;
-    let recorded_count = state.subsystems.len();
-    // Configfs is rebuilt after reboot. Keep the generation floor for a
-    // desired subsystem while its directory is absent, until it is recreated.
-    state
-        .subsystems
-        .retain(|nqn, _| owned.contains(nqn) || desired_subsystems.contains_key(nqn.as_str()));
-    records_changed |= state.subsystems.len() != recorded_count;
+    for (nqn, record) in &mut state.subsystems {
+        if !owned.contains(nqn)
+            && !desired_subsystems.contains_key(nqn.as_str())
+            && !matches!(record.lifecycle, Lifecycle::Retired)
+            && !foreign.contains(nqn)
+        {
+            applier.check_closed(nqn)?;
+            retire(record, empty_acl);
+            records_changed = true;
+        }
+    }
     let foreign_hosts = applier.foreign_hosts(&foreign)?;
-    let reset_hosts = applier.hosts_to_reset(&desired_hosts, &foreign_hosts)?;
+    let mut staged_hosts = BTreeMap::new();
+    let reset_hosts = applier.hosts_to_reset(
+        &desired_hosts,
+        &foreign_hosts,
+        secrets,
+        authenticated,
+        &mut staged_hosts,
+    )?;
 
     let mut fences = Vec::new();
     let mut revoked_links = Vec::new();
@@ -178,16 +264,26 @@ pub fn apply(
             .join(nqn)
             .join("attr_allow_any_host");
         let open = applier.read(&attr)?.as_deref() == Some("1");
+        let force_closed = wanted.is_some_and(|sub| sub.hosts.is_empty())
+            && record.pending_generation.is_none()
+            && generation == record.generation
+            && !applier.closed(nqn)?;
+
         if record.pending_generation.is_some()
             || generation > record.generation
             || open
+            || force_closed
             || !revoked.is_empty()
             || retiring
         {
             record.pending_generation = Some(generation);
             // Retirement invalidates the previous ACL. A newer request to
             // recreate the subsystem binds its own generation for recovery.
-            record.acl_digest = acl_digests.get(nqn.as_str()).copied();
+            if let Some(digest) = acl_digests.get(nqn.as_str()) {
+                record.acl_digest = Some(*digest);
+            } else if record.acl_digest != Some(empty_acl) {
+                record.acl_digest = None;
+            }
             fences.push(AppliedFence {
                 nqn: nqn.clone(),
                 generation,
@@ -212,43 +308,94 @@ pub fn apply(
 
     let fenced: BTreeSet<_> = fences.iter().map(|fence| fence.nqn.as_str()).collect();
     applier.detach_fenced_ports(&fenced)?;
-    let ports = applier.plan_ports(&desired_ports, &owned)?;
+    let tls_unavailable: BTreeSet<_> = desired_ports
+        .iter()
+        .filter_map(|(id, port)| {
+            let reference = port.tls_psks.as_ref()?;
+            let hosts: Vec<_> = port
+                .subsystems
+                .iter()
+                .flat_map(|nqn| &desired_subsystems[nqn.as_str()].hosts)
+                .collect();
+            (!hosts.is_empty() && !secrets.prepare_tls(reference, port, &hosts))
+                .then_some(id.as_str())
+        })
+        .collect();
+    let ports = applier.plan_ports(
+        &desired_ports,
+        &owned,
+        &desired_subsystems,
+        &tls_unavailable,
+    )?;
     for path in ports.unlinks {
         applier.unlink(&path)?;
     }
     let obsolete_namespaces =
-        applier.disable_namespaces(&owned, &desired_subsystems, &fenced, &removing)?;
+        applier.disable_namespaces(&owned, &desired_subsystems, &fenced, &removing, &state)?;
     for path in obsolete_namespaces.into_iter().chain(ports.obsolete_ana) {
         applier.rmdir(&path)?;
+    }
+    for fence in &fences {
+        if desired_subsystems
+            .get(fence.nqn.as_str())
+            .is_none_or(|sub| sub.hosts.is_empty())
+        {
+            applier.check_closed(&fence.nqn)?;
+        }
     }
     for nqn in &removing {
         applier.rmdir(&Path::new("subsystems").join(nqn))?;
         owned.remove(nqn);
-        state.subsystems.remove(nqn);
-        if let Some(subsystem) = desired_subsystems.get(nqn.as_str()) {
-            // A newer desired configuration wants the same NQN again.
-            // Replace the retired ownership record with a fresh reservation.
-            state.subsystems.insert(
-                nqn.clone(),
-                SubsystemRecord::creating(subsystem.fence_generation, acl_digests[nqn.as_str()]),
-            );
-        }
     }
     if !fences.is_empty() {
         for fence in &fences {
-            if let Some(record) = state.subsystems.get_mut(&fence.nqn) {
-                record.generation = fence.generation;
-                record.pending_generation = None;
+            let record = state.subsystems.get_mut(&fence.nqn).unwrap();
+            record.generation = fence.generation;
+            record.pending_generation = None;
+            if removing.contains(&fence.nqn) {
+                if desired_subsystems.contains_key(fence.nqn.as_str()) {
+                    record.lifecycle = Lifecycle::Creating;
+                } else {
+                    retire(record, empty_acl);
+                }
             }
         }
         state.save()?;
         applier.report.fences = fences;
     }
+    if !tls_unavailable.is_empty() {
+        return Err(StorageError::Secret);
+    }
+    for subsystem in desired_subsystems
+        .values()
+        .filter(|sub| !sub.hosts.is_empty())
+    {
+        for namespace in subsystem.namespaces.iter().filter(|ns| ns.enabled) {
+            if let Err(error) = probe_device(namespace) {
+                if owned.contains(&subsystem.nqn) {
+                    applier.detach_fenced_ports(&[subsystem.nqn.as_str()].into())?;
+                    let ns_dir = Path::new("subsystems")
+                        .join(&subsystem.nqn)
+                        .join("namespaces");
+                    for id in applier.directories(&ns_dir)? {
+                        applier.set(&ns_dir.join(id).join("enable"), "0")?;
+                    }
+                }
+                return Err(error);
+            }
+        }
+    }
     for name in reset_hosts {
         applier.rmdir(&Path::new("hosts").join(name))?;
     }
 
-    applier.configure_hosts(desired_hosts, &foreign_hosts, secrets)?;
+    applier.configure_hosts(
+        desired_hosts,
+        &foreign_hosts,
+        secrets,
+        authenticated,
+        staged_hosts,
+    )?;
     // All outgoing links are gone. Demote retained paths before promoting
     // any other existing ANA group.
     for (_, attr, value) in ports.ana_updates {
@@ -269,10 +416,61 @@ pub fn apply(
     for (id, port) in desired_ports {
         let links = Path::new("ports").join(id).join("subsystems");
         for nqn in &port.subsystems {
+            if desired_subsystems[nqn.as_str()].hosts.is_empty() {
+                continue;
+            }
             applier.link(&Path::new("subsystems").join(nqn), &links.join(nqn))?;
         }
     }
     Ok(applier.report)
+}
+
+/// Confirms that an exact, completed empty-ACL generation still agrees
+/// with configfs. The same state lock excludes concurrent reconciles.
+pub fn verify_fence(
+    root: &Path,
+    state_dir: &Path,
+    nqn: &str,
+    generation: u64,
+) -> Result<AppliedFence, StorageError> {
+    if !valid_nqn(nqn) {
+        return Err(StorageError::Invalid("invalid subsystem NQN"));
+    }
+    let applier = Applier::new(root)?;
+    let state = State::open(state_dir)?;
+    let record = state
+        .subsystems
+        .get(nqn)
+        .filter(|record| {
+            record.generation == generation
+                && record.pending_generation.is_none()
+                && record.acl_digest == Some(empty_acl_digest())
+        })
+        .ok_or(StorageError::UnverifiedFence)?;
+    if let Some(meta) = applier.subsystem_metadata_if_present(nqn)? {
+        if !matches!(record.lifecycle, Lifecycle::Owned { .. }) || !record.lifecycle.owns(&meta) {
+            return Err(StorageError::UnverifiedFence);
+        }
+    }
+    applier.check_closed(nqn)?;
+    Ok(AppliedFence {
+        nqn: nqn.into(),
+        generation,
+    })
+}
+
+fn empty_acl_digest() -> AclDigest {
+    Sha256::digest([]).into()
+}
+
+fn retire(record: &mut SubsystemRecord, empty_acl: AclDigest) {
+    let completed_empty = record.acl_digest == Some(empty_acl);
+    record.lifecycle = Lifecycle::Retired;
+    record.generation = record
+        .pending_generation
+        .take()
+        .unwrap_or(record.generation);
+    record.acl_digest = completed_empty.then_some(empty_acl);
 }
 
 fn acl_digest(subsystem: &Subsystem) -> AclDigest {
@@ -301,6 +499,72 @@ struct Applier<'a> {
 }
 
 impl Applier<'_> {
+    fn new(root: &Path) -> Result<Self, StorageError> {
+        let root = io_at("resolve root", root, root.canonicalize())?;
+        if !root.is_dir() {
+            return Err(StorageError::Invalid("nvmet root must be a directory"));
+        }
+        Ok(Self {
+            root,
+            fs: &RealConfigFs,
+            report: ApplyReport::default(),
+        })
+    }
+
+    fn subsystem_metadata_if_present(
+        &self,
+        nqn: &str,
+    ) -> Result<Option<fs::Metadata>, StorageError> {
+        let path = Path::new("subsystems").join(nqn);
+        match fs::symlink_metadata(self.root.join(&path)) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => io_at("inspect subsystem", &path, Err(error)),
+        }
+    }
+
+    fn check_closed(&self, nqn: &str) -> Result<(), StorageError> {
+        if !self.closed(nqn)? {
+            return Err(StorageError::UnverifiedFence);
+        }
+        Ok(())
+    }
+
+    fn closed(&self, nqn: &str) -> Result<bool, StorageError> {
+        let dir = Path::new("subsystems").join(nqn);
+        if self.subsystem_metadata_if_present(nqn)?.is_some()
+            && (self.read(&dir.join("attr_allow_any_host"))?.as_deref() != Some("0")
+                || !self.links(&dir.join("allowed_hosts"))?.is_empty())
+        {
+            return Ok(false);
+        }
+        if !self.port_links(nqn)?.is_empty() {
+            return Ok(false);
+        }
+        let namespaces = dir.join("namespaces");
+        for ns in self.directories(&namespaces)? {
+            if self.read(&namespaces.join(ns).join("enable"))?.as_deref() != Some("0") {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn port_links(&self, nqn: &str) -> Result<Vec<PathBuf>, StorageError> {
+        let mut links = Vec::new();
+        for id in self.directories(Path::new("ports"))? {
+            let dir = Path::new("ports").join(id).join("subsystems");
+            for (name, target) in self.links(&dir)? {
+                if name == nqn
+                    || self.link_name(&dir, &target, "subsystems").as_deref() == Some(nqn)
+                {
+                    links.push(dir.join(name));
+                }
+            }
+        }
+        Ok(links)
+    }
+
     fn subsystem_metadata(&self, nqn: &str) -> Result<fs::Metadata, StorageError> {
         let path = Path::new("subsystems").join(nqn);
         io_at(
@@ -342,24 +606,36 @@ impl Applier<'_> {
 
     fn hosts_to_reset<'a>(
         &self,
-        desired_hosts: &BTreeMap<&'a str, Option<&SecretRef>>,
+        desired_hosts: &BTreeMap<&'a str, &HostNqn>,
         foreign_hosts: &BTreeSet<String>,
+        secrets: &dyn SecretSource,
+        authenticated: bool,
+        staged: &mut BTreeMap<&'a str, Result<HostKeys, StorageError>>,
     ) -> Result<BTreeSet<&'a str>, StorageError> {
         let mut reset_hosts = BTreeSet::new();
-        if desired_hosts.is_empty() {
-            return Ok(reset_hosts);
-        }
         let existing: BTreeSet<_> = self.directories(Path::new("hosts"))?.into_iter().collect();
-        for (&name, key) in desired_hosts {
-            let path = Path::new("hosts").join(name);
-            if key.is_none()
-                && existing.contains(name)
-                && self
-                    .read(&path.join("dhchap_key"))?
-                    .is_some_and(|key| !key.is_empty() && key != "(null)")
-            {
+        for (&name, host) in desired_hosts {
+            if !existing.contains(name) {
+                continue;
+            }
+            let dir = Path::new("hosts").join(name);
+            let reset = if authenticated {
+                let keys = host_keys(host, secrets, true);
+                let changed = match &keys {
+                    Ok(keys) => !self.host_keys_match(&dir, keys)?,
+                    Err(_) => true,
+                };
+                staged.insert(name, keys);
+                changed
+            } else {
+                host.dhchap_key.is_none()
+                    && self
+                        .read(&dir.join("dhchap_key"))?
+                        .is_some_and(|key| !key.is_empty() && key != "(null)")
+            };
+            if reset {
                 if foreign_hosts.contains(name) {
-                    return Err(StorageError::Shared(path));
+                    return Err(StorageError::Shared(dir));
                 }
                 reset_hosts.insert(name);
             }
@@ -367,10 +643,24 @@ impl Applier<'_> {
         Ok(reset_hosts)
     }
 
+    fn host_keys_match(&self, dir: &Path, keys: &HostKeys) -> Result<bool, StorageError> {
+        for (name, key) in keys
+            .iter()
+            .filter_map(|(name, key)| Some((name, key.as_ref()?)))
+        {
+            if self.read(&dir.join(name))?.as_deref() != Some(key) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn plan_ports(
         &self,
         desired_ports: &BTreeMap<String, &Port>,
         owned: &BTreeSet<String>,
+        subsystems: &BTreeMap<&str, &Subsystem>,
+        tls_unavailable: &BTreeSet<&str>,
     ) -> Result<PortChanges, StorageError> {
         let mut changes = PortChanges::default();
         for id in self.directories(Path::new("ports"))? {
@@ -387,6 +677,11 @@ impl Applier<'_> {
             if let Some(port) = port {
                 for (name, value) in port.address_attrs() {
                     address_changed |= self.read(&dir.join(name))?.as_deref() != Some(&value);
+                }
+                let security = self.port_security(&dir)?;
+                address_changed |= !security.matches(port.tls_psks.is_some());
+                if tls_unavailable.contains(id.as_str()) {
+                    address_changed = true;
                 }
                 if foreign && address_changed {
                     return Err(StorageError::Shared(dir));
@@ -426,6 +721,9 @@ impl Applier<'_> {
                 if owned.contains(&nqn)
                     && (name != nqn
                         || address_changed
+                        || subsystems
+                            .get(nqn.as_str())
+                            .is_none_or(|sub| sub.hosts.is_empty())
                         || !port.is_some_and(|port| port.subsystems.contains(&nqn)))
                 {
                     changes.unlinks.push(links.join(name));
@@ -442,15 +740,34 @@ impl Applier<'_> {
         if fenced.is_empty() {
             return Ok(());
         }
-        for id in self.directories(Path::new("ports"))? {
-            let dir = Path::new("ports").join(id).join("subsystems");
-            for (name, target) in self.links(&dir)? {
-                if self
-                    .link_name(&dir, &target, "subsystems")
-                    .is_some_and(|nqn| fenced.contains(nqn.as_str()))
-                {
-                    self.unlink(&dir.join(name))?;
-                }
+        for nqn in fenced {
+            for link in self.port_links(nqn)? {
+                self.unlink(&link)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_geometry_change(
+        &self,
+        nqn: &str,
+        ns: &Namespace,
+        previous: Geometry,
+        owned: bool,
+    ) -> Result<(), StorageError> {
+        if ns.geometry.size_bytes < previous.size_bytes {
+            return Err(StorageError::Invalid("NVMe namespace size cannot shrink"));
+        }
+        if ns.geometry.logical_block_size != previous.logical_block_size && owned {
+            let enable = Path::new("subsystems")
+                .join(nqn)
+                .join("namespaces")
+                .join(ns.nsid.to_string())
+                .join("enable");
+            if self.read(&enable)?.as_deref() == Some("1") {
+                return Err(StorageError::Invalid(
+                    "disable the NVMe namespace before changing its logical block size",
+                ));
             }
         }
         Ok(())
@@ -462,6 +779,7 @@ impl Applier<'_> {
         desired_subsystems: &BTreeMap<&str, &Subsystem>,
         fenced: &BTreeSet<&str>,
         removing: &BTreeSet<String>,
+        state: &State,
     ) -> Result<Vec<PathBuf>, StorageError> {
         let mut obsolete = Vec::new();
         for nqn in owned_subsystems {
@@ -475,14 +793,24 @@ impl Applier<'_> {
                     .and_then(|sub| sub.namespaces.iter().find(|ns| ns.nsid.to_string() == id));
                 let disable = fenced.contains(nqn.as_str())
                     || match ns {
-                        Some(ns) if ns.enabled => {
+                        Some(ns)
+                            if ns.enabled && subsystem.is_some_and(|sub| !sub.hosts.is_empty()) =>
+                        {
                             self.read(&path.join("device_path"))?.as_deref()
                                 != ns.device_path.to_str()
+                                || (!ns.disk_uid.is_nil()
+                                    && (state.subsystems[nqn].geometry.is_none()
+                                        || self.read(&path.join("device_uuid"))?.as_deref()
+                                            != Some(&ns.disk_uid.to_string())))
                         }
                         _ => true,
                     };
                 if disable && self.read(&path.join("enable"))?.as_deref() == Some("1") {
-                    self.write(&path.join("enable"), "0")?;
+                    let enable = path.join("enable");
+                    self.write(&enable, "0")?;
+                    if self.read(&enable)?.as_deref() != Some("0") {
+                        return Err(StorageError::Invalid("NVMe namespace did not disable"));
+                    }
                 }
                 if ns.is_none() {
                     obsolete.push(path);
@@ -494,23 +822,21 @@ impl Applier<'_> {
 
     fn configure_hosts(
         &mut self,
-        desired_hosts: BTreeMap<&str, Option<&SecretRef>>,
+        desired_hosts: BTreeMap<&str, &HostNqn>,
         foreign_hosts: &BTreeSet<String>,
         secrets: &dyn SecretSource,
+        authenticated: bool,
+        mut staged: BTreeMap<&str, Result<HostKeys, StorageError>>,
     ) -> Result<(), StorageError> {
-        for (name, reference) in desired_hosts {
+        for (name, host) in desired_hosts {
             let dir = Path::new("hosts").join(name);
             self.mkdir(&dir)?;
-            if let Some(reference) = reference {
-                let secret = secrets.resolve(reference).ok_or(StorageError::Secret)?;
-                if secret.is_empty()
-                    || secret
-                        .chars()
-                        .any(|ch| ch.is_whitespace() || ch.is_control())
-                {
-                    return Err(StorageError::Secret);
-                }
-                let attr = dir.join("dhchap_key");
+            let keys = staged
+                .remove(name)
+                .unwrap_or_else(|| host_keys(host, secrets, authenticated))?;
+            for (name_attr, secret) in keys {
+                let Some(secret) = secret else { continue };
+                let attr = dir.join(name_attr);
                 if foreign_hosts.contains(name) {
                     if self.read(&attr)?.as_deref() != Some(secret.as_str()) {
                         return Err(StorageError::Shared(attr));
@@ -527,9 +853,11 @@ impl Applier<'_> {
                         .push(ApplyOperation::ProtectAttr(attr.clone()));
                 }
                 self.set(&attr, &secret)?;
+                if authenticated && self.read(&attr)?.as_deref() != Some(secret.as_str()) {
+                    return Err(StorageError::Secret);
+                }
             }
         }
-
         Ok(())
     }
 
@@ -553,6 +881,33 @@ impl Applier<'_> {
         Ok(())
     }
 
+    fn port_security(&self, dir: &Path) -> Result<PortSecurity, StorageError> {
+        Ok(PortSecurity {
+            tsas: self.read(&dir.join("addr_tsas"))?,
+            treq: self.read(&dir.join("addr_treq"))?,
+        })
+    }
+
+    fn configure_port_security(&mut self, dir: &Path, required: bool) -> Result<(), StorageError> {
+        if self.port_security(dir)?.matches(required) {
+            return Ok(());
+        }
+        self.set(
+            &dir.join("addr_tsas"),
+            if required { "tls1.3" } else { "none" },
+        )?;
+        self.set(
+            &dir.join("addr_treq"),
+            if required { "required" } else { "not required" },
+        )?;
+        if !self.port_security(dir)?.matches(required) {
+            return Err(StorageError::Invalid(
+                "kernel port did not accept the requested TLS policy",
+            ));
+        }
+        Ok(())
+    }
+
     fn configure_ports(
         &mut self,
         desired_ports: &BTreeMap<String, &Port>,
@@ -566,6 +921,7 @@ impl Applier<'_> {
             for (attr, value) in port.address_attrs() {
                 self.set(&dir.join(attr), &value)?;
             }
+            self.configure_port_security(&dir, port.tls_psks.is_some())?;
             let groups = dir.join("ana_groups");
             self.mkdir(&groups)?;
             for (id, state) in &port.ana_groups {
@@ -587,12 +943,28 @@ impl Applier<'_> {
         state: &mut State,
     ) -> Result<(), StorageError> {
         let dir = Path::new("subsystems").join(&subsystem.nqn);
+        let identity = subsystem
+            .namespaces
+            .first()
+            .filter(|ns| !ns.disk_uid.is_nil());
+        let record = state
+            .subsystems
+            .entry(subsystem.nqn.clone())
+            .or_insert_with(|| SubsystemRecord::creating(subsystem.fence_generation, acl_digest));
         if !already_owned {
-            state.subsystems.insert(
-                subsystem.nqn.clone(),
-                SubsystemRecord::creating(subsystem.fence_generation, acl_digest),
-            );
+            record.lifecycle = Lifecycle::Creating;
+            record.generation = subsystem.fence_generation;
+            record.pending_generation = None;
+            record.acl_digest = Some(acl_digest);
+        }
+        let identity_changed = identity.is_some() && record.disk_uid.is_none();
+        if let Some(ns) = identity {
+            record.disk_uid = Some(ns.disk_uid);
+        }
+        if !already_owned || identity_changed {
             state.save()?;
+        }
+        if !already_owned {
             if !self.mkdir(&dir)? {
                 return Err(StorageError::UnownedSubsystem(subsystem.nqn.clone()));
             }
@@ -609,17 +981,44 @@ impl Applier<'_> {
         let namespaces = dir.join("namespaces");
         self.mkdir(&namespaces)?;
         for ns in &subsystem.namespaces {
-            self.configure_namespace(&namespaces.join(ns.nsid.to_string()), ns)?;
+            self.configure_namespace(&namespaces.join(ns.nsid.to_string()), ns, subsystem, state)?;
         }
         Ok(())
     }
 
-    fn configure_namespace(&mut self, dir: &Path, ns: &Namespace) -> Result<(), StorageError> {
+    fn configure_namespace(
+        &mut self,
+        dir: &Path,
+        ns: &Namespace,
+        subsystem: &Subsystem,
+        state: &mut State,
+    ) -> Result<(), StorageError> {
         self.mkdir(dir)?;
         // The validated model guarantees a UTF-8 path.
         self.set(&dir.join("device_path"), ns.device_path.to_str().unwrap())?;
         self.set(&dir.join("ana_grpid"), &ns.ana_group.to_string())?;
-        self.set(&dir.join("enable"), if ns.enabled { "1" } else { "0" })
+        if !ns.disk_uid.is_nil() {
+            self.set(&dir.join("device_uuid"), &ns.disk_uid.to_string())?;
+        }
+        let enable = dir.join("enable");
+        if !ns.enabled || subsystem.hosts.is_empty() {
+            return self.set(&enable, "0");
+        }
+
+        let was_enabled = self.read(&enable)?.as_deref() == Some("1");
+        let geometry_changed =
+            !ns.disk_uid.is_nil() && state.subsystems[&subsystem.nqn].geometry != Some(ns.geometry);
+        if geometry_changed {
+            if was_enabled {
+                // The preflight permits only growth with the same block format.
+                self.write(&dir.join("revalidate_size"), "1")?;
+            }
+            // Persist the verified geometry before enabling an offline namespace
+            // so a retry can identify the live block format.
+            state.subsystems.get_mut(&subsystem.nqn).unwrap().geometry = Some(ns.geometry);
+            state.save()?;
+        }
+        self.set(&enable, "1")
     }
 
     fn directories(&self, dir: &Path) -> Result<Vec<String>, StorageError> {
@@ -694,6 +1093,8 @@ impl Applier<'_> {
     }
 
     fn write(&mut self, path: &Path, value: &str) -> Result<(), StorageError> {
+        #[cfg(test)]
+        io_at("write attribute", path, failpoints::check("write", path))?;
         io_at(
             "write attribute",
             path,
@@ -728,6 +1129,8 @@ impl Applier<'_> {
     }
 
     fn unlink(&mut self, path: &Path) -> Result<(), StorageError> {
+        #[cfg(test)]
+        io_at("remove link", path, failpoints::check("unlink", path))?;
         io_at("remove link", path, self.fs.unlink(&self.root.join(path)))?;
         self.report
             .operations
@@ -746,6 +1149,128 @@ impl Applier<'_> {
             .push(ApplyOperation::Rmdir(path.into()));
         Ok(())
     }
+}
+
+type HostKeys = [(&'static str, Option<String>); 2];
+
+fn host_keys(
+    host: &HostNqn,
+    secrets: &dyn SecretSource,
+    authenticated: bool,
+) -> Result<HostKeys, StorageError> {
+    let resolve = |reference: Option<&SecretRef>| {
+        reference
+            .map(|reference| {
+                let value = secrets.resolve(reference).ok_or(StorageError::Secret)?;
+                if value.is_empty()
+                    || value
+                        .chars()
+                        .any(|ch| ch.is_whitespace() || ch.is_control())
+                    || (authenticated && !valid_dhchap_value(&value))
+                {
+                    return Err(StorageError::Secret);
+                }
+                Ok(value)
+            })
+            .transpose()
+    };
+    let initiator = resolve(host.dhchap_key.as_ref())?;
+    let controller = resolve(host.dhchap_ctrl_key.as_ref())?;
+    if authenticated && (initiator.is_none() || controller.is_none() || initiator == controller) {
+        return Err(StorageError::Secret);
+    }
+    Ok([("dhchap_key", initiator), ("dhchap_ctrl_key", controller)])
+}
+
+fn valid_dhchap_value(value: &str) -> bool {
+    let Some((hash, payload)) = value
+        .strip_prefix("DHHC-1:")
+        .and_then(|value| value.strip_suffix(':'))
+        .and_then(|value| value.split_once(':'))
+    else {
+        return false;
+    };
+    matches!(
+        (hash, payload.len()),
+        ("00", 48 | 72 | 92) | ("01", 48) | ("02", 72) | ("03", 92)
+    ) && payload
+        .trim_end_matches('=')
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"+/".contains(&byte))
+        && payload.len() - payload.trim_end_matches('=').len() <= 2
+}
+
+struct PortSecurity {
+    tsas: Option<String>,
+    treq: Option<String>,
+}
+
+impl PortSecurity {
+    fn matches(&self, required: bool) -> bool {
+        if required {
+            self.tsas.as_deref() == Some("tls1.3") && self.treq.as_deref() == Some("required")
+        } else {
+            matches!(self.tsas.as_deref(), None | Some("none"))
+                && matches!(
+                    self.treq.as_deref(),
+                    None | Some("not specified" | "not required")
+                )
+        }
+    }
+}
+
+fn verify_device(ns: &Namespace) -> Result<(), StorageError> {
+    let path = &ns.device_path;
+    let meta = io_at("inspect namespace block device", path, fs::metadata(path))?;
+    if !meta.file_type().is_block_device() {
+        return Err(StorageError::Invalid(
+            "namespace backing must be a block device",
+        ));
+    }
+    let device = Path::new("/sys/dev/block").join(format!(
+        "{}:{}",
+        libc::major(meta.rdev()),
+        libc::minor(meta.rdev())
+    ));
+    let size = read_block_value(&device.join("size"))?.checked_mul(512);
+    let block = read_block_value(&device.join("queue/logical_block_size"))?;
+    if size != Some(ns.geometry.size_bytes) || block != u64::from(ns.geometry.logical_block_size) {
+        return Err(StorageError::Invalid(
+            "namespace backing geometry differs from the assigned geometry",
+        ));
+    }
+    if ns.backing == NamespaceBacking::Passive {
+        let result = io_at(
+            "inspect passive mapping",
+            path,
+            Command::new("dmsetup")
+                .args([
+                    "table",
+                    "-j",
+                    &libc::major(meta.rdev()).to_string(),
+                    "-m",
+                    &libc::minor(meta.rdev()).to_string(),
+                ])
+                .output(),
+        )?;
+        let expected = format!("0 {} error", ns.geometry.size_bytes / 512);
+        if !result.status.success()
+            || !std::str::from_utf8(&result.stdout).is_ok_and(|table| table.trim() == expected)
+        {
+            return Err(StorageError::Invalid(
+                "passive namespace requires a full-size device-mapper error table",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn read_block_value(path: &Path) -> Result<u64, StorageError> {
+    let value = io_at("read block geometry", path, fs::read_to_string(path))?;
+    value
+        .trim()
+        .parse()
+        .map_err(|_| StorageError::Invalid("invalid block device geometry"))
 }
 
 fn io_at<T>(action: &'static str, path: &Path, result: io::Result<T>) -> Result<T, StorageError> {
@@ -936,5 +1461,48 @@ impl ConfigFs for RealConfigFs {
         }
         entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         Ok(entries)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod failpoints {
+    use std::{
+        cell::RefCell,
+        io,
+        path::{Path, PathBuf},
+    };
+
+    struct Fault {
+        operation: &'static str,
+        path: PathBuf,
+        skip: usize,
+    }
+
+    thread_local! {
+        static NEXT: RefCell<Option<Fault>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn fail(operation: &'static str, path: impl Into<PathBuf>, skip: usize) {
+        NEXT.set(Some(Fault {
+            operation,
+            path: path.into(),
+            skip,
+        }));
+    }
+
+    pub(crate) fn check(operation: &str, path: &Path) -> io::Result<()> {
+        NEXT.with_borrow_mut(|next| {
+            if let Some(fault) = next
+                .as_mut()
+                .filter(|fault| fault.operation == operation && fault.path == path)
+            {
+                if fault.skip == 0 {
+                    *next = None;
+                    return Err(io::Error::other("injected interruption"));
+                }
+                fault.skip -= 1;
+            }
+            Ok(())
+        })
     }
 }

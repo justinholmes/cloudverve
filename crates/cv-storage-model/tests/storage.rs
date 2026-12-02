@@ -8,10 +8,11 @@ use std::{
     time::Duration,
 };
 
-use cv_storage_model::{
-    apply, AdrFam, AnaState, AppliedFence, ApplyOperation, DrbdNode, DrbdResource, DrbdVolume,
-    HostNqn, Namespace, NvmetConfig, OnNoQuorum, Port, Protocol, Quorum, SecretRef, StorageError,
-    Subsystem, TrType,
+use crate::{
+    apply::apply_fixture as apply, verify_fence, AdrFam, AnaState, AppliedFence, ApplyOperation,
+    DrbdBacking, DrbdNode, DrbdPeer, DrbdPeerSecret, DrbdResource, DrbdRole, DrbdVolume, Geometry,
+    HostNqn, Namespace, NamespaceBacking, NvmetConfig, OnNoQuorum, Port, Protocol, Quorum,
+    SecretRef, StorageError, Subsystem, TrType,
 };
 use serde::{
     de::value::{Error as DeserializeError, StrDeserializer},
@@ -72,14 +73,37 @@ fn resource() -> DrbdResource {
             host: host.into(),
             node_id: index as u8,
             address: address.parse().unwrap(),
-            diskless,
+            role: if diskless {
+                DrbdRole::Tiebreaker
+            } else {
+                DrbdRole::Diskful
+            },
+            backing: if diskless {
+                Default::default()
+            } else {
+                [(
+                    0,
+                    DrbdBacking {
+                        data: format!("/dev/example/{index}-volume-a").into(),
+                        metadata: (index == 1).then(|| "/dev/example/1-volume-a-meta".into()),
+                    },
+                )]
+                .into()
+            },
         })
         .collect(),
         volumes: vec![DrbdVolume {
             number: 0,
             minor: 10,
-            backing_disk: "/dev/example/volume-a".into(),
         }],
+        peers: [[0, 1], [0, 2], [1, 2]].into_iter().map(peer).collect(),
+    }
+}
+
+fn peer(node_ids: [u8; 2]) -> DrbdPeer {
+    DrbdPeer {
+        node_ids,
+        secret: DrbdPeerSecret(format!("fixture-peer-{}-{}", node_ids[0], node_ids[1])),
     }
 }
 
@@ -104,7 +128,7 @@ fn res_rejects_injection() {
         assert!(resource.render().is_empty());
 
         let mut resource = self::resource();
-        resource.volumes[0].backing_disk = format!("/dev/example/a{ch}b").into();
+        resource.nodes[0].backing.get_mut(&0).unwrap().data = format!("/dev/example/a{ch}b").into();
         assert!(resource.validate().is_err());
         assert!(resource.render().is_empty());
     }
@@ -119,7 +143,7 @@ fn res_requires_quorum_majority_io_error() {
     assert!(Protocol::deserialize(StrDeserializer::<DeserializeError>::new("A")).is_err());
 
     let mut resource = resource();
-    resource.nodes[1].diskless = true;
+    resource.nodes[1].role = DrbdRole::Tiebreaker;
     assert!(resource.validate().is_err());
     assert!(resource.render().is_empty());
 }
@@ -132,13 +156,14 @@ fn res_checks_node_endpoints_and_volumes() {
     invalid.nodes[1].node_id = 32;
     assert!(invalid.validate().is_err());
     invalid.nodes[1].node_id = 31;
+    invalid.peers = [[0, 31], [0, 2], [31, 2]].into_iter().map(peer).collect();
     invalid.validate().unwrap();
     invalid.nodes[1].address = invalid.nodes[0].address;
     assert!(invalid.validate().is_err());
     invalid.nodes[1].address = "192.0.2.11:1".parse().unwrap();
     assert!(invalid.validate().is_err());
     invalid.nodes[1].address = "192.0.2.11:7789".parse().unwrap();
-    invalid.volumes[0].backing_disk = "dev/example/relative".into();
+    invalid.nodes[0].backing.get_mut(&0).unwrap().data = "dev/example/relative".into();
     assert!(invalid.validate().is_err());
 }
 
@@ -151,12 +176,19 @@ fn desired() -> NvmetConfig {
             hosts: vec![HostNqn {
                 nqn: HOST.into(),
                 dhchap_key: None,
+                dhchap_ctrl_key: None,
             }],
             namespaces: vec![Namespace {
                 nsid: 1,
                 device_path: "/dev/drbd10".into(),
                 ana_group: 2,
                 enabled: true,
+                disk_uid: uuid::Uuid::nil(),
+                geometry: Geometry {
+                    size_bytes: 0,
+                    logical_block_size: 0,
+                },
+                backing: NamespaceBacking::Serving,
             }],
         }],
         ports: vec![Port {
@@ -167,6 +199,7 @@ fn desired() -> NvmetConfig {
             trsvcid: 4420,
             ana_groups: [(1, AnaState::Optimized), (2, AnaState::Optimized)].into(),
             subsystems: vec![SUBSYSTEM.into()],
+            tls_psks: None,
         }],
     }
 }
@@ -297,6 +330,7 @@ fn revoke_host_first() {
     old.subsystems[0].hosts.push(HostNqn {
         nqn: REVOKED.into(),
         dhchap_key: None,
+        dhchap_ctrl_key: None,
     });
     apply(root, tmp.state(), &old, &no_secrets).unwrap();
 
@@ -476,6 +510,7 @@ fn revocation_survives_an_apply_interrupted_by_an_unavailable_key() {
     desired.subsystems[0].hosts = vec![HostNqn {
         nqn: REVOKED.into(),
         dhchap_key: Some(SecretRef("compute-b-key".into())),
+        dhchap_ctrl_key: None,
     }];
     assert!(matches!(
         apply(tmp.path(), tmp.state(), &desired, &no_secrets),
@@ -907,6 +942,10 @@ fn refuses_to_write_key_to_a_symlink_attribute() {
 fn res_rejects_out_of_range_volume_and_minor() {
     let mut resource = resource();
     resource.volumes[0].number = 65_534;
+    for node in &mut resource.nodes[..2] {
+        let backing = node.backing.remove(&0).unwrap();
+        node.backing.insert(65_534, backing);
+    }
     resource.volumes[0].minor = 1_048_575;
     resource.validate().unwrap();
     resource.volumes[0].number += 1;
@@ -1005,7 +1044,10 @@ fn interrupted_removal_converges_with_or_without_the_directory() {
         ));
         apply(target.path(), target.state(), &empty, &no_secrets).unwrap();
         assert!(!dir.exists());
-        assert!(!fs::read_to_string(&state_path).unwrap().contains(SUBSYSTEM));
+        let state = fs::read_to_string(&state_path).unwrap();
+        assert!(!state.contains(&format!("{SUBSYSTEM}\towned\t")));
+        assert!(!state.contains(&format!("{SUBSYSTEM}\tremoving\t")));
+        assert!(state.contains(&format!("{SUBSYSTEM}\tretired\t")));
         assert!(apply(target.path(), target.state(), &empty, &no_secrets)
             .unwrap()
             .is_empty());
@@ -1082,10 +1124,13 @@ fn reads_round_one_ownership_records() {
         &no_secrets,
     )
     .unwrap();
-    assert_eq!(
-        fs::read_to_string(&state_path).unwrap(),
-        "cv-nvmet-state-v3\n"
-    );
+    let state = fs::read_to_string(&state_path).unwrap();
+    assert!(state.starts_with("cv-nvmet-state-v4\n"));
+    assert!(state.contains(&format!("{SUBSYSTEM}\tretired\t")));
+    assert!(matches!(
+        apply(target.path(), target.state(), &config, &no_secrets),
+        Err(StorageError::FencingGenerationReuse(_))
+    ));
 }
 
 #[test]
@@ -1143,6 +1188,7 @@ fn acl_binding_is_independent_of_host_order() {
     config.subsystems[0].hosts.push(HostNqn {
         nqn: REVOKED.into(),
         dhchap_key: None,
+        dhchap_ctrl_key: None,
     });
     apply(target.path(), target.state(), &config, &no_secrets).unwrap();
 
@@ -1178,6 +1224,10 @@ fn concurrent_apply_rejected() {
             })
         });
         entered_rx.recv_timeout(timeout).unwrap();
+        assert!(matches!(
+            verify_fence(root, state, SUBSYSTEM, 0),
+            Err(StorageError::Busy)
+        ));
         scope.spawn(move || {
             let report = apply(root, state, config, &no_secrets);
             result_tx.send(report).unwrap();
@@ -1238,4 +1288,510 @@ fn refuses_host_creation_if_traversal_cannot_be_restricted() {
         })
     ));
     assert!(fs::read_dir(&other).unwrap().next().is_none());
+}
+
+#[test]
+fn drbd_render_binds_each_reserved_device_and_peer() {
+    let mut two = resource();
+    assert_eq!(two.render(), include_str!("fixtures/replicated.res"));
+    let mut three = two.clone();
+    three.nodes[2].role = DrbdRole::Diskful;
+    three.nodes[2].backing.insert(
+        0,
+        DrbdBacking {
+            data: "/dev/example/2-volume-a".into(),
+            metadata: None,
+        },
+    );
+    assert!(three.render().contains("disk \"/dev/example/2-volume-a\";"));
+    assert!(!three.render().contains("disk none;"));
+
+    for topology in [&mut two, &mut three] {
+        topology.nodes.push(DrbdNode {
+            host: "compute-a.example.internal".into(),
+            node_id: 9,
+            address: "[2001:db8::9]:7789".parse().unwrap(),
+            role: DrbdRole::Consumer,
+            backing: Default::default(),
+        });
+        let storage_connections = topology.peers.len();
+        topology
+            .peers
+            .extend([[0, 9], [1, 9], [2, 9]].into_iter().map(peer));
+        let rendered = topology.render();
+        for required in [
+            "protocol C;",
+            "allow-two-primaries no;",
+            "auto-promote no;",
+            "quorum majority;",
+            "on-no-quorum io-error;",
+            "on-no-data-accessible io-error;",
+            "disk-flushes yes;",
+            "md-flushes yes;",
+            "on \"compute-a.example.internal\"",
+            "node-id 9;",
+            "address ipv6 [2001:db8::9]:7789;",
+            "host \"compute-a.example.internal\" port 7789;",
+            "disk none;",
+        ] {
+            assert!(rendered.contains(required), "{required}");
+        }
+        assert_eq!(
+            rendered.matches("cram-hmac-alg sha256;").count(),
+            storage_connections + 3
+        );
+        assert!(!format!("{topology:?}").contains("fixture-peer-"));
+        topology.nodes.reverse();
+        topology.peers.reverse();
+        assert_eq!(topology.render(), rendered);
+        let missing = topology.peers.pop().unwrap();
+        assert!(topology.validate().is_err());
+        topology.peers.push(missing);
+    }
+}
+
+#[test]
+fn nvmet_fence_survives_partial_apply_and_target_recreation() {
+    use crate::apply::failpoints;
+
+    let dir = subsystem(SUBSYSTEM);
+    for phase in ["revoke", "unlink", "drain", "persist"] {
+        let target = Target::new();
+        let original = desired();
+        apply(target.path(), target.state(), &original, &no_secrets).unwrap();
+        let mut fenced = original.clone();
+        fenced.subsystems[0].fence_generation = 9;
+        fenced.subsystems[0].hosts.clear();
+
+        match phase {
+            "revoke" => failpoints::fail("unlink", dir.join("allowed_hosts").join(HOST), 0),
+            "unlink" => {
+                failpoints::fail("unlink", Path::new("ports/1/subsystems").join(SUBSYSTEM), 0)
+            }
+            "drain" => failpoints::fail("write", dir.join("namespaces/1/enable"), 0),
+            "persist" => failpoints::fail("persist", target.state().join("nvmet-state"), 1),
+            _ => unreachable!(),
+        }
+        assert!(
+            apply(target.path(), target.state(), &fenced, &no_secrets).is_err(),
+            "{phase}"
+        );
+        assert!(
+            verify_fence(target.path(), target.state(), SUBSYSTEM, 9).is_err(),
+            "{phase}"
+        );
+        assert!(matches!(
+            apply(target.path(), target.state(), &original, &no_secrets),
+            Err(StorageError::StaleGeneration(_))
+        ));
+        let mut replacement = original;
+        replacement.subsystems[0].fence_generation = 9;
+        replacement.subsystems[0].hosts[0].nqn = REVOKED.into();
+        assert!(matches!(
+            apply(target.path(), target.state(), &replacement, &no_secrets),
+            Err(StorageError::FencingGenerationReuse(_))
+        ));
+
+        apply(target.path(), target.state(), &fenced, &no_secrets).unwrap();
+        assert_eq!(
+            verify_fence(target.path(), target.state(), SUBSYSTEM, 9).unwrap(),
+            AppliedFence {
+                nqn: SUBSYSTEM.into(),
+                generation: 9
+            }
+        );
+
+        // Durable state alone cannot attest a live kernel fence.
+        let enable = target.path().join(dir.join("namespaces/1/enable"));
+        fs::write(&enable, "1").unwrap();
+        assert!(matches!(
+            verify_fence(target.path(), target.state(), SUBSYSTEM, 9),
+            Err(StorageError::UnverifiedFence)
+        ));
+        apply(target.path(), target.state(), &fenced, &no_secrets).unwrap();
+        fs::remove_dir_all(target.path()).unwrap();
+        fs::create_dir(target.path()).unwrap();
+        let empty = NvmetConfig::default();
+        apply(target.path(), target.state(), &empty, &no_secrets).unwrap();
+        verify_fence(target.path(), target.state(), SUBSYSTEM, 9).unwrap();
+        assert!(matches!(
+            apply(target.path(), target.state(), &replacement, &no_secrets),
+            Err(StorageError::FencingGenerationReuse(_))
+        ));
+        replacement.subsystems[0].fence_generation = 10;
+        apply(target.path(), target.state(), &replacement, &no_secrets).unwrap();
+        assert!(verify_fence(target.path(), target.state(), SUBSYSTEM, 9).is_err());
+        assert!(verify_fence(target.path(), target.state(), SUBSYSTEM, 10).is_err());
+    }
+}
+
+fn secured() -> NvmetConfig {
+    let mut config = desired();
+    let export = &mut config.subsystems[0];
+    export.hosts[0].dhchap_key = Some(SecretRef("initiator".into()));
+    export.hosts[0].dhchap_ctrl_key = Some(SecretRef("controller".into()));
+    export.namespaces[0].disk_uid = uuid::Uuid::from_u128(1);
+    export.namespaces[0].geometry = Geometry {
+        size_bytes: 4096,
+        logical_block_size: 512,
+    };
+    config
+}
+
+fn test_key(reference: &SecretRef) -> Option<String> {
+    let byte = match reference.0.as_str() {
+        "initiator" => "A",
+        "controller" => "B",
+        "new-controller" => "C",
+        "new-initiator" => "D",
+        _ => return None,
+    };
+    Some(format!("DHHC-1:01:{}:", byte.repeat(48)))
+}
+
+#[test]
+fn nvmet_port_groups_and_geometry_are_independent() {
+    let serving = secured();
+    let mut passive = serving.clone();
+    let ns = &mut passive.subsystems[0].namespaces[0];
+    ns.ana_group = 31;
+    ns.backing = NamespaceBacking::Passive;
+    passive.subsystems[0].hosts[0].dhchap_ctrl_key = Some(SecretRef("passive-controller".into()));
+    passive.ports[0].ana_groups = [(1, AnaState::Optimized), (31, AnaState::Inaccessible)].into();
+    NvmetConfig::validate_paths(&[serving.clone(), passive.clone()]).unwrap();
+
+    let mut wrong_uuid = passive.clone();
+    wrong_uuid.subsystems[0].namespaces[0].disk_uid = uuid::Uuid::from_u128(2);
+    assert!(NvmetConfig::validate_paths(&[serving.clone(), wrong_uuid]).is_err());
+    let mut mismatched_tls = passive.clone();
+    mismatched_tls.ports[0].tls_psks = Some(SecretRef("passive-psks".into()));
+    assert!(NvmetConfig::validate_paths(&[serving.clone(), mismatched_tls]).is_err());
+    let mut wrong_size = passive;
+    wrong_size.subsystems[0].namespaces[0].geometry.size_bytes *= 2;
+    assert!(NvmetConfig::validate_paths(&[serving.clone(), wrong_size]).is_err());
+
+    let mut no_group = serving.clone();
+    no_group.ports[0].ana_groups.remove(&2);
+    assert!(no_group.validate().is_err());
+    let mut exhausted = serving.clone();
+    for i in 2..=129 {
+        let mut export = serving.subsystems[0].clone();
+        export.nqn = format!("{SUBSYSTEM}:{i}");
+        export.hosts[0] = HostNqn {
+            nqn: format!("{HOST}:{i}"),
+            dhchap_key: Some(SecretRef(format!("initiator-{i}"))),
+            dhchap_ctrl_key: Some(SecretRef(format!("controller-{i}"))),
+        };
+        export.namespaces[0].disk_uid = uuid::Uuid::from_u128(i.into());
+        export.namespaces[0].ana_group = ((i - 1) % 128) + 1;
+        exhausted.ports[0]
+            .ana_groups
+            .insert(export.namespaces[0].ana_group, AnaState::Optimized);
+        exhausted.ports[0].subsystems.push(export.nqn.clone());
+        exhausted.subsystems.push(export);
+    }
+    assert!(matches!(
+        exhausted.validate(),
+        Err(StorageError::Invalid("port ANA group is already assigned"))
+    ));
+
+    let mut unidirectional = serving.clone();
+    unidirectional.subsystems[0].hosts[0].dhchap_ctrl_key = None;
+    assert!(unidirectional.validate().is_err());
+    let mut tls = serving.clone();
+    tls.ports[0].tls_psks = Some(SecretRef("controller".into()));
+    assert!(tls.validate().is_err());
+
+    let target = Target::new();
+    let config = &mut serving.clone();
+    let probe = |ns: &Namespace| {
+        (ns.geometry.size_bytes == 4096 || ns.geometry.size_bytes == 8192)
+            .then_some(())
+            .ok_or(StorageError::Invalid("fixture geometry mismatch"))
+    };
+    let run = |config: &NvmetConfig, source: &dyn crate::SecretSource| {
+        crate::apply::apply_fixture_authenticated(
+            target.path(),
+            target.state(),
+            config,
+            source,
+            probe,
+        )
+    };
+    let link = Path::new("ports/1/subsystems").join(SUBSYSTEM);
+    let ns = subsystem(SUBSYSTEM).join("namespaces/1");
+    let first = run(config, &test_key).unwrap();
+    let grant = ApplyOperation::Link(subsystem(SUBSYSTEM).join("allowed_hosts").join(HOST));
+    let controller =
+        ApplyOperation::WriteAttr(Path::new("hosts").join(HOST).join("dhchap_ctrl_key"));
+    assert!(
+        first
+            .operations
+            .iter()
+            .position(|op| op == &controller)
+            .unwrap()
+            < first.operations.iter().position(|op| op == &grant).unwrap()
+    );
+    assert_attr(
+        target.path(),
+        ns.join("device_uuid"),
+        "00000000-0000-0000-0000-000000000001",
+    );
+    assert_link(target.path(), &link, &subsystem(SUBSYSTEM));
+    assert!(run(config, &test_key).unwrap().is_empty());
+
+    let mut substituted = config.clone();
+    substituted.subsystems[0].namespaces[0].disk_uid = uuid::Uuid::from_u128(2);
+    assert!(matches!(
+        run(&substituted, &test_key),
+        Err(StorageError::Invalid("disk namespace identity changed"))
+    ));
+    assert_link(target.path(), &link, &subsystem(SUBSYSTEM));
+    config.subsystems[0].namespaces[0].geometry.size_bytes = 8192;
+    let report = run(config, &test_key).unwrap();
+    assert_eq!(
+        report.operations,
+        [ApplyOperation::WriteAttr(ns.join("revalidate_size"))]
+    );
+    assert!(run(config, &test_key).unwrap().is_empty());
+
+    config.subsystems[0].namespaces[0].geometry.size_bytes = 16384;
+    assert!(run(config, &test_key).is_err());
+    assert!(target.path().join(&link).symlink_metadata().is_err());
+    assert_attr(target.path(), ns.join("enable"), "0");
+    config.subsystems[0].namespaces[0].geometry.size_bytes = 8192;
+    assert!(run(config, &test_key).is_ok());
+
+    config.ports[0].tls_psks = Some(SecretRef("assigned-psks".into()));
+    assert!(matches!(run(config, &test_key), Err(StorageError::Secret)));
+    assert!(target.path().join(&link).symlink_metadata().is_err());
+    struct TlsSource;
+    impl crate::SecretSource for TlsSource {
+        fn resolve(&self, reference: &SecretRef) -> Option<String> {
+            test_key(reference)
+        }
+        fn prepare_tls(&self, reference: &SecretRef, port: &Port, hosts: &[&HostNqn]) -> bool {
+            reference.0 == "assigned-psks"
+                && port.id == 1
+                && hosts.len() == 1
+                && hosts[0].nqn == HOST
+        }
+    }
+    let report = run(config, &TlsSource).unwrap();
+    assert_attr(target.path(), "ports/1/addr_tsas", "tls1.3");
+    assert_attr(target.path(), "ports/1/addr_treq", "required");
+    assert_eq!(report.operations.last(), Some(&ApplyOperation::Link(link)));
+}
+
+#[test]
+fn authenticated_replacement_requires_completed_empty_acl_fence() {
+    let target = Target::new();
+    let granted = secured();
+    let run = |config: &NvmetConfig| {
+        crate::apply::apply_fixture_authenticated(
+            target.path(),
+            target.state(),
+            config,
+            &test_key,
+            |_| Ok(()),
+        )
+    };
+    run(&granted).unwrap();
+
+    let mut replacement = granted.clone();
+    replacement.subsystems[0].hosts[0].nqn = REVOKED.into();
+    replacement.subsystems[0].hosts[0].dhchap_key = Some(SecretRef("new-initiator".into()));
+    replacement.subsystems[0].hosts[0].dhchap_ctrl_key = Some(SecretRef("new-controller".into()));
+    replacement.subsystems[0].fence_generation = 2;
+    assert!(matches!(
+        run(&replacement),
+        Err(StorageError::FenceRequired(_))
+    ));
+
+    let mut empty = granted;
+    empty.subsystems[0].hosts.clear();
+    empty.subsystems[0].fence_generation = 1;
+    let state_path = target.state().join("nvmet-state");
+    crate::apply::failpoints::fail("persist", state_path, 1);
+    assert!(run(&empty).is_err());
+    assert!(matches!(
+        run(&replacement),
+        Err(StorageError::FenceRequired(_))
+    ));
+    run(&empty).unwrap();
+    verify_fence(target.path(), target.state(), SUBSYSTEM, 1).unwrap();
+    run(&replacement).unwrap();
+    assert!(verify_fence(target.path(), target.state(), SUBSYSTEM, 1).is_err());
+}
+
+#[test]
+fn retired_target_requires_a_durable_empty_acl_before_regrant() {
+    use crate::apply::apply_fixture_authenticated;
+
+    for reboot in [false, true] {
+        let target = Target::new();
+        let run = |config: &NvmetConfig| {
+            apply_fixture_authenticated(
+                target.path(),
+                target.state(),
+                config,
+                &test_key,
+                |_| Ok(()),
+            )
+        };
+        let granted = secured();
+        run(&granted).unwrap();
+        run(&NvmetConfig::default()).unwrap();
+        if reboot {
+            fs::remove_dir_all(target.path()).unwrap();
+            fs::create_dir(target.path()).unwrap();
+        }
+        assert!(verify_fence(target.path(), target.state(), SUBSYSTEM, 0).is_err());
+
+        let mut replacement = granted.clone();
+        replacement.subsystems[0].hosts[0] = HostNqn {
+            nqn: REVOKED.into(),
+            dhchap_key: Some(SecretRef("new-initiator".into())),
+            dhchap_ctrl_key: Some(SecretRef("new-controller".into())),
+        };
+        replacement.subsystems[0].fence_generation = 2;
+        assert!(matches!(
+            run(&replacement),
+            Err(StorageError::FenceRequired(_))
+        ));
+        let mut replay = granted.clone();
+        replay.subsystems[0].fence_generation = 2;
+        assert!(matches!(run(&replay), Err(StorageError::FenceRequired(_))));
+        assert!(!target.path().join(subsystem(SUBSYSTEM)).exists());
+
+        let mut empty = granted;
+        empty.subsystems[0].hosts.clear();
+        empty.subsystems[0].fence_generation = 1;
+        run(&empty).unwrap();
+        verify_fence(target.path(), target.state(), SUBSYSTEM, 1).unwrap();
+        run(&NvmetConfig::default()).unwrap();
+        verify_fence(target.path(), target.state(), SUBSYSTEM, 1).unwrap();
+
+        let mut same_generation = replacement.clone();
+        same_generation.subsystems[0].fence_generation = 1;
+        assert!(matches!(
+            run(&same_generation),
+            Err(StorageError::FencingGenerationReuse(_))
+        ));
+        run(&replacement).unwrap();
+        assert_link(
+            target.path(),
+            &subsystem(SUBSYSTEM).join("allowed_hosts").join(REVOKED),
+            &Path::new("hosts").join(REVOKED),
+        );
+        assert!(verify_fence(target.path(), target.state(), SUBSYSTEM, 1).is_err());
+    }
+}
+
+#[test]
+fn nvmet_paths_require_the_same_attachment_and_distinct_controllers() {
+    let serving = secured();
+    let mut passive = serving.clone();
+    passive.subsystems[0].namespaces[0].backing = NamespaceBacking::Passive;
+    passive.ports[0]
+        .ana_groups
+        .insert(2, AnaState::Inaccessible);
+    passive.subsystems[0].hosts[0].dhchap_ctrl_key = Some(SecretRef("other-controller".into()));
+    NvmetConfig::validate_paths(&[serving.clone(), passive.clone()]).unwrap();
+
+    let mut wrong_host = passive.clone();
+    wrong_host.subsystems[0].hosts[0].nqn = REVOKED.into();
+    let mut wrong_initiator = passive.clone();
+    wrong_initiator.subsystems[0].hosts[0].dhchap_key = Some(SecretRef("other-initiator".into()));
+    let mut wrong_generation = passive.clone();
+    wrong_generation.subsystems[0].fence_generation = 1;
+    let mut empty_acl = passive.clone();
+    empty_acl.subsystems[0].hosts.clear();
+    for inconsistent in [wrong_host, wrong_initiator, wrong_generation, empty_acl] {
+        inconsistent.validate().unwrap();
+        assert!(matches!(
+            NvmetConfig::validate_paths(&[serving.clone(), inconsistent]),
+            Err(StorageError::Invalid(
+                "NVMe paths disagree on the attachment"
+            ))
+        ));
+    }
+
+    passive.subsystems[0].hosts[0].dhchap_ctrl_key =
+        serving.subsystems[0].hosts[0].dhchap_ctrl_key.clone();
+    assert!(matches!(
+        NvmetConfig::validate_paths(&[serving, passive]),
+        Err(StorageError::Invalid(
+            "controller credentials must be target-specific"
+        ))
+    ));
+}
+
+#[test]
+fn enabled_nvmet_namespace_accepts_only_growth_and_requires_offline_format_verification() {
+    use crate::apply::{apply_fixture_authenticated, failpoints};
+
+    let target = Target::new();
+    let path = subsystem(SUBSYSTEM).join("namespaces/1");
+    let state = target.state().join("nvmet-state");
+    let run = |config: &NvmetConfig, probe| {
+        apply_fixture_authenticated(target.path(), target.state(), config, &test_key, probe)
+    };
+    let mut config = secured();
+    config.subsystems[0].namespaces[0].geometry.size_bytes = 8192;
+    run(&config, |_| Ok(())).unwrap();
+    let before = fs::read(&state).unwrap();
+
+    let mut new_format = config.clone();
+    new_format.subsystems[0].namespaces[0]
+        .geometry
+        .logical_block_size = 4096;
+    assert!(run(&new_format, |_| Ok(())).is_err());
+    assert_eq!(fs::read(&state).unwrap(), before);
+    assert_attr(target.path(), path.join("enable"), "1");
+    assert!(!target.path().join(path.join("revalidate_size")).exists());
+
+    let mut smaller = config.clone();
+    smaller.subsystems[0].namespaces[0].geometry.size_bytes = 4096;
+    assert!(run(&smaller, |_| Ok(())).is_err());
+    assert_eq!(fs::read(&state).unwrap(), before);
+
+    config.subsystems[0].namespaces[0].enabled = false;
+    run(&config, |_| {
+        panic!("disabled namespace should stay offline")
+    })
+    .unwrap();
+    assert_attr(target.path(), path.join("enable"), "0");
+    assert!(run(&smaller, |_| Ok(())).is_err());
+
+    let invalid_backing = |_: &Namespace| Err(StorageError::Invalid("fixture block size mismatch"));
+    assert!(run(&new_format, invalid_backing).is_err());
+    assert_attr(target.path(), path.join("enable"), "0");
+    assert_eq!(fs::read(&state).unwrap(), before);
+
+    failpoints::fail("persist", &state, 0);
+    assert!(run(&new_format, |_| Ok(())).is_err());
+    assert_attr(target.path(), path.join("enable"), "0");
+    run(&new_format, |_| Ok(())).unwrap();
+    assert_attr(target.path(), path.join("enable"), "1");
+    assert!(!target.path().join(path.join("revalidate_size")).exists());
+
+    new_format.subsystems[0].namespaces[0].geometry.size_bytes *= 2;
+    let report = run(&new_format, |_| Ok(())).unwrap();
+    assert_eq!(
+        report.operations,
+        [ApplyOperation::WriteAttr(path.join("revalidate_size"))]
+    );
+}
+
+#[test]
+fn drbd_rejects_metacharacters_in_peer_secrets() {
+    for ch in [
+        ' ', '{', '}', '"', '\n', '\r', '\t', '#', '\\', '\'', ';', '\0',
+    ] {
+        let mut resource = resource();
+        resource.peers[0].secret.0.push(ch);
+        assert!(resource.validate().is_err(), "{ch:?}");
+        assert!(resource.render().is_empty(), "{ch:?}");
+    }
 }
