@@ -2,7 +2,8 @@ syntax = "proto3";
 
 package cloudverve.meta.v1;
 
-// Every request carries the intended recipient in the target-node-id gRPC metadata.
+// Every request carries the sender and recipient Raft IDs in sender-node-id and
+// target-node-id gRPC metadata. The sender must match the mTLS client identity.
 service MetaRpc {
   rpc AppendEntries(Payload) returns (Payload);
   rpc Vote(Payload) returns (Payload);

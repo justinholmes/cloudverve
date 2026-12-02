@@ -6,7 +6,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use cv_meta::{Compare, MetaStore, Op, Revision};
+use cv_meta::{Compare, MetaError, MetaStore, Op, Revision};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
 use sha2::{Digest, Sha256};
@@ -216,6 +216,7 @@ impl<S: MetaStore + ?Sized> Idempotency<S> {
         let failure = match self.store.txn(plan.compares, plan.ops, vec![]).await {
             Ok(committed) if committed.succeeded => return Ok((result, committed.revision)),
             Ok(_) => conflict,
+            Err(error @ MetaError::PermissionDenied(_)) => return Err(error.into()),
             Err(error) => error.into(),
         };
         self.replay(&key, request).await?.ok_or(failure)

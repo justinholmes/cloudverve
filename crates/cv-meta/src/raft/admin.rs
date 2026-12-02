@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use cv_fabric::PeerIdentity;
 use openraft::{
     errors::{ChangeMembershipError, ClientWriteError, PreconditionFailed, RaftError},
     impls::ChangeMembers,
     membership::{RaftMembership, RaftMembershipEdit},
     raft::Precondition,
     type_config::alias::{CommittedLeaderIdOf, LogIdOf},
-    BasicNode, Membership, RaftMetrics,
+    Membership, RaftMetrics,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -19,12 +20,13 @@ use crate::{MetaError, RaftStore};
 
 use super::{
     network::{
-        decode_request, encode, public_address, unavailable, Network, PeerAddress, WriteAttempt,
-        WriteFailure, APPEND_OVERHEAD, SNAPSHOT_CHUNK_BYTES,
+        decode_request, encode, public_address, redact_meta_error, redact_write_failure,
+        unavailable, Network, PeerAddress, WriteAttempt, WriteFailure, APPEND_OVERHEAD,
+        SNAPSHOT_CHUNK_BYTES,
     },
     node::{self, MetaRaft},
     rpc::Payload,
-    TypeConfig,
+    MemberNode, TypeConfig,
 };
 
 /// The leader's view of the committed cluster membership and its local Raft progress.
@@ -40,6 +42,8 @@ pub struct ClusterStatus {
     pub snapshot_index: Option<u64>,
     /// Current Raft term.
     pub term: u64,
+    /// Blocking replication errors reported by the leader, keyed by Raft node ID.
+    pub replication_errors: BTreeMap<u64, String>,
 }
 
 /// The advertised address and role of a member.
@@ -47,6 +51,8 @@ pub struct ClusterStatus {
 pub struct ClusterMember {
     /// Normalized mTLS `host:port` address. Empty if an older entry has no usable endpoint.
     pub addr: String,
+    /// Certificate node ID authorized for this Raft member.
+    pub node_id: String,
     /// True for a voter in any active voter set during joint consensus.
     pub voter: bool,
 }
@@ -57,11 +63,11 @@ pub(crate) const fn default_promotion_max_lag() -> u64 {
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum AdminRequest {
-    AddLearner { id: u64, addr: String },
+    AddLearner { id: u64, member: MemberNode },
     Promote(BTreeSet<u64>),
     Remove(u64),
     Status,
-    UpdateAddress { id: u64, addr: String },
+    UpdateAddress { id: u64, member: MemberNode },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -71,12 +77,21 @@ pub(super) enum AdminResponse {
 }
 
 impl RaftStore {
-    /// Adds a learner with a durable advertised address and starts log replication.
-    /// Repeating an add with the same ID and address succeeds.
-    pub async fn add_learner(&self, id: u64, addr: impl Into<String>) -> Result<(), MetaError> {
+    /// Adds a learner with an advertised address and expected certificate node ID.
+    /// Verifies the endpoint's certificate node ID and Raft ID before admission.
+    /// Repeating an add with the same binding succeeds.
+    pub async fn add_learner(
+        &self,
+        id: u64,
+        addr: impl Into<String>,
+        node_id: impl Into<String>,
+    ) -> Result<(), MetaError> {
         self.change(AdminRequest::AddLearner {
             id,
-            addr: addr.into(),
+            member: MemberNode {
+                addr: addr.into(),
+                node_id: node_id.into(),
+            },
         })
         .await
     }
@@ -95,11 +110,19 @@ impl RaftStore {
         self.change(AdminRequest::Remove(id)).await
     }
 
-    /// Updates a member's advertised address after verifying its Raft ID at the new endpoint.
-    pub async fn update_address(&self, id: u64, addr: impl Into<String>) -> Result<(), MetaError> {
+    /// Updates a binding after verifying the expected certificate node ID and Raft ID.
+    pub async fn update_address(
+        &self,
+        id: u64,
+        addr: impl Into<String>,
+        node_id: impl Into<String>,
+    ) -> Result<(), MetaError> {
         self.change(AdminRequest::UpdateAddress {
             id,
-            addr: addr.into(),
+            member: MemberNode {
+                addr: addr.into(),
+                node_id: node_id.into(),
+            },
         })
         .await
     }
@@ -124,14 +147,14 @@ impl RaftStore {
         let n = &self.node;
         check_size(request, n.max_command_bytes)?;
         let until = Instant::now() + n.rpc_timeout;
-        self.route_to_leader(until, "admin request", |id, address| async move {
+        self.route_to_leader(until, "admin request", |id, peer| async move {
             if id == *n.raft.node_id() {
                 n.admin
                     .execute(&n.raft, &n.protocol, n.max_command_bytes, until, request)
                     .await
             } else {
                 n.network
-                    .forward_request(id, &address, request, until, async |client, request| {
+                    .forward_request(id, &peer, request, until, async |client, request| {
                         client.admin(request).await
                     })
                     .await
@@ -144,13 +167,15 @@ impl RaftStore {
 pub(crate) struct Admin {
     mutation: Mutex<()>,
     network: Network,
+    identities: BTreeSet<String>,
 }
 
 impl Admin {
-    pub(super) fn new(network: Network) -> Self {
+    pub(super) fn new(network: Network, identities: BTreeSet<String>) -> Self {
         Self {
             mutation: Mutex::new(()),
             network,
+            identities,
         }
     }
 
@@ -161,13 +186,22 @@ impl Admin {
         max_command_bytes: usize,
         until: Instant,
         payload: Payload,
+        peer: &PeerIdentity,
     ) -> Result<Response<Payload>, Status> {
         let result = if payload.data.len() > max_command_bytes {
             Ok(Err(MetaError::TooLarge))
         } else {
             let request = decode_request(&payload.data)?;
+            if !matches!(request, AdminRequest::Status) && !self.identities.contains(peer.node_id())
+            {
+                return Err(Status::permission_denied(
+                    "membership mutation requires operator authorization",
+                ));
+            }
             self.execute(raft, protocol, max_command_bytes, until, &request)
                 .await
+                .map(|result| result.map_err(redact_meta_error))
+                .map_err(redact_write_failure)
         };
         encode(&result).map(Response::new)
     }
@@ -193,7 +227,10 @@ impl Admin {
         let leader = node::wait_for_applied_leader(raft, until).await?;
         let mut metrics = observe(raft, leader, until, !status, 0).await?;
         if status {
-            return Ok(Ok(AdminResponse::Status(status_from(&metrics))));
+            return Ok(Ok(AdminResponse::Status(status_from(
+                &metrics,
+                &self.network,
+            ))));
         }
         let change = MembershipChange {
             raft,
@@ -216,10 +253,10 @@ impl Admin {
             Ok(None) => return Ok(Ok(AdminResponse::Changed)),
             Err(error) => return Ok(Err(error)),
         };
-        if let ChangeMembers::SetNodes(nodes) = &edit {
-            // The edit preserves the exact address checked against the current membership.
+        if let ChangeMembers::AddNodes(nodes) | ChangeMembers::SetNodes(nodes) = &edit {
+            // The edit preserves the exact certificate and endpoint checked by the probe.
             for (&id, member) in nodes {
-                if let Err(error) = self.network.probe(id, &member.addr, until).await {
+                if let Err(error) = self.network.probe(id, member, until).await {
                     return Ok(Err(error));
                 }
             }
@@ -269,7 +306,9 @@ async fn observe(
     Ok(metrics)
 }
 
-fn finish_joint(membership: &Membership<u64, BasicNode>) -> Option<ChangeMembers<u64, BasicNode>> {
+fn finish_joint(
+    membership: &Membership<u64, MemberNode>,
+) -> Option<ChangeMembers<u64, MemberNode>> {
     let configs = membership.get_joint_config();
     // OpenRaft appends the target voter set last. retain=false drops any outgoing voters
     // while preserving learners that were already outside the voter sets.
@@ -288,7 +327,7 @@ impl MembershipChange<'_> {
     async fn submit(
         &self,
         metrics: &RaftMetrics<TypeConfig>,
-        edit: ChangeMembers<u64, BasicNode>,
+        edit: ChangeMembers<u64, MemberNode>,
         guard_tip: bool,
     ) -> WriteAttempt<LogIdOf<TypeConfig>> {
         let Self {
@@ -360,35 +399,35 @@ fn membership_edit(
     request: &AdminRequest,
     metrics: &RaftMetrics<TypeConfig>,
     max_lag: u64,
-) -> Result<Option<ChangeMembers<u64, BasicNode>>, MetaError> {
+) -> Result<Option<ChangeMembers<u64, MemberNode>>, MetaError> {
     let membership = metrics.membership_config.membership();
     let configs = membership.get_joint_config();
     let target = configs
         .last()
         .ok_or_else(|| unavailable("cluster is not initialized"))?;
     let edit = match request {
-        AdminRequest::AddLearner { id, addr } => {
-            let addr = unique_address(membership, *id, addr)?;
+        AdminRequest::AddLearner { id, member } => {
+            validate_binding(membership, *id, member)?;
             if let Some(node) = membership.get_node(id) {
-                return if node.addr == addr {
+                return if node == member {
                     Ok(None)
                 } else {
                     Err(MetaError::InvalidArgument(format!(
-                        "Raft node {id} already has an address; use update_address to change it"
+                        "Raft node {id} already has a binding (use update_address to change it)"
                     )))
                 };
             }
-            ChangeMembers::AddNodes(BTreeMap::from([(*id, BasicNode::new(addr))]))
+            ChangeMembers::AddNodes(BTreeMap::from([(*id, member.clone())]))
         }
-        AdminRequest::UpdateAddress { id, addr } => {
+        AdminRequest::UpdateAddress { id, member } => {
             let current = membership.get_node(id).ok_or_else(|| {
                 MetaError::InvalidArgument(format!("Raft node {id} is not a member"))
             })?;
-            let addr = unique_address(membership, *id, addr)?;
-            if current.addr == addr {
+            validate_binding(membership, *id, member)?;
+            if current == member {
                 return Ok(None);
             }
-            ChangeMembers::SetNodes(BTreeMap::from([(*id, BasicNode::new(addr))]))
+            ChangeMembers::SetNodes(BTreeMap::from([(*id, member.clone())]))
         }
         AdminRequest::Promote(ids) => {
             if ids.is_empty() {
@@ -444,7 +483,7 @@ fn membership_edit(
     Ok(Some(edit))
 }
 
-fn status_from(metrics: &RaftMetrics<TypeConfig>) -> ClusterStatus {
+pub(super) fn status_from(metrics: &RaftMetrics<TypeConfig>, network: &Network) -> ClusterStatus {
     let membership = metrics.committed_membership_config.membership();
     let voters: BTreeSet<_> = membership.voter_ids().collect();
     ClusterStatus {
@@ -456,6 +495,7 @@ fn status_from(metrics: &RaftMetrics<TypeConfig>) -> ClusterStatus {
                     id,
                     ClusterMember {
                         addr: public_address(&node.addr).unwrap_or_default(),
+                        node_id: node.node_id.clone(),
                         voter: voters.contains(&id),
                     },
                 )
@@ -464,25 +504,36 @@ fn status_from(metrics: &RaftMetrics<TypeConfig>) -> ClusterStatus {
         applied: metrics.last_applied.map(|log| log.index),
         snapshot_index: metrics.snapshot.map(|log| log.index),
         term: metrics.current_term,
+        replication_errors: network.replication_errors(membership),
     }
 }
 
-fn unique_address(
-    membership: &Membership<u64, BasicNode>,
+fn validate_binding(
+    membership: &Membership<u64, MemberNode>,
     id: u64,
-    addr: &str,
-) -> Result<String, MetaError> {
-    let key = PeerAddress::parse(addr)?.duplicate_key();
+    member: &MemberNode,
+) -> Result<(), MetaError> {
+    let key = PeerAddress::parse(&member.addr)?.duplicate_key();
     if let Some((&other, _)) = membership.nodes().find(|(other, node)| {
         **other != id
-            && PeerAddress::from_persisted(&node.addr)
-                .is_some_and(|address| address.duplicate_key() == key)
+            && PeerAddress::parse(&node.addr).is_ok_and(|address| address.duplicate_key() == key)
     }) {
         return Err(MetaError::InvalidArgument(format!(
             "duplicate Raft peer endpoint {key} already belongs to node {other}"
         )));
     }
-    Ok(addr.to_owned())
+    if !cv_fabric::valid_node_id(&member.node_id) {
+        return Err(MetaError::InvalidArgument("invalid fabric node ID".into()));
+    }
+    if let Some((&other, _)) = membership
+        .nodes()
+        .find(|(other, node)| **other != id && node.node_id == member.node_id)
+    {
+        return Err(MetaError::InvalidArgument(format!(
+            "fabric node ID already belongs to Raft node {other}"
+        )));
+    }
+    Ok(())
 }
 
 fn check_size(value: &impl Serialize, limit: usize) -> Result<(), MetaError> {
@@ -508,9 +559,27 @@ mod tests {
         let membership = Membership::new(
             vec![BTreeSet::from([1])],
             BTreeMap::from([
-                (1, BasicNode::new("voter.invalid:1234")),
-                (2, BasicNode::new("learner-a.invalid:1234")),
-                (3, BasicNode::new("learner-b.invalid:1234")),
+                (
+                    1,
+                    MemberNode {
+                        addr: "voter.invalid:1234".into(),
+                        node_id: "node-1".into(),
+                    },
+                ),
+                (
+                    2,
+                    MemberNode {
+                        addr: "learner-a.invalid:1234".into(),
+                        node_id: "node-2".into(),
+                    },
+                ),
+                (
+                    3,
+                    MemberNode {
+                        addr: "learner-b.invalid:1234".into(),
+                        node_id: "node-3".into(),
+                    },
+                ),
             ]),
         )
         .unwrap();

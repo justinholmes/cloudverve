@@ -61,7 +61,7 @@ async fn forward_rejects_scheduler_commands() {
         let payload = super::encode(&command).unwrap();
         let response = timeout(
             WAIT,
-            client.forward(super::targeted(payload, config.node_id)),
+            client.forward(super::targeted(payload, config.node_id, config.node_id)),
         )
         .await
         .unwrap()
@@ -122,7 +122,7 @@ async fn forward_stamps_grant_and_keepalive_deadlines() {
         let payload = super::encode(&command).unwrap();
         let response = timeout(
             WAIT,
-            client.forward(super::targeted(payload, config.node_id)),
+            client.forward(super::targeted(payload, config.node_id, config.node_id)),
         )
         .await
         .unwrap()
@@ -171,7 +171,7 @@ async fn forward_stamps_conditional_keepalive_and_checks_the_comparison() {
         .unwrap();
         let response = timeout(
             WAIT,
-            client.forward(super::targeted(payload, config.node_id)),
+            client.forward(super::targeted(payload, config.node_id, config.node_id)),
         )
         .await
         .unwrap()

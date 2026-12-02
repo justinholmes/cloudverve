@@ -14,7 +14,7 @@ use openraft::{
     async_runtime::watch::WatchReceiver,
     raft::{AppendEntriesRequest, StreamAppendResult},
     storage::RaftStateMachine,
-    BasicNode, Config, Raft, RaftSnapshotBuilder,
+    Config, Raft, RaftSnapshotBuilder,
 };
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -45,7 +45,7 @@ use crate::{
             meta_rpc_client::MetaRpcClient, snapshot_frame::Frame, snapshot_reply::Reply,
             SnapshotChunk, SnapshotFrame,
         },
-        Command, RedbLogStore, RedbStateMachine, TypeConfig,
+        Command, MemberNode, RedbLogStore, RedbStateMachine, TypeConfig,
     },
     raft_store::{
         default_http2_keepalive_interval_ms, default_http2_keepalive_timeout_ms,
@@ -61,6 +61,7 @@ use super::{
 };
 
 mod admin;
+mod fabric;
 mod lease;
 mod watch;
 
@@ -96,8 +97,9 @@ impl Certificates {
     }
 
     fn node(&self, root: &Path, name: &str) -> TlsPaths {
-        let mut params = CertificateParams::new(vec![LOOPBACK.to_owned()])
-            .unwrap_or_else(|error| panic!("{name}, set certificate SAN: {error:?}"));
+        let mut params =
+            CertificateParams::new(vec![cv_fabric::FABRIC_NAME.to_owned(), name.to_owned()])
+                .unwrap_or_else(|error| panic!("{name}, set certificate SAN: {error:?}"));
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, name);
@@ -134,18 +136,30 @@ impl Certificates {
     }
 }
 
+fn member(id: u64, addr: impl ToString) -> MemberNode {
+    MemberNode {
+        addr: addr.to_string(),
+        node_id: format!("node-{id}"),
+    }
+}
+
 fn config(
     root: &Path,
     certs: &Certificates,
     node_id: u64,
     listen: std::net::SocketAddr,
-    peers: BTreeMap<u64, String>,
+    peers: BTreeMap<u64, MemberNode>,
 ) -> MetaConfig {
+    let mut peer_identities: std::collections::BTreeSet<_> =
+        peers.values().map(|peer| peer.node_id.clone()).collect();
+    peer_identities.insert(format!("node-{node_id}"));
     MetaConfig {
         node_id,
         listen,
         data_dir: root.join(format!("node-{node_id}")),
         peers,
+        peer_identities,
+        admin_identities: Default::default(),
         tls: certs.node(root, &format!("node-{node_id}")),
         snapshot_every: 10_000,
         watch_history: 100_000,
@@ -193,19 +207,20 @@ impl Cluster {
                 TcpListener::bind((LOOPBACK, 0)).await,
             );
             let address = check(node_id, "read bound address", listener.local_addr());
-            peers.insert(node_id, address.to_string());
+            peers.insert(node_id, member(node_id, address));
             listeners.push((node_id, listener));
         }
 
         let mut nodes = Vec::new();
         for (node_id, listener) in listeners {
-            let cfg = config(
+            let mut cfg = config(
                 root.path(),
                 &certs,
                 node_id,
                 check(node_id, "read address for config", listener.local_addr()),
                 peers.clone(),
             );
+            cfg.admin_identities = peers.values().map(|peer| peer.node_id.clone()).collect();
             nodes.push(check(
                 node_id,
                 "start RaftStore",
@@ -486,7 +501,8 @@ async fn tls_hybrid_group_negotiated() {
     let (server, client) = timeout(WAIT, async {
         tokio::join!(
             TlsAcceptor::from(server).accept(server_io),
-            TlsConnector::from(client).connect(ServerName::try_from(LOOPBACK).unwrap(), client_io),
+            TlsConnector::from(client.for_node("server").unwrap())
+                .connect(ServerName::try_from(LOOPBACK).unwrap(), client_io),
         )
     })
     .await
@@ -529,7 +545,8 @@ async fn untrusted_client_cert_rejected() {
     let (server, _) = timeout(WAIT, async {
         tokio::join!(
             TlsAcceptor::from(server).accept(server_io),
-            TlsConnector::from(client).connect(ServerName::try_from(LOOPBACK).unwrap(), client_io),
+            TlsConnector::from(client.for_node("server").unwrap())
+                .connect(ServerName::try_from(LOOPBACK).unwrap(), client_io),
         )
     })
     .await
@@ -588,10 +605,10 @@ async fn data_dir_created_durably() {
     );
 }
 
-struct DuplexConnector(Option<DuplexStream>);
+struct DuplexConnector<T>(Option<T>);
 
-impl Service<Uri> for DuplexConnector {
-    type Response = hyper_util::rt::TokioIo<DuplexStream>;
+impl<T> Service<Uri> for DuplexConnector<T> {
+    type Response = hyper_util::rt::TokioIo<T>;
     type Error = io::Error;
     type Future = Ready<io::Result<Self::Response>>;
 
@@ -614,6 +631,15 @@ async fn raft_without_listener(
     node_id: u64,
     network: Network,
 ) -> (MetaRaft, RedbStateMachine) {
+    let (raft, state, _) = raft_without_listener_with_log(dir, node_id, network).await;
+    (raft, state)
+}
+
+async fn raft_without_listener_with_log(
+    dir: &Path,
+    node_id: u64,
+    network: Network,
+) -> (MetaRaft, RedbStateMachine, RedbLogStore) {
     fs::create_dir(dir).unwrap();
     let log = RedbLogStore::open(dir.join("log.redb")).unwrap();
     let state = RedbStateMachine::open(dir.join("state.redb"), 100).unwrap();
@@ -621,12 +647,12 @@ async fn raft_without_listener(
         node_id,
         Arc::new(Config::default()),
         network,
-        log,
+        log.clone(),
         state.clone(),
     )
     .await
     .unwrap();
-    (raft, state)
+    (raft, state, log)
 }
 
 #[tokio::test]
@@ -634,13 +660,16 @@ async fn write_waits_for_initial_election_and_applies_once() {
     let root = tempfile::tempdir().unwrap();
     let certs = Certificates::new(root.path(), "cluster-ca");
     let (_, client_tls) = tls::configs(&certs.node(root.path(), "node")).unwrap();
-    let network = Network::new(client_tls, WAIT, WAIT, default_max_rpc_message_bytes());
+    let network = Network::new(client_tls, 1, WAIT, WAIT, default_max_rpc_message_bytes());
     let (raft, state) = raft_without_listener(&root.path().join("data"), 1, network.clone()).await;
     let store = RaftStore::from_node(
         super::Node {
             raft,
             state,
-            admin: Arc::new(crate::raft::admin::Admin::new(network.clone())),
+            admin: Arc::new(crate::raft::admin::Admin::new(
+                network.clone(),
+                Default::default(),
+            )),
             network,
             address: std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
             rpc_timeout: WAIT,
@@ -653,7 +682,7 @@ async fn write_waits_for_initial_election_and_applies_once() {
             #[cfg(debug_assertions)]
             log: None,
         },
-        BTreeMap::from([(1, BasicNode::default())]),
+        BTreeMap::from([(1, member(1, "localhost:1234"))]),
     );
 
     {
@@ -675,7 +704,7 @@ async fn write_waits_for_initial_election_and_applies_once() {
 fn discarded_log_entry_cannot_be_retried_as_a_redirect() {
     use openraft::errors::{ClientWriteError, ForwardToLeader};
 
-    let hint = ForwardToLeader::new(2, BasicNode::new("other.invalid:1"));
+    let hint = ForwardToLeader::new(2, member(2, "other.invalid:1"));
     assert!(matches!(
         super::write_failure(ClientWriteError::LogEntryDiscarded(hint.clone())),
         super::WriteFailure::Unknown(_)
@@ -693,7 +722,7 @@ fn local_config(root: &Path, certs: &Certificates, node: u64) -> MetaConfig {
         certs,
         node,
         listen,
-        BTreeMap::from([(node, "localhost:1234".to_owned())]),
+        BTreeMap::from([(node, member(node, "localhost:1234"))]),
     )
 }
 
@@ -720,7 +749,13 @@ fn serve_duplex_with_protocol(
         Duration::from_millis(cfg.snapshot_transfer_ttl_ms),
     )
     .unwrap();
+    let (server_tls, client_tls) = tls::configs(&cfg.tls).unwrap();
     let rpc = Rpc {
+        authorization: super::Authorization::new(
+            raft.clone(),
+            cfg.peers.clone(),
+            cfg.peer_identities.clone(),
+        ),
         raft: raft.clone(),
         machine: state.clone(),
         rpc_timeout: Duration::from_millis(cfg.rpc_timeout_ms),
@@ -728,17 +763,20 @@ fn serve_duplex_with_protocol(
         staged: Arc::new(staged),
         protocol,
         lease_clock: Arc::default(),
-        admin: Arc::new(crate::raft::admin::Admin::new(Network::new(
-            tls::configs(&cfg.tls).unwrap().1,
-            WAIT,
-            WAIT,
-            cfg.max_rpc_message_bytes,
-        ))),
+        admin: Arc::new(crate::raft::admin::Admin::new(
+            Network::new(
+                client_tls,
+                cfg.node_id,
+                WAIT,
+                WAIT,
+                cfg.max_rpc_message_bytes,
+            ),
+            cfg.admin_identities.clone(),
+        )),
     };
     let connections = Arc::new(Connections::new(cfg.max_connections));
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
-    let connection = connections.wrap(server_io, connections.permit().unwrap());
-    let incoming = stream::iter([Ok::<_, io::Error>(connection)]).chain(stream::pending());
+    let incoming = duplex_incoming(server_io, server_tls, connections.clone());
     let (stop, stopped) = oneshot::channel();
     let server = tokio::spawn(server::run(
         cfg.clone(),
@@ -751,7 +789,42 @@ fn serve_duplex_with_protocol(
     (client_io, stop, server)
 }
 
+fn duplex_incoming(
+    io: DuplexStream,
+    config: Arc<rustls::ServerConfig>,
+    connections: Arc<Connections<tokio_rustls::server::TlsStream<DuplexStream>>>,
+) -> impl futures::Stream<
+    Item = io::Result<super::Connection<tokio_rustls::server::TlsStream<DuplexStream>>>,
+> {
+    stream::once(async move {
+        let io = TlsAcceptor::from(config).accept(io).await?;
+        Ok(connections.wrap(io, connections.permit().unwrap()))
+    })
+    .chain(stream::pending())
+}
+
+async fn duplex_tls(
+    io: DuplexStream,
+    paths: &TlsPaths,
+    expected: &str,
+) -> tokio_rustls::client::TlsStream<DuplexStream> {
+    let (_, client) = tls::configs(paths).unwrap();
+    TlsConnector::from(client.for_node(expected).unwrap())
+        .connect(ServerName::try_from(LOOPBACK).unwrap(), io)
+        .await
+        .unwrap()
+}
+
 async fn connect_duplex(io: DuplexStream, cfg: &MetaConfig) -> MetaRpcClient<Channel> {
+    connect_duplex_as(io, cfg, &cfg.tls).await
+}
+
+async fn connect_duplex_as(
+    io: DuplexStream,
+    cfg: &MetaConfig,
+    paths: &TlsPaths,
+) -> MetaRpcClient<Channel> {
+    let io = duplex_tls(io, paths, &format!("node-{}", cfg.node_id)).await;
     let channel = Endpoint::from_static("http://test.invalid")
         .connect_with_connector(DuplexConnector(Some(io)))
         .await
@@ -769,18 +842,19 @@ async fn rpc_fixture() -> (TempDir, MetaConfig, MetaRaft, RedbStateMachine, Netw
     let certs = Certificates::new(root.path(), "cluster-ca");
     let cfg = local_config(root.path(), &certs, 1);
     let (_, client_tls) = tls::configs(&cfg.tls).unwrap();
-    let network = Network::new(client_tls, WAIT, WAIT, cfg.max_rpc_message_bytes);
+    let network = Network::new(
+        client_tls,
+        cfg.node_id,
+        WAIT,
+        WAIT,
+        cfg.max_rpc_message_bytes,
+    );
     let (raft, state) = raft_without_listener(&cfg.data_dir, cfg.node_id, network.clone()).await;
     (root, cfg, raft, state, network)
 }
 
 async fn bootstrap(raft: &MetaRaft, cfg: &MetaConfig) {
-    let peers = cfg
-        .peers
-        .iter()
-        .map(|(&id, address)| (id, BasicNode::new(address)))
-        .collect::<BTreeMap<_, _>>();
-    raft.initialize(peers).await.unwrap();
+    raft.initialize(cfg.peers.clone()).await.unwrap();
     raft.wait(Some(WAIT))
         .metrics(
             |metrics| {
@@ -796,12 +870,14 @@ async fn bootstrap(raft: &MetaRaft, cfg: &MetaConfig) {
 async fn oversized_rpc_frame_rejected_without_allocation() {
     let (_root, cfg, raft, state, _) = rpc_fixture().await;
     let (io, stop, server) = serve_duplex(&cfg, &raft, &state);
+    let io = duplex_tls(io, &cfg.tls, "node-1").await;
     let (mut client, connection) = h2::client::handshake(io).await.unwrap();
     let connection = tokio::spawn(connection);
     let request = || {
         http::Request::post("http://test.invalid/cloudverve.meta.v1.MetaRpc/Forward")
             .header("content-type", "application/grpc")
             .header("target-node-id", cfg.node_id.to_string())
+            .header("sender-node-id", cfg.node_id.to_string())
             .header("te", "trailers")
             .body(())
             .unwrap()
@@ -855,7 +931,10 @@ async fn oversized_command_rejected_before_append() {
         super::Node {
             raft: raft.clone(),
             state: state.clone(),
-            admin: Arc::new(crate::raft::admin::Admin::new(network.clone())),
+            admin: Arc::new(crate::raft::admin::Admin::new(
+                network.clone(),
+                Default::default(),
+            )),
             network,
             address: cfg.listen,
             rpc_timeout: WAIT,
@@ -868,7 +947,7 @@ async fn oversized_command_rejected_before_append() {
             #[cfg(debug_assertions)]
             log: None,
         },
-        BTreeMap::from([(cfg.node_id, BasicNode::new("localhost:1234"))]),
+        BTreeMap::from([(cfg.node_id, member(cfg.node_id, "localhost:1234"))]),
     );
     assert_eq!(
         store.txn(vec![], ops.clone(), vec![]).await,
@@ -880,7 +959,11 @@ async fn oversized_command_rejected_before_append() {
         failure: vec![],
     };
     let reply = client
-        .forward(targeted(encode(&command).unwrap(), cfg.node_id))
+        .forward(targeted(
+            encode(&command).unwrap(),
+            cfg.node_id,
+            cfg.node_id,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -941,6 +1024,7 @@ async fn malformed_snapshot_rejected_raft_keeps_running() {
             .install_snapshot(targeted(
                 stream::iter(frames.map(|frame| SnapshotFrame { frame: Some(frame) })),
                 cfg.node_id,
+                cfg.node_id,
             ))
             .await
             .unwrap()
@@ -977,10 +1061,14 @@ async fn malformed_snapshot_rejected_raft_keeps_running() {
 async fn shutdown_force_closes_after_grace() {
     let (_root, mut cfg, raft, state, _) = rpc_fixture().await;
     cfg.shutdown_grace_ms = 50;
+    bootstrap(&raft, &cfg).await;
     let (io, stop, server) = serve_duplex(&cfg, &raft, &state);
     let mut client = connect_duplex(io, &cfg).await;
     let mut watch = state.watch(b"", 1).await.unwrap();
-    let vote = openraft::type_config::alias::VoteOf::<crate::raft::TypeConfig>::new_committed(1, 2);
+    let vote = openraft::type_config::alias::VoteOf::<crate::raft::TypeConfig>::new_committed(
+        1,
+        cfg.node_id,
+    );
     let meta = openraft::type_config::alias::SnapshotMetaOf::<crate::raft::TypeConfig>::default();
     let metadata = encode(&meta).unwrap().data;
     let header = crate::raft::rpc::SnapshotHeader {
@@ -995,7 +1083,7 @@ async fn shutdown_force_closes_after_grace() {
     }])
     .chain(stream::pending());
     let mut response = client
-        .install_snapshot(targeted(input, cfg.node_id))
+        .install_snapshot(targeted(input, 1, cfg.node_id))
         .await
         .unwrap()
         .into_inner();
@@ -1025,17 +1113,20 @@ async fn shutdown_releases_storage_for_reopen() {
     let root = tempfile::tempdir().unwrap();
     let certs = Certificates::new(root.path(), "reopen-ca");
     let cfg = local_config(root.path(), &certs, 1);
-    let peers = BTreeMap::from([(1, BasicNode::new(&cfg.peers[&1]))]);
+    let peers = cfg.peers.clone();
     let mut stopped_watch: Option<crate::WatchStream> = None;
     for round in 0..=20 {
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
         let node = check(
             1,
             &format!("open storage on round {round}"),
-            super::Node::start_with_incoming(&cfg, cfg.listen, move |_, connections, _| {
-                let connection = connections.wrap(server_io, connections.permit().unwrap());
-                Ok(stream::iter([Ok(connection)]).chain(stream::pending()))
-            })
+            super::Node::start_with_incoming(
+                &cfg,
+                cfg.listen,
+                move |server_tls, connections, _| {
+                    Ok(duplex_incoming(server_io, server_tls, connections))
+                },
+            )
             .await,
         );
         if let Some(mut watch) = stopped_watch.take() {
@@ -1067,7 +1158,11 @@ async fn shutdown_releases_storage_for_reopen() {
             .await
             .unwrap();
         client
-            .read_index(targeted(crate::raft::rpc::ReadIndexRequest {}, cfg.node_id))
+            .read_index(targeted(
+                crate::raft::rpc::ReadIndexRequest {},
+                cfg.node_id,
+                cfg.node_id,
+            ))
             .await
             .unwrap();
         if round > 0 {
@@ -1093,7 +1188,14 @@ async fn shutdown_releases_storage_for_reopen() {
 
 #[tokio::test]
 async fn heartbeats_served_during_snapshot_staging() {
-    let (root, mut cfg, source, mut source_state, network) = rpc_fixture().await;
+    let root = tempfile::tempdir().unwrap();
+    let certs = Certificates::new(root.path(), "cluster-ca");
+    let source_cfg = local_config(root.path(), &certs, 1);
+    let (_, client_tls) = tls::configs(&source_cfg.tls).unwrap();
+    let network = Network::new(client_tls, 1, WAIT, WAIT, source_cfg.max_rpc_message_bytes);
+    let (source, mut source_state) =
+        raft_without_listener(&source_cfg.data_dir, 1, network.clone()).await;
+    let mut cfg = source_cfg.clone();
     bootstrap(&source, &cfg).await;
     for index in 0..3 {
         source
@@ -1129,13 +1231,14 @@ async fn heartbeats_served_during_snapshot_staging() {
     let heartbeat_budget = Duration::from_millis(cfg.election_timeout_min_ms);
 
     cfg.node_id = 2;
+    cfg.tls = certs.node(root.path(), "node-2");
     cfg.data_dir = root.path().join("follower");
     let (follower, follower_state) =
         raft_without_listener(&cfg.data_dir, cfg.node_id, network).await;
     let protocol = Arc::new(RwLock::new(()));
     let (io, stop, server) =
         serve_duplex_with_protocol(&cfg, &follower, &follower_state, Arc::clone(&protocol));
-    let mut client = connect_duplex(io, &cfg).await;
+    let mut client = connect_duplex_as(io, &cfg, &source_cfg.tls).await;
     check_heartbeat(&mut client, &heartbeat, heartbeat_budget, "before staging").await;
 
     let (send, input) = mpsc::channel(1);
@@ -1147,11 +1250,14 @@ async fn heartbeats_served_during_snapshot_staging() {
     let frames = stream::unfold(input, |mut input| async move {
         input.recv().await.map(|frame| (frame, input))
     });
-    let mut response = timeout(WAIT, client.install_snapshot(targeted(frames, cfg.node_id)))
-        .await
-        .unwrap()
-        .unwrap()
-        .into_inner();
+    let mut response = timeout(
+        WAIT,
+        client.install_snapshot(targeted(frames, 1, cfg.node_id)),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .into_inner();
     let first = timeout(WAIT, response.message())
         .await
         .unwrap()
@@ -1247,7 +1353,7 @@ async fn check_heartbeat(
 ) {
     let reply = timeout(
         budget,
-        client.append_entries(targeted(heartbeat.clone(), 2)),
+        client.append_entries(targeted(heartbeat.clone(), 1, 2)),
     )
     .await
     .unwrap_or_else(|error| panic!("follower heartbeat {phase} exceeded {budget:?}: {error}"))
@@ -1265,15 +1371,22 @@ async fn interrupted_snapshot_resumes_at_received_offset() {
 async fn snapshot_resume_roundtrip() {
     let root = tempfile::tempdir().unwrap();
     let certs = Certificates::new(root.path(), "cluster-ca");
-    let (_, client_tls) = tls::configs(&certs.node(root.path(), "node")).unwrap();
+    let source_tls = certs.node(root.path(), "node-1");
+    let (_, client_tls) = tls::configs(&source_tls).unwrap();
     let budget = Duration::from_millis(RPC_TIMEOUT_MS);
-    let network = Network::new(client_tls, budget, budget, default_max_rpc_message_bytes());
+    let network = Network::new(
+        client_tls,
+        1,
+        budget,
+        budget,
+        default_max_rpc_message_bytes(),
+    );
     let (source, mut source_state) =
         raft_without_listener(&root.path().join("source"), 1, network.clone()).await;
     let (target, target_state) =
         raft_without_listener(&root.path().join("target"), 2, network).await;
     source
-        .initialize(BTreeMap::from([(1, BasicNode::default())]))
+        .initialize(BTreeMap::from([(1, member(1, "localhost:1234"))]))
         .await
         .unwrap();
     source
@@ -1306,13 +1419,16 @@ async fn snapshot_resume_roundtrip() {
         .unwrap();
 
     let mut cfg = local_config(root.path(), &certs, 2);
+    cfg.peers = BTreeMap::from([(1, member(1, "localhost:1234"))]);
+    cfg.peer_identities.insert("node-1".into());
     cfg.data_dir = root.path().join("target");
     let (client_io, stop, server) = serve_duplex(&cfg, &target, &target_state);
-    let mut client = connect_duplex(client_io, &cfg).await;
+    let mut client = connect_duplex_as(client_io, &cfg, &source_tls).await;
     let mut watch = target_state.watch(key, 1).await.unwrap();
     let response = client
         .forward(targeted(
             encode(&Command::Delete { key: key.to_vec() }).unwrap(),
+            1,
             cfg.node_id,
         ))
         .await
@@ -1334,7 +1450,7 @@ async fn snapshot_resume_roundtrip() {
             .map(|frame| SnapshotFrame { frame: Some(frame) }),
     );
     let mut first = client
-        .install_snapshot(targeted(input, cfg.node_id))
+        .install_snapshot(targeted(input, 1, cfg.node_id))
         .await
         .unwrap()
         .into_inner();
@@ -1351,7 +1467,7 @@ async fn snapshot_resume_roundtrip() {
         frame: Some(Frame::Header(header)),
     }]);
     let mut resume = client
-        .install_snapshot(targeted(input, cfg.node_id))
+        .install_snapshot(targeted(input, 1, cfg.node_id))
         .await
         .unwrap()
         .into_inner();
@@ -1364,7 +1480,7 @@ async fn snapshot_resume_roundtrip() {
         tonic::Code::FailedPrecondition
     );
 
-    send_snapshot(&mut client, cfg.node_id, vote, snapshot, budget)
+    send_snapshot(&mut client, 1, cfg.node_id, vote, snapshot, budget)
         .await
         .unwrap();
     assert_eq!(target_state.get(key).unwrap().unwrap().value, value);

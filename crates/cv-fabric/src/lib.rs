@@ -1,0 +1,189 @@
+//! Certificate-bound identities for mutually authenticated fabric RPCs.
+
+use std::sync::Arc;
+
+use rustls::{
+    client::{
+        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+        verify_server_cert_signed_by_trust_anchor, ResolvesClientCert,
+    },
+    crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms},
+    pki_types::{CertificateDer, ServerName, UnixTime},
+    server::ParsedCertificate,
+    CertificateError, ClientConfig, DigitallySignedStruct, Error, RootCertStore, SignatureScheme,
+};
+use tonic::{transport::server::TlsConnectInfo, Request, Status};
+use x509_parser::{parse_x509_certificate, prelude::GeneralName};
+
+/// The shared DNS SAN on node certificates.
+pub const FABRIC_NAME: &str = "cloudverve-fabric";
+
+/// A node identity derived from an authenticated TLS peer's leaf certificate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PeerIdentity {
+    node_id: String,
+}
+
+impl PeerIdentity {
+    /// Extracts the identity from a tonic server request's TLS connection info.
+    ///
+    /// The server transport must require and verify client certificates.
+    pub fn from_request<T>(request: &Request<T>) -> Result<Self, Status> {
+        let chain = request.peer_certs().or_else(|| {
+            request
+                .extensions()
+                .get::<TlsConnectInfo<()>>()
+                .and_then(TlsConnectInfo::peer_certs)
+        });
+        let identity = chain
+            .as_ref()
+            .and_then(|chain| chain.first())
+            .and_then(certificate_node_id)
+            .ok_or_else(|| Status::unauthenticated("missing or invalid fabric peer identity"))?;
+        Ok(Self {
+            node_id: identity.to_owned(),
+        })
+    }
+
+    /// Returns the canonical node ID from the leaf.
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+}
+
+/// Checks the peer against an operator-authorized node ID. An absent binding denies access.
+#[allow(clippy::result_large_err)]
+pub fn authorize_peer(peer: &PeerIdentity, expected: Option<&str>) -> Result<(), Status> {
+    if expected != Some(peer.node_id()) {
+        return Err(Status::permission_denied("fabric peer is not authorized"));
+    }
+    Ok(())
+}
+
+/// Checks the spec 0003 identifier syntax and the node PKI's reserved labels.
+pub fn valid_node_id(id: &str) -> bool {
+    let alphanumeric = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    (1..=63).contains(&id.len())
+        && id != FABRIC_NAME
+        && id.as_bytes().first().copied().is_some_and(alphanumeric)
+        && id.as_bytes().last().copied().is_some_and(alphanumeric)
+        && id.bytes().all(|byte| alphanumeric(byte) || byte == b'-')
+        && id.bytes().any(|byte| !byte.is_ascii_digit())
+}
+
+fn certificate_node_id<'a>(leaf: &'a CertificateDer<'_>) -> Option<&'a str> {
+    let (remaining, cert) = parse_x509_certificate(leaf.as_ref()).ok()?;
+    if !remaining.is_empty() || cert.is_ca() {
+        return None;
+    }
+    let mut common_names = cert.tbs_certificate.subject.iter_common_name();
+    let node_id = common_names.next()?.as_str().ok()?;
+    if !valid_node_id(node_id) || common_names.next().is_some() {
+        return None;
+    }
+    let san = cert.subject_alternative_name().ok()??;
+    match san.value.general_names.as_slice() {
+        [GeneralName::DNSName(first), GeneralName::DNSName(second)]
+            if (*first == FABRIC_NAME && *second == node_id)
+                || (*second == FABRIC_NAME && *first == node_id) =>
+        {
+            Some(node_id)
+        }
+        _ => None,
+    }
+}
+
+/// Builds client configurations that verify the expected fabric identity with regional roots.
+#[derive(Clone)]
+pub struct ClientTls {
+    roots: Arc<RootCertStore>,
+    base: Arc<ClientConfig>,
+}
+
+impl ClientTls {
+    /// Builds the shared TLS configuration for the supplied client identity and ALPN protocols.
+    pub fn new(
+        roots: RootCertStore,
+        client_cert: Arc<dyn ResolvesClientCert>,
+        alpn_protocols: Vec<Vec<u8>>,
+    ) -> Self {
+        let mut base = cv_tls::client_config(roots.clone(), Some(client_cert));
+        Arc::make_mut(&mut base).alpn_protocols = alpn_protocols;
+        Self {
+            roots: Arc::new(roots),
+            base,
+        }
+    }
+
+    /// Pins a connection to a node ID independently of the address used to dial it.
+    pub fn for_node(&self, expected: &str) -> Result<Arc<ClientConfig>, Error> {
+        if !valid_node_id(expected) {
+            return Err(Error::General("invalid expected fabric node ID".into()));
+        }
+        let mut config = (*self.base).clone();
+        let algorithms = config.crypto_provider().signature_verification_algorithms;
+        config
+            .dangerous()
+            .set_certificate_verifier(Arc::new(ServerIdentityVerifier {
+                roots: Arc::clone(&self.roots),
+                algorithms,
+                expected: expected.into(),
+            }));
+        Ok(Arc::new(config))
+    }
+}
+
+#[derive(Debug)]
+struct ServerIdentityVerifier {
+    roots: Arc<RootCertStore>,
+    algorithms: WebPkiSupportedAlgorithms,
+    expected: String,
+}
+
+impl ServerCertVerifier for ServerIdentityVerifier {
+    fn verify_server_cert(
+        &self,
+        leaf: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        verify_server_cert_signed_by_trust_anchor(
+            &ParsedCertificate::try_from(leaf)?,
+            &self.roots,
+            intermediates,
+            now,
+            self.algorithms.all,
+        )?;
+        if certificate_node_id(leaf) != Some(self.expected.as_str()) {
+            return Err(CertificateError::ApplicationVerificationFailure.into());
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls12_signature(message, cert, signature, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature(message, cert, signature, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests;

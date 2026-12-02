@@ -21,11 +21,8 @@ use tonic::{
 use crate::{MetaConfig, MetaError};
 
 use super::{
-    network::{unavailable, verify_target},
-    node::Rpc,
-    rpc::meta_rpc_server::MetaRpcServer,
-    snapshot_incoming::IncomingSnapshots,
-    RedbStateMachine,
+    network::unavailable, node::Rpc, rpc::meta_rpc_server::MetaRpcServer,
+    snapshot_incoming::IncomingSnapshots, RedbStateMachine,
 };
 
 type ConnectionIo<T> = Mutex<Option<(T, OwnedSemaphorePermit)>>;
@@ -49,7 +46,11 @@ impl<T> Connections<T> {
         Arc::clone(&self.permits).try_acquire_owned().ok()
     }
 
-    pub(super) fn wrap(&self, stream: T, permit: OwnedSemaphorePermit) -> Connection<T> {
+    pub(super) fn wrap(&self, stream: T, permit: OwnedSemaphorePermit) -> Connection<T>
+    where
+        T: Connected,
+    {
+        let connect_info = stream.connect_info();
         let mut active = self.active.lock().expect("connection pool lock poisoned");
         active.retain(|connection| connection.strong_count() != 0);
         let mut forced = self.forced.subscribe();
@@ -59,6 +60,7 @@ impl<T> Connections<T> {
             let _ = forced.wait_for(|&forced| forced).await;
         });
         Connection {
+            connect_info,
             io,
             stop,
             stopped: false,
@@ -77,19 +79,25 @@ impl<T> Connections<T> {
     }
 }
 
-pub(super) struct Connection<T> {
+pub(super) struct Connection<T: Connected> {
+    connect_info: T::ConnectInfo,
     io: Arc<ConnectionIo<T>>,
     stop: Pin<Box<dyn Future<Output = ()> + Send>>,
     stopped: bool,
 }
 
-impl<T> Connected for Connection<T> {
-    type ConnectInfo = ();
+// The shutdown future is pinned within its box.
+impl<T: Connected> Unpin for Connection<T> {}
 
-    fn connect_info(&self) -> Self::ConnectInfo {}
+impl<T: Connected> Connected for Connection<T> {
+    type ConnectInfo = T::ConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.connect_info.clone()
+    }
 }
 
-impl<T: Unpin> Connection<T> {
+impl<T: Connected + Unpin> Connection<T> {
     fn poll_io<R>(
         &mut self,
         cx: &mut Context<'_>,
@@ -108,7 +116,7 @@ impl<T: Unpin> Connection<T> {
     }
 }
 
-impl<T: AsyncRead + Unpin> AsyncRead for Connection<T> {
+impl<T: Connected + AsyncRead + Unpin> AsyncRead for Connection<T> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -118,7 +126,7 @@ impl<T: AsyncRead + Unpin> AsyncRead for Connection<T> {
     }
 }
 
-impl<T: AsyncWrite + Unpin> AsyncWrite for Connection<T> {
+impl<T: Connected + AsyncWrite + Unpin> AsyncWrite for Connection<T> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -145,16 +153,16 @@ pub(super) async fn run<T>(
     stopped: oneshot::Receiver<()>,
 ) -> Result<(), MetaError>
 where
-    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    T: Connected + AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let raft = rpc.raft.clone();
-    let node_id = *raft.node_id();
+    let authenticate = rpc.authorization();
     let staged: Arc<IncomingSnapshots> = Arc::clone(&rpc.staged);
     let service = MetaRpcServer::new(rpc)
         .max_decoding_message_size(config.max_rpc_message_bytes)
         .max_encoding_message_size(config.max_rpc_message_bytes);
-    let service = InterceptedService::new(service, move |request| {
-        verify_target(&request, node_id)?;
+    let service = InterceptedService::new(service, move |mut request| {
+        authenticate.authenticate(&mut request)?;
         Ok(request)
     });
     let (start_drain, drain) = oneshot::channel();

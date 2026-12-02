@@ -1,29 +1,31 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     error::Error,
     future::Future,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     task::{Context, Poll},
     time::Duration,
 };
 
+use cv_fabric::ClientTls;
 use futures::{stream, StreamExt};
 use hyper_util::rt::TokioIo;
 use openraft::{
     errors::{ForwardToLeader, RPCError, ReplicationClosed, StreamingError, Unreachable},
     network::{RPCOption, RaftNetworkFactory, RaftNetworkV2},
-    raft::{AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse},
+    raft::{
+        AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, StreamAppendError,
+        StreamAppendResult, VoteRequest, VoteResponse,
+    },
+    storage::RaftStateMachine,
     type_config::alias::{LogIdOf, SnapshotOf, VoteOf},
-    BasicNode,
+    Membership, RaftLogReader, RaftSnapshotBuilder,
 };
 use prost::Message;
-use rustls::{
-    pki_types::{DnsName, ServerName},
-    ClientConfig,
-};
+use rustls::pki_types::{DnsName, ServerName};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -48,7 +50,7 @@ use super::{
         meta_rpc_client::MetaRpcClient, snapshot_frame::Frame, snapshot_reply::Reply, Payload,
         ProbeRequest, ReadIndexRequest, SnapshotChunk, SnapshotFrame, SnapshotHeader,
     },
-    Command, CommandResponse, SnapshotData, TypeConfig,
+    Command, CommandResponse, MemberNode, RedbLogStore, RedbStateMachine, SnapshotData, TypeConfig,
 };
 
 pub(super) const SNAPSHOT_CHUNK_BYTES: usize =
@@ -91,47 +93,135 @@ impl WriteFailure {
     }
 }
 
+pub(super) fn redact_meta_error(error: MetaError) -> MetaError {
+    match error {
+        MetaError::Storage(detail) => {
+            tracing::warn!(%detail, "MetaStore RPC storage failure");
+            MetaError::Storage("storage operation failed".into())
+        }
+        MetaError::Unavailable(detail) => {
+            tracing::warn!(%detail, "MetaStore RPC unavailable");
+            unavailable("metadata operation unavailable")
+        }
+        MetaError::PermissionDenied(_) => permission_denied(),
+        other => other,
+    }
+}
+
+pub(super) fn redact_write_failure(error: WriteFailure) -> WriteFailure {
+    match error {
+        WriteFailure::NotSent(detail) => {
+            tracing::warn!(%detail, "MetaStore RPC failed before submission");
+            WriteFailure::NotSent("metadata operation unavailable".into())
+        }
+        WriteFailure::Unknown(detail) => {
+            tracing::warn!(%detail, "MetaStore RPC outcome unknown");
+            WriteFailure::Unknown("metadata operation outcome unknown".into())
+        }
+        rejected @ WriteFailure::Rejected(_) => rejected,
+    }
+}
+
 pub(super) type ReadIndexResult = Result<LogIdOf<TypeConfig>, MetaError>;
 
 #[derive(Clone)]
 pub(crate) struct Network {
-    tls: Arc<ClientConfig>,
+    tls: ClientTls,
+    sender: u64,
     runtime: Handle,
-    channels: Arc<Mutex<HashMap<String, Channel>>>,
+    channels: Arc<Mutex<HashMap<(String, String), Channel>>>,
     timeout: Duration,
     connect_timeout: Duration,
     max_message_bytes: usize,
+    snapshots: Weak<SnapshotSource>,
+    oversized_snapshots: OversizedSnapshots,
+}
+
+type OversizedSnapshots = Arc<Mutex<BTreeMap<u64, MemberNode>>>;
+
+pub(super) struct SnapshotSource {
+    state: tokio::sync::Mutex<RedbStateMachine>,
+    log: RedbLogStore,
+    budget: Duration,
+}
+
+impl SnapshotSource {
+    pub(super) fn new(state: RedbStateMachine, log: RedbLogStore, budget: Duration) -> Self {
+        Self {
+            state: state.into(),
+            log,
+            budget,
+        }
+    }
+
+    async fn snapshot(
+        &self,
+        committed: LogIdOf<TypeConfig>,
+    ) -> io::Result<SnapshotOf<TypeConfig, SnapshotData>> {
+        let mut state = self.state.lock().await;
+        if let Some(snapshot) = state
+            .get_current_snapshot()
+            .await?
+            .filter(|snapshot| snapshot.meta.last_log_id >= Some(committed))
+        {
+            return Ok(snapshot);
+        }
+        state.get_snapshot_builder().await.build_snapshot().await
+    }
 }
 
 impl Network {
     pub(super) fn new(
-        tls: Arc<ClientConfig>,
+        tls: ClientTls,
+        sender: u64,
         timeout: Duration,
         connect_timeout: Duration,
         max_message_bytes: usize,
     ) -> Self {
         Self {
             tls,
+            sender,
             runtime: Handle::current(),
             timeout,
             connect_timeout,
             max_message_bytes,
             channels: Arc::default(),
+            snapshots: Weak::new(),
+            oversized_snapshots: Arc::default(),
         }
     }
 
-    fn client(&self, address: &str) -> Result<Client, MetaError> {
-        let address = PeerAddress::from_persisted(address).ok_or_else(invalid_address)?;
+    pub(super) fn with_snapshots(mut self, source: &Arc<SnapshotSource>) -> Self {
+        self.snapshots = Arc::downgrade(source);
+        self
+    }
+
+    pub(super) fn replication_errors(
+        &self,
+        membership: &Membership<u64, MemberNode>,
+    ) -> BTreeMap<u64, String> {
+        self.oversized_snapshots
+            .lock()
+            .expect("replication errors lock poisoned")
+            .iter()
+            .filter(|(id, member)| membership.get_node(id) == Some(member))
+            .map(|(&id, _)| (id, snapshot_size_error(id)))
+            .collect()
+    }
+
+    fn client(&self, member: &MemberNode) -> Result<Client, MetaError> {
+        let address = PeerAddress::parse(&member.addr)?;
+        let key = (address.authority.to_owned(), member.node_id.clone());
         let mut channels = self.channels.lock().expect("peer channel cache poisoned");
-        if let Some(channel) = channels.get(address.authority) {
+        if let Some(channel) = channels.get(&key) {
             return Ok(rpc_client(channel.clone(), self.max_message_bytes));
         }
-        let channel = self.dial(&address)?;
-        channels.insert(address.authority.to_owned(), channel.clone());
+        let channel = self.dial(&address, &member.node_id)?;
+        channels.insert(key, channel.clone());
         Ok(rpc_client(channel, self.max_message_bytes))
     }
 
-    fn dial(&self, address: &PeerAddress<'_>) -> Result<Channel, MetaError> {
+    fn dial(&self, address: &PeerAddress<'_>, expected: &str) -> Result<Channel, MetaError> {
         let uri = format!("http://{}", address.authority)
             .parse::<Uri>()
             .map_err(|_| invalid_address())?;
@@ -145,7 +235,7 @@ impl Network {
             .origin(origin)
             .timeout(self.timeout)
             .connect_with_connector_lazy(Connector {
-                tls: TlsConnector::from(Arc::clone(&self.tls)),
+                tls: TlsConnector::from(self.tls.for_node(expected).map_err(unavailable)?),
                 timeout: self.connect_timeout,
                 host: address.host.to_owned(),
                 port: address.port,
@@ -156,21 +246,27 @@ impl Network {
     pub(super) async fn probe(
         &self,
         id: u64,
-        address: &str,
+        member: &MemberNode,
         until: Instant,
     ) -> Result<(), MetaError> {
         // Verify a fresh connection before publishing it under the new address.
-        let address = PeerAddress::parse(address)?;
-        let channel = self.dial(&address)?;
+        let address = PeerAddress::parse(&member.addr)?;
+        let channel = self.dial(&address, &member.node_id)?;
         let mut client = rpc_client(channel.clone(), self.max_message_bytes);
         let budget = until.saturating_duration_since(Instant::now());
-        match timeout_at(until, client.probe(deadline(ProbeRequest {}, id, budget)))
-            .await
-            .map_err(unavailable)?
+        match timeout_at(
+            until,
+            client.probe(deadline(ProbeRequest {}, self.sender, id, budget)),
+        )
+        .await
+        .map_err(unavailable)?
         {
             Ok(reply) if reply.get_ref().node_id == id => (),
-            Err(error) if error.code() != tonic::Code::FailedPrecondition => {
-                return Err(unavailable(error));
+            Err(error)
+                if error.code() != tonic::Code::FailedPrecondition
+                    && !is_server_identity_error(&error) =>
+            {
+                return Err(client_status_error(error));
             }
             _ => {
                 return Err(MetaError::InvalidArgument(format!(
@@ -181,18 +277,21 @@ impl Network {
         self.channels
             .lock()
             .expect("peer channel cache poisoned")
-            .insert(address.authority.to_owned(), channel);
+            .insert(
+                (address.authority.to_owned(), member.node_id.clone()),
+                channel,
+            );
         Ok(())
     }
 
     pub(crate) async fn forward(
         &self,
         id: u64,
-        address: &str,
+        member: &MemberNode,
         command: &Command,
         until: Instant,
     ) -> WriteAttempt {
-        self.forward_request(id, address, command, until, async |client, request| {
+        self.forward_request(id, member, command, until, async |client, request| {
             client.forward(request).await
         })
         .await
@@ -201,7 +300,7 @@ impl Network {
     pub(super) async fn forward_request<T: DeserializeOwned>(
         &self,
         id: u64,
-        address: &str,
+        member: &MemberNode,
         request: &impl Serialize,
         until: Instant,
         send: impl AsyncFnOnce(
@@ -210,7 +309,7 @@ impl Network {
         ) -> Result<tonic::Response<Payload>, Status>,
     ) -> WriteAttempt<T> {
         let mut client = self
-            .client(address)
+            .client(member)
             .map_err(|error| WriteFailure::NotSent(error.to_string()))?;
         let payload = encode(request).map_err(|error| WriteFailure::NotSent(error.to_string()))?;
         let budget = until.saturating_duration_since(Instant::now());
@@ -219,24 +318,71 @@ impl Network {
                 "forward deadline elapsed before dispatch".into(),
             ));
         }
-        let response = timeout_at(until, send(&mut client, deadline(payload, id, budget)))
-            .await
-            .map_err(WriteFailure::unknown)?
-            .map_err(forward_transport_error)?;
+        let response = match timeout_at(
+            until,
+            send(&mut client, deadline(payload, self.sender, id, budget)),
+        )
+        .await
+        .map_err(WriteFailure::unknown)?
+        {
+            Ok(response) => response,
+            Err(status) if is_access_denied(&status) => return Ok(Err(permission_denied())),
+            Err(status) => return Err(forward_transport_error(status)),
+        };
         decode(&response.into_inner().data).map_err(WriteFailure::unknown)?
     }
 
     pub(crate) async fn read_index(
         &self,
         id: u64,
-        address: &str,
+        member: &MemberNode,
         budget: Duration,
     ) -> ReadIndexResult {
-        let mut client = self.client(address)?;
-        let request = deadline(ReadIndexRequest {}, id, budget);
-        let response = client.read_index(request).await.map_err(unavailable)?;
+        let mut client = self.client(member)?;
+        let request = deadline(ReadIndexRequest {}, self.sender, id, budget);
+        let response = client
+            .read_index(request)
+            .await
+            .map_err(client_status_error)?;
         decode(&response.into_inner().data).map_err(unavailable)?
     }
+}
+
+fn is_server_identity_error(status: &Status) -> bool {
+    let mut current = status.source();
+    while let Some(error) = current {
+        let tls_error = error
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref);
+        if matches!(
+            tls_error.and_then(|error| error.downcast_ref::<rustls::Error>()),
+            Some(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure
+            ))
+        ) {
+            return true;
+        }
+        current = error.source();
+    }
+    false
+}
+
+fn is_access_denied(status: &Status) -> bool {
+    matches!(
+        status.code(),
+        tonic::Code::PermissionDenied | tonic::Code::Unauthenticated
+    )
+}
+
+fn client_status_error(status: Status) -> MetaError {
+    if is_access_denied(&status) {
+        return permission_denied();
+    }
+    unavailable(status)
+}
+
+fn permission_denied() -> MetaError {
+    MetaError::PermissionDenied("fabric request denied".into())
 }
 
 fn forward_transport_error(status: Status) -> WriteFailure {
@@ -313,9 +459,9 @@ impl<'a> PeerAddress<'a> {
         })
     }
 
-    pub(crate) fn from_persisted(address: &'a str) -> Option<Self> {
+    fn for_display(address: &'a str) -> Option<Self> {
         Self::parse(address).ok().or_else(|| {
-            // Older versions accepted userinfo. Keep only the valid endpoint suffix.
+            // Keep userinfo out of status responses for malformed stored addresses.
             let (userinfo, endpoint) = address.rsplit_once('@')?;
             let userinfo = userinfo.strip_prefix("https://").unwrap_or(userinfo);
             if userinfo.contains(['/', '?', '#']) {
@@ -362,7 +508,7 @@ fn valid_dns_label(label: &str) -> bool {
 }
 
 pub(crate) fn public_address(address: &str) -> Option<String> {
-    let address = PeerAddress::from_persisted(address)?;
+    let address = PeerAddress::for_display(address)?;
     Some(address.format_endpoint(address.host))
 }
 
@@ -414,26 +560,178 @@ impl Service<Uri> for Connector {
 impl RaftNetworkFactory<TypeConfig> for Network {
     type Network = Peer;
 
-    async fn new_client(&mut self, id: u64, node: &BasicNode) -> Peer {
+    async fn new_client(&mut self, id: u64, node: &MemberNode) -> Peer {
         Peer {
             id,
-            client: self.client(&node.addr),
+            member: node.clone(),
+            sender: self.sender,
+            client: self.client(node),
             timeout: self.timeout,
             max_message_bytes: self.max_message_bytes,
+            snapshots: self.snapshots.clone(),
+            oversized_snapshots: self.oversized_snapshots.clone(),
         }
     }
 }
 
 pub(crate) struct Peer {
     id: u64,
+    member: MemberNode,
+    sender: u64,
     client: Result<Client, MetaError>,
     timeout: Duration,
     max_message_bytes: usize,
+    snapshots: Weak<SnapshotSource>,
+    oversized_snapshots: OversizedSnapshots,
 }
 
 impl Peer {
+    #[cfg(test)]
+    pub(super) fn set_test_client(&mut self, client: Client) {
+        self.client = Ok(client);
+    }
+
     fn client(&mut self) -> Result<&mut Client, RPCError<TypeConfig>> {
         self.client.as_mut().map_err(rpc_error)
+    }
+
+    async fn replicate_requested_snapshot(
+        &mut self,
+        vote: VoteOf<TypeConfig>,
+        prev: LogIdOf<TypeConfig>,
+        last: Option<LogIdOf<TypeConfig>>,
+        committed: Option<LogIdOf<TypeConfig>>,
+    ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
+        let source = self
+            .snapshots
+            .upgrade()
+            .ok_or_else(|| rpc_error("snapshot source unavailable"))?;
+        let committed = committed
+            .ok_or_else(|| rpc_error("snapshot requested before the leader committed a log"))?;
+        let sender = self.sender;
+        let target = self.id;
+        timeout(source.budget, async {
+            let snapshot = source.snapshot(committed).await.map_err(rpc_error)?;
+            let snapshot_last = snapshot.meta.last_log_id;
+            let reply = match send_snapshot(
+                self.client()?,
+                sender,
+                target,
+                vote,
+                snapshot,
+                source.budget,
+            )
+            .await
+            {
+                Ok(reply) => reply,
+                Err(SnapshotSendError::TooLarge) => {
+                    return self
+                        .start_log_replay(&source.log, vote, prev, committed)
+                        .await;
+                }
+                Err(SnapshotSendError::Rpc(error)) => return Err(error),
+            };
+            if reply.vote > vote {
+                return Ok(Err(AppendError::HigherVote(reply.vote)));
+            }
+            if reply.vote != vote {
+                return Err(rpc_error(
+                    "snapshot response did not confirm the leader vote",
+                ));
+            }
+            // OpenRaft expects an append acknowledgement inside the request's log range.
+            // A completed snapshot acknowledges its committed prefix even if it extends past it.
+            self.clear_snapshot_size_error();
+            if snapshot_last < Some(prev) {
+                return Ok(Err(AppendError::Conflict {
+                    log_id: prev,
+                    hint: None,
+                }));
+            }
+            Ok(Ok(snapshot_last.min(last)))
+        })
+        .await
+        .map_err(rpc_error)?
+    }
+
+    async fn start_log_replay(
+        &mut self,
+        log: &RedbLogStore,
+        vote: VoteOf<TypeConfig>,
+        prev: LogIdOf<TypeConfig>,
+        committed: LogIdOf<TypeConfig>,
+    ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
+        // Snapshot-required is emitted only for an empty receiver. The durable log is
+        // contiguous, so entry zero must still exist to replay the prefix.
+        let Some(first) = log
+            .clone()
+            .try_get_log_entries(0..1)
+            .await
+            .map_err(rpc_error)?
+            .pop()
+        else {
+            return Err(self.record_snapshot_size_error());
+        };
+        let first_id = first.log_id;
+        let append = AppendEntriesRequest {
+            vote,
+            prev_log_id: None,
+            entries: vec![first],
+            leader_commit: Some(committed),
+        };
+        let request = deadline(
+            append_payload(append, self.max_message_bytes)?,
+            self.sender,
+            self.id,
+            self.timeout,
+        );
+        let reply = self
+            .client()?
+            .append_entries(request)
+            .await
+            .map_err(rpc_error)?;
+        let result: StreamAppendResult<TypeConfig> = decode_rpc(reply.into_inner())?;
+        match result {
+            Ok(Some(id)) if id == first_id => {
+                self.clear_snapshot_size_error();
+                if id == prev {
+                    return Ok(Ok(Some(id)));
+                }
+                // Report the original conflict so OpenRaft finds the common prefix.
+                // The receiver now has a log and can accept ordinary appends.
+                Ok(Err(AppendError::Conflict {
+                    log_id: prev,
+                    hint: None,
+                }))
+            }
+            Err(StreamAppendError::HigherVote(vote)) => Ok(Err(AppendError::HigherVote(vote))),
+            _ => Err(rpc_error(
+                "learner did not acknowledge the retained log prefix",
+            )),
+        }
+    }
+
+    fn record_snapshot_size_error(&self) -> RPCError<TypeConfig> {
+        let message = snapshot_size_error(self.id);
+        let previous = self
+            .oversized_snapshots
+            .lock()
+            .expect("replication errors lock poisoned")
+            .insert(self.id, self.member.clone());
+        if previous.as_ref() != Some(&self.member) {
+            tracing::error!(node_id = self.id, "{message}");
+        }
+        rpc_error(message)
+    }
+
+    fn clear_snapshot_size_error(&self) {
+        let mut errors = self
+            .oversized_snapshots
+            .lock()
+            .expect("replication errors lock poisoned");
+        if errors.get(&self.id) == Some(&self.member) {
+            errors.remove(&self.id);
+        }
     }
 }
 
@@ -445,18 +743,33 @@ impl RaftNetworkV2<TypeConfig> for Peer {
         rpc: AppendEntriesRequest<TypeConfig>,
         option: RPCOption,
     ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
+        let vote = rpc.vote;
+        let prev = rpc.prev_log_id;
+        let last = rpc.last_log_id();
+        let committed = rpc.leader_commit;
         let request = deadline(
             append_payload(rpc, self.max_message_bytes)?,
+            self.sender,
             self.id,
             self.timeout.min(option.soft_ttl()),
         );
-        let response = self
-            .client()?
-            .append_entries(request)
-            .await
-            .map_err(rpc_error)?;
-        let result: openraft::raft::StreamAppendResult<TypeConfig> =
-            decode_rpc(response.into_inner())?;
+        let reply = self.client()?.append_entries(request).await;
+        let response = match reply {
+            Ok(response) => response,
+            Err(status) if is_snapshot_required(&status) => {
+                let prev = prev.ok_or_else(|| {
+                    rpc_error("snapshot requested for an append without a previous log")
+                })?;
+                return self
+                    .replicate_requested_snapshot(vote, prev, last, committed)
+                    .await;
+            }
+            Err(status) => return Err(rpc_error(status)),
+        };
+        let result: StreamAppendResult<TypeConfig> = decode_rpc(response.into_inner())?;
+        if matches!(result, Ok(Some(_))) {
+            self.clear_snapshot_size_error();
+        }
         Ok(result.map_err(Into::into))
     }
 
@@ -467,6 +780,7 @@ impl RaftNetworkV2<TypeConfig> for Peer {
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
         let request = deadline(
             encode(&rpc).map_err(rpc_error)?,
+            self.sender,
             self.id,
             self.timeout.min(option.soft_ttl()),
         );
@@ -481,6 +795,7 @@ impl RaftNetworkV2<TypeConfig> for Peer {
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
         let request = deadline(
             encode(&rpc).map_err(rpc_error)?,
+            self.sender,
             self.id,
             self.timeout.min(option.soft_ttl()),
         );
@@ -497,12 +812,26 @@ impl RaftNetworkV2<TypeConfig> for Peer {
     ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
         let budget = option.soft_ttl();
         let id = self.id;
-        tokio::select! {
+        let sender = self.sender;
+        let result = tokio::select! {
             biased;
-            closed = cancel => Err(closed.into()),
-            result = timeout(budget, send_snapshot(self.client()?, id, vote, snapshot, budget)) => {
-                result.map_err(rpc_error)?.map_err(Into::into)
+            closed = cancel => return Err(closed.into()),
+            result = timeout(budget, send_snapshot(self.client()?, sender, id, vote, snapshot, budget)) => {
+                result.map_err(rpc_error)?
             }
+        };
+        match result {
+            Ok(reply) => {
+                if reply.vote == vote {
+                    self.clear_snapshot_size_error();
+                }
+                Ok(reply)
+            }
+            Err(SnapshotSendError::TooLarge) => {
+                // OpenRaft schedules this path only when its purge boundary prevents replay.
+                Err(self.record_snapshot_size_error().into())
+            }
+            Err(SnapshotSendError::Rpc(error)) => Err(error.into()),
         }
     }
 }
@@ -555,13 +884,50 @@ pub(super) fn snapshot_header(
     })
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum SnapshotSendError {
+    #[error("snapshot exceeds the receiver's max_snapshot_bytes")]
+    TooLarge,
+    #[error(transparent)]
+    Rpc(#[from] RPCError<TypeConfig>),
+}
+
+impl SnapshotSendError {
+    fn from_status(status: Status) -> Self {
+        if status.code() == tonic::Code::ResourceExhausted
+            && status
+                .metadata()
+                .get(SNAPSHOT_TOO_LARGE)
+                .is_some_and(|value| value == "true")
+        {
+            return Self::TooLarge;
+        }
+        rpc_error(status).into()
+    }
+}
+
+fn snapshot_size_error(id: u64) -> String {
+    format!("learner {id} needs a snapshot larger than its max_snapshot_bytes")
+}
+
+const SNAPSHOT_TOO_LARGE: &str = "raft-snapshot-too-large";
+
+pub(super) fn snapshot_too_large() -> Status {
+    let mut status = Status::resource_exhausted("snapshot exceeds max_snapshot_bytes");
+    status
+        .metadata_mut()
+        .insert(SNAPSHOT_TOO_LARGE, "true".parse().unwrap());
+    status
+}
+
 pub(super) async fn send_snapshot(
     client: &mut Client,
+    sender: u64,
     id: u64,
     vote: VoteOf<TypeConfig>,
     snapshot: SnapshotOf<TypeConfig, SnapshotData>,
     budget: Duration,
-) -> Result<SnapshotResponse<TypeConfig>, RPCError<TypeConfig>> {
+) -> Result<SnapshotResponse<TypeConfig>, SnapshotSendError> {
     let header = snapshot_header(&vote, &snapshot)?;
     let bytes = snapshot.snapshot;
     let size = bytes.len();
@@ -595,14 +961,14 @@ pub(super) async fn send_snapshot(
     }])
     .chain(chunks);
     let mut replies = client
-        .install_snapshot(deadline(frames, id, budget))
+        .install_snapshot(deadline(frames, sender, id, budget))
         .await
-        .map_err(rpc_error)?
+        .map_err(SnapshotSendError::from_status)?
         .into_inner();
     match replies
         .message()
         .await
-        .map_err(rpc_error)?
+        .map_err(SnapshotSendError::from_status)?
         .and_then(|reply| reply.reply)
     {
         Some(Reply::Offset(offset)) if offset <= size => {
@@ -610,43 +976,68 @@ pub(super) async fn send_snapshot(
                 .send(offset)
                 .map_err(|_| rpc_error("snapshot request closed"))?;
         }
-        _ => return Err(rpc_error("invalid snapshot resume offset")),
+        _ => return Err(rpc_error("invalid snapshot resume offset").into()),
     }
 
     match replies
         .message()
         .await
-        .map_err(rpc_error)?
+        .map_err(SnapshotSendError::from_status)?
         .and_then(|reply| reply.reply)
     {
-        Some(Reply::Installed(data)) => decode_rpc(Payload { data }),
-        _ => Err(rpc_error("missing snapshot installation response")),
+        Some(Reply::Installed(data)) => decode_rpc(Payload { data }).map_err(Into::into),
+        _ => Err(rpc_error("missing snapshot installation response").into()),
     }
 }
 
-const TARGET_NODE_ID: &str = "target-node-id";
+const SNAPSHOT_REQUIRED: &str = "raft-snapshot-required";
 
-pub(super) fn targeted<T>(message: T, id: u64) -> Request<T> {
+pub(super) fn snapshot_required() -> Status {
+    let mut status = Status::failed_precondition("snapshot required");
+    status
+        .metadata_mut()
+        .insert(SNAPSHOT_REQUIRED, "true".parse().unwrap());
+    status
+}
+
+fn is_snapshot_required(status: &Status) -> bool {
+    status.code() == tonic::Code::FailedPrecondition
+        && status
+            .metadata()
+            .get(SNAPSHOT_REQUIRED)
+            .is_some_and(|value| value == "true")
+}
+
+const TARGET_NODE_ID: &str = "target-node-id";
+const SENDER_NODE_ID: &str = "sender-node-id";
+
+pub(super) fn targeted<T>(message: T, sender: u64, target: u64) -> Request<T> {
     let mut request = Request::new(message);
-    request.metadata_mut().insert(TARGET_NODE_ID, id.into());
+    request.metadata_mut().insert(SENDER_NODE_ID, sender.into());
+    request.metadata_mut().insert(TARGET_NODE_ID, target.into());
     request
 }
 
+fn raft_id<T>(request: &Request<T>, field: &'static str) -> Option<u64> {
+    let mut values = request.metadata().get_all(field).iter();
+    let id = values.next()?.to_str().ok()?.parse().ok()?;
+    values.next().is_none().then_some(id)
+}
+
 pub(super) fn verify_target<T>(request: &Request<T>, id: u64) -> Result<(), Status> {
-    let mut targets = request.metadata().get_all(TARGET_NODE_ID).iter();
-    let target = targets
-        .next()
-        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
-    if target != Some(id) || targets.next().is_some() {
-        return Err(Status::failed_precondition(format!(
-            "RPC recipient does not match Raft node {id}"
-        )));
+    if raft_id(request, TARGET_NODE_ID) != Some(id) {
+        return Err(Status::failed_precondition("RPC recipient mismatch"));
     }
     Ok(())
 }
 
-fn deadline<T>(message: T, id: u64, budget: Duration) -> Request<T> {
-    let mut request = targeted(message, id);
+pub(super) fn claimed_sender<T>(request: &Request<T>) -> Result<u64, Status> {
+    raft_id(request, SENDER_NODE_ID)
+        .ok_or_else(|| Status::permission_denied("missing or invalid RPC sender"))
+}
+
+fn deadline<T>(message: T, sender: u64, id: u64, budget: Duration) -> Request<T> {
+    let mut request = targeted(message, sender, id);
     request.set_timeout(budget);
     request
 }
@@ -654,7 +1045,10 @@ fn deadline<T>(message: T, id: u64, budget: Duration) -> Request<T> {
 pub(super) fn encode(value: &impl Serialize) -> Result<Payload, Status> {
     postcard::to_stdvec(value)
         .map(|data| Payload { data })
-        .map_err(|error| Status::internal(error.to_string()))
+        .map_err(|error| {
+            tracing::error!(%error, "failed to encode MetaStore RPC response");
+            Status::internal("failed to encode MetaStore message")
+        })
 }
 
 pub(super) fn decode_request<T: DeserializeOwned>(data: &[u8]) -> Result<T, Status> {
@@ -733,14 +1127,14 @@ mod tests {
     fn double_trailing_dot_rejected() {
         for address in ["node.example..:443", "https://Node.Example..:443"] {
             assert!(PeerAddress::parse(address).is_err());
-            assert!(PeerAddress::from_persisted(address).is_none());
+            assert!(PeerAddress::for_display(address).is_none());
         }
     }
 
     #[test]
     fn root_dot_preserved_for_dial() {
         let address = "https://Node.Example.:00443";
-        let parsed = PeerAddress::from_persisted(address).unwrap();
+        let parsed = PeerAddress::for_display(address).unwrap();
         assert_eq!(parsed.authority, "Node.Example.:00443");
         assert_eq!((parsed.host, parsed.port), ("Node.Example.", 443));
         assert_eq!(parsed.tls_server_name().unwrap().to_str(), "Node.Example");
@@ -750,7 +1144,7 @@ mod tests {
         );
     }
 
-    struct FailedConnector;
+    struct FailedConnector(fn() -> io::Error);
 
     impl Service<Uri> for FailedConnector {
         type Response = TokioIo<tokio::io::DuplexStream>;
@@ -762,14 +1156,15 @@ mod tests {
         }
 
         fn call(&mut self, _: Uri) -> Self::Future {
-            std::future::ready(Err(io::ErrorKind::ConnectionRefused.into()))
+            std::future::ready(Err((self.0)()))
         }
     }
 
     #[tokio::test]
     async fn tonic_preserves_local_connection_failure_before_forward() {
-        let channel = Endpoint::from_static("http://peer.invalid")
-            .connect_with_connector_lazy(FailedConnector);
+        let channel = Endpoint::from_static("http://peer.invalid").connect_with_connector_lazy(
+            FailedConnector(|| io::ErrorKind::ConnectionRefused.into()),
+        );
         let error = rpc_client(channel, crate::raft_store::default_max_rpc_message_bytes())
             .forward(Payload::default())
             .await
@@ -778,6 +1173,25 @@ mod tests {
             forward_transport_error(error),
             WriteFailure::NotSent(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn tonic_preserves_server_identity_mismatch_for_probe() {
+        let channel = Endpoint::from_static("http://peer.invalid").connect_with_connector_lazy(
+            FailedConnector(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    rustls::Error::InvalidCertificate(
+                        rustls::CertificateError::ApplicationVerificationFailure,
+                    ),
+                )
+            }),
+        );
+        let error = rpc_client(channel, crate::raft_store::default_max_rpc_message_bytes())
+            .probe(ProbeRequest {})
+            .await
+            .unwrap_err();
+        assert!(is_server_identity_error(&error));
     }
 
     #[test]

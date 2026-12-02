@@ -21,7 +21,7 @@ use openraft::{
     raft::{AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse},
     type_config::alias::{SnapshotOf, VoteOf},
     vote::RaftLeaderId,
-    BasicNode, Config, ServerState,
+    Config, ServerState,
 };
 use tokio::{
     sync::{oneshot, Mutex as AsyncMutex},
@@ -290,7 +290,15 @@ impl Network {
         self.call(1, |endpoint| async move {
             let peers: BTreeMap<_, _> = NODES
                 .into_iter()
-                .map(|id| (id, BasicNode::new(host(id))))
+                .map(|id| {
+                    (
+                        id,
+                        cv_meta::MemberNode {
+                            addr: host(id),
+                            node_id: format!("node-{id}"),
+                        },
+                    )
+                })
                 .collect();
             endpoint.node.raft.initialize(peers).await
         })
@@ -337,7 +345,7 @@ pub struct Peer {
 impl RaftNetworkFactory<TypeConfig> for Network {
     type Network = Peer;
 
-    async fn new_client(&mut self, id: u64, _: &BasicNode) -> Peer {
+    async fn new_client(&mut self, id: u64, _: &cv_meta::MemberNode) -> Peer {
         Peer {
             network: self.clone(),
             id,

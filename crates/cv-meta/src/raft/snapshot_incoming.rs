@@ -51,6 +51,7 @@ struct Partial {
 #[derive(Debug)]
 pub(super) enum StageError {
     Busy,
+    TooLarge,
     Quota,
     Io(io::Error),
 }
@@ -89,6 +90,9 @@ impl IncomingSnapshots {
         key: TransferKey,
         header: TransferHeader,
     ) -> Result<Transfer, StageError> {
+        if header.len > self.quota {
+            return Err(StageError::TooLarge);
+        }
         let now = Instant::now();
         let mut records = self.records.lock().expect("snapshot staging lock poisoned");
         self.expire_records(&mut records, now);
