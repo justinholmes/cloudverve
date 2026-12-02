@@ -72,9 +72,9 @@ node. Subsequent starts use the persisted Raft membership. For example,
 ## Bootstrap and token exchange
 
 Start with `--init-admin --secret-file /run/cloudverve/admin-credential`.
-Bootstrap creates `organizations/root`, `projects/first-project`, and
-`admin@first-project.iam.cloudverve.internal` in one transaction. The account
-receives Organization Admin at the root and Owner on the first project.
+Bootstrap creates `org`, `projects/first-project`, and
+`projects/first-project/service-accounts/admin` in one transaction. The account
+receives `org.admin` at the root and `project.owner` on the first project.
 The credential file contains one line with the key ID and one-time secret. The
 server exclusively creates the file with mode `0600`, syncs the file and its
 parent directory before committing, and removes the file after a definitive
@@ -101,44 +101,50 @@ metadata endpoints are `/.well-known/openid-configuration`,
 
 ## IAM requests
 
-Mutation request IDs are UUIDs. POST and PATCH accept `requestId` in the
+Mutation request IDs are UUIDs. POST and PATCH accept `request_id` in the
 JSON body. DELETE accepts it in the query string. Replays within 24 hours
-return the original result. Key creation returns the original `keyId` on
+return the original result. Key creation returns the original `key_id` on
 replay and only the issuing response contains the one-time secret.
 
 | Request | Behavior |
 | --- | --- |
-| `POST /v1/projects` | Accepts `projectId` and `requestId`. Creation requires `resourcemanager.projects.create` on `organizations/root`. The caller becomes an owner of the new project. |
-| `GET /v1/organizations/root/operations/{id}` | Returns the creation operation to its submitter or a caller holding project creation permission at the root. |
-| `POST /v1/organizations/root:getIamPolicy` or `:setIamPolicy` | Reads or updates the protected organization policy. An update must retain an active Organization Admin. |
+| `POST /v1/projects` | Accepts `project_id` and `request_id`. Creation requires `projects:projects.create` on `org`. The worker revalidates the original creator and commits the project and initial `project.owner` binding together. |
+| `GET /v1/projects` | Lists projects with `projects:projects.list` checked on each project. |
+| `GET /v1/org/operations/{id}` | Returns the creation operation to an organization admin or to its submitter with `org.project-creator`. |
+| `POST /v1/org:get-policy` or `:set-policy` | Reads or updates the protected organization policy. An update must retain an active Organization Admin. |
 | `GET` or `DELETE /v1/projects/{project}` | Reads or deletes a project. Deleted IDs remain reserved. |
-| `POST /v1/projects/{project}:getIamPolicy` | Returns the policy and its current etag. |
-| `POST /v1/projects/{project}:setIamPolicy` | Accepts `policy` with the current etag and `requestId`. Service account members require read permission on the referenced accounts. |
-| `POST /v1/projects/{project}:testIamPermissions` | Accepts a `permissions` array and returns the granted subset. Requires project read permission. |
-| `GET` or `POST /v1/projects/{project}/serviceAccounts` | Lists service accounts or creates one using `accountId` and `requestId`. |
-| `GET`, `PATCH`, or `DELETE /v1/projects/{project}/serviceAccounts/{email}` | Reads, changes `disabled` with the matching enable or disable permission, or deletes the account. |
-| `POST /v1/projects/{project}/serviceAccounts/{email}/keys` | Creates an access key using `requestId`. |
-| `DELETE /v1/projects/{project}/serviceAccounts/{email}/keys/{keyId}` | Revokes the named access key for this account using the `requestId` query parameter. |
+| `POST /v1/projects/{project}:get-policy` | Returns the policy and its current etag. |
+| `POST /v1/projects/{project}:set-policy` | Accepts `policy` with the current etag and `request_id`. An added role requires the caller to hold every permission in it at the binding scope, including inherited grants and the applicable service-specific policy permissions. |
+| `POST /v1/projects/{project}:test-permissions` | Accepts a `permissions` array and returns the granted subset. Requires project read permission. |
+| `GET` or `POST /v1/projects/{project}/service-accounts` | Lists service accounts or creates one using `account_id` and `request_id`. |
+| `GET`, `PATCH`, or `DELETE /v1/projects/{project}/service-accounts/{account}` | Reads, changes `disabled` with the matching enable or disable permission, or deletes the account. |
+| `GET` or `POST /v1/projects/{project}/service-accounts/{account}/keys` | Lists key metadata or creates an access key using `request_id`. |
+| `GET /v1/projects/{project}/service-accounts/{account}/keys/{key_id}` | Reads metadata for an access key. |
+| `POST /v1/projects/{project}/service-accounts/{account}/keys/{key_id}:disable` or `:enable` | Changes whether the key can be used to exchange tokens. |
+| `DELETE /v1/projects/{project}/service-accounts/{account}/keys/{key_id}` | Revokes the named access key for this account using the `request_id` query parameter. |
 
-Organization policies are inherited by projects and their resources.
-`roles/resourcemanager.organizationAdmin` grants root policy management,
-service account key administration, and project creation and deletion.
-`roles/resourcemanager.projectCreator` grants
-project creation. Bind both roles at `organizations/root`. For a service
-account in a root binding, managing keys, impersonating the account, and
-enabling, disabling or deleting it require the corresponding root permission.
-Adding an account to another root role advances its credential epoch and
-revokes its keys in the policy transaction. Issue a fresh key afterward.
-Root policies reject wildcard members. At any scope, roles containing
-`setIamPolicy`, access-key creation, or the `actAs`, `getAccessToken`, or
-`signJwt` permissions require non-wildcard members. The authorizer also
-excludes wildcard grants from root checks and protected service account
-operations.
-Group membership is unresolved by the control plane. The organization must
-retain a usable administrator, either a user or an enabled service account
-with an active key. Removing an individual key stops exchanges for that key.
-Tokens already issued for that key remain subject to the credential epoch,
-token TTL and account liveness checks.
+Bind `org.admin` and `org.project-creator` at `org`. For a service account
+appointed to a root role, key management, impersonation, policy writes and
+lifecycle operations require root authority. Each appointment advances its
+credential epoch and revokes its keys in the policy transaction. Issue a
+fresh key afterward.
+
+The organization must retain a live, enabled service account with a
+UID-matching `org.admin` binding and at least one active key. Upstream users
+and groups cannot satisfy this invariant because the control plane cannot
+verify their ability to authenticate. Group bindings are inert in v1 while
+the control plane has no group provider. Group integration is part of the
+M8 console and identity-provider work. Wildcard selectors cannot authorize
+root actions or privileged service-account operations. The token verifier
+uses the configured issuer's signature and issuer check. A signed
+`cv_federated_issuer` claim identifies an upstream issuer and excludes
+that identity from the `authenticated` selector.
+
+Service-account subjects use `sa:{project}/{account}` and access tokens
+carry `cv_uid` and `cv_epoch`. Policy members store the account UID after
+`#`. Removing or disabling a key prevents further token exchanges for
+that key. Issued tokens are checked against their expiration, current
+credential epoch and account liveness.
 
 Write transactions compare the policy revisions and caller liveness used
 for authorization.

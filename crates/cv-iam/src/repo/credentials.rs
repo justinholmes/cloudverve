@@ -14,14 +14,13 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 use crate::{
-    member::canonical_email, Binding, Member, Policy, Principal, Provenance, ORGANIZATION_ADMIN,
-    ORGANIZATION_ROOT,
+    Binding, Member, Policy, Principal, Provenance, ORGANIZATION_ADMIN, ORGANIZATION_ROOT,
 };
 
 use super::{
-    account_changed, account_key, account_mutation, invalid_argument, is_account, new_account,
-    organization_admins, policy_key, put, service_account_project, AccountRecord, IamError,
-    IamMutation, IamRepo, Result, ServiceAccount,
+    account_changed, account_key, account_mutation, canonical_account_id, invalid_argument,
+    is_account, new_account, organization_admins, policy_key, put, AccountRecord, IamEpoch,
+    IamEpochRetries, IamError, IamMutation, IamRepo, Result, ServiceAccount,
 };
 
 const MAX_KEYS: usize = 10;
@@ -29,7 +28,7 @@ const SECRET_LEN: usize = 40;
 const MAX_QUEUED_HASHES: usize = 64;
 // The dummy record uses the same fields and Argon2id parameters as issued keys.
 const DUMMY_RECORD: &[u8] = concat!(
-    r#"{"email":"dummy@project.iam.cloudverve.internal","#,
+    r#"{"account_id":"dummy-project/account","#,
     r#""uid":"00000000-0000-4000-8000-000000000000","#,
     r#""secret_hash":"$argon2id$v=19$m=19456,t=2,p=1$ZHVtbXktaWFtLXNhbHQhIQ$AK1jEPyT0LAT2CBThhUCQU4llHp826uRDYWYjOsCh3s"}"#,
 )
@@ -96,9 +95,28 @@ impl HashAdmission {
 
 #[derive(Deserialize, Serialize)]
 struct AccessKeyRecord {
-    email: String,
+    account_id: String,
     uid: String,
     secret_hash: String,
+    #[serde(default)]
+    disabled: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct AccessKeyMetadata {
+    pub name: String,
+    pub key_id: String,
+    pub disabled: bool,
+}
+
+impl AccessKeyMetadata {
+    fn new(account: &str, id: &str, disabled: bool) -> Self {
+        Self {
+            name: format!("{account}/keys/{id}"),
+            key_id: id.into(),
+            disabled,
+        }
+    }
 }
 
 const BOOTSTRAP_KEY: &[u8] = b"/iam/bootstrap-owner";
@@ -107,57 +125,71 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
     /// Create an access key and return its ID and one-time plaintext secret.
     ///
     /// Uses a Tokio blocking task for password hashing.
-    pub async fn create_access_key(&self, email: &str) -> Result<(String, String)> {
-        self.issue_access_key(email, None).await
-    }
-
-    async fn issue_access_key(
-        &self,
-        email: &str,
-        expected_uid: Option<&str>,
-    ) -> Result<(String, String)> {
-        let email = canonical_email(email).map_err(invalid_argument)?;
-        let project = service_account_project(&email)?;
-        let (mut account, mut revision) = self.require_account(&email).await?;
-        let uid = account.account.uid.clone();
-        if expected_uid.is_some_and(|uid| !account.account.is_enabled_identity(uid)) {
-            return Err(account_changed());
-        }
-        let key = NewAccessKey::prepare(&account).await?;
+    pub async fn create_access_key(&self, account_id: &str) -> Result<(String, String)> {
+        let account = self.get_service_account(account_id).await?;
+        let key = PreparedAccessKey::generate().await?;
+        let mut retries = IamEpochRetries::default();
         loop {
-            let plan = key.plan(project, &mut account, revision)?;
+            let epoch = self.iam_epoch().await?;
+            let plan = self
+                .plan_key_at_epoch(account_id, &account.uid, &key, epoch)
+                .await?;
             match self.commit(plan, account_changed()).await {
-                Ok(_) => return Ok((key.id, key.secret)),
-                Err(error @ IamError::Aborted(_)) => {
-                    (account, revision) = self.require_account(&email).await?;
-                    if account.account.uid != uid
-                        || (expected_uid.is_some() && account.account.disabled)
-                        || self.store.get(&access_key(&key.id)).await?.is_some()
-                    {
-                        return Err(error);
-                    }
-                }
+                Ok((credentials, _)) => return Ok(credentials),
+                Err(IamError::Aborted(_))
+                    if self
+                        .retry_epoch_conflict(&epoch.compare(), &mut retries)
+                        .await? => {}
                 Err(error) => return Err(error),
             }
         }
     }
 
-    /// Prepare a key creation for an atomic commit. Keep the plaintext out of any
-    /// durable replay result. It is returned to the caller that creates the key.
+    /// Prepare a key creation for an atomic commit.
     pub async fn plan_create_access_key(
         &self,
-        email: &str,
+        account_id: &str,
     ) -> Result<IamMutation<(String, String)>> {
-        let email = canonical_email(email).map_err(invalid_argument)?;
-        let project = service_account_project(&email)?;
-        let (mut account, revision) = self.require_account(&email).await?;
-        let key = NewAccessKey::prepare(&account).await?;
-        let IamMutation { compares, ops, .. } = key.plan(project, &mut account, revision)?;
-        Ok(IamMutation {
-            compares,
-            ops,
-            result: (key.id, key.secret),
-        })
+        let account = self.get_service_account(account_id).await?;
+        let key = PreparedAccessKey::generate().await?;
+        self.plan_prepared_access_key(account_id, &account.uid, &key)
+            .await
+    }
+
+    /// Bind an already hashed key to the same account incarnation under a fresh epoch.
+    pub async fn plan_prepared_access_key(
+        &self,
+        account_id: &str,
+        uid: &str,
+        key: &PreparedAccessKey,
+    ) -> Result<IamMutation<(String, String)>> {
+        self.plan_key_at_epoch(account_id, uid, key, self.iam_epoch().await?)
+            .await
+    }
+
+    async fn plan_key_at_epoch(
+        &self,
+        account_id: &str,
+        uid: &str,
+        key: &PreparedAccessKey,
+        epoch: IamEpoch,
+    ) -> Result<IamMutation<(String, String)>> {
+        let account_id = canonical_account_id(account_id)?;
+        let (mut account, revision) = self
+            .find_account(account_id)
+            .await?
+            .filter(|(account, _)| account.account.uid == uid)
+            .ok_or_else(account_changed)?;
+        let plan = key.plan(&mut account, revision)?;
+        epoch.fence_mutation(plan)
+    }
+
+    /// Generate a bootstrap credential, rejecting repeat initialization before hashing.
+    pub async fn prepare_bootstrap_key(&self, force_new_key: bool) -> Result<PreparedAccessKey> {
+        if !force_new_key && self.store.get(BOOTSTRAP_KEY).await?.is_some() {
+            return Err(administrator_initialized());
+        }
+        PreparedAccessKey::generate().await
     }
 
     /// Plan the bootstrap project, account, root policy, and first key, or rotate
@@ -169,43 +201,57 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         force_new_key: bool,
         keep_existing_keys: bool,
     ) -> Result<IamMutation<(String, String)>> {
+        let key = self.prepare_bootstrap_key(force_new_key).await?;
+        self.plan_prepared_bootstrap_owner(project, name, force_new_key, keep_existing_keys, &key)
+            .await
+    }
+
+    /// Plan bootstrap or rotation using credential material generated before the epoch read.
+    pub async fn plan_prepared_bootstrap_owner(
+        &self,
+        project: &str,
+        name: &str,
+        force_new_key: bool,
+        keep_existing_keys: bool,
+        key: &PreparedAccessKey,
+    ) -> Result<IamMutation<(String, String)>> {
+        let epoch = self.iam_epoch().await?;
         if let Some(marker) = self.store.get(BOOTSTRAP_KEY).await? {
             if !force_new_key {
-                return Err(IamError::AlreadyExists(
-                    "administrator already initialized".into(),
-                ));
+                return Err(administrator_initialized());
             }
             let owner: ServiceAccount = serde_json::from_slice(&marker.value)?;
             return self
-                .plan_bootstrap_rotation(owner, keep_existing_keys)
+                .plan_bootstrap_rotation(owner, keep_existing_keys, key, epoch)
                 .await;
         }
 
         let mut account = new_account(project, name)?;
+        account.root_bound = true;
         let member = account_member(&account.account);
-        let project_plan = self.plan_create_project(project, Some(&member))?;
-        let NewAccessKey { id, secret, write } = NewAccessKey::prepare(&account).await?;
+        let project_plan = self.plan_project_at_epoch(project, Some(&member), epoch)?;
+        let id = &key.credentials.0;
         account.key_ids.push(id.clone());
-        let account_key = account_key(&account.account.email);
+        let account_key = account_key(&account.account.id());
         let root = policy_key(ORGANIZATION_ROOT);
         let mut compares = project_plan.compares;
         compares.extend([
             Compare::Missing(BOOTSTRAP_KEY.to_vec()),
             Compare::Missing(root.clone()),
             Compare::Missing(account_key.clone()),
-            Compare::Missing(access_key(&id)),
+            Compare::Missing(access_key(id)),
         ]);
         let mut ops = project_plan.ops;
         ops.extend([
             put(BOOTSTRAP_KEY.to_vec(), &account.account)?,
             put(root, &bootstrap_root_policy(member))?,
             put(account_key, &account)?,
-            write,
+            key.write(&account)?,
         ]);
         Ok(IamMutation {
             compares,
             ops,
-            result: (id, secret),
+            result: key.credentials.clone(),
         })
     }
 
@@ -213,32 +259,26 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         &self,
         owner: ServiceAccount,
         keep_existing_keys: bool,
+        key: &PreparedAccessKey,
+        epoch: IamEpoch,
     ) -> Result<IamMutation<(String, String)>> {
-        let project = service_account_project(&owner.email)?;
-        let (mut account, revision) = self.require_account(&owner.email).await?;
+        let (mut account, revision) = self.require_account(&owner.id()).await?;
         if !account.account.is_enabled_identity(&owner.uid) {
             return Err(inactive_bootstrap_admin());
         }
-        let member = account_member(&owner);
-        let root = self.policy_snapshot(ORGANIZATION_ROOT).await?;
-        if !has_binding(&root.policy, ORGANIZATION_ADMIN, &member) {
+        let root = self.read_policy(ORGANIZATION_ROOT).await?;
+        if !has_binding(&root, ORGANIZATION_ADMIN, &account_member(&owner)) {
             return Err(inactive_bootstrap_admin());
         }
-        let mut compares = root.compares;
         let mut ops = Vec::new();
         account.advance_credential_epoch()?;
         if !keep_existing_keys {
             ops.extend(account.revoke_all_keys());
         }
-        let key = NewAccessKey::prepare(&account).await?;
-        let plan = key.plan(project, &mut account, revision)?;
-        compares.extend(plan.compares);
-        ops.extend(plan.ops);
-        Ok(IamMutation {
-            compares,
-            ops,
-            result: (key.id, key.secret),
-        })
+        let mut plan = key.plan(&mut account, revision)?;
+        ops.append(&mut plan.ops);
+        plan.ops = ops;
+        epoch.fence_mutation(plan)
     }
 
     /// Resolve an ambiguous bootstrap commit using the exact key record from the plan.
@@ -295,22 +335,27 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         )
         .await?;
 
-        if !matches || candidate.is_none() || !valid_id || entry.is_none() {
-            return Err(IamError::Unauthenticated);
-        }
+        let entry = entry
+            .filter(|_| matches && candidate.is_some() && valid_id && !record.disabled)
+            .ok_or(IamError::Unauthenticated)?;
         let (account, _) = self
-            .find_account(&record.email)
+            .find_account(&record.account_id)
             .await?
             .ok_or(IamError::Unauthenticated)?;
         // The account's key list reflects a revocation that happened during verification.
         if !account.account.is_enabled_identity(&record.uid)
             || !account.key_ids.iter().any(|id| id == key_id)
+            || self
+                .store
+                .get(&entry.key)
+                .await?
+                .is_none_or(|current| current.mod_revision != entry.mod_revision)
         {
             return Err(IamError::Unauthenticated);
         }
         Principal::new(
             Member::ServiceAccount {
-                email: record.email,
+                account: record.account_id,
                 uid: Some(record.uid),
             },
             vec![],
@@ -320,16 +365,97 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         .map_err(|_| IamError::Internal)
     }
 
+    pub async fn get_access_key(&self, account: &str, id: &str) -> Result<AccessKeyMetadata> {
+        let (owner, _) = self.require_account(account).await?;
+        let (_, record) = self.scoped_key(&owner, id).await?;
+        Ok(AccessKeyMetadata::new(
+            &owner.account.name,
+            id,
+            record.disabled,
+        ))
+    }
+
+    pub async fn list_access_keys(&self, account: &str) -> Result<Vec<AccessKeyMetadata>> {
+        let (owner, _) = self.require_account(account).await?;
+        let mut keys = Vec::new();
+        for id in &owner.key_ids {
+            match self.scoped_key(&owner, id).await {
+                Ok((_, key)) => keys.push(AccessKeyMetadata::new(
+                    &owner.account.name,
+                    id,
+                    key.disabled,
+                )),
+                Err(IamError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(keys)
+    }
+
+    async fn scoped_key(
+        &self,
+        owner: &AccountRecord,
+        id: &str,
+    ) -> Result<(KeyValue, AccessKeyRecord)> {
+        let entry = self.require_access_key(id).await?;
+        let record: AccessKeyRecord = serde_json::from_slice(&entry.value)?;
+        if record.account_id != owner.account.id()
+            || record.uid != owner.account.uid
+            || !owner.key_ids.iter().any(|key| key == id)
+        {
+            return Err(key_not_found());
+        }
+        Ok((entry, record))
+    }
+
+    pub async fn plan_set_access_key_disabled(
+        &self,
+        account: &str,
+        id: &str,
+        disabled: bool,
+    ) -> Result<IamMutation<AccessKeyMetadata>> {
+        let epoch = self.iam_epoch().await?;
+        let (mut owner, _) = self.require_account(account).await?;
+        let (entry, mut record) = self.scoped_key(&owner, id).await?;
+        let compares = vec![Compare::ModRevision(entry.key.clone(), entry.mod_revision)];
+        let mut ops = Vec::new();
+        if record.disabled != disabled {
+            record.disabled = disabled;
+            ops.push(put(entry.key, &record)?);
+            if disabled {
+                owner.key_ids.retain(|key| key != id);
+                self.protect_key_removal(&owner).await?;
+            }
+        }
+        epoch.fence_mutation(IamMutation {
+            compares,
+            ops,
+            result: AccessKeyMetadata::new(&owner.account.name, id, disabled),
+        })
+    }
+
+    async fn protect_key_removal(&self, owner: &AccountRecord) -> Result<()> {
+        let root = self.read_policy(ORGANIZATION_ROOT).await?;
+        let owns_removed_key = |member: &Member| is_account(member, &owner.account);
+        if organization_admins(&root).any(owns_removed_key)
+            && !self.has_active_access_key(owner).await?
+        {
+            self.require_remaining_admin(&root, owns_removed_key)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Plan revocation within the specified account's scope.
     pub async fn plan_revoke_access_key(
         &self,
-        email: &str,
+        account_id: &str,
         key_id: &str,
     ) -> Result<IamMutation<()>> {
-        let email = canonical_email(email).map_err(invalid_argument)?;
+        let account_id = canonical_account_id(account_id)?;
         let entry = self.require_access_key(key_id).await?;
         let record = serde_json::from_slice::<AccessKeyRecord>(&entry.value)?;
-        if record.email != email {
+        if record.account_id != account_id {
             return Err(key_not_found());
         }
         self.plan_key_revocation(key_id, &entry, &record).await
@@ -357,7 +483,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
     }
 
     async fn require_access_key(&self, key_id: &str) -> Result<KeyValue> {
-        if !valid_key_id(key_id) {
+        if !crate::resource::valid_id(key_id) {
             return Err(invalid_argument("invalid access key ID"));
         }
         self.store
@@ -372,9 +498,9 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         entry: &KeyValue,
         record: &AccessKeyRecord,
     ) -> Result<IamMutation<()>> {
-        let project = service_account_project(&record.email)?;
+        let epoch = self.iam_epoch().await?;
         let (mut account, revision) = self
-            .find_account(&record.email)
+            .find_account(&record.account_id)
             .await?
             .ok_or_else(key_not_found)?;
         let index = account
@@ -384,9 +510,8 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             .filter(|_| account.account.uid == record.uid)
             .ok_or_else(key_not_found)?;
         account.key_ids.remove(index);
-        let owner_key = account_key(&record.email);
+        let owner_key = account_key(&record.account_id);
         let mut plan = account_mutation(
-            project,
             owner_key.clone(),
             revision,
             vec![
@@ -399,39 +524,27 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         );
         plan.compares
             .push(Compare::ModRevision(entry.key.clone(), entry.mod_revision));
-        let mut root = self.policy_snapshot(ORGANIZATION_ROOT).await?;
-        let owns_revoked_key = |member: &Member| is_account(member, &account.account);
-        if organization_admins(&root.policy).any(owns_revoked_key) {
-            if let Some(key) = self.active_access_key_precondition(&account).await? {
-                root.compares.push(key);
-            } else {
-                root.compares.extend(
-                    self.require_remaining_admin(&root.policy, owns_revoked_key)
-                        .await?,
-                );
-            }
-        }
-        plan.compares.extend(root.compares);
-        Ok(plan)
+        self.protect_key_removal(&account).await?;
+        epoch.fence_mutation(plan)
     }
 
-    pub(super) async fn active_access_key_precondition(
-        &self,
-        account: &AccountRecord,
-    ) -> Result<Option<Compare>> {
+    pub(super) async fn has_active_access_key(&self, account: &AccountRecord) -> Result<bool> {
         if account.account.disabled {
-            return Ok(None);
+            return Ok(false);
         }
         for key_id in &account.key_ids {
             let Some(entry) = self.store.get(&access_key(key_id)).await? else {
                 continue;
             };
             let record: AccessKeyRecord = serde_json::from_slice(&entry.value)?;
-            if record.uid == account.account.uid && record.email == account.account.email {
-                return Ok(Some(Compare::ModRevision(entry.key, entry.mod_revision)));
+            if !record.disabled
+                && record.uid == account.account.uid
+                && record.account_id == account.account.id()
+            {
+                return Ok(true);
             }
         }
-        Ok(None)
+        Ok(false)
     }
 }
 
@@ -441,7 +554,7 @@ fn key_not_found() -> IamError {
 
 fn account_member(account: &ServiceAccount) -> Member {
     Member::ServiceAccount {
-        email: account.email.clone(),
+        account: account.id(),
         uid: Some(account.uid.clone()),
     }
 }
@@ -452,6 +565,7 @@ fn bootstrap_root_policy(member: Member) -> Policy {
         bindings: vec![Binding {
             role: ORGANIZATION_ADMIN.into(),
             members: vec![member],
+            import_pair: None,
         }],
         etag: String::new(),
     }
@@ -468,47 +582,62 @@ fn inactive_bootstrap_admin() -> IamError {
     IamError::FailedPrecondition("bootstrap administrator is no longer active".into())
 }
 
-struct NewAccessKey {
-    id: String,
-    secret: String,
-    write: Op,
+fn administrator_initialized() -> IamError {
+    IamError::AlreadyExists("administrator already initialized".into())
 }
 
-impl NewAccessKey {
-    async fn prepare(account: &AccountRecord) -> Result<Self> {
-        check_key_limit(account)?;
+/// One-time credential material that can be reused to plan a retried IAM mutation.
+pub struct PreparedAccessKey {
+    credentials: (String, String),
+    secret_hash: String,
+}
+
+impl PreparedAccessKey {
+    /// Generate the secret and hash it without consulting IAM state.
+    pub async fn generate() -> Result<Self> {
         let encoded = BASE32_NOPAD.encode(&random_bytes::<13>()?);
-        let id = format!("CVK{}", &encoded[..20]);
+        let id = format!("cvk{}", encoded[..20].to_ascii_lowercase());
         let secret = URL_SAFE_NO_PAD.encode(random_bytes::<30>()?);
         let salt =
             SaltString::encode_b64(&random_bytes::<16>()?).map_err(|_| IamError::Internal)?;
         let secret_hash = hash_secret(secret.clone(), salt).await?;
-        let record = AccessKeyRecord {
-            email: account.account.email.clone(),
-            uid: account.account.uid.clone(),
+        Ok(Self {
+            credentials: (id, secret),
             secret_hash,
+        })
+    }
+
+    /// The generated key ID and the one-time secret.
+    pub fn credentials(&self) -> &(String, String) {
+        &self.credentials
+    }
+
+    fn write(&self, account: &AccountRecord) -> Result<Op> {
+        let record = AccessKeyRecord {
+            account_id: account.account.id(),
+            uid: account.account.uid.clone(),
+            secret_hash: self.secret_hash.clone(),
+            disabled: false,
         };
-        let write = put(access_key(&id), &record)?;
-        Ok(Self { id, secret, write })
+        put(access_key(&self.credentials.0), &record)
     }
 
     fn plan(
         &self,
-        project: &str,
         account: &mut AccountRecord,
         revision: Revision,
-    ) -> Result<IamMutation<()>> {
+    ) -> Result<IamMutation<(String, String)>> {
         check_key_limit(account)?;
-        account.key_ids.push(self.id.clone());
-        let owner_key = account_key(&account.account.email);
+        let id = &self.credentials.0;
+        account.key_ids.push(id.clone());
+        let owner_key = account_key(&account.account.id());
         let mut plan = account_mutation(
-            project,
             owner_key.clone(),
             revision,
-            vec![put(owner_key, account)?, self.write.clone()],
-            (),
+            vec![put(owner_key, account)?, self.write(account)?],
+            self.credentials.clone(),
         );
-        plan.compares.push(Compare::Missing(access_key(&self.id)));
+        plan.compares.push(Compare::Missing(access_key(id)));
         Ok(plan)
     }
 }
@@ -527,11 +656,11 @@ pub(super) fn access_key(id: &str) -> Vec<u8> {
 }
 
 fn valid_key_id(id: &str) -> bool {
-    id.strip_prefix("CVK").is_some_and(|encoded| {
+    id.strip_prefix("cvk").is_some_and(|encoded| {
         encoded.len() == 20
             && encoded
                 .bytes()
-                .all(|byte| byte.is_ascii_uppercase() || (b'2'..=b'7').contains(&byte))
+                .all(|byte| byte.is_ascii_lowercase() || (b'2'..=b'7').contains(&byte))
     })
 }
 

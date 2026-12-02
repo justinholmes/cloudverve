@@ -3,7 +3,9 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{role, Member, MemberParseError};
+use crate::{
+    eval::requires_explicit_member, role, Member, MemberParseError, ResourceKind, ResourceName,
+};
 
 /// A versioned allow policy attached to a project or resource.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -20,6 +22,31 @@ pub struct Policy {
 pub struct Binding {
     pub role: String,
     pub members: Vec<Member>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_pair: Option<ImportPair>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportPair {
+    pub job: String,
+    pub key: String,
+}
+
+impl ImportPair {
+    pub(crate) fn valid_at(&self, project: Option<&str>) -> bool {
+        let Ok(job) = ResourceName::parse(&self.job) else {
+            return false;
+        };
+        let Ok(key) = ResourceName::parse(&self.key) else {
+            return false;
+        };
+        job.kind() == ResourceKind::ImportJob
+            && key.kind() == ResourceKind::Key
+            && job.project() == project
+            && key.project() == project
+            && job.as_str().split('/').nth(3) == key.as_str().split('/').nth(3)
+    }
 }
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
@@ -28,8 +55,12 @@ pub enum PolicyError {
     UnsupportedVersion(u32),
     #[error("unknown role {0}")]
     UnknownRole(String),
+    #[error("role {0} cannot be bound at this resource")]
+    InvalidScope(String),
     #[error("wildcard members are forbidden for role {0}")]
     WildcardMember(String),
+    #[error("invalid import job and target key pair")]
+    InvalidImportPair,
     #[error("invalid member for role {role}: {source}")]
     InvalidMember {
         role: String,
@@ -43,6 +74,14 @@ impl Policy {
     /// Canonicalize members, remove duplicates within each binding, and remove empty bindings.
     /// An invalid policy is left unchanged.
     pub fn validate(&mut self) -> Result<(), PolicyError> {
+        self.validate_bindings(None)
+    }
+
+    pub fn validate_at(&mut self, target: ResourceName<'_>) -> Result<(), PolicyError> {
+        self.validate_bindings(Some(target))
+    }
+
+    fn validate_bindings(&mut self, target: Option<ResourceName<'_>>) -> Result<(), PolicyError> {
         if self.version != Self::VERSION {
             return Err(PolicyError::UnsupportedVersion(self.version));
         }
@@ -51,17 +90,29 @@ impl Policy {
         for binding in &self.bindings {
             let role = role(&binding.role)
                 .ok_or_else(|| PolicyError::UnknownRole(binding.role.clone()))?;
-            let requires_explicit_members = role.permissions.iter().any(|permission| {
-                permission.ends_with(".setIamPolicy")
-                    || matches!(
-                        *permission,
-                        "iam.serviceAccountKeys.create"
-                            | "iam.serviceAccounts.actAs"
-                            | "iam.serviceAccounts.getAccessToken"
-                            | "iam.serviceAccounts.signJwt"
-                    )
-            });
+            if let Some(target) = target {
+                if !role
+                    .scopes
+                    .iter()
+                    .any(|scope| scope.matches(target.kind(), binding.import_pair.is_some()))
+                {
+                    return Err(PolicyError::InvalidScope(binding.role.clone()));
+                }
+                if binding
+                    .import_pair
+                    .as_ref()
+                    .is_some_and(|pair| !pair.valid_at(target.project()))
+                {
+                    return Err(PolicyError::InvalidImportPair);
+                }
+            }
 
+            let requires_explicit = target.is_some_and(|name| name.kind() == ResourceKind::Org)
+                || role
+                    .permissions
+                    .iter()
+                    .copied()
+                    .any(requires_explicit_member);
             let mut seen = HashSet::new();
             let mut members = Vec::with_capacity(binding.members.len());
             for member in &binding.members {
@@ -72,22 +123,21 @@ impl Policy {
                             role: binding.role.clone(),
                             source,
                         })?;
-                if requires_explicit_members && member.is_wildcard() {
+                if requires_explicit && member.is_wildcard() {
                     return Err(PolicyError::WildcardMember(binding.role.clone()));
                 }
                 if seen.insert(member.clone()) {
                     members.push(member);
                 }
             }
-
             if !members.is_empty() {
                 bindings.push(Binding {
                     role: binding.role.clone(),
                     members,
+                    import_pair: binding.import_pair.clone(),
                 });
             }
         }
-
         self.bindings = bindings;
         Ok(())
     }

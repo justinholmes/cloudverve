@@ -1,0 +1,30 @@
+| `org.admin` | `org` | `org:policies.{get,set}`, `projects:projects.{create,delete}`, `iam:service-accounts.{disable,enable,delete,set-policy}` and `iam:service-account-keys.{create,delete,disable,enable,get,list}` on every service account in the organization (required for root-bound accounts), `operations:operations.get` (organization operations) |
+| `org.project-creator` | `org` | `projects:projects.create`, `operations:operations.get` (the caller's own project-creation operations) |
+| `project.owner` | Project | `project.editor`, `projects:projects.{delete,update}`, `iam.policy-admin`, `iam.sa-admin`, `iam.sa-policy-admin`, `iam.sa-user`, `iam.sa-key-admin`, `iam.sa-token-creator`, `compute.admin`, `compute.tunnel-user`, `storage.admin`, `kms.admin`, `kms.key-user`, `kms.signer`, `kms.public-key-reader`, `secrets.admin`, `secrets.policy-admin` |
+| `project.editor` | Project | `project.viewer`, `compute:disks.{create,delete,update,use}`, `compute:firewalls.{create,delete,update}`, `compute:networks.{create,delete,update,use}`, `compute:vms.{create,delete,update}`, `storage:buckets.{create,delete,update}`, `storage.object-writer`, `storage:objects.{delete,update}`, `kms:key-rings.create`, `kms:keys.{create,update}`, `secrets:secrets.{create,delete,update}` |
+| `project.viewer` | Project | `projects:projects.{get,list}`, `iam:policies.get`, `iam:roles.{get,list}`, `iam:service-accounts.{get,list}`, `iam:service-account-keys.{get,list}`, `compute.viewer`, `storage:buckets.{get,list}`, `storage.object-reader`, `kms.viewer`, `secrets.viewer`, `operations:operations.get` (project operations) |
+| `iam.policy-admin` | Project | `projects:projects.get`, `iam:policies.{get,set}` |
+| `iam.sa-admin` | Project, service account | `iam:service-accounts.{create,delete,disable,enable,get,get-policy,list,update}` |
+| `iam.sa-policy-admin` | Project, service account | `iam:service-accounts.{get-policy,set-policy}` |
+| `iam.sa-user` | Project, service account | `iam:service-accounts.act-as` |
+| `iam.sa-key-admin` | Project, service account | `iam:service-account-keys.{create,delete,disable,enable,get,list}` |
+| `iam.sa-token-creator` | Project, service account | `iam:service-accounts.{mint-access-token,mint-id-token,sign-blob,sign-jwt}` |
+| `compute.admin` | Project, VM, disk | `compute.vm-admin`, `compute:firewalls.{create,delete,get,list,update}`, `compute:networks.{create,delete,update}`, `compute:vms.set-policy` |
+| `compute.vm-admin` | Project, VM | `compute:disks.{create,delete,get,list,update,use}`, `compute:networks.{get,list,use}`, `compute:vms.{create,delete,get,get-policy,list,reset,serial,start,stop,update}`, `compute:zones.{get,list}` |
+| `compute.viewer` | Project, VM, disk | `compute:disks.{get,list}`, `compute:firewalls.{get,list}`, `compute:networks.{get,list}`, `compute:vms.{get,list}`, `compute:zones.{get,list}` |
+| `compute.tunnel-user` | Project, VM | `compute:vms.tunnel` |
+| `storage.admin` | Project, bucket | `storage:buckets.{create,delete,get,get-policy,list,set-policy,update}`, `storage:multipart-uploads.{abort,complete,create,list,list-parts,upload-part}` (any upload in scope), `storage.object-admin` |
+| `storage.object-admin` | Project, bucket | `storage.object-writer`, `storage:objects.{delete,get,list,update}`, `storage:object-versions.{delete,get,list}`, `storage:multipart-uploads.{abort,list}` (any upload in scope) |
+| `storage.object-reader` | Project, bucket | `storage:objects.{get,list}`, `storage:object-versions.{get,list}` |
+| `storage.object-writer` | Project, bucket | `storage:objects.create`, `storage:multipart-uploads.create`, `storage:multipart-uploads.{abort,complete,list-parts,upload-part}` (only uploads initiated by the caller) |
+| `kms.admin` | Project, key ring, key | `kms.viewer`, `kms:key-rings.{create,get-policy,set-policy}`, `kms:keys.{create,get-policy,set-policy,update}`, `kms:versions.{create,destroy,restore,update}` |
+| `kms.importer` | One import job and one target key, bound as a pair | `kms:import-jobs.{create,get}` (bound job), `kms:keys.import` (bound target key) |
+| `kms.key-user` | Project, key ring, key | `kms:keys.{decrypt,encrypt}` |
+| `kms.signer` | Project, key ring, key | `kms:keys.{generate-mac,sign,verify-mac}` |
+| `kms.public-key-reader` | Project, key ring, key | `kms:versions.get-public-key` |
+| `kms.viewer` | Project, key ring, key | `kms:key-rings.{get,list}`, `kms:keys.{get,list}`, `kms:versions.{get,list}` |
+| `secrets.admin` | Project, secret | `secrets.viewer`, `secrets.version-adder`, `secrets:secrets.{create,delete,update}`, `secrets:versions.{destroy,disable,enable}` |
+| `secrets.accessor` | Project, secret | `secrets:versions.access` |
+| `secrets.policy-admin` | Project, secret | `secrets:secrets.{get-policy,set-policy}` |
+| `secrets.version-adder` | Project, secret | `secrets:versions.add` |
+| `secrets.viewer` | Project, secret | `secrets:secrets.{get,list}`, `secrets:versions.{get,list}` |

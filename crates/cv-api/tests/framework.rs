@@ -35,6 +35,8 @@ impl TokenVerifier for ExampleVerifier {
         self.0.fetch_add(1, Ordering::Relaxed);
         (token == TOKEN).then(|| AuthenticatedPrincipal {
             credential_epoch: 0,
+            groups: vec![],
+            provenance: cv_iam::Provenance::Native,
             member: MEMBER.into(),
         })
     }
@@ -182,7 +184,7 @@ async fn operation_lifecycle() {
         .create(TARGET, Some(json!({"phase": "starting"})))
         .await
         .unwrap();
-    assert!(!operation.done);
+    assert!(!operation.is_done());
     let prefix = format!("{TARGET}/operations/");
     assert!(Uuid::parse_str(operation.name.strip_prefix(&prefix).unwrap()).is_ok());
     let header = format!("bEaReR   {TOKEN}");
@@ -197,7 +199,7 @@ async fn operation_lifecycle() {
     assert_eq!(
         response_json(response).await,
         json!({
-            "name": operation.name, "done": false, "metadata": {"phase": "starting"}
+            "name": operation.name, "state": "pending", "metadata": {"phase": "starting"}
         })
     );
 
@@ -209,7 +211,7 @@ async fn operation_lifecycle() {
         )
         .await
         .unwrap();
-    assert!(updated.done);
+    assert!(updated.is_done());
     assert_eq!(operations.get(&operation.name).await.unwrap(), updated);
     let response = app
         .clone()
@@ -220,7 +222,7 @@ async fn operation_lifecycle() {
     assert_eq!(
         response_json(response).await,
         json!({
-            "name": operation.name, "done": true, "response": {"value": 42}
+            "name": operation.name, "state": "done", "response": {"value": 42}
         })
     );
     let missing = format!("/v1/{TARGET}/operations/{}", Uuid::new_v4());
@@ -238,7 +240,7 @@ async fn operation_lifecycle() {
         .update(&failure.name, None, OperationUpdate::Failed(error.clone()))
         .await
         .unwrap();
-    assert!(failed.done);
+    assert!(failed.is_done());
     assert_eq!(failed.error, Some(error.detail()));
     assert_eq!(failed.response, None);
     assert_eq!(
@@ -325,5 +327,77 @@ async fn method_not_allowed_keeps_json_and_allow() {
             response_json(response).await,
             json!({"error": {"code": 405, "status": "UNIMPLEMENTED", "message": "Method not allowed"}})
         );
+    }
+}
+
+#[test]
+fn identifier_format_ci_for_api_values() {
+    use cv_api::{values::*, OperationState};
+    fn check<E>(cases: &[(E, &str)])
+    where
+        E: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        for (value, expected) in cases {
+            let json = serde_json::to_value(value).unwrap();
+            assert_eq!(json, *expected);
+            assert!(expected
+                .split('-')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase())));
+            assert_eq!(serde_json::from_value::<E>(json).unwrap(), *value);
+        }
+    }
+    check(&[
+        (KeyPurpose::SymmetricEncrypt, "symmetric-encrypt"),
+        (KeyPurpose::AsymmetricSign, "asymmetric-sign"),
+        (KeyPurpose::AsymmetricDecrypt, "asymmetric-decrypt"),
+        (KeyPurpose::Mac, "mac"),
+    ]);
+    check(&[
+        (KeyVersionState::Enabled, "enabled"),
+        (KeyVersionState::Disabled, "disabled"),
+        (KeyVersionState::DestroyScheduled, "destroy-scheduled"),
+        (KeyVersionState::Destroyed, "destroyed"),
+    ]);
+    check(&[(KeyProtection::Software, "software")]);
+    check(&[
+        (SecretVersionState::Enabled, "enabled"),
+        (SecretVersionState::Disabled, "disabled"),
+        (SecretVersionState::Destroyed, "destroyed"),
+    ]);
+    check(&[
+        (SecretReplication::Automatic, "automatic"),
+        (SecretReplication::UserManaged, "user-managed"),
+    ]);
+    check(&[
+        (OperationState::Pending, "pending"),
+        (OperationState::Running, "running"),
+        (OperationState::Done, "done"),
+    ]);
+    let detail = ApiError::InsufficientCapacity("No eligible host".into()).detail();
+    assert_eq!(detail.code, 429);
+    assert_eq!(detail.status, "RESOURCE_EXHAUSTED");
+    assert_eq!(
+        serde_json::to_value(detail).unwrap()["reason"],
+        "insufficient-capacity"
+    );
+}
+
+#[tokio::test]
+async fn operation_name_requires_a_scope_and_canonical_id() {
+    let store = Arc::new(MemStore::new());
+    let operations = Operations::new(store);
+    let id = Uuid::new_v4();
+    for name in [
+        format!("operations/{id}"),
+        format!("projects/org/operations/{id}"),
+        format!(
+            "{TARGET}/operations/{}",
+            id.to_string().to_ascii_uppercase()
+        ),
+    ] {
+        assert!(matches!(
+            operations.get(&name).await,
+            Err(ApiError::InvalidArgument(_))
+        ));
     }
 }

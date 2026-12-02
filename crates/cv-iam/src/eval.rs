@@ -2,7 +2,13 @@ use std::collections::BTreeSet;
 
 use thiserror::Error;
 
-use crate::{member::canonical_email, role, Member, MemberParseError, Policy};
+use crate::{
+    member::canonical_email,
+    resource::{permission_at_target, permission_in_scope},
+    role,
+    roles::{Condition, RoleGrant},
+    Binding, ImportPair, Member, MemberParseError, Policy, ResourceKind, ResourceName,
+};
 
 /// Provenance provided by the authentication layer after verifying the identity.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -44,7 +50,7 @@ impl Principal {
             Member::ServiceAccount { uid: None, .. } => {
                 return Err(PrincipalError::MissingServiceAccountUid);
             }
-            Member::Group(_) | Member::AllAuthenticatedUsers | Member::Deleted(_) => {
+            Member::Group(_) | Member::Authenticated | Member::Deleted { .. } => {
                 return Err(PrincipalError::NotAnIdentity);
             }
             _ => {}
@@ -74,6 +80,13 @@ impl Principal {
         &self.member
     }
 
+    pub fn stable_identity(&self) -> String {
+        match self.member() {
+            Member::ServiceAccount { uid: Some(uid), .. } => uid.clone(),
+            member => member.to_string(),
+        }
+    }
+
     pub fn groups(&self) -> &[String] {
         &self.groups
     }
@@ -83,66 +96,287 @@ impl Principal {
     }
 }
 
-/// Return requested permissions granted by any of the supplied allow policies.
-///
-/// Call [`IamRepo::resolve_live_principal`](crate::IamRepo::resolve_live_principal) for
-/// every authenticated request before evaluating policies.
+impl Principal {
+    pub(crate) fn matches(&self, member: &Member) -> bool {
+        match member {
+            Member::Authenticated => self.provenance == Provenance::Native,
+            Member::Group(email) => self.groups.contains(email),
+            Member::Deleted { .. } | Member::ServiceAccount { uid: None, .. } => false,
+            other => *other == self.member,
+        }
+    }
+}
+
+/// Stored identity and destination for an upload.
+pub struct MultipartUpload<'a> {
+    pub initiator: &'a str,
+    pub bucket: &'a str,
+    pub object: &'a str,
+    pub id: &'a str,
+}
+
+#[derive(Clone, Copy, Default)]
+pub enum AuthorizationContext<'a> {
+    #[default]
+    None,
+    Creation {
+        submitter: &'a str,
+    },
+    Multipart {
+        upload: &'a MultipartUpload<'a>,
+        object: &'a str,
+        id: &'a str,
+    },
+    Import {
+        pair: &'a ImportPair,
+    },
+}
+
+/// Evaluate grants for a single resource and its applicable ancestor policies.
+pub fn scoped_permissions(
+    principal: &Principal,
+    target: ResourceName<'_>,
+    policies: &[(ResourceName<'_>, &Policy)],
+    wanted: &[&str],
+    context: AuthorizationContext<'_>,
+    root_bound: bool,
+) -> BTreeSet<String> {
+    wanted
+        .iter()
+        .copied()
+        .filter(|permission| {
+            let requires_upload = matches!(
+                *permission,
+                "storage:multipart-uploads.abort"
+                    | "storage:multipart-uploads.complete"
+                    | "storage:multipart-uploads.list-parts"
+                    | "storage:multipart-uploads.upload-part"
+            );
+            if requires_upload
+                && !matches!(context, AuthorizationContext::Multipart { upload, object, id }
+            if target.as_str() == upload.bucket && object == upload.object && id == upload.id)
+            {
+                return false;
+            }
+            policies.iter().any(|&(scope, policy)| {
+                effective_grants(principal, target, scope, policy, root_bound).any(
+                    |(grant, pair)| {
+                        grant.permission == *permission
+                            && condition_matches(grant.condition, pair, principal, target, context)
+                    },
+                )
+            })
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+fn effective_grants<'a>(
+    principal: &'a Principal,
+    target: ResourceName<'a>,
+    scope: ResourceName<'a>,
+    policy: &'a Policy,
+    root_bound: bool,
+) -> impl Iterator<Item = (RoleGrant, Option<&'a ImportPair>)> + 'a {
+    binding_grants(principal, scope, policy, false)
+        .filter(move |(grant, _)| applies(grant.permission, scope, target, root_bound))
+}
+
+/// Grants available at a policy scope, including grants used only by descendants.
+pub(crate) fn delegation_grants<'a>(
+    principal: &'a Principal,
+    target: ResourceName<'a>,
+    scope: ResourceName<'a>,
+    policy: &'a Policy,
+    root_bound: bool,
+    delegating: bool,
+) -> impl Iterator<Item = (RoleGrant, Option<&'a ImportPair>)> + 'a {
+    binding_grants(principal, scope, policy, delegating).filter(move |(grant, _)| {
+        if scope.kind() == ResourceKind::Org {
+            applies(grant.permission, scope, target, root_bound)
+        } else {
+            permission_in_scope(grant.permission, target.kind())
+                && (!root_bound || !org_managed(grant.permission))
+        }
+    })
+}
+
+fn binding_grants<'a>(
+    principal: &'a Principal,
+    scope: ResourceName<'a>,
+    policy: &'a Policy,
+    delegating: bool,
+) -> impl Iterator<Item = (RoleGrant, Option<&'a ImportPair>)> + 'a {
+    policy
+        .bindings
+        .iter()
+        .filter_map(move |binding| {
+            let role = role(&binding.role)?;
+            (policy.version == Policy::VERSION
+                && role
+                    .scopes
+                    .iter()
+                    .any(|s| s.matches(scope.kind(), binding.import_pair.is_some())))
+            .then_some((role, binding))
+        })
+        .flat_map(move |(role, binding)| {
+            role.grants
+                .iter()
+                .copied()
+                .filter(move |grant| {
+                    matches_binding(
+                        principal,
+                        binding,
+                        scope.kind() == ResourceKind::Org
+                            || delegating && delegation_requires_explicit(grant.permission),
+                        grant.permission,
+                    )
+                })
+                .map(move |grant| (grant, binding.import_pair.as_ref()))
+        })
+}
+
+fn matches_binding(
+    principal: &Principal,
+    binding: &Binding,
+    explicit_scope: bool,
+    permission: &str,
+) -> bool {
+    let explicit = explicit_scope
+        || requires_explicit_member(permission)
+        || org_managed(permission)
+            && !matches!(
+                permission,
+                "iam:service-account-keys.get" | "iam:service-account-keys.list"
+            );
+    binding
+        .members
+        .iter()
+        .any(|member| (!explicit || !member.is_wildcard()) && principal.matches(member))
+}
+
+// A wildcard can establish read-only discovery for delegation. Privileges
+// beyond those reads must come from an explicit grant to the delegator.
+fn delegation_requires_explicit(permission: &str) -> bool {
+    let (_, verb) = permission
+        .split_once('.')
+        .expect("registered permission has a verb");
+    !matches!(verb, "get" | "list" | "get-policy" | "get-public-key")
+}
+
+pub(crate) fn requires_explicit_member(permission: &str) -> bool {
+    permission.ends_with(".set-policy")
+        || matches!(
+            permission,
+            "org:policies.set" | "iam:policies.set" | "iam:service-account-keys.create"
+        )
+        || account_impersonation(permission)
+}
+
+pub(crate) fn account_impersonation(permission: &str) -> bool {
+    matches!(
+        permission,
+        "iam:service-accounts.act-as"
+            | "iam:service-accounts.mint-access-token"
+            | "iam:service-accounts.mint-id-token"
+            | "iam:service-accounts.sign-blob"
+            | "iam:service-accounts.sign-jwt"
+    )
+}
+
+pub(crate) fn org_managed(permission: &str) -> bool {
+    permission.starts_with("iam:service-account-keys.")
+        || account_impersonation(permission)
+        || matches!(
+            permission,
+            "iam:service-accounts.disable"
+                | "iam:service-accounts.enable"
+                | "iam:service-accounts.delete"
+                | "iam:service-accounts.update"
+                | "iam:service-accounts.set-policy"
+        )
+}
+
+fn applies(
+    permission: &str,
+    scope: ResourceName<'_>,
+    target: ResourceName<'_>,
+    root_bound: bool,
+) -> bool {
+    use ResourceKind::*;
+    if scope.kind() == Org {
+        return match target.kind() {
+            Org => true,
+            OrgOperation => permission == "operations:operations.get",
+            Project => permission == "projects:projects.delete",
+            ServiceAccount | ServiceAccountKey => org_managed(permission),
+            _ => false,
+        };
+    }
+    if target.project() != scope.project()
+        || !(target == scope || target.policy_ancestors().any(|parent| parent == scope))
+        || root_bound && org_managed(permission)
+    {
+        return false;
+    }
+    permission_at_target(permission, target.kind())
+}
+
+fn condition_matches(
+    condition: Condition,
+    bound_pair: Option<&ImportPair>,
+    principal: &Principal,
+    target: ResourceName<'_>,
+    context: AuthorizationContext<'_>,
+) -> bool {
+    match condition {
+        Condition::Any => true,
+        Condition::OrgOperation => matches!(
+            target.kind(),
+            ResourceKind::Org | ResourceKind::OrgOperation
+        ),
+        Condition::ProjectOperation => matches!(
+            target.kind(),
+            ResourceKind::Project | ResourceKind::Operation
+        ),
+        Condition::OwnCreation => matches!(context, AuthorizationContext::Creation { submitter }
+            if target.kind() == ResourceKind::OrgOperation && submitter == principal.stable_identity()),
+        Condition::OwnUpload => {
+            matches!(context, AuthorizationContext::Multipart { upload, object, id }
+            if target.as_str() == upload.bucket && object == upload.object && id == upload.id
+                && principal.stable_identity() == upload.initiator)
+        }
+        Condition::ImportJob => matches!(context, AuthorizationContext::Import { pair }
+            if Some(pair) == bound_pair && target.as_str() == pair.job),
+        Condition::ImportKey => matches!(context, AuthorizationContext::Import { pair }
+            if Some(pair) == bound_pair && target.as_str() == pair.key),
+    }
+}
+
+/// Evaluate unconditional permissions in policies already selected for a request.
+/// Use scoped_permissions for authorization involving resource or request conditions.
 pub fn test_permissions(
     principal: &Principal,
     policies: &[&Policy],
     wanted: &[&str],
 ) -> BTreeSet<String> {
-    evaluate_permissions(principal, policies, wanted, true)
-}
-
-/// Evaluate permissions for a privileged operation using only non-wildcard grants.
-pub fn test_permissions_without_wildcards(
-    principal: &Principal,
-    policies: &[&Policy],
-    wanted: &[&str],
-) -> BTreeSet<String> {
-    evaluate_permissions(principal, policies, wanted, false)
-}
-
-fn evaluate_permissions(
-    principal: &Principal,
-    policies: &[&Policy],
-    wanted: &[&str],
-    allow_wildcards: bool,
-) -> BTreeSet<String> {
-    if wanted.is_empty() {
-        return BTreeSet::new();
-    }
-    let wanted: BTreeSet<_> = wanted.iter().copied().collect();
-    let mut granted = BTreeSet::new();
-    for policy in policies
+    policies
         .iter()
         .filter(|policy| policy.version == Policy::VERSION)
-    {
-        for binding in &policy.bindings {
-            let Some(role) = role(&binding.role) else {
-                continue;
-            };
-            if binding
-                .members
-                .iter()
-                .filter(|selector| allow_wildcards || !selector.is_wildcard())
-                .any(|selector| match selector.canonicalized() {
-                    Ok(Member::AllAuthenticatedUsers) => principal.provenance == Provenance::Native,
-                    Ok(Member::Group(email)) => principal.groups.contains(&email),
-                    Ok(Member::Deleted(_) | Member::ServiceAccount { uid: None, .. }) => false,
-                    Ok(selector) => selector == principal.member,
-                    Err(_) => false,
-                })
-            {
-                granted.extend(
-                    role.permissions
-                        .iter()
-                        .filter(|permission| wanted.contains(**permission))
-                        .map(|permission| (*permission).to_owned()),
-                );
-            }
-        }
-    }
-    granted
+        .flat_map(|policy| &policy.bindings)
+        .filter_map(|binding| Some((binding, role(&binding.role)?)))
+        .flat_map(|(binding, role)| {
+            role.grants.iter().filter(move |grant| {
+                grant.condition == Condition::Any
+                    && wanted.contains(&grant.permission)
+                    && matches_binding(
+                        principal,
+                        binding,
+                        role.scopes == [crate::Scope::Org],
+                        grant.permission,
+                    )
+            })
+        })
+        .map(|grant| grant.permission.to_owned())
+        .collect()
 }

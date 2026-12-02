@@ -63,14 +63,14 @@ async fn sweep_deletes_expired_only() {
     assert_eq!(sweeper.sweep_once(now + 25 * HOUR, 10).await.unwrap(), 1);
     assert!(store.range(b"/api/idem/", 10).await.unwrap().0.is_empty());
     assert_eq!(store.range(b"/api/expiry/", 10).await.unwrap().0.len(), 1);
-    assert!(normal.get(&retained.name).await.unwrap().done);
-    assert!(!short.get(&pending.name).await.unwrap().done);
+    assert!(normal.get(&retained.name).await.unwrap().is_done());
+    assert!(!short.get(&pending.name).await.unwrap().is_done());
     assert_eq!(
         sweeper.sweep_once(now + 31 * 24 * HOUR, 10).await.unwrap(),
         1
     );
     assert!(store.range(b"/api/expiry/", 10).await.unwrap().0.is_empty());
-    assert!(!short.get(&pending.name).await.unwrap().done);
+    assert!(!short.get(&pending.name).await.unwrap().is_done());
 }
 
 #[tokio::test]

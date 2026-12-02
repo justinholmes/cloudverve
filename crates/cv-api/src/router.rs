@@ -6,22 +6,21 @@ use axum::{
     routing::get,
     Extension, Json, Router,
 };
+use cv_iam::{resource::valid_project_id, ResourceName};
 use cv_meta::MetaStore;
-use uuid::Uuid;
 
 use crate::{
-    auth::authenticate, authorize, operations::valid_project_id, ApiError, AuthenticatedPrincipal,
-    Operation, Operations, PolicySource, TokenVerifier,
+    auth::authenticate, authorize, ApiError, AuthenticatedPrincipal, Operation, Operations,
+    PolicySource, TokenVerifier,
 };
 
 /// Permission checked on the operation's parent project.
-pub const GET_OPERATION_PERMISSION: &str = "longrunning.operations.get";
+pub const GET_OPERATION_PERMISSION: &str = "operations:operations.get";
 
 pub struct ApiState<S: ?Sized> {
     operations: Operations<S>,
     verifier: Arc<dyn TokenVerifier>,
     policies: Arc<dyn PolicySource>,
-    legacy_creation_parent: Option<&'static str>,
 }
 
 impl<S: ?Sized> Clone for ApiState<S> {
@@ -30,7 +29,6 @@ impl<S: ?Sized> Clone for ApiState<S> {
             operations: self.operations.clone(),
             verifier: self.verifier.clone(),
             policies: self.policies.clone(),
-            legacy_creation_parent: self.legacy_creation_parent,
         }
     }
 }
@@ -45,14 +43,7 @@ impl<S: MetaStore + ?Sized> ApiState<S> {
             operations: Operations::new(store),
             verifier,
             policies,
-            legacy_creation_parent: None,
         }
-    }
-
-    /// Restrict legacy creation operations without submitter metadata to organization operators.
-    pub fn with_legacy_creation_parent(mut self, project: &'static str) -> Self {
-        self.legacy_creation_parent = Some(project);
-        self
     }
 }
 
@@ -78,7 +69,7 @@ pub fn router<S: MetaStore + ?Sized + 'static>(state: ApiState<S>) -> Router {
 async fn get_operation<S: MetaStore + ?Sized>(
     State(state): State<ApiState<S>>,
     Extension(principal): Extension<AuthenticatedPrincipal>,
-    path: Result<Path<(String, Uuid)>, PathRejection>,
+    path: Result<Path<(String, String)>, PathRejection>,
 ) -> Result<Json<Operation>, ApiError> {
     let invalid_name = || ApiError::InvalidArgument("Invalid operation name".into());
     let Path((project, id)) = path.map_err(|_| invalid_name())?;
@@ -86,20 +77,15 @@ async fn get_operation<S: MetaStore + ?Sized>(
         return Err(invalid_name());
     }
     let target = format!("projects/{project}");
-    let (permission_target, permission) = if state.legacy_creation_parent == Some(project.as_str())
-    {
-        ("organizations/root", "resourcemanager.projects.create")
-    } else {
-        (target.as_str(), GET_OPERATION_PERMISSION)
-    };
+    let name = format!("{target}/operations/{id}");
+    ResourceName::parse(&name).map_err(|_| invalid_name())?;
     authorize(
         &principal,
-        permission_target,
-        permission,
+        &target,
+        GET_OPERATION_PERMISSION,
         state.policies.as_ref(),
     )
     .await?;
-    let name = format!("{target}/operations/{id}");
     let operation = state
         .operations
         .get(&name)

@@ -9,6 +9,7 @@ use thiserror::Error;
 
 /// An API failure with a message suitable for the client.
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ApiError {
     #[error("{0}")]
     InvalidArgument(String),
@@ -29,6 +30,8 @@ pub enum ApiError {
     #[error("{0}")]
     ResourceExhausted(String),
     #[error("{0}")]
+    InsufficientCapacity(String),
+    #[error("{0}")]
     Unavailable(String),
     #[error("{0}")]
     Internal(String),
@@ -40,6 +43,14 @@ pub struct ErrorDetail {
     pub code: u16,
     pub status: String,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ErrorReason>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ErrorReason {
+    InsufficientCapacity,
 }
 
 #[derive(Serialize)]
@@ -58,7 +69,9 @@ impl ApiError {
             Self::AlreadyExists(_) => (StatusCode::CONFLICT, "ALREADY_EXISTS"),
             Self::FailedPrecondition(_) => (StatusCode::BAD_REQUEST, "FAILED_PRECONDITION"),
             Self::Aborted(_) => (StatusCode::CONFLICT, "ABORTED"),
-            Self::ResourceExhausted(_) => (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED"),
+            Self::ResourceExhausted(_) | Self::InsufficientCapacity(_) => {
+                (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED")
+            }
             Self::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE"),
             Self::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"),
         }
@@ -70,6 +83,8 @@ impl ApiError {
             code: code.as_u16(),
             status: status.into(),
             message: self.to_string(),
+            reason: matches!(self, Self::InsufficientCapacity(_))
+                .then_some(ErrorReason::InsufficientCapacity),
         }
     }
 }

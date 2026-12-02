@@ -35,7 +35,6 @@ pub struct CanonicalRequest {
     request_id: Uuid,
     target: String,
     hash: [u8; 32],
-    previous_hash: Option<[u8; 32]>,
 }
 
 impl CanonicalRequest {
@@ -55,19 +54,7 @@ impl CanonicalRequest {
             request_id,
             target,
             hash,
-            previous_hash: None,
         })
-    }
-
-    /// Preserve exact replays when an RPC moves to a different canonical parent.
-    #[cfg(feature = "iam")]
-    pub(crate) fn with_previous_target(
-        mut self,
-        target: &str,
-        payload: Value,
-    ) -> Result<Self, ApiError> {
-        self.previous_hash = Some(Self::new(self.request_id, target, payload)?.hash);
-        Ok(self)
     }
 
     fn key(&self, scope: &IdemScope) -> Result<Vec<u8>, ApiError> {
@@ -76,7 +63,7 @@ impl CanonicalRequest {
             || !scope
                 .method
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+                .all(|byte| byte.is_ascii_alphanumeric() || b":._-".contains(&byte))
         {
             return Err(ApiError::InvalidArgument(
                 "Invalid idempotency scope".into(),
@@ -246,7 +233,7 @@ impl<S: MetaStore + ?Sized> Idempotency<S> {
             let record: Record<&RawValue> = serde_json::from_slice(&entry.value)
                 .map_err(|_| ApiError::Internal("Invalid idempotency record".into()))?;
             if record.expires_at > unix_ms(SystemTime::now())? {
-                if record.hash != request.hash && Some(record.hash) != request.previous_hash {
+                if record.hash != request.hash {
                     return Err(ApiError::Aborted(
                         "Request ID already used for a different request".into(),
                     ));

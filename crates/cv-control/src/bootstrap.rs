@@ -5,7 +5,7 @@ use std::{
     path::Path,
 };
 
-use cv_iam::{IamError, IamMutation, IamRepo};
+use cv_iam::{IamEpochRetries, IamError, IamMutation, IamRepo};
 use cv_meta::{Compare, LeaseId, MetaError, MetaStore, Op, Revision};
 
 use crate::{ADMIN_ACCOUNT, ADMIN_PROJECT};
@@ -71,27 +71,58 @@ async fn run_bootstrap(
     keep_existing_keys: bool,
     destination: Destination<'_>,
 ) -> Result<(), Box<dyn Error>> {
-    let mut plan = repo
-        .plan_bootstrap_owner(
-            ADMIN_PROJECT,
-            ADMIN_ACCOUNT,
-            force_new_key,
-            keep_existing_keys,
-        )
-        .await?;
-    let output = write_credentials(destination, &plan.result)?;
-    plan.compares
-        .push(Compare::ModRevision(LOCK.to_vec(), lock_revision));
-    match store
-        .txn(plan.compares.clone(), plan.ops.clone(), vec![])
-        .await
-    {
-        Ok(commit) if commit.succeeded => Ok(()),
-        Ok(_) => {
-            remove_output(output)?;
-            Err(IamError::Aborted("administrator or bootstrap lock changed".into()).into())
+    let key = repo.prepare_bootstrap_key(force_new_key).await?;
+    // Persist the same candidate once, before any IAM epoch is held.
+    let output = write_credentials(destination, key.credentials())?;
+    let mut retries = IamEpochRetries::default();
+    let lock = Compare::ModRevision(LOCK.to_vec(), lock_revision);
+    let result = async {
+        loop {
+            let epoch = repo.authorization_precondition().await?;
+            let mut plan = repo
+                .plan_prepared_bootstrap_owner(
+                    ADMIN_PROJECT,
+                    ADMIN_ACCOUNT,
+                    force_new_key,
+                    keep_existing_keys,
+                    &key,
+                )
+                .await?;
+            match plan.fence_authorization(std::slice::from_ref(&epoch)) {
+                Ok(()) => {
+                    plan.compares.push(lock.clone());
+                    match store
+                        .txn(plan.compares.clone(), plan.ops.clone(), vec![])
+                        .await
+                    {
+                        Ok(commit) if commit.succeeded => return Ok(None),
+                        Err(error) => return Ok(Some((plan, error))),
+                        Ok(_) => {}
+                    }
+                }
+                Err(IamError::Aborted(_)) => {}
+                Err(error) => return Err(error),
+            }
+            if store
+                .get(LOCK)
+                .await?
+                .is_none_or(|entry| entry.mod_revision != lock_revision)
+                || !repo.retry_epoch_conflict(&epoch, &mut retries).await?
+            {
+                return Err(IamError::Aborted(
+                    "administrator or bootstrap lock changed".into(),
+                ));
+            }
         }
-        Err(error) => resolve_commit(store, repo, lease, &plan, output, error).await,
+    }
+    .await;
+    match result {
+        Ok(None) => Ok(()),
+        Ok(Some((plan, error))) => resolve_commit(store, repo, lease, &plan, output, error).await,
+        Err(error) => {
+            remove_output(output)?;
+            Err(error.into())
+        }
     }
 }
 
