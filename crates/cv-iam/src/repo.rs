@@ -257,6 +257,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             };
             policy.validate().map_err(invalid_argument)?;
             ops.push(put(policy_key(&format!("projects/{id}")), &policy)?);
+            ops.push(authorization::advance_delegation_revision());
         }
         Ok(IamMutation {
             compares: vec![Compare::Missing(key), Compare::Missing(tombstone_key(id))],
@@ -513,7 +514,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         }
         // A UID-less member and a UID-bearing member may resolve to the same identity.
         policy.validate().map_err(invalid_argument)?;
-        let mut ops = Vec::new();
+        let mut ops = vec![authorization::advance_delegation_revision()];
         if let Some((project, name)) = resource_name.account() {
             let root = self.policy_snapshot(ORGANIZATION_ROOT).await?;
             let (bound, account) = self
@@ -589,7 +590,10 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
                 Compare::Exists(project_key(project)),
                 Compare::Missing(key.clone()),
             ],
-            ops: vec![put(key, &account)?],
+            ops: vec![
+                put(key, &account)?,
+                authorization::advance_delegation_revision(),
+            ],
             result: account.account,
         })
     }

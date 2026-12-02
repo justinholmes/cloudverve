@@ -837,30 +837,204 @@ async fn importer_policy_requires_an_existing_key_and_jobs_record_the_pair() {
     ));
 }
 
-#[tokio::test]
-async fn same_scope_grant_can_delegate_permissions_it_holds() {
+const ATTACHMENT_VM: &str = "projects/sample-project/zones/east/vms/worker";
+const ATTACHMENT_DISK: &str = "projects/sample-project/zones/east/disks/data";
+const DELEGATOR: &str = "user:alice@example.internal";
+
+async fn attachment_delegation_fixture(assumption_role: Option<&str>) -> IamRepo<MemStore> {
     let repo = account_repo().await;
-    let caller = identity("user:alice@example.internal", vec![]);
-    let vm = "projects/sample-project/zones/east/vms/worker";
-    let disk = "projects/sample-project/zones/east/disks/data";
     for (target, role, member) in [
-        (
-            ACCOUNT_RESOURCE,
-            "iam.sa-user",
-            "user:alice@example.internal",
-        ),
-        (vm, "compute.admin", "user:alice@example.internal"),
-        (disk, "compute.admin", "sa:sample-project/worker"),
+        (ATTACHMENT_VM, "compute.admin", DELEGATOR),
+        (ATTACHMENT_DISK, "compute.admin", "sa:sample-project/worker"),
     ] {
         let mut policy = repo.get_iam_policy(target).await.unwrap();
         policy.bindings.push(binding(role, member));
         repo.set_iam_policy(target, policy).await.unwrap();
     }
-    let mut policy = repo.get_iam_policy(vm).await.unwrap();
+    if let Some(role) = assumption_role {
+        let mut policy = repo.get_iam_policy(ACCOUNT_RESOURCE).await.unwrap();
+        policy.bindings.push(binding(role, DELEGATOR));
+        repo.set_iam_policy(ACCOUNT_RESOURCE, policy).await.unwrap();
+    }
+    repo
+}
+
+async fn proposed_vm_delegation(repo: &IamRepo<MemStore>) -> Policy {
+    let mut policy = repo.get_iam_policy(ATTACHMENT_VM).await.unwrap();
     policy
         .bindings
         .push(binding("compute.vm-admin", "sa:sample-project/worker"));
-    assert!(repo.plan_policy_write(&caller, vm, policy).await.is_ok());
+    policy
+}
+
+#[tokio::test]
+async fn assumable_account_combination_escalation_rejected() {
+    for role in ["iam.sa-user", "iam.sa-token-creator", "iam.sa-key-admin"] {
+        let repo = attachment_delegation_fixture(Some(role)).await;
+        let caller = identity(DELEGATOR, vec![]);
+        let recipient = claimed_account(&repo).await;
+        let vm = crate::ResourceName::parse(ATTACHMENT_VM).unwrap();
+        let disk = crate::ResourceName::parse(ATTACHMENT_DISK).unwrap();
+
+        for identity in [&caller, &recipient] {
+            assert!(matches!(
+                repo.authorize_vm_attachments(identity, vm, false, &[disk], &[])
+                    .await,
+                Err(IamError::PermissionDenied(_))
+            ));
+        }
+        let policy = proposed_vm_delegation(&repo).await;
+        assert!(
+            matches!(
+                repo.plan_policy_write(&caller, ATTACHMENT_VM, policy).await,
+                Err(IamError::PermissionDenied(_))
+            ),
+            "{role}"
+        );
+        assert!(matches!(
+            repo.authorize_vm_attachments(&recipient, vm, false, &[disk], &[])
+                .await,
+            Err(IamError::PermissionDenied(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn non_assumable_recipient_subset_rule_ok() {
+    let repo = attachment_delegation_fixture(None).await;
+    let caller = identity(DELEGATOR, vec![]);
+    let recipient = claimed_account(&repo).await;
+    let policy = proposed_vm_delegation(&repo).await;
+    let plan = repo
+        .plan_policy_write(&caller, ATTACHMENT_VM, policy)
+        .await
+        .unwrap();
+    repo.commit(plan, IamError::Internal).await.unwrap();
+
+    let vm = crate::ResourceName::parse(ATTACHMENT_VM).unwrap();
+    let disk = crate::ResourceName::parse(ATTACHMENT_DISK).unwrap();
+    assert!(repo
+        .authorize_vm_attachments(&recipient, vm, false, &[disk], &[])
+        .await
+        .is_ok());
+    assert!(matches!(
+        repo.authorize_vm_attachments(&caller, vm, false, &[disk], &[])
+            .await,
+        Err(IamError::PermissionDenied(_))
+    ));
+}
+
+#[tokio::test]
+async fn delegation_rechecks_new_impersonation_paths_at_commit() {
+    let repo = attachment_delegation_fixture(None).await;
+    let caller = identity(DELEGATOR, vec![]);
+    let policy = proposed_vm_delegation(&repo).await;
+    let plan = repo
+        .plan_policy_write(&caller, ATTACHMENT_VM, policy.clone())
+        .await
+        .unwrap();
+
+    let mut account = repo.get_iam_policy(ACCOUNT_RESOURCE).await.unwrap();
+    account.bindings.push(binding("iam.sa-user", DELEGATOR));
+    repo.set_iam_policy(ACCOUNT_RESOURCE, account)
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.commit(plan, IamError::Aborted("delegation changed".into()))
+            .await,
+        Err(IamError::Aborted(_))
+    ));
+    assert!(matches!(
+        repo.plan_policy_write(&caller, ATTACHMENT_VM, policy).await,
+        Err(IamError::PermissionDenied(_))
+    ));
+}
+
+#[tokio::test]
+async fn disk_scoped_compute_admin_grantable_by_disk_admin() {
+    let repo = project_repo().await;
+    let caller = identity(DELEGATOR, vec![]);
+    let recipient = identity("user:bob@example.internal", vec![]);
+    let mut project = repo.get_iam_policy(RESOURCE).await.unwrap();
+    project
+        .bindings
+        .push(binding("iam.policy-admin", DELEGATOR));
+    repo.set_iam_policy(RESOURCE, project).await.unwrap();
+    let mut disk = repo.get_iam_policy(ATTACHMENT_DISK).await.unwrap();
+    disk.bindings.push(binding("compute.admin", DELEGATOR));
+    let mut disk = repo.set_iam_policy(ATTACHMENT_DISK, disk).await.unwrap();
+    disk.bindings
+        .push(binding("compute.admin", "user:bob@example.internal"));
+    let plan = repo
+        .plan_policy_write(&caller, ATTACHMENT_DISK, disk)
+        .await
+        .unwrap();
+    repo.commit(plan, IamError::Internal).await.unwrap();
+
+    let target = crate::ResourceName::parse(ATTACHMENT_DISK).unwrap();
+    let wanted = ["compute:disks.use", "compute:vms.set-policy"];
+    let (grants, _) = repo
+        .authorize(&recipient, target, &wanted, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        grants.into_iter().collect::<Vec<_>>(),
+        ["compute:disks.use"]
+    );
+}
+
+#[tokio::test]
+async fn assumable_account_cannot_keep_broader_permissions_at_the_binding_scope() {
+    let repo = account_repo().await;
+    let caller = identity(DELEGATOR, vec![]);
+    let secret = "projects/sample-project/secrets/key";
+    let mut account = repo.get_iam_policy(ACCOUNT_RESOURCE).await.unwrap();
+    account.bindings.push(binding("iam.sa-user", DELEGATOR));
+    repo.set_iam_policy(ACCOUNT_RESOURCE, account)
+        .await
+        .unwrap();
+    let mut current = repo.get_iam_policy(secret).await.unwrap();
+    current.bindings.extend([
+        binding("secrets.policy-admin", DELEGATOR),
+        binding("secrets.version-adder", DELEGATOR),
+        binding("secrets.accessor", "sa:sample-project/worker"),
+    ]);
+    let mut proposed = repo.set_iam_policy(secret, current).await.unwrap();
+    proposed
+        .bindings
+        .push(binding("secrets.version-adder", "sa:sample-project/worker"));
+    assert!(matches!(
+        repo.plan_policy_write(&caller, secret, proposed).await,
+        Err(IamError::PermissionDenied(_))
+    ));
+}
+
+#[tokio::test]
+async fn wildcard_payload_access_cannot_authorize_delegation() {
+    let repo = project_repo().await;
+    let caller = identity(DELEGATOR, vec![]);
+    let secret = "projects/sample-project/secrets/key";
+    let mut current = repo.get_iam_policy(secret).await.unwrap();
+    current.bindings.extend([
+        binding("secrets.policy-admin", DELEGATOR),
+        binding("secrets.accessor", "authenticated"),
+    ]);
+    let mut proposed = repo.set_iam_policy(secret, current).await.unwrap();
+    let name = crate::ResourceName::parse(secret).unwrap();
+    let wanted = ["secrets:versions.access"];
+    assert!(repo
+        .authorize(&caller, name, &wanted, Default::default())
+        .await
+        .unwrap()
+        .0
+        .contains(wanted[0]));
+    proposed
+        .bindings
+        .push(binding("secrets.accessor", "user:bob@example.internal"));
+    assert!(matches!(
+        repo.plan_policy_write(&caller, secret, proposed).await,
+        Err(IamError::PermissionDenied(_))
+    ));
 }
 
 #[tokio::test]

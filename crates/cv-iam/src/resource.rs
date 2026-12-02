@@ -19,6 +19,69 @@ pub enum ResourceKind {
     OrgOperation,
 }
 
+impl ResourceKind {
+    /// Whether this template is the scope itself or one of its descendants.
+    fn within(self, scope: Self) -> bool {
+        use ResourceKind::*;
+        self == scope
+            || match self {
+                Org => false,
+                Project | OrgOperation => Org.within(scope),
+                ServiceAccountKey => ServiceAccount.within(scope),
+                KeyVersion => Key.within(scope),
+                Key => KeyRing.within(scope),
+                SecretVersion => Secret.within(scope),
+                ServiceAccount | Vm | Disk | Bucket | KeyRing | ImportJob | Secret | Operation => {
+                    Project.within(scope)
+                }
+            }
+    }
+}
+
+/// Templates on which a permission is checked, including collection parents
+/// that carry the same grants. Resources without a public template use Project.
+fn permission_templates(permission: &str) -> &'static [ResourceKind] {
+    use ResourceKind::*;
+    let Some((resource, _)) = permission.split_once('.') else {
+        return &[];
+    };
+    match resource {
+        "org:policies" => &[Org],
+        "projects:projects" | "iam:policies" | "iam:roles" | "compute:firewalls"
+        | "compute:networks" | "compute:zones" => &[Project],
+        "iam:service-accounts" => &[ServiceAccount],
+        "iam:service-account-keys" => &[ServiceAccount, ServiceAccountKey],
+        "compute:vms" => &[Vm],
+        "compute:disks" => &[Disk],
+        "storage:buckets"
+        | "storage:objects"
+        | "storage:object-versions"
+        | "storage:multipart-uploads" => &[Bucket],
+        "kms:key-rings" => &[KeyRing],
+        "kms:keys" => &[KeyRing, Key],
+        "kms:versions" => &[Key, KeyVersion],
+        "kms:import-jobs" => &[ImportJob],
+        "secrets:secrets" => &[Secret],
+        "secrets:versions" => &[Secret, SecretVersion],
+        "operations:operations" => &[Operation, OrgOperation],
+        _ => &[],
+    }
+}
+
+pub(crate) fn permission_in_scope(permission: &str, scope: ResourceKind) -> bool {
+    permission_templates(permission)
+        .iter()
+        .any(|kind| kind.within(scope))
+}
+
+pub(crate) fn permission_at_target(permission: &str, target: ResourceKind) -> bool {
+    if target == ResourceKind::Project {
+        permission_in_scope(permission, target)
+    } else {
+        permission_templates(permission).contains(&target)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 #[error("invalid resource name")]
 pub struct InvalidResource;

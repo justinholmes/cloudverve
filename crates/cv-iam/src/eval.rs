@@ -4,6 +4,7 @@ use thiserror::Error;
 
 use crate::{
     member::canonical_email,
+    resource::{permission_at_target, permission_in_scope},
     role,
     roles::{Condition, RoleGrant},
     Binding, ImportPair, Member, MemberParseError, Policy, ResourceKind, ResourceName,
@@ -177,7 +178,7 @@ fn effective_grants<'a>(
     policy: &'a Policy,
     root_bound: bool,
 ) -> impl Iterator<Item = (RoleGrant, Option<&'a ImportPair>)> + 'a {
-    binding_grants(principal, scope, policy)
+    binding_grants(principal, scope, policy, false)
         .filter(move |(grant, _)| applies(grant.permission, scope, target, root_bound))
 }
 
@@ -188,12 +189,14 @@ pub(crate) fn delegation_grants<'a>(
     scope: ResourceName<'a>,
     policy: &'a Policy,
     root_bound: bool,
+    delegating: bool,
 ) -> impl Iterator<Item = (RoleGrant, Option<&'a ImportPair>)> + 'a {
-    binding_grants(principal, scope, policy).filter(move |(grant, _)| {
+    binding_grants(principal, scope, policy, delegating).filter(move |(grant, _)| {
         if scope.kind() == ResourceKind::Org {
             applies(grant.permission, scope, target, root_bound)
         } else {
-            !root_bound || !org_managed(grant.permission)
+            permission_in_scope(grant.permission, target.kind())
+                && (!root_bound || !org_managed(grant.permission))
         }
     })
 }
@@ -202,6 +205,7 @@ fn binding_grants<'a>(
     principal: &'a Principal,
     scope: ResourceName<'a>,
     policy: &'a Policy,
+    delegating: bool,
 ) -> impl Iterator<Item = (RoleGrant, Option<&'a ImportPair>)> + 'a {
     policy
         .bindings
@@ -223,7 +227,8 @@ fn binding_grants<'a>(
                     matches_binding(
                         principal,
                         binding,
-                        scope.kind() == ResourceKind::Org,
+                        scope.kind() == ResourceKind::Org
+                            || delegating && delegation_requires_explicit(grant.permission),
                         grant.permission,
                     )
                 })
@@ -231,8 +236,13 @@ fn binding_grants<'a>(
         })
 }
 
-fn matches_binding(principal: &Principal, binding: &Binding, root: bool, permission: &str) -> bool {
-    let explicit = root
+fn matches_binding(
+    principal: &Principal,
+    binding: &Binding,
+    explicit_scope: bool,
+    permission: &str,
+) -> bool {
+    let explicit = explicit_scope
         || requires_explicit_member(permission)
         || org_managed(permission)
             && !matches!(
@@ -243,6 +253,15 @@ fn matches_binding(principal: &Principal, binding: &Binding, root: bool, permiss
         .members
         .iter()
         .any(|member| (!explicit || !member.is_wildcard()) && principal.matches(member))
+}
+
+// A wildcard can establish read-only discovery for delegation. Privileges
+// beyond those reads must come from an explicit grant to the delegator.
+fn delegation_requires_explicit(permission: &str) -> bool {
+    let (_, verb) = permission
+        .split_once('.')
+        .expect("registered permission has a verb");
+    !matches!(verb, "get" | "list" | "get-policy" | "get-public-key")
 }
 
 pub(crate) fn requires_explicit_member(permission: &str) -> bool {
@@ -300,29 +319,7 @@ fn applies(
     {
         return false;
     }
-    let resource = permission
-        .split_once('.')
-        .map(|(resource, _)| resource)
-        .unwrap_or_default();
-    match target.kind() {
-        Project => true,
-        ServiceAccount => matches!(
-            resource,
-            "iam:service-accounts" | "iam:service-account-keys"
-        ),
-        ServiceAccountKey => resource == "iam:service-account-keys",
-        Vm => resource == "compute:vms",
-        Disk => resource == "compute:disks",
-        Bucket => resource.starts_with("storage:"),
-        KeyRing => matches!(resource, "kms:key-rings" | "kms:keys"),
-        Key => matches!(resource, "kms:keys" | "kms:versions"),
-        KeyVersion => resource == "kms:versions",
-        ImportJob => resource == "kms:import-jobs",
-        Secret => matches!(resource, "secrets:secrets" | "secrets:versions"),
-        SecretVersion => resource == "secrets:versions",
-        Operation => resource == "operations:operations",
-        Org | OrgOperation => false,
-    }
+    permission_at_target(permission, target.kind())
 }
 
 fn condition_matches(
