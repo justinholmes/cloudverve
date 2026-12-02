@@ -226,18 +226,80 @@ async fn key_fixture_at(clock: ManualClock) -> (Fixture, Arc<MockTransit>) {
 }
 
 const DISK: &str = "projects/sample-project/zones/east-a/disks/disk";
+const VM: &str = "projects/sample-project/zones/east-a/vms/worker";
 const COMPUTE_AGENT: &str = "agent:sample-project/compute";
+const STORAGE_AGENT: &str = "agent:sample-project/storage";
 
-async fn grant_compute(fixture: &Fixture) {
+async fn grant_agent(fixture: &Fixture, member: &str) {
     let agent =
-        cv_iam::Principal::new(COMPUTE_AGENT.parse().unwrap(), vec![], Provenance::Native).unwrap();
+        cv_iam::Principal::new(member.parse().unwrap(), vec![], Provenance::Native).unwrap();
     fixture.grant(KEY, "kms.key-user", &agent, None).await;
+}
+
+#[tokio::test]
+async fn disk_cmek_requires_storage_service_agent() {
+    let (fixture, transit) = key_fixture().await;
+    grant_agent(&fixture, COMPUTE_AGENT).await;
+    let envelope = Envelope::new(fixture.kms.clone());
+    assert_eq!(
+        envelope.check_cmek(DISK, KEY).await.unwrap_err(),
+        ApiError::InvalidArgument(format!("{STORAGE_AGENT} requires kms.key-user on {KEY}"))
+    );
+    envelope.check_cmek(VM, KEY).await.unwrap();
+
+    let mut policy = fixture.iam.get_iam_policy(KEY).await.unwrap();
+    policy.bindings.clear();
+    fixture.iam.set_iam_policy(KEY, policy).await.unwrap();
+    grant_agent(&fixture, STORAGE_AGENT).await;
+    let fences = envelope.check_cmek(DISK, KEY).await.unwrap();
+    assert_eq!(
+        envelope.check_cmek(VM, KEY).await.unwrap_err(),
+        ApiError::InvalidArgument(format!("{COMPUTE_AGENT} requires kms.key-user on {KEY}"))
+    );
+    assert!(
+        fixture
+            .store
+            .txn(fences.clone(), vec![], vec![])
+            .await
+            .unwrap()
+            .succeeded
+    );
+    let mut policy = fixture.iam.get_iam_policy(KEY).await.unwrap();
+    policy.bindings.clear();
+    fixture.iam.set_iam_policy(KEY, policy).await.unwrap();
+    assert!(
+        !fixture
+            .store
+            .txn(fences, vec![], vec![])
+            .await
+            .unwrap()
+            .succeeded
+    );
+
+    let mac_key = format!("{RING}/keys/mac");
+    let mut request = symmetric();
+    request.key_id = "mac".into();
+    request.purpose = Purpose::Mac;
+    request.algorithm = Algorithm::Hmac;
+    fixture
+        .kms
+        .create_key(&fixture.owner, &mac_key, request, now())
+        .await
+        .unwrap();
+    let agent =
+        cv_iam::Principal::new(STORAGE_AGENT.parse().unwrap(), vec![], Provenance::Native).unwrap();
+    fixture.grant(&mac_key, "kms.key-user", &agent, None).await;
+    assert!(matches!(
+        envelope.check_cmek(DISK, &mac_key).await,
+        Err(ApiError::FailedPrecondition(_))
+    ));
+    assert!(transit.names("encrypt").is_empty());
 }
 
 #[tokio::test]
 async fn hot_path_no_openbao_calls() {
     let (fixture, transit) = key_fixture().await;
-    grant_compute(&fixture).await;
+    grant_agent(&fixture, STORAGE_AGENT).await;
     let envelope = Envelope::new(fixture.kms);
     let disk = EnvelopeResource::new(DISK, b"disk-generation").unwrap();
     let (_, wrapped) = envelope
@@ -262,7 +324,7 @@ async fn hot_path_no_openbao_calls() {
 async fn cache_expiry_then_disabled_version_refused() {
     let clock = ManualClock::at(now());
     let (fixture, transit) = key_fixture_at(clock.clone()).await;
-    grant_compute(&fixture).await;
+    grant_agent(&fixture, STORAGE_AGENT).await;
     let envelope = Envelope::new(fixture.kms.clone());
     let disk = EnvelopeResource::new(DISK, b"generation").unwrap();
     let (held, wrapped) = envelope
@@ -327,7 +389,7 @@ async fn cache_expiry_then_disabled_version_refused() {
 #[tokio::test]
 async fn cached_dek_checks_binding_and_service_agent_grant() {
     let (fixture, transit) = key_fixture().await;
-    grant_compute(&fixture).await;
+    grant_agent(&fixture, STORAGE_AGENT).await;
     let envelope = Envelope::new(fixture.kms);
     let disk = EnvelopeResource::new(DISK, b"generation").unwrap();
     let other_incarnation = EnvelopeResource::new(DISK, b"other-generation").unwrap();

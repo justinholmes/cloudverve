@@ -11,9 +11,12 @@
 | `iam.sa-user` | Project, service account | `iam:service-accounts.act-as` |
 | `iam.sa-key-admin` | Project, service account | `iam:service-account-keys.{create,delete,disable,enable,get,list}` |
 | `iam.sa-token-creator` | Project, service account | `iam:service-accounts.{mint-access-token,mint-id-token,sign-blob,sign-jwt}` |
-| `compute.admin` | Project, VM, disk | `compute.vm-admin`, `compute:firewalls.{create,delete,get,list,update}`, `compute:networks.{create,delete,update}`, `compute:vms.set-policy` |
+| `compute.admin` | Project, VM, disk | `compute.vm-admin`, `compute.disk-admin`, `compute:firewalls.{create,delete,get,list,update}`, `compute:networks.{create,delete,update}`, `compute:vms.set-policy` |
 | `compute.vm-admin` | Project, VM | `compute:disks.{create,delete,get,list,update,use}`, `compute:networks.{get,list,use}`, `compute:vms.{create,delete,get,get-policy,list,reset,serial,start,stop,update}`, `compute:zones.{get,list}` |
-| `compute.viewer` | Project, VM, disk | `compute:disks.{get,list}`, `compute:firewalls.{get,list}`, `compute:networks.{get,list}`, `compute:vms.{get,list}`, `compute:zones.{get,list}` |
+| `compute.viewer` | Project, VM, disk | `compute.disk-viewer`, `compute:firewalls.{get,list}`, `compute:networks.{get,list}`, `compute:vms.{get,list}`, `compute:zones.{get,list}` |
+| `compute.disk-admin` | Project, disk | `compute.disk-viewer`, `compute.disk-user`, `compute:disks.{create,delete,update,create-snapshot,delete-snapshot,use-snapshot}` |
+| `compute.disk-viewer` | Project, disk | `compute:disks.{get,list,get-snapshot,list-snapshots}` |
+| `compute.disk-user` | Project, disk | `compute:disks.use` |
 | `compute.tunnel-user` | Project, VM | `compute:vms.tunnel` |
 | `storage.admin` | Project, bucket | `storage:buckets.{create,delete,get,get-policy,list,set-policy,update}`, `storage:multipart-uploads.{abort,complete,create,list,list-parts,upload-part}` (any upload in scope), `storage.object-admin` |
 | `storage.object-admin` | Project, bucket | `storage.object-writer`, `storage:objects.{delete,get,list,update}`, `storage:object-versions.{delete,get,list}`, `storage:multipart-uploads.{abort,list}` (any upload in scope) |

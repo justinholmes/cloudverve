@@ -8,6 +8,7 @@ pub enum ResourceKind {
     ServiceAccountKey,
     Vm,
     Disk,
+    DiskSnapshot,
     Bucket,
     KeyRing,
     Key,
@@ -28,6 +29,7 @@ impl ResourceKind {
                 Org => false,
                 Project | OrgOperation => Org.within(scope),
                 ServiceAccountKey => ServiceAccount.within(scope),
+                DiskSnapshot => Disk.within(scope),
                 KeyVersion => Key.within(scope),
                 Key => KeyRing.within(scope),
                 SecretVersion => Secret.within(scope),
@@ -42,7 +44,7 @@ impl ResourceKind {
 /// that carry the same grants. Resources without a public template use Project.
 fn permission_templates(permission: &str) -> &'static [ResourceKind] {
     use ResourceKind::*;
-    let Some((resource, _)) = permission.split_once('.') else {
+    let Some((resource, verb)) = permission.split_once('.') else {
         return &[];
     };
     match resource {
@@ -52,6 +54,7 @@ fn permission_templates(permission: &str) -> &'static [ResourceKind] {
         "iam:service-accounts" => &[ServiceAccount],
         "iam:service-account-keys" => &[ServiceAccount, ServiceAccountKey],
         "compute:vms" => &[Vm],
+        "compute:disks" if matches!(verb, "create" | "list") => &[Project],
         "compute:disks" => &[Disk],
         "storage:buckets"
         | "storage:objects"
@@ -75,7 +78,7 @@ pub(crate) fn permission_in_scope(permission: &str, scope: ResourceKind) -> bool
 }
 
 pub(crate) fn permission_at_target(permission: &str, target: ResourceKind) -> bool {
-    if target == ResourceKind::Project {
+    if target == ResourceKind::Project && !permission.starts_with("compute:disks.") {
         permission_in_scope(permission, target)
     } else {
         permission_templates(permission).contains(&target)
@@ -111,6 +114,11 @@ impl<'a> ResourceName<'a> {
                     }
                     ["zones", zone, "vms", vm] if valid_id(zone) && valid_id(vm) => Vm,
                     ["zones", zone, "disks", disk] if valid_id(zone) && valid_id(disk) => Disk,
+                    ["zones", zone, "disks", disk, "snapshots", snapshot]
+                        if valid_id(zone) && valid_id(disk) && valid_id(snapshot) =>
+                    {
+                        DiskSnapshot
+                    }
                     ["buckets", bucket] if valid_id(bucket) => Bucket,
                     ["regions", region, "kms", "key-rings", ring]
                         if valid_id(region) && valid_id(ring) =>
@@ -163,6 +171,14 @@ impl<'a> ResourceName<'a> {
     }
     pub fn project(self) -> Option<&'a str> {
         self.project
+    }
+
+    pub fn parent_disk(self) -> Option<Self> {
+        if self.kind != ResourceKind::DiskSnapshot {
+            return None;
+        }
+        let (parent, _) = self.name.rsplit_once("/snapshots/")?;
+        Self::parse(parent).ok()
     }
 
     /// The account owning this resource, in project/name form.

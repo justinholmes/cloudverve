@@ -184,7 +184,7 @@ async fn hot_path_no_openbao_calls_over_bao_transit() {
         .create_key(&fixture.owner, KEY, symmetric(), SystemTime::now())
         .await
         .unwrap();
-    grant_compute_agent(&fixture).await;
+    grant_storage_agent(&fixture).await;
 
     let writer = Envelope::new(fixture.kms.clone());
     let reader = Envelope::new(fixture.kms.clone());
@@ -217,9 +217,9 @@ async fn hot_path_no_openbao_calls_over_bao_transit() {
     server.abort();
 }
 
-async fn grant_compute_agent(fixture: &Fixture) {
+async fn grant_storage_agent(fixture: &Fixture) {
     let agent = cv_iam::Principal::new(
-        "agent:sample-project/compute".parse().unwrap(),
+        "agent:sample-project/storage".parse().unwrap(),
         vec![],
         cv_iam::Provenance::Native,
     )
@@ -263,7 +263,7 @@ async fn real_envelope_cold_unwrap_and_platform_key_reuse() {
     kms.create_key(owner, KEY, symmetric(), SystemTime::now())
         .await
         .unwrap();
-    grant_compute_agent(&fixture).await;
+    grant_storage_agent(&fixture).await;
 
     let writer = Envelope::new(kms.clone());
     let reader = Envelope::new(kms.clone());

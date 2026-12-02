@@ -1,6 +1,28 @@
 use crate::{AuthorizationContext, ImportPair, MultipartUpload};
+use uuid::Uuid;
 
 use super::*;
+
+const DISK_RECORDS: &str = "/storage/disks/";
+
+/// Storage and IAM use the same record for disk identity and revision.
+pub fn disk_record_key(disk: ResourceName<'_>) -> Result<Vec<u8>> {
+    if disk.kind() != ResourceKind::Disk {
+        return Err(invalid_argument("invalid disk name"));
+    }
+    Ok(format!("{DISK_RECORDS}{}", disk.as_str()).into_bytes())
+}
+
+/// IAM decodes only the ownership fields of the storage record.
+#[derive(Deserialize)]
+struct DiskOwnership {
+    name: String,
+    uid: Uuid,
+}
+
+fn disk_policy_key(uid: Uuid) -> Vec<u8> {
+    format!("/iam/disk-policies/{uid}").into_bytes()
+}
 
 #[derive(Clone, Copy)]
 pub enum BucketNamespace<'a> {
@@ -31,6 +53,95 @@ pub enum UploadAction {
 }
 
 impl<S: MetaStore + ?Sized> IamRepo<S> {
+    /// Compose the empty UID-bound policy with the storage-owned disk put.
+    pub async fn plan_create_disk_policy(
+        &self,
+        disk: ResourceName<'_>,
+        uid: Uuid,
+    ) -> Result<IamMutation<()>> {
+        let record = disk_record_key(disk)?;
+        let policy = disk_policy_key(uid);
+        if self.store.get(&record).await?.is_some() || self.store.get(&policy).await?.is_some() {
+            return Err(IamError::AlreadyExists(
+                "disk name or policy is already reserved".into(),
+            ));
+        }
+        Ok(IamMutation {
+            compares: vec![Compare::Missing(record), Compare::Missing(policy.clone())],
+            ops: vec![put(policy, &empty_policy())?],
+            result: (),
+        })
+    }
+
+    /// Compose retirement with final removal fenced by the disk record revision.
+    pub fn plan_retire_disk_policy(disk: ResourceName<'_>, uid: Uuid) -> Result<Op> {
+        disk_record_key(disk)?;
+        Ok(Op::Delete {
+            key: disk_policy_key(uid),
+        })
+    }
+
+    pub(super) async fn read_disk_policy(
+        &self,
+        disk: ResourceName<'_>,
+    ) -> Result<(Policy, [Compare; 2])> {
+        let (entry, record) = self.disk_policy_entry(disk).await?;
+        let policy = decode_policy(Some(&entry))?;
+        Ok((
+            policy,
+            [record, Compare::ModRevision(entry.key, entry.mod_revision)],
+        ))
+    }
+
+    pub(super) async fn disk_policy_entry(
+        &self,
+        disk: ResourceName<'_>,
+    ) -> Result<(KeyValue, Compare)> {
+        let record_key = disk_record_key(disk)?;
+        let record = self
+            .store
+            .get(&record_key)
+            .await?
+            .ok_or_else(|| IamError::NotFound("disk not found".into()))?;
+        let owner: DiskOwnership = serde_json::from_slice(&record.value)?;
+        if owner.name != disk.as_str() {
+            return Err(IamError::Internal);
+        }
+        let entry = self.store.get(&disk_policy_key(owner.uid)).await?;
+        if self
+            .store
+            .get(&record_key)
+            .await?
+            .as_ref()
+            .map(|entry| entry.mod_revision)
+            != Some(record.mod_revision)
+        {
+            return Err(iam_changed());
+        }
+        Ok((
+            entry.ok_or(IamError::Internal)?,
+            Compare::ModRevision(record_key, record.mod_revision),
+        ))
+    }
+
+    pub(super) async fn disk_policy_targets(&self, project: Option<&str>) -> Result<Vec<String>> {
+        let prefix = match project {
+            Some(project) => format!("{DISK_RECORDS}projects/{project}/"),
+            None => DISK_RECORDS.into(),
+        };
+        let (entries, _) = self.store.range(prefix.as_bytes(), usize::MAX).await?;
+        entries
+            .into_iter()
+            .map(|entry| {
+                let key = String::from_utf8(entry.key).map_err(|_| IamError::Internal)?;
+                Ok(key
+                    .strip_prefix(DISK_RECORDS)
+                    .ok_or(IamError::Internal)?
+                    .into())
+            })
+            .collect()
+    }
+
     /// Compose a bucket reservation with creation of its service metadata.
     pub async fn plan_reserve_bucket(
         &self,

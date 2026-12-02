@@ -264,6 +264,7 @@ const DEFINITIONS: &[(&str, &[Scope], &[Rule])] = &[
         &[Scope::Project, Scope::Vm, Scope::Disk],
         &[
             Include("compute.vm-admin"),
+            Include("compute.disk-admin"),
             Grant("compute:firewalls.create"),
             Grant("compute:firewalls.delete"),
             Grant("compute:firewalls.get"),
@@ -306,8 +307,7 @@ const DEFINITIONS: &[(&str, &[Scope], &[Rule])] = &[
         "compute.viewer",
         &[Scope::Project, Scope::Vm, Scope::Disk],
         &[
-            Grant("compute:disks.get"),
-            Grant("compute:disks.list"),
+            Include("compute.disk-viewer"),
             Grant("compute:firewalls.get"),
             Grant("compute:firewalls.list"),
             Grant("compute:networks.get"),
@@ -317,6 +317,35 @@ const DEFINITIONS: &[(&str, &[Scope], &[Rule])] = &[
             Grant("compute:zones.get"),
             Grant("compute:zones.list"),
         ],
+    ),
+    (
+        "compute.disk-admin",
+        &[Scope::Project, Scope::Disk],
+        &[
+            Include("compute.disk-viewer"),
+            Include("compute.disk-user"),
+            Grant("compute:disks.create"),
+            Grant("compute:disks.delete"),
+            Grant("compute:disks.update"),
+            Grant("compute:disks.create-snapshot"),
+            Grant("compute:disks.delete-snapshot"),
+            Grant("compute:disks.use-snapshot"),
+        ],
+    ),
+    (
+        "compute.disk-viewer",
+        &[Scope::Project, Scope::Disk],
+        &[
+            Grant("compute:disks.get"),
+            Grant("compute:disks.list"),
+            Grant("compute:disks.get-snapshot"),
+            Grant("compute:disks.list-snapshots"),
+        ],
+    ),
+    (
+        "compute.disk-user",
+        &[Scope::Project, Scope::Disk],
+        &[Grant("compute:disks.use")],
     ),
     (
         "compute.tunnel-user",

@@ -615,6 +615,12 @@ async fn project_owner_needs_explicit_secret_payload_access() {
 #[tokio::test]
 async fn role_scope_is_checked_against_the_resource_template() {
     let repo = account_repo().await;
+    create_disk_policy_fixture(
+        &repo,
+        "projects/sample-project/zones/local/disks/data",
+        uuid::Uuid::from_u128(1),
+    )
+    .await;
     for (target, role) in [
         (RESOURCE, "org.admin"),
         (ACCOUNT_RESOURCE, "project.viewer"),
@@ -715,6 +721,7 @@ async fn vm_attachment_requires_the_vm_disk_and_network_grants() {
     let principal = identity("user:alice@example.internal", vec![]);
     let vm = ResourceName::parse("projects/sample-project/zones/east/vms/worker").unwrap();
     let disk = ResourceName::parse("projects/sample-project/zones/east/disks/data").unwrap();
+    create_disk_policy_fixture(&repo, disk.as_str(), uuid::Uuid::from_u128(1)).await;
     let network = ResourceName::parse("projects/network-project").unwrap();
     for target in [vm, disk, network] {
         assert!(matches!(
@@ -908,6 +915,7 @@ const DELEGATOR: &str = "user:alice@example.internal";
 
 async fn attachment_delegation_fixture(assumption_role: Option<&str>) -> IamRepo<MemStore> {
     let repo = account_repo().await;
+    create_disk_policy_fixture(&repo, ATTACHMENT_DISK, uuid::Uuid::from_u128(1)).await;
     for (target, role, member) in [
         (ATTACHMENT_VM, "compute.admin", DELEGATOR),
         (ATTACHMENT_DISK, "compute.admin", "sa:sample-project/worker"),
@@ -1018,6 +1026,7 @@ async fn delegation_rechecks_new_impersonation_paths_at_commit() {
 #[tokio::test]
 async fn disk_scoped_compute_admin_grantable_by_disk_admin() {
     let repo = project_repo().await;
+    create_disk_policy_fixture(&repo, ATTACHMENT_DISK, uuid::Uuid::from_u128(1)).await;
     let caller = identity(DELEGATOR, vec![]);
     let recipient = identity("user:bob@example.internal", vec![]);
     let mut project = repo.get_iam_policy(RESOURCE).await.unwrap();
@@ -1382,4 +1391,298 @@ async fn account_and_key_lifecycle_advances_iam_epoch_once_per_change() {
     assert_eq!(epoch(&repo).await, 9);
     repo.delete_service_account(ACCOUNT).await.unwrap();
     assert_eq!(epoch(&repo).await, 10);
+}
+
+const DISK_NAME: &str = "projects/sample-project/zones/east/disks/source";
+const SNAPSHOT_NAME: &str = "projects/sample-project/zones/east/disks/source/snapshots/snapshot";
+const SNAPSHOT_ACTIONS: &[&str] = &[
+    "compute:disks.create-snapshot",
+    "compute:disks.get-snapshot",
+    "compute:disks.list-snapshots",
+    "compute:disks.delete-snapshot",
+    "compute:disks.use-snapshot",
+];
+
+async fn create_disk_policy_fixture(
+    repo: &IamRepo<MemStore>,
+    name: &str,
+    uid: uuid::Uuid,
+) -> cv_meta::Revision {
+    let disk = crate::ResourceName::parse(name).unwrap();
+    let mut plan = repo.plan_create_disk_policy(disk, uid).await.unwrap();
+    plan.ops.push(
+        super::put(
+            super::disk_record_key(disk).unwrap(),
+            &serde_json::json!({"name": name, "uid": uid.to_string(), "unrelated": true}),
+        )
+        .unwrap(),
+    );
+    repo.commit(plan, IamError::Internal).await.unwrap().1
+}
+
+#[tokio::test]
+async fn disk_roles_and_permission_targets_match_0003() {
+    use crate::ResourceName;
+
+    let repo = project_repo().await;
+    let disk = ResourceName::parse(DISK_NAME).unwrap();
+    let snapshot = ResourceName::parse(SNAPSHOT_NAME).unwrap();
+    let project = ResourceName::parse(RESOURCE).unwrap();
+    create_disk_policy_fixture(&repo, DISK_NAME, uuid::Uuid::from_u128(1)).await;
+    let mut project_policy = repo.get_iam_policy(RESOURCE).await.unwrap();
+    project_policy.bindings.extend([
+        binding("project.viewer", "user:viewer@example.internal"),
+        binding("project.editor", "user:editor@example.internal"),
+        binding("compute.vm-admin", "user:vm@example.internal"),
+        binding("compute.disk-admin", "user:disk@example.internal"),
+    ]);
+    let project_policy = repo.set_iam_policy(RESOURCE, project_policy).await.unwrap();
+    let reads = ["compute:disks.get-snapshot", "compute:disks.list-snapshots"];
+    for (member, expected) in [
+        ("user:viewer@example.internal", reads.as_slice()),
+        ("user:editor@example.internal", reads.as_slice()),
+        ("user:vm@example.internal", &[]),
+        ("user:disk@example.internal", SNAPSHOT_ACTIONS),
+    ] {
+        let actor = identity(member, vec![]);
+        for target in [project, disk, snapshot] {
+            let (granted, _) = repo
+                .authorize(&actor, target, SNAPSHOT_ACTIONS, Default::default())
+                .await
+                .unwrap();
+            let expected: std::collections::BTreeSet<String> = if target == disk {
+                expected.iter().map(|name| (*name).into()).collect()
+            } else {
+                Default::default()
+            };
+            assert_eq!(granted, expected, "{member} {}", target.as_str());
+        }
+    }
+    let actor = identity("user:disk@example.internal", vec![]);
+    let disk_actions = [
+        "compute:disks.create",
+        "compute:disks.list",
+        "compute:disks.get",
+        "compute:disks.delete",
+        "compute:disks.update",
+        "compute:disks.use",
+    ];
+    for (target, expected) in [
+        (project, &disk_actions[..2]),
+        (disk, &disk_actions[2..]),
+        (snapshot, &[]),
+    ] {
+        let (granted, _) = repo
+            .authorize(&actor, target, &disk_actions, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            granted,
+            expected.iter().map(|name| (*name).into()).collect(),
+            "{}",
+            target.as_str()
+        );
+    }
+
+    for role in [
+        "compute.disk-admin",
+        "compute.disk-viewer",
+        "compute.disk-user",
+    ] {
+        let proposed = Policy {
+            bindings: vec![binding(role, DELEGATOR)],
+            ..project_policy.clone()
+        };
+        for target in [ATTACHMENT_VM, SNAPSHOT_NAME] {
+            assert!(matches!(
+                repo.set_iam_policy(target, proposed.clone()).await,
+                Err(IamError::InvalidArgument(_)),
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn disk_policy_uid_survives_name_reuse_without_inheriting_bindings() {
+    use crate::ResourceName;
+    use cv_meta::{Compare, Op};
+    use uuid::Uuid;
+
+    let repo = project_repo().await;
+    let caller = identity(DELEGATOR, vec![]);
+    let reader = identity("user:reader@example.internal", vec![]);
+    let disk = ResourceName::parse(DISK_NAME).unwrap();
+    let disk_key = super::disk_record_key(disk).unwrap();
+    let first = Uuid::from_u128(1);
+    let mut project = repo.get_iam_policy(RESOURCE).await.unwrap();
+    project.bindings.push(binding("project.owner", DELEGATOR));
+    repo.set_iam_policy(RESOURCE, project).await.unwrap();
+
+    let uncommitted = repo.plan_create_disk_policy(disk, first).await.unwrap();
+    assert!(repo.get_iam_policy(DISK_NAME).await.is_err());
+    let created = create_disk_policy_fixture(&repo, DISK_NAME, first).await;
+    assert!(matches!(
+        repo.plan_create_disk_policy(disk, first).await,
+        Err(IamError::AlreadyExists(_))
+    ));
+    assert!(matches!(
+        repo.commit(uncommitted, super::iam_changed()).await,
+        Err(IamError::Aborted(_))
+    ));
+    let mut empty = repo.get_iam_policy(DISK_NAME).await.unwrap();
+    assert_eq!(empty.etag, super::etag(created));
+    assert!(empty.bindings.is_empty());
+
+    empty.bindings.push(binding(
+        "compute.disk-viewer",
+        "user:reader@example.internal",
+    ));
+    let mut old = repo.set_iam_policy(DISK_NAME, empty).await.unwrap();
+    let (grants, grant_fences) = repo
+        .authorize(&reader, disk, SNAPSHOT_ACTIONS, Default::default())
+        .await
+        .unwrap();
+    assert!(grants.contains("compute:disks.get-snapshot"));
+    assert!(grant_fences.contains(&Compare::ModRevision(disk_key.clone(), created)));
+    old.bindings
+        .push(binding("compute.disk-user", "user:reader@example.internal"));
+    let delayed = repo
+        .plan_policy_write(&caller, DISK_NAME, old.clone())
+        .await
+        .unwrap();
+
+    let retire = IamRepo::<MemStore>::plan_retire_disk_policy(disk, first).unwrap();
+    let Op::Delete {
+        key: old_policy_key,
+    } = retire.clone()
+    else {
+        unreachable!()
+    };
+    assert!(
+        repo.store
+            .txn(
+                vec![Compare::ModRevision(disk_key.clone(), created)],
+                vec![
+                    retire,
+                    Op::Delete {
+                        key: disk_key.clone()
+                    }
+                ],
+                vec![],
+            )
+            .await
+            .unwrap()
+            .succeeded
+    );
+    assert!(repo.store.get(&old_policy_key).await.unwrap().is_none());
+    assert!(matches!(
+        repo.get_iam_policy(DISK_NAME).await,
+        Err(IamError::NotFound(_))
+    ));
+
+    let recreated = create_disk_policy_fixture(&repo, DISK_NAME, Uuid::from_u128(2)).await;
+    assert_eq!(
+        repo.get_iam_policy(DISK_NAME).await.unwrap().etag,
+        super::etag(recreated)
+    );
+    assert!(repo
+        .authorize(&reader, disk, SNAPSHOT_ACTIONS, Default::default())
+        .await
+        .unwrap()
+        .0
+        .is_empty());
+    assert!(
+        !repo
+            .store
+            .txn(grant_fences, vec![], vec![])
+            .await
+            .unwrap()
+            .succeeded
+    );
+    assert!(matches!(
+        repo.commit(delayed, super::iam_changed()).await,
+        Err(IamError::Aborted(_))
+    ));
+    assert!(matches!(
+        repo.plan_policy_write(&caller, DISK_NAME, old).await,
+        Err(IamError::Aborted(_))
+    ));
+}
+
+#[tokio::test]
+async fn clone_delegation_denies_escalation_with_either_grant_added_last() {
+    const WORKER: &str = "sa:sample-project/worker";
+    const GROUP: &str = "group:storage@example.internal";
+    for (target, existing, delegated) in [
+        (DISK_NAME, RESOURCE, "compute.admin"),
+        (RESOURCE, DISK_NAME, "project.editor"),
+    ] {
+        for member in [WORKER, "authenticated"] {
+            let repo = account_repo().await;
+            let caller = identity(DELEGATOR, vec!["storage@example.internal".into()]);
+            create_disk_policy_fixture(&repo, DISK_NAME, uuid::Uuid::from_u128(1)).await;
+            let mut project = repo.get_iam_policy(RESOURCE).await.unwrap();
+            project.bindings.push(binding("iam.policy-admin", GROUP));
+            repo.set_iam_policy(RESOURCE, project).await.unwrap();
+            let mut current = repo.get_iam_policy(target).await.unwrap();
+            current.bindings.push(binding(delegated, GROUP));
+            let mut proposed = repo.set_iam_policy(target, current).await.unwrap();
+            let mut counterpart = repo.get_iam_policy(existing).await.unwrap();
+            counterpart.bindings.push(binding(
+                if existing == RESOURCE {
+                    "project.editor"
+                } else {
+                    "compute.disk-admin"
+                },
+                WORKER,
+            ));
+            repo.set_iam_policy(existing, counterpart).await.unwrap();
+
+            let role = if target == DISK_NAME && member == "authenticated" {
+                "compute.disk-admin"
+            } else {
+                delegated
+            };
+            proposed.bindings.push(binding(role, member));
+            let delayed = repo
+                .plan_policy_write(&caller, target, proposed.clone())
+                .await
+                .unwrap();
+            let mut account = repo.get_iam_policy(ACCOUNT_RESOURCE).await.unwrap();
+            account.bindings.push(binding("iam.sa-user", GROUP));
+            repo.set_iam_policy(ACCOUNT_RESOURCE, account)
+                .await
+                .unwrap();
+
+            assert!(matches!(
+                repo.commit(delayed, super::iam_changed()).await,
+                Err(IamError::Aborted(_))
+            ));
+            assert!(
+                matches!(
+                    repo.plan_policy_write(&caller, target, proposed.clone())
+                        .await,
+                    Err(IamError::PermissionDenied(_)),
+                ),
+                "{target}: {member}"
+            );
+
+            // Grant the caller the complementary authority at the required scope.
+            let mut counterpart = repo.get_iam_policy(existing).await.unwrap();
+            counterpart.bindings.push(binding(
+                if existing == RESOURCE {
+                    "project.editor"
+                } else {
+                    "compute.disk-admin"
+                },
+                GROUP,
+            ));
+            repo.set_iam_policy(existing, counterpart).await.unwrap();
+            let allowed = repo
+                .plan_policy_write(&caller, target, proposed)
+                .await
+                .unwrap();
+            repo.commit(allowed, super::iam_changed()).await.unwrap();
+        }
+    }
 }
