@@ -19,7 +19,7 @@ use tokio::{
 use crate::{
     apply::validate_prefix,
     watch::{event_key, event_size, retention_floor, WatchCursor, DEFAULT_WATCH_BUFFER_BYTES},
-    MetaConfig, MetaError, Revision, WatchBatch, WatchEvent, WatchStream,
+    MetaError, Revision, WatchBatch, WatchEvent, WatchStream,
 };
 
 use super::{
@@ -33,10 +33,10 @@ pub(super) async fn compact_history(
     raft: &MetaRaft,
     machine: &RedbStateMachine,
     protocol: &RwLock<()>,
-    config: &MetaConfig,
+    history: u64,
+    interval: Duration,
+    rpc_timeout: Duration,
 ) {
-    let interval = Duration::from_millis(config.watch_compaction_interval_ms);
-    let rpc_timeout = Duration::from_millis(config.rpc_timeout_ms);
     let mut metrics = raft.metrics();
     let node_id = *raft.node_id();
     loop {
@@ -65,8 +65,7 @@ pub(super) async fn compact_history(
         let Ok((floor, revision)) = blocking(move || local.watch_bounds()).await else {
             continue;
         };
-        if let Some(target) = retention_floor(revision, config.watch_history).filter(|&r| r > floor)
-        {
+        if let Some(target) = retention_floor(revision, history).filter(|&r| r > floor) {
             // Keep the same term through submission, including time spent reading redb.
             let _ =
                 node::write_as_leader(raft, protocol, leader, Instant::now() + rpc_timeout, || {
@@ -104,6 +103,7 @@ pub(super) async fn on_runtime(
         // watch must still report compaction of revisions it has yet to read.
         while let Some(mut reply) = requests.recv().await {
             let item = tokio::select! {
+                biased;
                 _ = reply.closed() => return,
                 item = watch.next() => item,
             };
@@ -224,7 +224,7 @@ impl Watches {
         let changed = watches.changed.subscribe();
         let watches = Arc::clone(watches);
         let machine = machine.clone();
-        let subscription = tokio::task::spawn_blocking(move || {
+        let subscription = super::blocking_task(move || {
             let mut subscriptions = watches.lock();
             let revision = machine.watch_start(from)?;
             let id = subscriptions.next_id;
@@ -266,7 +266,7 @@ impl Subscription {
             let machine = self.machine.clone();
             let watches = Arc::clone(&self.watches);
             let id = self.id;
-            if let Some(batch) = tokio::task::spawn_blocking(move || {
+            if let Some(batch) = super::blocking_task(move || {
                 let mut subscriptions = watches.lock();
                 let closed = watches.closed.load(Ordering::Acquire);
                 let Some(cursor) = subscriptions.cursors.get_mut(&id) else {

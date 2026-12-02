@@ -3,9 +3,12 @@ use std::{io, net::SocketAddr, sync::Arc, thread, time::Duration};
 use futures::{stream, Stream, StreamExt};
 use openraft::{
     async_runtime::watch::WatchReceiver,
-    errors::{ClientWriteError, ForwardToLeader},
+    errors::{ClientWriteError, ForwardToLeader, RaftError},
     impls::ProgressResponder,
-    raft::{ReadPolicy, StreamAppendResult},
+    raft::{
+        AppendEntriesRequest, AppendResult, ReadPolicy, SnapshotResponse, StreamAppendResult,
+        VoteRequest, VoteResponse,
+    },
     type_config::alias::{CommittedLeaderIdOf, SnapshotMetaOf, SnapshotOf, VoteOf},
     vote::RaftLeaderId,
     Config, LinearizerOption, Raft, RaftMetrics, SnapshotPolicy,
@@ -235,8 +238,12 @@ impl Node {
             let raft = raft.clone();
             let state = state.clone();
             let protocol = Arc::clone(&protocol);
-            let config = config.clone();
-            async move { watch::compact_history(&raft, &state, &protocol, &config).await }
+            let history = config.watch_history;
+            let interval = Duration::from_millis(config.watch_compaction_interval_ms);
+            async move {
+                watch::compact_history(&raft, &state, &protocol, history, interval, rpc_timeout)
+                    .await
+            }
         });
         let _ = ready.send(Self {
             raft: raft.clone(),
@@ -517,6 +524,29 @@ pub(crate) async fn read_index(
     Ok(*read.log_id())
 }
 
+pub(super) async fn handle_append_entries(
+    raft: &MetaRaft,
+    protocol: &RwLock<()>,
+    append: AppendEntriesRequest<TypeConfig>,
+) -> Result<AppendResult<TypeConfig>, RaftError<TypeConfig>> {
+    let _protocol = protocol.read().await;
+    raft.append_entries(append).await
+}
+
+pub(super) async fn handle_vote(
+    raft: &MetaRaft,
+    vote: VoteRequest<TypeConfig>,
+) -> Result<VoteResponse<TypeConfig>, RaftError<TypeConfig>> {
+    raft.vote(vote).await
+}
+
+pub(super) async fn handle_pre_vote(
+    raft: &MetaRaft,
+    vote: VoteRequest<TypeConfig>,
+) -> Result<VoteResponse<TypeConfig>, RaftError<TypeConfig>> {
+    raft.pre_vote(vote).await
+}
+
 pub(super) struct Rpc {
     pub(super) raft: MetaRaft,
     pub(super) staged: Arc<IncomingSnapshots>,
@@ -532,28 +562,23 @@ pub(super) struct Rpc {
 impl MetaRpc for Rpc {
     async fn append_entries(&self, req: Request<Payload>) -> Result<Response<Payload>, Status> {
         let append = decode_request(&req.into_inner().data)?;
-        let result: StreamAppendResult<TypeConfig> = {
-            let _protocol = self.protocol.read().await;
-            self.raft.append_entries(append).await
-        }
-        .map_err(raft_status)?
-        .map_err(Into::into);
+        let result: StreamAppendResult<TypeConfig> =
+            handle_append_entries(&self.raft, &self.protocol, append)
+                .await
+                .map_err(raft_status)?
+                .map_err(Into::into);
         encode(&result).map(Response::new)
     }
 
     async fn vote(&self, req: Request<Payload>) -> Result<Response<Payload>, Status> {
-        let result = self
-            .raft
-            .vote(decode_request(&req.into_inner().data)?)
+        let result = handle_vote(&self.raft, decode_request(&req.into_inner().data)?)
             .await
             .map_err(raft_status)?;
         encode(&result).map(Response::new)
     }
 
     async fn pre_vote(&self, req: Request<Payload>) -> Result<Response<Payload>, Status> {
-        let result = self
-            .raft
-            .pre_vote(decode_request(&req.into_inner().data)?)
+        let result = handle_pre_vote(&self.raft, decode_request(&req.into_inner().data)?)
             .await
             .map_err(raft_status)?;
         encode(&result).map(Response::new)
@@ -691,15 +716,17 @@ impl MetaRpc for Rpc {
             .await
             .map_err(snapshot_status)?;
 
-            let handoff = snapshot_handoff(&raft, &state, &protocol, metadata, budget).await?;
-            // OpenRaft's public future waits for durability. Give the guard to the
-            // queued snapshot so the worker can release it on entry, or the core
-            // can release it by discarding an unnecessary snapshot.
-            let snapshot = snapshot.with_handoff(handoff);
-            let installed = raft
-                .install_full_snapshot(vote, SnapshotOf::<TypeConfig, _> { meta, snapshot })
-                .await
-                .map_err(raft_status)?;
+            let installed = handle_install_snapshot(
+                &raft,
+                &state,
+                &protocol,
+                vote,
+                SnapshotOf::<TypeConfig, _> { meta, snapshot },
+                metadata,
+                budget,
+            )
+            .await
+            .map_err(SnapshotInstallError::into_status)?;
             drop(staged);
             Ok(SnapshotReply {
                 reply: Some(Reply::Installed(encode(&installed)?.data)),
@@ -710,13 +737,59 @@ impl MetaRpc for Rpc {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum SnapshotInstallError {
+    #[error("snapshot conflicts with committed logs")]
+    CommittedConflict,
+    #[error("waiting to hand off snapshot")]
+    Deadline,
+    #[error(transparent)]
+    State(io::Error),
+    #[error("{0}")]
+    Raft(String),
+}
+
+impl SnapshotInstallError {
+    fn raft(error: impl std::fmt::Display) -> Self {
+        Self::Raft(error.to_string())
+    }
+
+    fn into_status(self) -> Status {
+        match self {
+            Self::CommittedConflict => Status::invalid_argument(self.to_string()),
+            Self::Deadline => Status::deadline_exceeded(self.to_string()),
+            Self::State(error) => snapshot_status(error),
+            Self::Raft(error) => raft_status(error),
+        }
+    }
+}
+
+pub(super) async fn handle_install_snapshot(
+    raft: &MetaRaft,
+    state: &RedbStateMachine,
+    protocol: &Arc<RwLock<()>>,
+    vote: VoteOf<TypeConfig>,
+    mut snapshot: SnapshotOf<TypeConfig, SnapshotData>,
+    metadata: StateMeta,
+    budget: Duration,
+) -> Result<SnapshotResponse<TypeConfig>, SnapshotInstallError> {
+    let handoff = snapshot_handoff(raft, state, protocol, metadata, budget).await?;
+    // OpenRaft's public future waits for durability. Give the guard to the
+    // queued snapshot so the worker can release it on entry, or the core
+    // can release it by discarding an unnecessary snapshot.
+    snapshot.snapshot = snapshot.snapshot.with_handoff(handoff);
+    raft.install_full_snapshot(vote, snapshot)
+        .await
+        .map_err(SnapshotInstallError::raft)
+}
+
 async fn snapshot_handoff(
     raft: &MetaRaft,
     state: &RedbStateMachine,
     protocol: &Arc<RwLock<()>>,
     metadata: StateMeta,
     budget: Duration,
-) -> Result<OwnedRwLockWriteGuard<()>, Status> {
+) -> Result<OwnedRwLockWriteGuard<()>, SnapshotInstallError> {
     let last = metadata.snapshot_meta().last_log_id;
     let metadata = Arc::new(metadata);
     timeout(budget, async {
@@ -724,12 +797,10 @@ async fn snapshot_handoff(
             let committed = raft
                 .with_raft_state(|state| state.local_committed().copied())
                 .await
-                .map_err(raft_status)?;
+                .map_err(SnapshotInstallError::raft)?;
             if let (Some(last), Some(committed)) = (last, committed) {
                 if last.index.cmp(&committed.index) != last.cmp(&committed) {
-                    return Err(Status::invalid_argument(
-                        "snapshot conflicts with committed logs",
-                    ));
+                    return Err(SnapshotInstallError::CommittedConflict);
                 }
             }
 
@@ -741,20 +812,20 @@ async fn snapshot_handoff(
                     "apply committed prefix before snapshot",
                 )
                 .await
-                .map_err(raft_status)?;
+                .map_err(SnapshotInstallError::raft)?;
             if last > committed {
                 let state = state.clone();
                 let metadata = Arc::clone(&metadata);
                 blocking(move || state.check_snapshot_state(&metadata))
                     .await
-                    .map_err(snapshot_status)?;
+                    .map_err(SnapshotInstallError::State)?;
             }
 
             let guard = Arc::clone(protocol).write_owned().await;
             let current = raft
                 .with_raft_state(|state| state.local_committed().copied())
                 .await
-                .map_err(raft_status)?;
+                .map_err(SnapshotInstallError::raft)?;
             if current == committed {
                 return Ok(guard);
             }
@@ -762,7 +833,7 @@ async fn snapshot_handoff(
         }
     })
     .await
-    .map_err(|_| Status::deadline_exceeded("waiting to hand off snapshot"))?
+    .map_err(|_| SnapshotInstallError::Deadline)?
 }
 
 async fn next_frame(input: &mut Streaming<SnapshotFrame>) -> Result<Option<Frame>, Status> {

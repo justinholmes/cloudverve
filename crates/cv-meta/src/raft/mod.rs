@@ -6,6 +6,11 @@ mod log_store;
 pub(crate) mod network;
 pub(crate) mod node;
 mod server;
+#[cfg(all(feature = "sim", tokio_unstable))]
+#[doc(hidden)]
+pub mod sim;
+#[cfg(all(feature = "sim", tokio_unstable))]
+mod sim_runtime;
 mod snapshot;
 mod snapshot_incoming;
 mod state_machine;
@@ -78,9 +83,21 @@ fn durable_write(db: &Database) -> io::Result<WriteTransaction> {
 async fn blocking<T: Send + 'static>(
     op: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
+    blocking_task(op).await?
+}
+
+async fn blocking_task<T: Send + 'static>(
+    op: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<T> {
+    // The simulator runs real redb I/O inline so its completion is ordered by
+    // the simulated scheduler instead of a wall-clock worker thread.
+    #[cfg(all(feature = "sim", tokio_unstable))]
+    if sim_runtime::active() {
+        return Ok(op());
+    }
     tokio::task::spawn_blocking(op)
         .await
-        .map_err(io::Error::other)?
+        .map_err(io::Error::other)
 }
 
 fn decode<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
