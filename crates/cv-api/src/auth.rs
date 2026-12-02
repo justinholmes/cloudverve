@@ -11,7 +11,7 @@ use axum::{
 use cv_iam::{Member, Principal, Provenance};
 use cv_meta::Compare;
 
-use crate::ApiError;
+use crate::{ApiError, OperationAccess};
 
 /// The caller identity established by a verified token.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +57,15 @@ pub trait PolicySource: Send + Sync {
     ) -> PolicyDecision {
         self.has_permission(principal, operation, "operations:operations.get")
             .await
+    }
+
+    async fn can_read_firewall_operation(
+        &self,
+        _principal: &AuthenticatedPrincipal,
+        _operation: &str,
+        _access: &OperationAccess,
+    ) -> PolicyDecision {
+        PolicyDecision::Deny
     }
 
     /// Authorizes a write and returns comparisons that must hold at commit.

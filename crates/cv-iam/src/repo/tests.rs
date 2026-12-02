@@ -1,3 +1,5 @@
+mod networking;
+
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cv_meta::{MemStore, MetaError, MetaStore};
 
@@ -715,15 +717,16 @@ async fn node_operator_permissions_require_an_org_node_role() {
 
 #[tokio::test]
 async fn vm_attachment_requires_the_vm_disk_and_network_grants() {
-    use crate::ResourceName;
+    use crate::{repo::disk_record_key, resource::network_key, ResourceName};
+    use cv_meta::Compare;
     let repo = project_repo().await;
-    repo.create_project("network-project").await.unwrap();
     let principal = identity("user:alice@example.internal", vec![]);
     let vm = ResourceName::parse("projects/sample-project/zones/east/vms/worker").unwrap();
     let disk = ResourceName::parse("projects/sample-project/zones/east/disks/data").unwrap();
     create_disk_policy_fixture(&repo, disk.as_str(), uuid::Uuid::from_u128(1)).await;
-    let network = ResourceName::parse("projects/network-project").unwrap();
-    for target in [vm, disk, network] {
+    let project = ResourceName::parse(RESOURCE).unwrap();
+    let network = networking::stored_network(&repo, networking::NETWORK).await;
+    for target in [vm, disk, project] {
         assert!(matches!(
             repo.authorize_vm_attachments(&principal, vm, false, &[disk], &[network])
                 .await,
@@ -735,17 +738,24 @@ async fn vm_attachment_requires_the_vm_disk_and_network_grants() {
         } else if target == disk {
             "compute.admin"
         } else {
-            "project.editor"
+            "compute.network-admin"
         };
         policy
             .bindings
             .push(binding(role, "user:alice@example.internal"));
         repo.set_iam_policy(target.as_str(), policy).await.unwrap();
     }
-    assert!(repo
+    let fences = repo
         .authorize_vm_attachments(&principal, vm, false, &[disk], &[network])
         .await
-        .is_ok());
+        .unwrap();
+    for key in [
+        disk_record_key(disk).unwrap(),
+        network_key(network).unwrap(),
+    ] {
+        let entry = repo.store.get(&key).await.unwrap().unwrap();
+        assert!(fences.contains(&Compare::ModRevision(key, entry.mod_revision)));
+    }
     // Creating a VM checks its collection parent, even for a preselected VM name.
     assert!(matches!(
         repo.authorize_vm_attachments(&principal, vm, true, &[disk], &[network])

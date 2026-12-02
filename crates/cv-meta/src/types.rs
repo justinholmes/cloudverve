@@ -28,8 +28,7 @@ pub struct KeyValue {
 }
 
 /// A precondition evaluated against the state before a transaction's writes.
-#[cfg_attr(feature = "raft", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum Compare {
     /// The key is present.
     Exists(Vec<u8>),
@@ -44,8 +43,7 @@ pub enum Compare {
 }
 
 /// A mutation in a transaction branch.
-#[cfg_attr(feature = "raft", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum Op {
     /// Inserts or replaces an entry.
     Put {

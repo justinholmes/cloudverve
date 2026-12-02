@@ -62,14 +62,6 @@ pub(super) const SNAPSHOT_CHUNK_BYTES: usize =
 // Allow for the log id, entry variant, request header, and protobuf envelope.
 pub(super) const APPEND_OVERHEAD: usize = 256;
 
-pub(crate) fn check_command_size(command: &Command, limit: usize) -> Result<(), MetaError> {
-    let size = postcard::experimental::serialized_size(command).map_err(unavailable)?;
-    if size > limit {
-        return Err(MetaError::TooLarge);
-    }
-    Ok(())
-}
-
 pub(super) type Client = MetaRpcClient<InterceptedService<Channel, ClusterHeader>>;
 
 #[derive(Clone)]

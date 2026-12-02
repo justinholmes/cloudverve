@@ -198,3 +198,5 @@ fn service_markers_classify_credentials_and_cannot_be_node_ids() {
     let (mixed, _) = leaf(&issuer, name, &[name, META_NAME, FABRIC_NAME]);
     assert!(PeerIdentity::from_leaf(&mixed).is_none());
 }
+
+mod networking;

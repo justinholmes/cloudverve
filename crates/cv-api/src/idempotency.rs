@@ -213,7 +213,11 @@ impl<S: MetaStore + ?Sized> Idempotency<S> {
         plan.compares.insert(0, Compare::Missing(key.clone()));
         plan.ops.push(index_put(expires_at, &key)?);
         plan.ops.push(put(key.clone(), value));
-        let failure = match self.store.txn(plan.compares, plan.ops, vec![]).await {
+        let committed = match self.store.preflight_txn(&plan.compares, &plan.ops, &[]) {
+            Ok(()) => self.store.txn(plan.compares, plan.ops, vec![]).await,
+            Err(error) => Err(error),
+        };
+        let failure = match committed {
             Ok(committed) if committed.succeeded => return Ok((result, committed.revision)),
             Ok(_) => conflict,
             Err(error @ MetaError::PermissionDenied(_)) => return Err(error.into()),

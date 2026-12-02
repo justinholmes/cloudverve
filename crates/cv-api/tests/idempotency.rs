@@ -282,6 +282,7 @@ enum TxnBehavior {
     PauseAfterCommit,
     ErrorAfterCommit,
     Race(Barrier),
+    RejectUnexpectedWrite { budget: usize },
 }
 
 struct ObservedStore {
@@ -291,6 +292,13 @@ struct ObservedStore {
 
 #[async_trait]
 impl MetaStore for ObservedStore {
+    fn max_command_bytes(&self) -> usize {
+        match self.behavior {
+            TxnBehavior::RejectUnexpectedWrite { budget } => budget,
+            _ => self.inner.max_command_bytes(),
+        }
+    }
+
     async fn get(&self, key: &[u8]) -> Result<Option<KeyValue>, MetaError> {
         self.inner.get(key).await
     }
@@ -318,8 +326,14 @@ impl MetaStore for ObservedStore {
         success: Vec<Op>,
         failure: Vec<Op>,
     ) -> Result<TxnResult, MetaError> {
-        if let TxnBehavior::Race(barrier) = &self.behavior {
-            barrier.wait().await;
+        match &self.behavior {
+            TxnBehavior::Race(barrier) => {
+                barrier.wait().await;
+            }
+            TxnBehavior::RejectUnexpectedWrite { .. } => {
+                panic!("oversized transaction reached the store")
+            }
+            _ => {}
         }
         let result = self.inner.txn(compares, success, failure).await?;
         match self.behavior {
@@ -328,6 +342,7 @@ impl MetaStore for ObservedStore {
                 Err(MetaError::Unavailable("Commit acknowledgement lost".into()))
             }
             TxnBehavior::Race(_) => Ok(result),
+            TxnBehavior::RejectUnexpectedWrite { .. } => unreachable!(),
         }
     }
     async fn lease_grant(&self, ttl_s: u32) -> Result<LeaseId, MetaError> {
@@ -350,4 +365,24 @@ impl MetaStore for ObservedStore {
     async fn watch(&self, prefix: &[u8], from: Revision) -> Result<WatchStream, MetaError> {
         self.inner.watch(prefix, from).await
     }
+}
+
+#[tokio::test]
+async fn final_idempotency_transaction_preflight_counts_all_records() {
+    let store = Arc::new(ObservedStore {
+        inner: MemStore::new(),
+        behavior: TxnBehavior::RejectUnexpectedWrite { budget: 2500 },
+    });
+    let operations = Operations::new(store.clone());
+    let plan = operations
+        .plan_create(TARGET, Some(json!({"payload": "a".repeat(1600)})))
+        .unwrap();
+    store.preflight_txn(&plan.compares, &plan.ops, &[]).unwrap();
+
+    let idempotency = Idempotency::new(store.clone());
+    let rejected = idempotency
+        .execute(&scope(), &request(Uuid::new_v4(), json!({})), || Ok(plan))
+        .await;
+    assert!(matches!(rejected, Err(ApiError::ResourceExhausted(_))));
+    assert!(store.range(b"/api/", 10).await.unwrap().0.is_empty());
 }

@@ -54,6 +54,24 @@ pub enum OperationState {
     Done,
 }
 
+/// Firewall mutation kinds whose submitters can receive conditional read access.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FirewallMutationKind {
+    Create,
+    Update,
+    Delete,
+}
+
+/// Stored firewall operation context. Set `submitter` from the verified
+/// caller's `cv_iam::Principal::stable_identity()`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperationAccess {
+    pub target: String,
+    pub submitter: String,
+    pub firewall_mutation: FirewallMutationKind,
+}
+
 fn optional_json<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(deserializer).map(Some)
 }
@@ -98,6 +116,8 @@ struct OperationRecord {
     target: Option<String>,
     #[serde(default)]
     submitter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    firewall_mutation: Option<FirewallMutationKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_work: Option<PendingWork>,
     #[serde(default)]
@@ -155,7 +175,32 @@ impl<S: MetaStore + ?Sized> Operations<S> {
         let project = target_project(target).ok_or_else(|| {
             ApiError::InvalidArgument("Operation target must belong to a project".into())
         })?;
-        self.plan_create_at(&format!("projects/{project}"), target, metadata, None)
+        self.plan_create_at(&format!("projects/{project}"), target, metadata, None, None)
+    }
+
+    /// Plans a pending firewall mutation with conditional access for its submitter.
+    pub fn plan_create_firewall(
+        &self,
+        access: OperationAccess,
+        metadata: Option<Value>,
+    ) -> Result<MutationPlan<Operation>, ApiError> {
+        let target = ResourceName::parse(&access.target)
+            .ok()
+            .filter(|target| target.kind() == ResourceKind::Firewall)
+            .ok_or_else(|| ApiError::InvalidArgument("Invalid firewall operation target".into()))?;
+        if access.submitter.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "Missing operation submitter".into(),
+            ));
+        }
+        let project = target.project().expect("firewalls belong to a project");
+        self.plan_create_at(
+            &format!("projects/{project}"),
+            target.as_str(),
+            metadata,
+            Some(access.submitter),
+            Some(access.firewall_mutation),
+        )
     }
 
     #[cfg(feature = "iam")]
@@ -169,6 +214,7 @@ impl<S: MetaStore + ?Sized> Operations<S> {
             ORGANIZATION_ROOT,
             metadata,
             Some(submitter),
+            None,
         )
     }
 
@@ -178,6 +224,7 @@ impl<S: MetaStore + ?Sized> Operations<S> {
         target: &str,
         metadata: Option<Value>,
         submitter: Option<String>,
+        firewall_mutation: Option<FirewallMutationKind>,
     ) -> Result<MutationPlan<Operation>, ApiError> {
         let operation = Operation {
             name: format!("{parent}/operations/{}", Uuid::new_v4()),
@@ -187,9 +234,8 @@ impl<S: MetaStore + ?Sized> Operations<S> {
             metadata,
         };
         let key = operation_key(&operation.name)?;
-        let pending_work = submitter
-            .as_ref()
-            .map(|_| {
+        let pending_work = (parent == ORGANIZATION_ROOT && submitter.is_some())
+            .then(|| {
                 unix_ms(SystemTime::now()).map(|submitted_at_ms| PendingWork {
                     submitted_at_ms,
                     ..PendingWork::default()
@@ -201,6 +247,7 @@ impl<S: MetaStore + ?Sized> Operations<S> {
             pending_work,
             target: Some(target.into()),
             submitter,
+            firewall_mutation,
             replay_until_ms: 0,
             expires_at_ms: None,
         };
@@ -320,6 +367,22 @@ impl<S: MetaStore + ?Sized> Operations<S> {
     ) -> Result<(Operation, Option<String>), ApiError> {
         let (record, _) = self.read(&operation_key(name)?).await?;
         Ok((record.operation, record.target))
+    }
+
+    pub(crate) async fn get_with_firewall_access(
+        &self,
+        name: &str,
+    ) -> Result<(Operation, Option<OperationAccess>), ApiError> {
+        let (record, _) = self.read(&operation_key(name)?).await?;
+        let access = match (record.target, record.submitter, record.firewall_mutation) {
+            (Some(target), Some(submitter), Some(firewall_mutation)) => Some(OperationAccess {
+                target,
+                submitter,
+                firewall_mutation,
+            }),
+            _ => None,
+        };
+        Ok((record.operation, access))
     }
 
     #[cfg(feature = "iam")]

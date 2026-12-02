@@ -10,8 +10,9 @@ use cv_iam::{resource::valid_project_id, ResourceName};
 use cv_meta::MetaStore;
 
 use crate::{
-    auth::authenticate, authorize, ApiError, AuthenticatedPrincipal, Operation, Operations,
-    PolicySource, TokenVerifier,
+    auth::{authenticate, permission_result},
+    ApiError, AuthenticatedPrincipal, Operation, Operations, PolicyDecision, PolicySource,
+    TokenVerifier,
 };
 
 /// Permission checked on the operation's parent project.
@@ -79,20 +80,38 @@ async fn get_operation<S: MetaStore + ?Sized>(
     let target = format!("projects/{project}");
     let name = format!("{target}/operations/{id}");
     ResourceName::parse(&name).map_err(|_| invalid_name())?;
-    authorize(
-        &principal,
-        &target,
-        GET_OPERATION_PERMISSION,
-        state.policies.as_ref(),
-    )
-    .await?;
-    let operation = state
+    let decision = state
+        .policies
+        .has_permission(&principal, &target, GET_OPERATION_PERMISSION)
+        .await;
+    if decision != PolicyDecision::Deny {
+        permission_result(decision)?;
+        let operation = state
+            .operations
+            .get(&name)
+            .await
+            .map_err(|error| match error {
+                ApiError::Unavailable(_) => error,
+                _ => crate::operations::not_found(),
+            })?;
+        return Ok(Json(operation));
+    }
+
+    let denied = || ApiError::PermissionDenied("Permission denied".into());
+    let (operation, access) = state
         .operations
-        .get(&name)
+        .get_with_firewall_access(&name)
         .await
         .map_err(|error| match error {
             ApiError::Unavailable(_) => error,
-            _ => crate::operations::not_found(),
+            _ => denied(),
         })?;
+    let access = access.ok_or_else(denied)?;
+    permission_result(
+        state
+            .policies
+            .can_read_firewall_operation(&principal, &name, &access)
+            .await,
+    )?;
     Ok(Json(operation))
 }

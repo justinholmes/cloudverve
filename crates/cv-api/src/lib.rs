@@ -14,5 +14,7 @@ pub use auth::{authorize, AuthenticatedPrincipal, PolicyDecision, PolicySource, 
 pub use error::{ApiError, ErrorDetail};
 pub use expiry::{SweepLease, Sweeper};
 pub use idempotency::{CanonicalRequest, IdemScope, Idempotency, MutationPlan};
-pub use operations::{Operation, OperationState, OperationUpdate, Operations};
+pub use operations::{
+    FirewallMutationKind, Operation, OperationAccess, OperationState, OperationUpdate, Operations,
+};
 pub use router::{router, ApiState, GET_OPERATION_PERMISSION};

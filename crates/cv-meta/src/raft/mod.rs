@@ -31,11 +31,12 @@ use std::{
 use redb::{Database, Durability, Key, ReadableTable, Table, WriteTransaction};
 use serde::{de::DeserializeOwned, Serialize};
 
+pub use crate::command::Command;
 pub use admin::{ClusterMember, ClusterStatus};
 pub use log_store::RedbLogStore;
 pub use snapshot::SnapshotData;
 pub use state_machine::{RedbSnapshotBuilder, RedbStateMachine};
-pub use types::{Command, CommandResponse, CommandResult, Lease, MemberNode, TypeConfig};
+pub use types::{CommandResponse, CommandResult, Lease, MemberNode, TypeConfig};
 
 #[cfg(test)]
 mod tests;

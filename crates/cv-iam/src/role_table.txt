@@ -18,6 +18,8 @@
 | `compute.disk-viewer` | Project, disk | `compute:disks.{get,list,get-snapshot,list-snapshots}` |
 | `compute.disk-user` | Project, disk | `compute:disks.use` |
 | `compute.tunnel-user` | Project, VM | `compute:vms.tunnel` |
+| `compute.network-admin` | Project | `compute:networks.{create,delete,get,list,update,use}`, `compute:firewalls.{create,delete,get,list,update}`, `operations:operations.get` (the caller's own firewall mutation operations in the bound project) |
+| `compute.network-viewer` | Project | `compute:networks.{get,list}`, `compute:firewalls.{get,list}` |
 | `storage.admin` | Project, bucket | `storage:buckets.{create,delete,get,get-policy,list,set-policy,update}`, `storage:multipart-uploads.{abort,complete,create,list,list-parts,upload-part}` (any upload in scope), `storage.object-admin` |
 | `storage.object-admin` | Project, bucket | `storage.object-writer`, `storage:objects.{delete,get,list,update}`, `storage:object-versions.{delete,get,list}`, `storage:multipart-uploads.{abort,list}` (any upload in scope) |
 | `storage.object-reader` | Project, bucket | `storage:objects.{get,list}`, `storage:object-versions.{get,list}` |

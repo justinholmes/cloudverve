@@ -1,0 +1,272 @@
+syntax = "proto3";
+
+package cloudverve.network.v1;
+
+// All seven RPCs use M4 mutual TLS, deadlines and exactly one sender-node-id
+// and target-node-id metadata value. Bind the sender to the verified leaf's
+// node ID and its credential kind, and the target to the receiving node.
+// Clients pin the server certificate to that same target node ID.
+// Ensure, Attach, Detach, Apply, Remove and Describe use a control-command
+// credential authorized for the method. Mint uses a compute-workload-identity
+// credential. The kinds use separate issuing roots from each other and from
+// ordinary fabric credentials. Check current registry roles and live sessions
+// per call, including a replay on an existing connection.
+//
+// For the five mutation commands, target must equal the receiving compute
+// node's current session. Ensure's ProjectSnapshot.target and Attach's
+// ForwardingAdmission.session, when admission is present, match that same
+// session. Attach's Attachment.node names the receiver. Describe has no
+// payload session. Mint's registry_generation is the authenticated compute
+// sender's current registry generation. Assignment generations identify NIC
+// assignments and are checked separately against committed state.
+//
+// Endpoint.session describes a topology member. Bind any endpoint naming an
+// RPC participant to that participant's session and authorize the remaining
+// membership from committed topology and registry state. On replies,
+// ProjectObservation.session, its PolicyAck.session and gateway withdrawal
+// sessions, and standalone PolicyAck.session match the responding compute
+// node's current session. WithdrawalProof.node names that responding node.
+// MintWorkloadIdentityReply is bound to the issuer by the authenticated channel.
+// An IPv4 field uses the integer value of the address's big-endian octets.
+// IDs, digests and MACs use exactly 16, 32 and 6 bytes respectively.
+message Ipv4Cidr {
+  fixed32 network = 1;
+  uint32 prefix_len = 2;
+}
+
+message Network {
+  string name = 1;
+  Ipv4Cidr cidr = 2;
+  fixed32 gateway = 3;
+  map<string, string> labels = 4;
+}
+
+message AttachmentKey {
+  bytes id = 1;
+  uint64 generation = 2;
+}
+
+message Attachment {
+  AttachmentKey key = 1;
+  string vm = 2;
+  string nic = 3;
+  string network = 4;
+  fixed32 ip = 5;
+  bytes mac = 6;
+  string node = 7;
+  bool primary = 8;
+  uint64 intent_revision = 9;
+}
+
+message NodeSession {
+  string node = 1;
+  uint64 generation = 2;
+}
+
+message Endpoint {
+  NodeSession session = 1;
+  fixed32 ip = 2;
+  bytes gateway_mac = 3;
+}
+
+enum NatSpace {
+  NAT_SPACE_UNSPECIFIED = 0;
+  NAT_SPACE_TCP = 1;
+  NAT_SPACE_UDP = 2;
+  NAT_SPACE_ICMP_ECHO = 3;
+}
+
+message NatBlock {
+  fixed32 gateway = 1;
+  NatSpace space = 2;
+  uint32 index = 3;
+}
+
+message GatewaySnapshot {
+  string project = 1;
+  fixed32 transit = 2;
+  fixed32 uplink = 3;
+  repeated NatBlock blocks = 4;
+  uint64 revision = 5;
+}
+
+message NatRetirementProof {
+  string project = 1;
+  NodeSession session = 2;
+  fixed32 gateway = 3;
+  uint64 revision = 4;
+  repeated NatBlock blocks = 5;
+}
+
+message ProjectSnapshot {
+  string project = 1;
+  NodeSession target = 2;
+  uint32 vni = 3;
+  uint64 revision = 4;
+  uint32 mtu = 5;
+  fixed32 metadata_ip = 6;
+  repeated fixed32 dns_upstreams = 7;
+  repeated Network networks = 8;
+  repeated Endpoint endpoints = 9;
+  map<fixed32, string> endpoint_ingress_paths = 10;
+  repeated Attachment attachments = 11;
+  GatewaySnapshot gateway = 12;
+}
+
+enum Direction {
+  DIRECTION_UNSPECIFIED = 0;
+  DIRECTION_INGRESS = 1;
+  DIRECTION_EGRESS = 2;
+}
+
+enum Action {
+  ACTION_UNSPECIFIED = 0;
+  ACTION_ALLOW = 1;
+  ACTION_DENY = 2;
+}
+
+enum Protocol {
+  PROTOCOL_UNSPECIFIED = 0;
+  PROTOCOL_ANY = 1;
+  PROTOCOL_TCP = 2;
+  PROTOCOL_UDP = 3;
+  PROTOCOL_ICMP = 4;
+}
+
+message PortRange {
+  uint32 first = 1;
+  uint32 last = 2;
+}
+
+message FirewallRule {
+  string name = 1;
+  uint32 priority = 2;
+  Direction direction = 3;
+  Action action = 4;
+  Protocol protocol = 5;
+  Ipv4Cidr source = 6;
+  Ipv4Cidr destination = 7;
+  PortRange destination_ports = 8;
+}
+
+message FirewallSnapshot {
+  string project = 1;
+  uint64 generation = 2;
+  repeated FirewallRule rules = 3;
+}
+
+message PolicyAck {
+  string project = 1;
+  uint64 generation = 2;
+  bytes digest = 3;
+  NodeSession session = 4;
+}
+
+message WithdrawalProof {
+  string project = 1;
+  AttachmentKey attachment = 2;
+  string node = 3;
+  uint64 intent_revision = 4;
+}
+
+message ProjectObservation {
+  string project = 1;
+  NodeSession session = 2;
+  uint64 topology_revision = 3;
+  PolicyAck policy = 4;
+  repeated AttachmentKey staged_attachments = 5;
+  repeated AttachmentKey active_attachments = 6;
+  bool path_ready = 7;
+  bool services_ready = 8;
+  bool gateway_ready = 9;
+  repeated NatRetirementProof gateway_withdrawals = 10;
+}
+
+message ForwardingAdmission {
+  string project = 1;
+  AttachmentKey attachment = 2;
+  NodeSession session = 3;
+  uint64 intent_revision = 4;
+  uint64 topology_revision = 5;
+  uint64 policy_generation = 6;
+  bytes policy_digest = 7;
+}
+
+// Nonmutating Describe and Mint take their request directly. Each mutation
+// envelope carries its complete typed intent and names the target session.
+
+// EnsureProjectNetwork returns ProjectObservation.
+message EnsureProjectNetworkCommand {
+  string idempotency_key = 1;
+  bytes intent_digest = 2;
+  NodeSession target = 3;
+  ProjectSnapshot intent = 4;
+}
+
+message AttachVmNetworkRequest {
+  string project = 1;
+  Attachment attachment = 2;
+  uint64 topology_revision = 3;
+  uint64 policy_generation = 4;
+  bytes policy_digest = 5;
+  ForwardingAdmission admission = 6;
+}
+
+// AttachVmNetwork returns ProjectObservation.
+message AttachVmNetworkCommand {
+  string idempotency_key = 1;
+  bytes intent_digest = 2;
+  NodeSession target = 3;
+  AttachVmNetworkRequest intent = 4;
+}
+
+message DetachVmNetworkRequest {
+  string project = 1;
+  AttachmentKey attachment = 2;
+  uint64 intent_revision = 3;
+}
+
+// DetachVmNetwork returns WithdrawalProof.
+message DetachVmNetworkCommand {
+  string idempotency_key = 1;
+  bytes intent_digest = 2;
+  NodeSession target = 3;
+  DetachVmNetworkRequest intent = 4;
+}
+
+// ApplyProjectFirewall returns PolicyAck.
+message ApplyProjectFirewallCommand {
+  string idempotency_key = 1;
+  bytes intent_digest = 2;
+  NodeSession target = 3;
+  FirewallSnapshot intent = 4;
+}
+
+message RemoveProjectNetworkRequest {
+  string project = 1;
+  uint64 topology_revision = 2;
+}
+
+// RemoveProjectNetwork returns ProjectObservation.
+message RemoveProjectNetworkCommand {
+  string idempotency_key = 1;
+  bytes intent_digest = 2;
+  NodeSession target = 3;
+  RemoveProjectNetworkRequest intent = 4;
+}
+
+// DescribeProjectNetwork returns ProjectObservation.
+message DescribeProjectNetworkRequest {
+  string project = 1;
+}
+
+message MintWorkloadIdentityRequest {
+  bytes attachment_id = 1;
+  uint64 assignment_generation = 2;
+  uint64 registry_generation = 3;
+  string audience = 4;
+}
+
+message MintWorkloadIdentityReply {
+  string token = 1;
+}

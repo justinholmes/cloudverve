@@ -122,6 +122,10 @@ pub enum AuthorizationContext<'a> {
     Creation {
         submitter: &'a str,
     },
+    FirewallOperation {
+        target: ResourceName<'a>,
+        submitter: &'a str,
+    },
     Multipart {
         upload: &'a MultipartUpload<'a>,
         object: &'a str,
@@ -227,8 +231,7 @@ fn binding_grants<'a>(
                     matches_binding(
                         principal,
                         binding,
-                        scope.kind() == ResourceKind::Org
-                            || delegating && delegation_requires_explicit(grant.permission),
+                        scope.kind() == ResourceKind::Org || delegating,
                         grant.permission,
                     )
                 })
@@ -253,15 +256,6 @@ fn matches_binding(
         .members
         .iter()
         .any(|member| (!explicit || !member.is_wildcard()) && principal.matches(member))
-}
-
-// A wildcard can establish read-only discovery for delegation. Privileges
-// beyond those reads must come from an explicit grant to the delegator.
-fn delegation_requires_explicit(permission: &str) -> bool {
-    let (_, verb) = permission
-        .split_once('.')
-        .expect("registered permission has a verb");
-    !matches!(verb, "get" | "list" | "get-policy" | "get-public-key")
 }
 
 pub(crate) fn requires_explicit_member(permission: &str) -> bool {
@@ -341,6 +335,13 @@ fn condition_matches(
         ),
         Condition::OwnCreation => matches!(context, AuthorizationContext::Creation { submitter }
             if target.kind() == ResourceKind::OrgOperation && submitter == principal.stable_identity()),
+        Condition::OwnFirewallOperation => {
+            matches!(context, AuthorizationContext::FirewallOperation { target: firewall, submitter }
+                if target.kind() == ResourceKind::Operation
+                    && firewall.kind() == ResourceKind::Firewall
+                    && target.project() == firewall.project()
+                    && submitter == principal.stable_identity())
+        }
         Condition::OwnUpload => {
             matches!(context, AuthorizationContext::Multipart { upload, object, id }
             if target.as_str() == upload.bucket && object == upload.object && id == upload.id
