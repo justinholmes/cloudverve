@@ -1,26 +1,12 @@
-use std::{collections::BTreeMap, io, path::Path, process::Command};
+use std::{collections::BTreeMap, io, path::Path};
 
+use rustix::fs::FileType;
 use serde::Deserialize;
 
-use crate::{host::optional_read, Component, ComponentStatus, Error, InterfaceAddress};
-
-/// Successful commands return stdout. Nonzero exit status is represented by
-/// `None`, and process launch or I/O failures are returned as errors.
-pub trait CommandRunner {
-    fn run(&self, program: &str, args: &[&str]) -> io::Result<Option<Vec<u8>>>;
-}
-
-pub struct SystemCommandRunner;
-
-impl CommandRunner for SystemCommandRunner {
-    fn run(&self, program: &str, args: &[&str]) -> io::Result<Option<Vec<u8>>> {
-        let output = Command::new(program)
-            .args(args)
-            .env("LC_ALL", "C")
-            .output()?;
-        Ok(output.status.success().then_some(output.stdout))
-    }
-}
+use crate::{
+    root::{invalid, optional, Root},
+    CommandRunner, Component, ComponentStatus, Error, InterfaceAddress,
+};
 
 pub trait NetlinkProbe {
     fn addresses(&self) -> Result<BTreeMap<String, Vec<InterfaceAddress>>, Error>;
@@ -95,6 +81,7 @@ impl NetlinkProbe for IpNetlinkProbe<'_> {
 }
 
 pub trait ComponentProbe {
+    /// The collector supplies the canonical inventory root.
     fn probe(
         &self,
         component: Component,
@@ -163,17 +150,19 @@ impl<'a> SystemComponentProbe<'a> {
 }
 
 fn module(root: &Path, name: &str) -> Result<ComponentStatus, Error> {
-    let path = root.join("sys/module").join(name);
-    match path.try_exists() {
-        Ok(true) => {
-            let version = optional_read(&path.join("version"))?
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty());
-            Ok(ComponentStatus::Present { version })
-        }
-        Ok(false) => Ok(ComponentStatus::Missing),
-        Err(source) => Err(Error::Read { path, source }),
+    let root = Root::from_canonical(root)?;
+    let path = root.path().join("sys/module").join(name);
+    let Some(stat) = optional(root.stat(&path))? else {
+        return Ok(ComponentStatus::Missing);
+    };
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return Err(invalid(&path, "module directory type"));
     }
+    let version = root
+        .optional_read(&path.join("version"))?
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    Ok(ComponentStatus::Present { version })
 }
 
 impl ComponentProbe for SystemComponentProbe<'_> {

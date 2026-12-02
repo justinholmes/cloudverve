@@ -1,7 +1,9 @@
 //! Linux node inventory collection with injectable command and host probes.
 
+mod command;
 mod host;
 mod probe;
+mod root;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -12,10 +14,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-pub use probe::{
-    CommandRunner, ComponentProbe, IpNetlinkProbe, NetlinkProbe, SystemCommandRunner,
-    SystemComponentProbe,
-};
+pub use command::{CommandRunner, ProbeCommands, SystemCommandRunner};
+pub use probe::{ComponentProbe, IpNetlinkProbe, NetlinkProbe, SystemComponentProbe};
 
 pub const MAX_INVENTORY_BYTES: usize = 1024 * 1024;
 
@@ -127,6 +127,8 @@ pub struct InventoryConfig {
     pub memory_reserve_bytes: u64,
     /// Absolute device paths as seen by the node, for example `/dev/vda`.
     pub reserved_block_devices: BTreeSet<PathBuf>,
+    /// Trusted host executables and the maximum time for each command.
+    pub commands: ProbeCommands,
 }
 
 impl Default for InventoryConfig {
@@ -135,6 +137,7 @@ impl Default for InventoryConfig {
             root: PathBuf::from("/"),
             memory_reserve_bytes: 0,
             reserved_block_devices: BTreeSet::new(),
+            commands: ProbeCommands::default(),
         }
     }
 }
@@ -142,11 +145,12 @@ impl Default for InventoryConfig {
 impl InventoryConfig {
     /// Collects with the system probes. Commands run in the current host namespace.
     pub fn collect(&self, roles: &[Role]) -> Result<Inventory, Error> {
+        let runner = SystemCommandRunner::new(&self.commands);
         collect_with_probes(
             self,
             roles,
-            &IpNetlinkProbe::new(&SystemCommandRunner),
-            &SystemComponentProbe::new(&SystemCommandRunner),
+            &IpNetlinkProbe::new(&runner),
+            &SystemComponentProbe::new(&runner),
         )
     }
 }
@@ -228,12 +232,12 @@ pub fn collect_with_probes(
     netlink: &dyn NetlinkProbe,
     component_probe: &dyn ComponentProbe,
 ) -> Result<Inventory, Error> {
-    let root = &config.root;
-    let cpu = host::cpu(root)?;
-    let memory = host::memory(root, config.memory_reserve_bytes)?;
-    let block_devices = host::block_devices(config)?;
-    let network_interfaces = host::network_interfaces(root, netlink)?;
-    let kernel_version = host::kernel_version(root)?;
+    let root = root::Root::new(&config.root)?;
+    let cpu = host::cpu(&root)?;
+    let memory = host::memory(&root, config.memory_reserve_bytes)?;
+    let block_devices = host::block_devices(&root, &config.reserved_block_devices)?;
+    let network_interfaces = host::network_interfaces(&root, netlink)?;
+    let kernel_version = host::kernel_version(&root)?;
     let required: BTreeSet<_> = std::iter::once(Component::Nftables)
         .chain(
             roles
@@ -244,7 +248,7 @@ pub fn collect_with_probes(
     let components = required
         .into_iter()
         .map(|component| {
-            let status = component_probe.probe(component, root, &kernel_version)?;
+            let status = component_probe.probe(component, root.path(), &kernel_version)?;
             Ok((component, status))
         })
         .collect::<Result<_, Error>>()?;

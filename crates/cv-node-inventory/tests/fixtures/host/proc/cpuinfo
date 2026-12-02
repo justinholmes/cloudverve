@@ -21,3 +21,15 @@ model name : Synthetic Processor
 physical id : 1
 core id : 0
 flags : fpu sse2
+
+processor : 4
+model name : Synthetic Offline Processor
+physical id : 2
+core id : 0
+flags : offline
+
+processor : 5
+model name : Synthetic Offline Processor
+physical id : 1
+core id : 0
+flags : offline

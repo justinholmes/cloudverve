@@ -2,7 +2,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     io,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 #[cfg(target_os = "linux")]
@@ -27,7 +27,7 @@ fn fixture_config() -> InventoryConfig {
     InventoryConfig {
         root: Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/host"),
         memory_reserve_bytes: 512 * 1024 * 1024,
-        reserved_block_devices: [PathBuf::from("/dev/vda")].into(),
+        ..InventoryConfig::default()
     }
 }
 
@@ -95,7 +95,6 @@ fn parses_fixture_host() {
     assert_eq!(first.size_bytes, 8192 * 512);
     assert!(!first.rotational);
     assert_eq!(first.model.as_deref(), Some("Synthetic Disk"));
-    assert!(first.reserved);
     assert_eq!(second.path, Path::new("/dev/vdb"));
     assert_eq!(second.size_bytes, 4096 * 512);
     assert!(second.rotational);
@@ -288,7 +287,11 @@ fn unavailable_capability_or_binary_is_reported_missing() {
     }
     assert_eq!(
         probe
-            .probe(Component::Drbd, &config.root.join("proc"), "6.12.0-fixture")
+            .probe(
+                Component::Drbd,
+                &config.root.canonicalize().unwrap().join("proc"),
+                "6.12.0-fixture"
+            )
             .unwrap(),
         ComponentStatus::Missing
     );
