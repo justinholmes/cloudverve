@@ -3,13 +3,15 @@
 //! HTTP framing and body bytes live in bounded, zeroizing allocations. The
 //! connection handles a single request, so it cannot replay a mutation.
 
+mod connect;
+
 use std::sync::Arc;
 
 use reqwest::{header::HeaderValue, Method, StatusCode};
 use rustls::pki_types::ServerName;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpStream,
+    net::lookup_host,
 };
 use tokio_rustls::TlsConnector;
 use url::{Position, Url};
@@ -36,10 +38,10 @@ pub(super) async fn request(
         .ok_or(BaoError::InvalidPath)?
         .trim_matches(['[', ']']);
     let port = url.port_or_known_default().ok_or(BaoError::InvalidPath)?;
-    let tcp = TcpStream::connect((host, port))
+    let addresses = lookup_host((host, port))
         .await
-        .map_err(|_| BaoError::Transport)?;
-    tcp.set_nodelay(true).map_err(|_| BaoError::Transport)?;
+        .map_err(|_| BaoError::Transport)?
+        .collect();
     let content_type = if body.is_some() {
         "Content-Type: application/json\r\n"
     } else {
@@ -54,14 +56,16 @@ pub(super) async fn request(
     );
     if url.scheme() == "https" {
         let name = ServerName::try_from(host.to_owned()).map_err(|_| BaoError::InvalidPath)?;
-        let stream = TlsConnector::from(tls.clone())
-            .connect(name, tcp)
-            .await
-            .map_err(|_| BaoError::Transport)?;
+        let connector = TlsConnector::from(tls.clone());
+        let stream = connect::race(addresses, |address| {
+            connect::tls(address, &connector, &name)
+        })
+        .await?;
         exchange(stream, &head, token, body, limit).await
     } else {
         // Only the loopback test client accepts a non-HTTPS address.
-        exchange(tcp, &head, token, body, limit).await
+        let stream = connect::race(addresses, connect::tcp).await?;
+        exchange(stream, &head, token, body, limit).await
     }
 }
 
