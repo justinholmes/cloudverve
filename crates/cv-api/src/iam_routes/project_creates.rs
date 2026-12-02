@@ -3,7 +3,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use cv_iam::{IamRepo, Member, ORGANIZATION_ROOT};
+use cv_iam::{IamRepo, Member};
 use cv_meta::{Compare, KeyValue, MetaStore, Op};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -12,8 +12,8 @@ use tokio::time::timeout;
 use crate::expiry::unix_ms;
 
 use crate::{
-    authorize, ApiError, AuthenticatedPrincipal, Idempotency, Operation, OperationUpdate,
-    Operations, PolicySource, SweepLease,
+    auth::permission_result, ApiError, AuthenticatedPrincipal, Idempotency, Operation,
+    OperationUpdate, Operations, PolicySource, SweepLease,
 };
 
 use super::Mutation;
@@ -56,7 +56,10 @@ impl ProjectCreates {
             .execute(&mutation.scope, &mutation.request, || {
                 let mut plan = self.operations.plan_create_organization(
                     Some(json!({"target": format!("projects/{project}")})),
-                    mutation.scope.principal.clone(),
+                    match &owner {
+                        Member::ServiceAccount { uid: Some(uid), .. } => uid.clone(),
+                        member => member.to_string(),
+                    },
                 )?;
                 plan.compares.extend(mutation.authorization.iter().cloned());
                 let pending = PendingProject {
@@ -83,29 +86,17 @@ impl ProjectCreates {
         principal: &AuthenticatedPrincipal,
         policies: &dyn PolicySource,
     ) -> Result<Operation, ApiError> {
-        let operation = self.operations.get_with_submitter(name).await;
-        if let Ok((operation, Some(submitter))) = &operation {
-            if *submitter == principal.member {
-                return Ok(operation.clone());
-            }
-        }
-        authorize(
-            principal,
-            ORGANIZATION_ROOT,
-            "resourcemanager.projects.create",
-            policies,
+        let (operation, submitter) = self.operations.get_with_submitter(name).await?;
+        permission_result(
+            policies
+                .can_read_creation(principal, name, submitter.as_deref().unwrap_or_default())
+                .await,
         )
-        .await
         .map_err(|error| match error {
             ApiError::PermissionDenied(_) => crate::operations::not_found(),
             error => error,
         })?;
-        operation
-            .map(|(operation, _)| operation)
-            .map_err(|error| match error {
-                ApiError::Unavailable(_) => error,
-                _ => crate::operations::not_found(),
-            })
+        Ok(operation)
     }
 
     /// Processes one bounded batch. Each operation and its pending index entry
@@ -189,6 +180,30 @@ impl ProjectCreates {
                 return Ok(());
             }
         }
+        if operation.state == crate::OperationState::Pending {
+            let mut running = self
+                .operations
+                .plan_update(
+                    &pending.name,
+                    operation.metadata.clone(),
+                    OperationUpdate::Running,
+                )
+                .await?;
+            running.compares.extend([
+                lease.fence(),
+                Compare::ModRevision(entry.key.clone(), entry.mod_revision),
+            ]);
+            if !self
+                .store
+                .txn(running.compares, running.ops, vec![])
+                .await?
+                .succeeded
+            {
+                return Err(ApiError::Aborted(
+                    "Project operation or worker lease changed".into(),
+                ));
+            }
+        }
         let mut compares = vec![
             lease.fence(),
             Compare::ModRevision(entry.key.clone(), entry.mod_revision),
@@ -196,7 +211,7 @@ impl ProjectCreates {
         let mut ops = vec![Op::Delete {
             key: entry.key.clone(),
         }];
-        if !operation.done {
+        if !operation.is_done() {
             let update = if self.repo.project_id_reserved(&pending.project).await? {
                 OperationUpdate::Failed(ApiError::AlreadyExists("Project ID is reserved".into()))
             } else {

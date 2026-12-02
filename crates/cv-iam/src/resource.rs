@@ -1,0 +1,176 @@
+use thiserror::Error;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResourceKind {
+    Org,
+    Project,
+    ServiceAccount,
+    ServiceAccountKey,
+    Vm,
+    Disk,
+    Bucket,
+    KeyRing,
+    Key,
+    KeyVersion,
+    ImportJob,
+    Secret,
+    SecretVersion,
+    Operation,
+    OrgOperation,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[error("invalid resource name")]
+pub struct InvalidResource;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResourceName<'a> {
+    name: &'a str,
+    kind: ResourceKind,
+    project: Option<&'a str>,
+}
+
+impl<'a> ResourceName<'a> {
+    pub fn parse(name: &'a str) -> Result<Self, InvalidResource> {
+        use ResourceKind::*;
+        let parts: Vec<_> = name.split('/').collect();
+        let (kind, project) = match parts.as_slice() {
+            ["org"] => (Org, None),
+            ["org", "operations", id] if valid_uuid(id) => (OrgOperation, None),
+            ["projects", project, rest @ ..] if valid_project_id(project) => {
+                let kind = match rest {
+                    [] => Project,
+                    ["service-accounts", account] if valid_id(account) => ServiceAccount,
+                    ["service-accounts", account, "keys", key]
+                        if valid_id(account) && valid_id(key) =>
+                    {
+                        ServiceAccountKey
+                    }
+                    ["zones", zone, "vms", vm] if valid_id(zone) && valid_id(vm) => Vm,
+                    ["zones", zone, "disks", disk] if valid_id(zone) && valid_id(disk) => Disk,
+                    ["buckets", bucket] if valid_id(bucket) => Bucket,
+                    ["regions", region, "kms", "key-rings", ring]
+                        if valid_id(region) && valid_id(ring) =>
+                    {
+                        KeyRing
+                    }
+                    ["regions", region, "kms", "key-rings", ring, "keys", key]
+                        if valid_id(region) && valid_id(ring) && valid_id(key) =>
+                    {
+                        Key
+                    }
+                    ["regions", region, "kms", "key-rings", ring, "keys", key, "versions", version]
+                        if valid_id(region)
+                            && valid_id(ring)
+                            && valid_id(key)
+                            && parse_version(version).is_some() =>
+                    {
+                        KeyVersion
+                    }
+                    ["regions", region, "kms", "import-jobs", job]
+                        if valid_id(region) && valid_id(job) =>
+                    {
+                        ImportJob
+                    }
+                    ["secrets", secret] if valid_id(secret) => Secret,
+                    ["secrets", secret, "versions", version]
+                        if valid_id(secret) && parse_version(version).is_some() =>
+                    {
+                        SecretVersion
+                    }
+                    ["operations", id] if valid_uuid(id) => Operation,
+                    _ => return Err(InvalidResource),
+                };
+                (kind, Some(*project))
+            }
+            _ => return Err(InvalidResource),
+        };
+        Ok(Self {
+            name,
+            kind,
+            project,
+        })
+    }
+
+    pub fn as_str(self) -> &'a str {
+        self.name
+    }
+    pub fn kind(self) -> ResourceKind {
+        self.kind
+    }
+    pub fn project(self) -> Option<&'a str> {
+        self.project
+    }
+
+    /// The account owning this resource, in project/name form.
+    pub fn account(self) -> Option<(&'a str, &'a str)> {
+        if matches!(
+            self.kind,
+            ResourceKind::ServiceAccount | ResourceKind::ServiceAccountKey
+        ) {
+            let (project, rest) = self
+                .name
+                .strip_prefix("projects/")?
+                .split_once("/service-accounts/")?;
+            return Some((project, rest.split('/').next()?));
+        }
+        None
+    }
+
+    /// The ancestors which can carry a policy, from outermost to innermost.
+    pub fn policy_ancestors(self) -> impl Iterator<Item = Self> {
+        self.name.match_indices('/').filter_map(move |(end, _)| {
+            let parent = Self::parse(&self.name[..end]).ok()?;
+            (parent.kind != ResourceKind::Org).then_some(parent)
+        })
+    }
+}
+
+pub fn valid_id(value: &str) -> bool {
+    let boundary = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    (1..=63).contains(&value.len())
+        && value.as_bytes().first().is_some_and(boundary)
+        && value.as_bytes().last().is_some_and(boundary)
+        && value
+            .as_bytes()
+            .iter()
+            .all(|byte| boundary(byte) || *byte == b'-')
+}
+
+pub fn valid_project_id(value: &str) -> bool {
+    (6..=30).contains(&value.len()) && value.as_bytes()[0].is_ascii_lowercase() && valid_id(value)
+}
+
+pub fn valid_uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte),
+        })
+}
+
+pub fn parse_version(value: &str) -> Option<u64> {
+    if value.starts_with('0') || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+/// Resolves the version selector before the caller applies version state and access checks.
+pub fn resolve_secret_version(
+    selector: &str,
+    newest_enabled: Option<u64>,
+    alias: impl FnOnce(&str) -> Option<u64>,
+) -> Option<u64> {
+    match selector {
+        "latest" => newest_enabled,
+        _ if valid_id(selector) && selector.as_bytes()[0].is_ascii_lowercase() => alias(selector),
+        _ => parse_version(selector),
+    }
+    .filter(|version| *version != 0)
+}
+
+pub(crate) fn account_parts(value: &str) -> Option<(&str, &str)> {
+    let (project, name) = value.split_once('/')?;
+    (valid_project_id(project) && valid_id(name)).then_some((project, name))
+}

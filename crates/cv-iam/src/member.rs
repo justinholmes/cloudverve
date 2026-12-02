@@ -3,24 +3,31 @@ use std::{fmt, str::FromStr};
 use serde::{de, ser, Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
-const WORKLOAD_PREFIX: &str = "principal://iam.cloudverve/workloadIdentity/";
+use crate::resource::{account_parts, valid_uuid};
 
 /// An identity or a selector used in an allow-policy binding.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Member {
     User(String),
+    Group(String),
     ServiceAccount {
-        email: String,
+        account: String,
         uid: Option<String>,
     },
-    Group(String),
     WorkloadIdentity {
         project: String,
         subject: String,
     },
-    AllAuthenticatedUsers,
-    /// A tombstone for a deleted user, service account, or group.
-    Deleted(String),
+    ServiceAgent {
+        project: String,
+        service: String,
+    },
+    Authenticated,
+    /// The account and UID of a deleted service account.
+    Deleted {
+        account: String,
+        uid: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
@@ -33,8 +40,8 @@ pub enum MemberParseError {
     InvalidEmail,
     #[error("invalid member UID")]
     InvalidUid,
-    #[error("invalid workload identity")]
-    InvalidWorkloadIdentity,
+    #[error("invalid project or principal ID")]
+    InvalidId,
 }
 
 pub(crate) fn canonical_email(email: &str) -> Result<String, MemberParseError> {
@@ -43,12 +50,25 @@ pub(crate) fn canonical_email(email: &str) -> Result<String, MemberParseError> {
     let (local, domain) = email
         .split_once('@')
         .ok_or(MemberParseError::InvalidEmail)?;
-    if local.is_empty()
-        || domain.is_empty()
-        || domain.contains('@')
-        || email
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '?' | '#' | '/'))
+    let valid_atom = |atom: &str| {
+        !atom.is_empty()
+            && atom
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"!$%&'*+-=?^`_{|}~".contains(&byte))
+    };
+    let valid_label = |label: &str| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    };
+    if email.len() > 254
+        || local.len() > 64
+        || !local.split('.').all(valid_atom)
+        || !domain.split('.').all(valid_label)
     {
         return Err(MemberParseError::InvalidEmail);
     }
@@ -63,85 +83,37 @@ fn require_ascii(value: &str) -> Result<(), MemberParseError> {
     }
 }
 
-fn valid_uid(uid: &str) -> bool {
-    !uid.is_empty()
-        && uid
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~'))
-}
-
-fn canonical_deleted_member(value: &str) -> Result<String, MemberParseError> {
-    require_ascii(value)?;
-    let (kind, identity) = value.split_once(':').ok_or(MemberParseError::UnknownType)?;
-    if !matches!(kind, "user" | "serviceAccount" | "group") {
-        return Err(MemberParseError::UnknownType);
+fn validate_account(account: &str, uid: Option<&str>) -> Result<(), MemberParseError> {
+    require_ascii(account)?;
+    account_parts(account).ok_or(MemberParseError::InvalidId)?;
+    if let Some(uid) = uid {
+        require_ascii(uid)?;
+        if !valid_uuid(uid) {
+            return Err(MemberParseError::InvalidUid);
+        }
     }
-    let (email, uid) = identity
-        .split_once("?uid=")
-        .ok_or(MemberParseError::InvalidUid)?;
-    if !valid_uid(uid) {
-        return Err(MemberParseError::InvalidUid);
-    }
-    let email = canonical_email(email)?;
-    Ok(format!("{kind}:{email}?uid={uid}"))
-}
-
-pub(crate) fn valid_project_id(project: &str) -> bool {
-    (6..=30).contains(&project.len())
-        && project.as_bytes()[0].is_ascii_lowercase()
-        && !project.ends_with('-')
-        && project
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    Ok(())
 }
 
 impl Member {
-    /// Whether this member is a wildcard selector or uses wildcard syntax.
-    pub(crate) fn is_wildcard(&self) -> bool {
-        match self {
-            Self::AllAuthenticatedUsers => true,
-            Self::User(email) | Self::Group(email) | Self::ServiceAccount { email, .. } => {
-                email.contains('*')
-            }
-            Self::WorkloadIdentity { subject, .. } => subject.contains('*'),
-            Self::Deleted(_) => false,
-        }
-    }
-
     pub(crate) fn canonicalized(&self) -> Result<Self, MemberParseError> {
         match self {
-            Self::User(email) => Ok(Self::User(canonical_email(email)?)),
-            Self::ServiceAccount { email, uid } => {
-                if let Some(uid) = uid {
-                    require_ascii(uid)?;
-                    if !valid_uid(uid) {
-                        return Err(MemberParseError::InvalidUid);
-                    }
-                }
-                Ok(Self::ServiceAccount {
-                    email: canonical_email(email)?,
-                    uid: uid.clone(),
-                })
-            }
-            Self::Group(email) => Ok(Self::Group(canonical_email(email)?)),
+            Self::User(email) => return Ok(Self::User(canonical_email(email)?)),
+            Self::Group(email) => return Ok(Self::Group(canonical_email(email)?)),
+            Self::ServiceAccount { account, uid } => validate_account(account, uid.as_deref())?,
+            Self::Deleted { account, uid } => validate_account(account, Some(uid))?,
             Self::WorkloadIdentity { project, subject } => {
-                require_ascii(project)?;
-                require_ascii(subject)?;
-                if !valid_project_id(project)
-                    || subject
-                        .split('/')
-                        .any(|part| matches!(part, "" | "." | ".."))
-                    || subject
-                        .chars()
-                        .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '?' | '#'))
-                {
-                    return Err(MemberParseError::InvalidWorkloadIdentity);
-                }
-                Ok(self.clone())
+                validate_account(&format!("{project}/{subject}"), None)?;
             }
-            Self::AllAuthenticatedUsers => Ok(Self::AllAuthenticatedUsers),
-            Self::Deleted(value) => Ok(Self::Deleted(canonical_deleted_member(value)?)),
+            Self::ServiceAgent { project, service } => {
+                validate_account(&format!("{project}/{service}"), None)?;
+                if !matches!(service.as_str(), "compute" | "storage" | "secrets") {
+                    return Err(MemberParseError::InvalidId);
+                }
+            }
+            Self::Authenticated => {}
         }
+        Ok(self.clone())
     }
 }
 
@@ -150,35 +122,49 @@ impl FromStr for Member {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         require_ascii(value)?;
-        let value = value.trim_ascii();
-        let member = if value == "allAuthenticatedUsers" {
-            Self::AllAuthenticatedUsers
-        } else if let Some(deleted) = value.strip_prefix("deleted:") {
-            Self::Deleted(deleted.into())
-        } else if let Some(workload) = value.strip_prefix(WORKLOAD_PREFIX) {
-            let (project, subject) = workload
-                .split_once('/')
-                .ok_or(MemberParseError::InvalidWorkloadIdentity)?;
-            Self::WorkloadIdentity {
-                project: project.into(),
-                subject: subject.into(),
+        if value == "authenticated" {
+            return Ok(Self::Authenticated);
+        }
+        let (kind, value) = value.split_once(':').ok_or(MemberParseError::UnknownType)?;
+        let member = match kind {
+            "user" => Self::User(value.into()),
+            "group" => Self::Group(value.into()),
+            "sa" => {
+                let (account, uid) = value
+                    .split_once('#')
+                    .map_or((value, None), |(account, uid)| {
+                        (account, Some(uid.to_owned()))
+                    });
+                Self::ServiceAccount {
+                    account: account.into(),
+                    uid,
+                }
             }
-        } else {
-            match value.split_once(':') {
-                Some(("user", email)) => Self::User(email.into()),
-                Some(("group", email)) => Self::Group(email.into()),
-                Some(("serviceAccount", account)) => match account.split_once("?uid=") {
-                    Some((email, uid)) => Self::ServiceAccount {
-                        email: email.into(),
-                        uid: Some(uid.into()),
-                    },
-                    None => Self::ServiceAccount {
-                        email: account.into(),
-                        uid: None,
-                    },
-                },
-                _ => return Err(MemberParseError::UnknownType),
+            "deleted" => {
+                let value = value
+                    .strip_prefix("sa:")
+                    .ok_or(MemberParseError::UnknownType)?;
+                let (account, uid) = value.split_once('#').ok_or(MemberParseError::InvalidUid)?;
+                Self::Deleted {
+                    account: account.into(),
+                    uid: uid.into(),
+                }
             }
+            "workload" | "agent" => {
+                let (project, id) = value.split_once('/').ok_or(MemberParseError::InvalidId)?;
+                if kind == "workload" {
+                    Self::WorkloadIdentity {
+                        project: project.into(),
+                        subject: id.into(),
+                    }
+                } else {
+                    Self::ServiceAgent {
+                        project: project.into(),
+                        service: id.into(),
+                    }
+                }
+            }
+            _ => return Err(MemberParseError::UnknownType),
         };
         member.canonicalized()
     }
@@ -192,42 +178,33 @@ impl fmt::Display for Member {
                 "user:{}",
                 email.trim_ascii().to_ascii_lowercase()
             ),
-            Self::ServiceAccount { email, uid } => {
-                write!(
-                    formatter,
-                    "serviceAccount:{}",
-                    email.trim_ascii().to_ascii_lowercase()
-                )?;
-                if let Some(uid) = uid {
-                    write!(formatter, "?uid={uid}")?;
-                }
-                Ok(())
-            }
             Self::Group(email) => write!(
                 formatter,
                 "group:{}",
                 email.trim_ascii().to_ascii_lowercase()
             ),
+            Self::ServiceAccount { account, uid } => {
+                write!(formatter, "sa:{account}")?;
+                if let Some(uid) = uid {
+                    write!(formatter, "#{uid}")?;
+                }
+                Ok(())
+            }
             Self::WorkloadIdentity { project, subject } => {
-                write!(formatter, "{WORKLOAD_PREFIX}{project}/{subject}")
+                write!(formatter, "workload:{project}/{subject}")
             }
-            Self::AllAuthenticatedUsers => formatter.write_str("allAuthenticatedUsers"),
-            Self::Deleted(value) => {
-                let canonical = canonical_deleted_member(value);
-                write!(
-                    formatter,
-                    "deleted:{}",
-                    canonical.as_deref().unwrap_or(value)
-                )
+            Self::ServiceAgent { project, service } => {
+                write!(formatter, "agent:{project}/{service}")
             }
+            Self::Authenticated => formatter.write_str("authenticated"),
+            Self::Deleted { account, uid } => write!(formatter, "deleted:sa:{account}#{uid}"),
         }
     }
 }
 
 impl Serialize for Member {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let member = self.canonicalized().map_err(ser::Error::custom)?;
-        serializer.collect_str(&member)
+        serializer.collect_str(&self.canonicalized().map_err(ser::Error::custom)?)
     }
 }
 

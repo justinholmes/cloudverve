@@ -1,4 +1,4 @@
-//! Project operations are stored under `/api/operations/{project}/{uuid}`.
+//! Operations are stored by canonical resource name.
 
 use std::{
     collections::BTreeSet,
@@ -6,6 +6,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use cv_iam::{ResourceKind, ResourceName, ORGANIZATION_ROOT};
 use cv_meta::{Compare, KeyValue, MetaStore, Op};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -22,7 +23,7 @@ const DEFAULT_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Operation {
     pub name: String,
-    pub done: bool,
+    pub state: OperationState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorDetail>,
     #[serde(
@@ -39,6 +40,20 @@ pub struct Operation {
     pub metadata: Option<Value>,
 }
 
+impl Operation {
+    pub fn is_done(&self) -> bool {
+        self.state == OperationState::Done
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OperationState {
+    Pending,
+    Running,
+    Done,
+}
+
 fn optional_json<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(deserializer).map(Some)
 }
@@ -46,6 +61,7 @@ fn optional_json<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Va
 /// The state to write when updating an operation.
 pub enum OperationUpdate {
     Pending,
+    Running,
     Succeeded(Value),
     Failed(ApiError),
 }
@@ -149,8 +165,8 @@ impl<S: MetaStore + ?Sized> Operations<S> {
         submitter: String,
     ) -> Result<MutationPlan<Operation>, ApiError> {
         self.plan_create_at(
-            "organizations/root",
-            "organizations/root",
+            ORGANIZATION_ROOT,
+            ORGANIZATION_ROOT,
             metadata,
             Some(submitter),
         )
@@ -165,7 +181,7 @@ impl<S: MetaStore + ?Sized> Operations<S> {
     ) -> Result<MutationPlan<Operation>, ApiError> {
         let operation = Operation {
             name: format!("{parent}/operations/{}", Uuid::new_v4()),
-            done: false,
+            state: OperationState::Pending,
             error: None,
             response: None,
             metadata,
@@ -253,14 +269,15 @@ impl<S: MetaStore + ?Sized> Operations<S> {
     ) -> Result<MutationPlan<Operation>, ApiError> {
         let key = operation_key(name)?;
         let (mut record, entry) = self.read(&key).await?;
-        let (done, error, response) = match update {
-            OperationUpdate::Pending => (false, None, None),
-            OperationUpdate::Succeeded(response) => (true, None, Some(response)),
-            OperationUpdate::Failed(error) => (true, Some(error.detail()), None),
+        let (state, error, response) = match update {
+            OperationUpdate::Pending => (OperationState::Pending, None, None),
+            OperationUpdate::Running => (OperationState::Running, None, None),
+            OperationUpdate::Succeeded(response) => (OperationState::Done, None, Some(response)),
+            OperationUpdate::Failed(error) => (OperationState::Done, Some(error.detail()), None),
         };
         let operation = Operation {
             name: record.operation.name.clone(),
-            done,
+            state,
             error,
             response,
             metadata,
@@ -273,12 +290,12 @@ impl<S: MetaStore + ?Sized> Operations<S> {
                 result: operation,
             });
         }
-        if record.operation.done {
+        if record.operation.is_done() {
             return Err(ApiError::Aborted("Operation is already complete".into()));
         }
         record.operation = operation.clone();
         let mut ops = Vec::new();
-        if done {
+        if operation.is_done() {
             record.pending_work = None;
             let expires = deadline(SystemTime::now(), self.retention)?.max(record.replay_until_ms);
             record.expires_at_ms = Some(expires);
@@ -331,9 +348,10 @@ impl<S: MetaStore + ?Sized> Operations<S> {
     ) -> Result<Option<MutationPlan<()>>, ApiError> {
         let key = operation_key(name)?;
         let (mut record, entry) = self.read(&key).await?;
-        if record.operation.done {
+        if record.operation.is_done() {
             return Ok(None);
         }
+        record.operation.state = OperationState::Pending;
         record
             .pending_work
             .get_or_insert_with(|| PendingWork::new(now_ms))
@@ -378,23 +396,24 @@ pub(crate) fn retain_for_replay<T>(
             .any(|compare| matches!(compare, Compare::Missing(expected) if expected == key));
         let reference = plan.compares.iter().any(|compare| matches!(compare, Compare::Value(expected, contents) if expected == key && contents == value))
             && plan.compares.iter().any(|compare| matches!(compare, Compare::ModRevision(expected, _) if expected == key));
-        let parent_matches = if organization_operation(&record.operation.name).is_some() {
-            target == "organizations/root"
+        let parent_matches = if ResourceName::parse(&record.operation.name)
+            .is_ok_and(|name| name.kind() == ResourceKind::OrgOperation)
+        {
+            target == ORGANIZATION_ROOT
                 && record
                     .submitter
                     .as_ref()
                     .is_some_and(|caller| !caller.is_empty())
         } else {
-            project_operation(&record.operation.name).map_or(reference, |(project, _)| {
-                Some(project) == target_project(target)
-            })
+            target_project(&record.operation.name) == target_project(target)
         };
         if lease.is_some()
             || !seen.insert(key.clone())
             || operation_key(&record.operation.name)? != *key
             || record.target.as_deref() != Some(target)
             || !parent_matches
-            || !(reference || create && !record.operation.done && record.expires_at_ms.is_none())
+            || !(reference
+                || create && !record.operation.is_done() && record.expires_at_ms.is_none())
         {
             return Err(ApiError::InvalidArgument(
                 "Invalid operation mutation plan".into(),
@@ -423,42 +442,17 @@ pub(crate) fn not_found() -> ApiError {
 }
 
 fn operation_key(name: &str) -> Result<Vec<u8>, ApiError> {
-    if let Some((project, id)) = project_operation(name) {
-        return Ok(format!("/api/operations/{project}/{id}").into_bytes());
+    let invalid = || ApiError::InvalidArgument("Invalid operation name".into());
+    let name = ResourceName::parse(name).map_err(|_| invalid())?;
+    if !matches!(
+        name.kind(),
+        ResourceKind::Operation | ResourceKind::OrgOperation
+    ) {
+        return Err(invalid());
     }
-    if let Some(id) = organization_operation(name) {
-        return Ok(format!("/api/operations/organizations/root/{id}").into_bytes());
-    }
-    // Keep existing operation records readable by workers using the original name.
-    name.strip_prefix("operations/")
-        .and_then(|id| Uuid::parse_str(id).ok())
-        .map(|id| format!("/api/operations/{id}").into_bytes())
-        .ok_or_else(|| ApiError::InvalidArgument("Invalid operation name".into()))
-}
-
-fn organization_operation(name: &str) -> Option<Uuid> {
-    Uuid::parse_str(name.strip_prefix("organizations/root/operations/")?).ok()
-}
-
-fn project_operation(name: &str) -> Option<(&str, Uuid)> {
-    let (project, id) = name.strip_prefix("projects/")?.split_once("/operations/")?;
-    if !valid_project_id(project) {
-        return None;
-    }
-    Some((project, Uuid::parse_str(id).ok()?))
+    Ok(format!("/api/operations/{}", name.as_str()).into_bytes())
 }
 
 fn target_project(target: &str) -> Option<&str> {
-    let project = target.strip_prefix("projects/")?.split('/').next()?;
-    valid_project_id(project).then_some(project)
-}
-
-pub(crate) fn valid_project_id(project: &str) -> bool {
-    let bytes = project.as_bytes();
-    (6..=30).contains(&bytes.len())
-        && bytes[0].is_ascii_lowercase()
-        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
-        && bytes
-            .iter()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+    ResourceName::parse(target).ok()?.project()
 }

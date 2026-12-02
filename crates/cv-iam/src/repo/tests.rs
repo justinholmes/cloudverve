@@ -7,9 +7,8 @@ use crate::{
 
 const PROJECT: &str = "sample-project";
 const RESOURCE: &str = "projects/sample-project";
-const ACCOUNT: &str = "worker@sample-project.iam.cloudverve.internal";
-const ACCOUNT_RESOURCE: &str =
-    "projects/sample-project/serviceAccounts/worker@sample-project.iam.cloudverve.internal";
+const ACCOUNT: &str = "sample-project/worker";
+const ACCOUNT_RESOURCE: &str = "projects/sample-project/service-accounts/worker";
 
 async fn project_repo() -> IamRepo<MemStore> {
     let repo = IamRepo::new(MemStore::new());
@@ -30,8 +29,9 @@ fn viewer_policy(etag: String, member: Member) -> Policy {
         etag,
         version: Policy::VERSION,
         bindings: vec![Binding {
-            role: "roles/viewer".into(),
+            role: "project.viewer".into(),
             members: vec![member],
+            import_pair: None,
         }],
     }
 }
@@ -40,7 +40,7 @@ async fn claimed_account(repo: &IamRepo<MemStore>) -> Principal {
     let account = repo.get_service_account(ACCOUNT).await.unwrap();
     Principal::new(
         Member::ServiceAccount {
-            email: account.email,
+            account: account.id(),
             uid: Some(account.uid),
         },
         vec![],
@@ -83,7 +83,7 @@ async fn recreated_service_account_does_not_inherit() {
             viewer_policy(
                 initial.etag,
                 Member::ServiceAccount {
-                    email: ACCOUNT.to_ascii_uppercase(),
+                    account: ACCOUNT.into(),
                     uid: None,
                 },
             ),
@@ -92,12 +92,12 @@ async fn recreated_service_account_does_not_inherit() {
         .unwrap();
     assert_eq!(
         saved.bindings[0].members[0].to_string(),
-        format!("serviceAccount:{ACCOUNT}?uid={}", source.uid)
+        format!("sa:{ACCOUNT}#{}", source.uid)
     );
 
     let (old_key, old_secret) = repo.create_access_key(ACCOUNT).await.unwrap();
     let old_principal = repo.verify_access_key(&old_key, &old_secret).await.unwrap();
-    let wanted = ["storage.objects.get"];
+    let wanted = ["storage:objects.get"];
     assert!(test_permissions(&old_principal, &[&saved], &wanted).contains(wanted[0]));
 
     repo.delete_service_account(ACCOUNT).await.unwrap();
@@ -110,7 +110,7 @@ async fn recreated_service_account_does_not_inherit() {
     assert_eq!(policy.etag, saved.etag);
     assert_eq!(
         policy.bindings[0].members[0].to_string(),
-        format!("deleted:serviceAccount:{ACCOUNT}?uid={}", source.uid)
+        format!("deleted:sa:{ACCOUNT}#{}", source.uid)
     );
     assert!(test_permissions(&old_principal, &[&policy], &wanted).is_empty());
     assert!(matches!(
@@ -163,11 +163,11 @@ async fn access_key_secret_hashed_and_verified_constant_time() {
     let repo = account_repo().await;
     let account = repo.get_service_account(ACCOUNT).await.unwrap();
     let (key, secret) = repo.create_access_key(ACCOUNT).await.unwrap();
-    let id = key.strip_prefix("CVK").unwrap();
+    let id = key.strip_prefix("cvk").unwrap();
     assert_eq!(id.len(), 20);
     assert!(id
         .bytes()
-        .all(|byte| byte.is_ascii_uppercase() || (b'2'..=b'7').contains(&byte)));
+        .all(|byte| byte.is_ascii_lowercase() || (b'2'..=b'7').contains(&byte)));
     assert_eq!(secret.len(), 40);
 
     let (entries, _) = repo.store.range(b"/iam/", 100).await.unwrap();
@@ -191,15 +191,15 @@ async fn access_key_secret_hashed_and_verified_constant_time() {
     assert_eq!(
         principal.member(),
         &Member::ServiceAccount {
-            email: ACCOUNT.into(),
+            account: ACCOUNT.into(),
             uid: Some(account.uid)
         }
     );
     for (key, candidate) in [
         (key.as_str(), "0123456789012345678901234567890123456789"),
-        ("CVKABCDEFGHIJKLMNOPQRST", secret.as_str()),
+        ("cvkabcdefghijklmnopqrst", secret.as_str()),
         (
-            "CVKABCDEFGHIJKLMNOPQRST",
+            "cvkabcdefghijklmnopqrst",
             "fixed dummy access key verification data",
         ),
     ] {
@@ -269,21 +269,20 @@ async fn disable_and_enable_service_account() {
 #[tokio::test]
 async fn unknown_account_rejected_but_explicit_tombstone_accepted() {
     let repo = project_repo().await;
-    let resource = "projects/sample-project/zones/zone-a/instances/vm-a";
-    let initial = repo.get_iam_policy(resource).await.unwrap();
-    let member: Member = format!("serviceAccount:{ACCOUNT}").parse().unwrap();
+    let resource = "projects/sample-project/zones/zone-a/vms/vm-a";
+    let mut policy = repo.get_iam_policy(resource).await.unwrap();
+    policy
+        .bindings
+        .push(binding("compute.viewer", &format!("sa:{ACCOUNT}")));
     assert!(matches!(
-        repo.set_iam_policy(resource, viewer_policy(initial.etag.clone(), member))
-            .await,
+        repo.set_iam_policy(resource, policy.clone()).await,
         Err(IamError::InvalidArgument(message)) if message == "invalid member"
     ));
-    let tombstone: Member = format!("deleted:serviceAccount:{ACCOUNT}?uid=old")
+    let tombstone: Member = format!("deleted:sa:{ACCOUNT}#00000000-0000-4000-8000-000000000001")
         .parse()
         .unwrap();
-    let saved = repo
-        .set_iam_policy(resource, viewer_policy(initial.etag, tombstone.clone()))
-        .await
-        .unwrap();
+    policy.bindings[0].members = vec![tombstone.clone()];
+    let saved = repo.set_iam_policy(resource, policy).await.unwrap();
     assert_eq!(repo.get_iam_policy(resource).await.unwrap(), saved);
     assert_eq!(saved.bindings[0].members, vec![tombstone]);
     assert!(repo
@@ -303,10 +302,7 @@ async fn project_deletion_revokes_account_and_key_access() {
     let policy = repo.get_iam_policy(related_resource).await.unwrap();
     repo.set_iam_policy(
         related_resource,
-        viewer_policy(
-            policy.etag,
-            format!("serviceAccount:{ACCOUNT}").parse().unwrap(),
-        ),
+        viewer_policy(policy.etag, format!("sa:{ACCOUNT}").parse().unwrap()),
     )
     .await
     .unwrap();
@@ -330,7 +326,10 @@ async fn project_deletion_revokes_account_and_key_access() {
         Err(IamError::Unauthenticated)
     ));
     let policy = repo.get_iam_policy(related_resource).await.unwrap();
-    assert!(matches!(policy.bindings[0].members[0], Member::Deleted(_)));
+    assert!(matches!(
+        policy.bindings[0].members[0],
+        Member::Deleted { .. }
+    ));
 }
 
 #[tokio::test]
@@ -345,14 +344,15 @@ async fn recreated_account_does_not_inherit_resource_policy() {
     .unwrap();
     let mut policy = repo.get_iam_policy(ACCOUNT_RESOURCE).await.unwrap();
     policy.bindings.push(Binding {
-        role: "roles/iam.serviceAccountTokenCreator".into(),
+        role: "iam.sa-token-creator".into(),
         members: vec![caller.member().clone()],
+        import_pair: None,
     });
     let saved = repo.set_iam_policy(ACCOUNT_RESOURCE, policy).await.unwrap();
-    let wanted = ["iam.serviceAccounts.getAccessToken"];
+    let wanted = ["iam:service-accounts.mint-access-token"];
     let attached = repo.get_iam_policy(ACCOUNT_RESOURCE).await.unwrap();
     assert!(test_permissions(&caller, &[&attached], &wanted).contains(wanted[0]));
-    let uid_key = format!("/iam/policies/serviceAccount/{}", original.uid).into_bytes();
+    let uid_key = format!("/iam/service-account-policies/{}", original.uid).into_bytes();
     let stored = repo.store.get(&uid_key).await.unwrap().unwrap();
 
     // Records written before policies were scoped to UIDs have no proven target.
@@ -424,9 +424,7 @@ async fn deleted_account_principal_rejected() {
 async fn deleted_project_workload_identity_rejected() {
     let repo = project_repo().await;
     let claimed = Principal::new(
-        format!("principal://iam.cloudverve/workloadIdentity/{PROJECT}/builder")
-            .parse()
-            .unwrap(),
+        format!("workload:{PROJECT}/builder").parse().unwrap(),
         vec![],
         Provenance::Federated {
             issuer: "https://issuer.example.internal".into(),
@@ -457,4 +455,442 @@ fn backend_errors_hide_details() {
         "IAM storage is temporarily unavailable"
     );
     assert_eq!(internal.to_string(), "IAM operation failed");
+}
+
+fn binding(role: &str, member: &str) -> Binding {
+    Binding {
+        role: role.into(),
+        members: vec![member.parse().unwrap()],
+        import_pair: None,
+    }
+}
+
+fn identity(member: &str, groups: Vec<String>) -> Principal {
+    Principal::new(member.parse().unwrap(), groups, Provenance::Native).unwrap()
+}
+
+#[tokio::test]
+async fn delegation_requires_the_service_policy_permission_at_the_grant_scope() {
+    let repo = account_repo().await;
+    let caller = identity("user:alice@example.internal", vec![]);
+    let vm = "projects/sample-project/zones/east/vms/worker";
+    let secret = "projects/sample-project/secrets/export-key";
+    let recipient = "user:bob@example.internal";
+    let mut project = repo.get_iam_policy(RESOURCE).await.unwrap();
+    project.bindings = [
+        "iam.policy-admin",
+        "iam.sa-admin",
+        "compute.vm-admin",
+        "secrets.admin",
+    ]
+    .map(|role| binding(role, "user:alice@example.internal"))
+    .into();
+    repo.set_iam_policy(RESOURCE, project).await.unwrap();
+
+    for (target, role) in [
+        (ACCOUNT_RESOURCE, "iam.sa-token-creator"),
+        (vm, "compute.tunnel-user"),
+        (secret, "secrets.accessor"),
+        (RESOURCE, "iam.sa-token-creator"),
+        (RESOURCE, "compute.tunnel-user"),
+        (RESOURCE, "secrets.accessor"),
+        (RESOURCE, "project.owner"),
+    ] {
+        let mut policy = repo.get_iam_policy(target).await.unwrap();
+        policy.bindings.push(binding(role, recipient));
+        assert!(
+            matches!(
+                repo.plan_policy_write(&caller, target, policy).await,
+                Err(IamError::PermissionDenied(_))
+            ),
+            "{target} {role}"
+        );
+    }
+    let parsed_secret = crate::ResourceName::parse(secret).unwrap();
+    let wanted = ["secrets:versions.access", "secrets:versions.add"];
+    let grants = repo
+        .authorize(&caller, parsed_secret, &wanted, Default::default())
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(
+        grants.into_iter().collect::<Vec<_>>(),
+        ["secrets:versions.add"]
+    );
+
+    let mut project = repo.get_iam_policy(RESOURCE).await.unwrap();
+    project.bindings.extend(
+        [
+            "iam.sa-policy-admin",
+            "compute.admin",
+            "secrets.policy-admin",
+        ]
+        .map(|role| binding(role, "user:alice@example.internal")),
+    );
+    repo.set_iam_policy(RESOURCE, project).await.unwrap();
+    for (target, role) in [
+        (ACCOUNT_RESOURCE, "iam.sa-token-creator"),
+        (vm, "compute.tunnel-user"),
+        (secret, "secrets.accessor"),
+        (RESOURCE, "project.owner"),
+    ] {
+        let mut policy = repo.get_iam_policy(target).await.unwrap();
+        policy.bindings.push(binding(role, recipient));
+        assert!(
+            repo.plan_policy_write(&caller, target, policy)
+                .await
+                .is_ok(),
+            "{target} {role}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn policy_replacement_cannot_add_perms_through_groups_or_assumable_accounts() {
+    let repo = account_repo().await;
+    let caller = identity(
+        "user:alice@example.internal",
+        vec!["operators@example.internal".into()],
+    );
+    let mut project = repo.get_iam_policy(RESOURCE).await.unwrap();
+    project.bindings = [
+        "iam.policy-admin",
+        "secrets.policy-admin",
+        "iam.sa-user",
+        "iam.sa-admin",
+    ]
+    .map(|role| binding(role, "group:operators@example.internal"))
+    .into();
+    repo.set_iam_policy(RESOURCE, project).await.unwrap();
+    repo.disable_service_account(ACCOUNT).await.unwrap();
+
+    for member in [
+        "user:alice@example.internal",
+        "group:operators@example.internal",
+        "authenticated",
+        "sa:sample-project/worker",
+    ] {
+        let mut policy = repo.get_iam_policy(RESOURCE).await.unwrap();
+        policy.bindings.push(binding("secrets.accessor", member));
+        assert!(
+            matches!(
+                repo.plan_policy_write(&caller, RESOURCE, policy).await,
+                Err(IamError::PermissionDenied(_))
+            ),
+            "{member}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn project_owner_needs_explicit_secret_payload_access() {
+    use crate::ResourceName;
+    let repo = project_repo().await;
+    let principal = identity("user:alice@example.internal", vec![]);
+    let mut project = repo.get_iam_policy(RESOURCE).await.unwrap();
+    project
+        .bindings
+        .push(binding("project.owner", "user:alice@example.internal"));
+    repo.set_iam_policy(RESOURCE, project).await.unwrap();
+    let secret = "projects/sample-project/secrets/credentials";
+    let name = ResourceName::parse(secret).unwrap();
+    let wanted = ["secrets:versions.access"];
+    assert!(repo
+        .authorize(&principal, name, &wanted, Default::default())
+        .await
+        .unwrap()
+        .0
+        .is_empty());
+    let mut policy = repo.get_iam_policy(secret).await.unwrap();
+    policy
+        .bindings
+        .push(binding("secrets.accessor", "user:alice@example.internal"));
+    assert!(matches!(
+        repo.plan_policy_write(&principal, secret, policy).await,
+        Err(IamError::PermissionDenied(_))
+    ));
+}
+
+#[tokio::test]
+async fn role_scope_is_checked_against_the_resource_template() {
+    let repo = account_repo().await;
+    for (target, role) in [
+        (RESOURCE, "org.admin"),
+        (ACCOUNT_RESOURCE, "project.viewer"),
+        (
+            "projects/sample-project/zones/local/disks/data",
+            "compute.vm-admin",
+        ),
+        (
+            "projects/sample-project/secrets/data",
+            "secrets.accessor-unknown",
+        ),
+        ("projects/sample-project/buckets/data", "secrets.accessor"),
+    ] {
+        let mut policy = repo.get_iam_policy(target).await.unwrap();
+        policy
+            .bindings
+            .push(binding(role, "user:alice@example.internal"));
+        assert!(
+            matches!(
+                repo.set_iam_policy(target, policy).await,
+                Err(IamError::InvalidArgument(_))
+            ),
+            "{target} {role}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn vm_attachment_requires_the_vm_disk_and_network_grants() {
+    use crate::ResourceName;
+    let repo = project_repo().await;
+    repo.create_project("network-project").await.unwrap();
+    let principal = identity("user:alice@example.internal", vec![]);
+    let vm = ResourceName::parse("projects/sample-project/zones/east/vms/worker").unwrap();
+    let disk = ResourceName::parse("projects/sample-project/zones/east/disks/data").unwrap();
+    let network = ResourceName::parse("projects/network-project").unwrap();
+    for target in [vm, disk, network] {
+        assert!(matches!(
+            repo.authorize_vm_attachments(&principal, vm, false, &[disk], &[network])
+                .await,
+            Err(IamError::PermissionDenied(_))
+        ));
+        let mut policy = repo.get_iam_policy(target.as_str()).await.unwrap();
+        let role = if target == vm {
+            "compute.vm-admin"
+        } else if target == disk {
+            "compute.admin"
+        } else {
+            "project.editor"
+        };
+        policy
+            .bindings
+            .push(binding(role, "user:alice@example.internal"));
+        repo.set_iam_policy(target.as_str(), policy).await.unwrap();
+    }
+    assert!(repo
+        .authorize_vm_attachments(&principal, vm, false, &[disk], &[network])
+        .await
+        .is_ok());
+    // Creating a VM checks its collection parent, even for a preselected VM name.
+    assert!(matches!(
+        repo.authorize_vm_attachments(&principal, vm, true, &[disk], &[network])
+            .await,
+        Err(IamError::PermissionDenied(_))
+    ));
+}
+
+#[tokio::test]
+async fn bucket_reservation_pins_ownership_and_upload_identity() {
+    use crate::{BucketNamespace, ResourceName, UploadAction};
+    let repo = project_repo().await;
+    repo.create_project("second-project").await.unwrap();
+    let alice = identity("user:alice@example.internal", vec![]);
+    let bob = identity("user:bob@example.internal", vec![]);
+    for project in [RESOURCE, "projects/second-project"] {
+        let mut policy = repo.get_iam_policy(project).await.unwrap();
+        policy
+            .bindings
+            .push(binding("storage.admin", "user:alice@example.internal"));
+        repo.set_iam_policy(project, policy).await.unwrap();
+    }
+    let bucket = "tenant-bucket";
+    let name = ResourceName::parse("projects/sample-project/buckets/tenant-bucket").unwrap();
+    let other = ResourceName::parse("projects/second-project/buckets/tenant-bucket").unwrap();
+    let global = BucketNamespace::Global;
+    let plan = repo
+        .plan_reserve_bucket(&alice, global, name)
+        .await
+        .unwrap();
+    let collision = repo
+        .plan_reserve_bucket(&alice, global, other)
+        .await
+        .unwrap();
+    let conflict = || IamError::AlreadyExists("bucket reserved".into());
+    assert_eq!(
+        repo.commit(plan, conflict()).await.unwrap().0.project,
+        PROJECT
+    );
+    assert!(matches!(
+        repo.commit(collision, conflict()).await,
+        Err(IamError::AlreadyExists(_))
+    ));
+
+    let mut policy = repo.get_iam_policy(name.as_str()).await.unwrap();
+    policy.bindings.push(binding(
+        "storage.object-writer",
+        "user:bob@example.internal",
+    ));
+    repo.set_iam_policy(name.as_str(), policy).await.unwrap();
+    let upload = repo
+        .plan_start_upload(&bob, global, bucket, "path/object", "upload-1")
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.commit(upload, conflict()).await.unwrap().0.initiator,
+        bob.stable_identity()
+    );
+    assert!(repo
+        .authorize_upload(
+            &bob,
+            global,
+            bucket,
+            "path/object",
+            "upload-1",
+            UploadAction::ListParts
+        )
+        .await
+        .is_ok());
+    assert!(repo
+        .authorize_upload(
+            &alice,
+            global,
+            bucket,
+            "path/object",
+            "upload-1",
+            UploadAction::Abort
+        )
+        .await
+        .is_ok());
+    assert!(matches!(
+        repo.authorize_upload(
+            &alice,
+            global,
+            bucket,
+            "wrong/destination",
+            "upload-1",
+            UploadAction::Complete
+        )
+        .await,
+        Err(IamError::PermissionDenied(_))
+    ));
+
+    let mut policy = repo.get_iam_policy(name.as_str()).await.unwrap();
+    policy.bindings.clear();
+    repo.set_iam_policy(name.as_str(), policy).await.unwrap();
+    let mut unrelated = repo.get_iam_policy(other.as_str()).await.unwrap();
+    unrelated.bindings.push(binding(
+        "storage.object-writer",
+        "user:bob@example.internal",
+    ));
+    repo.set_iam_policy(other.as_str(), unrelated)
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.authorize_upload(
+            &bob,
+            global,
+            bucket,
+            "path/object",
+            "upload-1",
+            UploadAction::ListParts
+        )
+        .await,
+        Err(IamError::PermissionDenied(_))
+    ));
+}
+
+#[tokio::test]
+async fn importer_policy_requires_an_existing_key_and_jobs_record_the_pair() {
+    use crate::{ImportPair, ResourceName};
+    let repo = project_repo().await;
+    let alice = identity("user:alice@example.internal", vec![]);
+    let bob = identity("user:bob@example.internal", vec![]);
+    let pair = ImportPair {
+        job: "projects/sample-project/regions/r/kms/import-jobs/job".into(),
+        key: "projects/sample-project/regions/r/kms/key-rings/ring/keys/key".into(),
+    };
+    let mut policy = repo.get_iam_policy(RESOURCE).await.unwrap();
+    policy
+        .bindings
+        .push(binding("kms.admin", "user:alice@example.internal"));
+    let mut policy = repo.set_iam_policy(RESOURCE, policy).await.unwrap();
+    let mut importer = binding("kms.importer", "user:bob@example.internal");
+    importer.import_pair = Some(pair.clone());
+    policy.bindings.push(importer);
+    assert!(matches!(
+        repo.set_iam_policy(RESOURCE, policy.clone()).await,
+        Err(IamError::NotFound(_))
+    ));
+    let conflict = || IamError::AlreadyExists("resource reserved".into());
+    let key = repo
+        .plan_register_key(&alice, ResourceName::parse(&pair.key).unwrap())
+        .await
+        .unwrap();
+    repo.commit(key, conflict()).await.unwrap();
+    repo.set_iam_policy(RESOURCE, policy).await.unwrap();
+    let plan = repo
+        .plan_create_import_job(&bob, pair.clone())
+        .await
+        .unwrap();
+    repo.commit(plan, conflict()).await.unwrap();
+    assert!(repo.authorize_key_import(&bob, &pair).await.is_ok());
+    let wrong = ImportPair {
+        key: format!("{}-other", pair.key),
+        ..pair
+    };
+    assert!(matches!(
+        repo.authorize_key_import(&bob, &wrong).await,
+        Err(IamError::PermissionDenied(_))
+    ));
+}
+
+#[tokio::test]
+async fn delegation_cannot_combine_vm_and_disk_permissions_under_an_assumable_identity() {
+    let repo = account_repo().await;
+    let caller = identity("user:alice@example.internal", vec![]);
+    let vm = "projects/sample-project/zones/east/vms/worker";
+    let disk = "projects/sample-project/zones/east/disks/data";
+    for (target, role, member) in [
+        (
+            ACCOUNT_RESOURCE,
+            "iam.sa-user",
+            "user:alice@example.internal",
+        ),
+        (vm, "compute.admin", "user:alice@example.internal"),
+        (disk, "compute.admin", "sa:sample-project/worker"),
+    ] {
+        let mut policy = repo.get_iam_policy(target).await.unwrap();
+        policy.bindings.push(binding(role, member));
+        repo.set_iam_policy(target, policy).await.unwrap();
+    }
+    let mut policy = repo.get_iam_policy(vm).await.unwrap();
+    policy
+        .bindings
+        .push(binding("compute.vm-admin", "sa:sample-project/worker"));
+    assert!(matches!(
+        repo.plan_policy_write(&caller, vm, policy).await,
+        Err(IamError::PermissionDenied(_))
+    ));
+}
+
+#[tokio::test]
+async fn adding_a_root_selector_resets_the_credentials_of_matching_accounts() {
+    use crate::{ORGANIZATION_ADMIN, ORGANIZATION_ROOT, PROJECT_CREATOR};
+    let repo = account_repo().await;
+    let (key, secret) = repo.create_access_key(ACCOUNT).await.unwrap();
+    let issued = repo.verify_access_key(&key, &secret).await.unwrap();
+
+    let mut root = repo.get_iam_policy(ORGANIZATION_ROOT).await.unwrap();
+    root.bindings
+        .push(binding(ORGANIZATION_ADMIN, "user:alice@example.internal"));
+    root.bindings
+        .push(binding(PROJECT_CREATOR, "authenticated"));
+    repo.set_iam_policy(ORGANIZATION_ROOT, root).await.unwrap();
+
+    assert!(matches!(
+        repo.resolve_live_principal(&issued).await,
+        Err(IamError::Unauthenticated)
+    ));
+    assert!(matches!(
+        repo.verify_access_key(&key, &secret).await,
+        Err(IamError::Unauthenticated)
+    ));
+    let policy = repo.get_iam_policy(ORGANIZATION_ROOT).await.unwrap();
+    let (bound, _) = repo
+        .root_service_account_membership(ACCOUNT, &policy)
+        .await
+        .unwrap();
+    assert!(bound);
 }

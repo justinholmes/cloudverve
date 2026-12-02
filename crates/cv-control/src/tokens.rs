@@ -160,7 +160,7 @@ async fn exchange_token(
         .await
         .map_err(ApiError::from)?;
     let Member::ServiceAccount {
-        email,
+        account,
         uid: Some(uid),
     } = principal.member()
     else {
@@ -170,13 +170,13 @@ async fn exchange_token(
     let mut claims = Claims::new(
         tokens.issuer.as_str(),
         Member::ServiceAccount {
-            email: email.clone(),
+            account: account.clone(),
             uid: None,
         }
         .to_string(),
         &tokens.audience,
     );
-    claims.uid = Some(uid.clone());
+    claims.cv_uid = Some(uid.clone());
     claims.cv_epoch = Some(principal.credential_epoch());
     claims.exp = claims.iat + i64::from(tokens.ttl_secs);
     let access_token =

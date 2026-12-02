@@ -8,6 +8,7 @@ use axum::{
     response::Response,
 };
 
+use cv_iam::{Member, Principal, Provenance};
 use cv_meta::Compare;
 
 use crate::ApiError;
@@ -17,6 +18,17 @@ use crate::ApiError;
 pub struct AuthenticatedPrincipal {
     pub member: String,
     pub credential_epoch: u64,
+    pub groups: Vec<String>,
+    pub provenance: Provenance,
+}
+
+impl AuthenticatedPrincipal {
+    pub fn as_iam_principal(&self) -> Option<Principal> {
+        let member = self.member.parse::<Member>().ok()?;
+        Principal::new(member, self.groups.clone(), self.provenance.clone())
+            .ok()
+            .map(|principal| principal.with_credential_epoch(self.credential_epoch))
+    }
 }
 
 #[async_trait]
@@ -36,6 +48,16 @@ pub trait PolicySource: Send + Sync {
         resource_name: &str,
         permission: &str,
     ) -> PolicyDecision;
+
+    async fn can_read_creation(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        operation: &str,
+        _submitter: &str,
+    ) -> PolicyDecision {
+        self.has_permission(principal, operation, "operations:operations.get")
+            .await
+    }
 
     /// Authorizes a write and returns comparisons that must hold at commit.
     /// Store-backed adapters return the caller and policy versions used by the decision.
@@ -125,7 +147,7 @@ pub async fn authorize(
     )
 }
 
-fn permission_result(decision: PolicyDecision) -> Result<(), ApiError> {
+pub(crate) fn permission_result(decision: PolicyDecision) -> Result<(), ApiError> {
     match decision {
         PolicyDecision::Allow => Ok(()),
         PolicyDecision::Deny => Err(ApiError::PermissionDenied("Permission denied".into())),

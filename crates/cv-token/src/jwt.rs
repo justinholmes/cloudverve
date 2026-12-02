@@ -1,5 +1,6 @@
 use aws_lc_rs::signature::{UnparsedPublicKey, ED25519};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use cv_iam::{resource::valid_uuid, Member};
 use serde::{
     de::{self, DeserializeOwned, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer, Serialize,
@@ -47,7 +48,7 @@ pub struct Claims {
     pub iss: String,
     pub sub: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uid: Option<String>,
+    pub cv_uid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cv_epoch: Option<u64>,
     pub aud: Audience,
@@ -68,7 +69,7 @@ impl Claims {
         Self {
             iss: issuer.into(),
             sub: subject.into(),
-            uid: None,
+            cv_uid: None,
             cv_epoch: None,
             aud: Audience::Single(audience.into()),
             iat: now,
@@ -78,9 +79,32 @@ impl Claims {
         }
     }
 
-    fn validate(&self) -> Result<()> {
+    /// The authenticated individual identified by an access token.
+    pub fn access_member(&self) -> Option<Member> {
+        let mut member = self.sub.parse::<Member>().ok()?;
+        if member.to_string() != self.sub {
+            return None;
+        }
+        match (&mut member, self.cv_uid.as_deref(), self.cv_epoch) {
+            (Member::ServiceAccount { uid, .. }, Some(claim_uid), Some(_))
+                if uid.is_none() && valid_uuid(claim_uid) =>
+            {
+                *uid = Some(claim_uid.to_owned());
+            }
+            (
+                Member::User(_) | Member::WorkloadIdentity { .. } | Member::ServiceAgent { .. },
+                None,
+                None,
+            ) => {}
+            _ => return None,
+        }
+        Some(member)
+    }
+
+    fn validate(&self, token_type: TokenType) -> Result<()> {
         if self.iss.is_empty()
             || self.sub.is_empty()
+            || token_type == TokenType::Access && self.access_member().is_none()
             || !self.aud.is_valid()
             || self.jti.is_empty()
             || self.exp <= self.iat.max(self.nbf)
@@ -130,7 +154,7 @@ pub fn mint(
     claims: &Claims,
     token_type: TokenType,
 ) -> Result<String> {
-    claims.validate()?;
+    claims.validate(token_type)?;
     let key = provider.current()?;
     let header = Header {
         alg: SIGNING_ALGORITHM.into(),
@@ -184,7 +208,7 @@ pub fn verify(
 
     let claims: Claims =
         decode_object(&decode_segment(payload)?).map_err(|_| Error::InvalidClaims)?;
-    claims.validate()?;
+    claims.validate(expected.token_type)?;
     if claims.iss != expected.issuer {
         return Err(Error::IssuerMismatch);
     }

@@ -6,12 +6,12 @@ license-file.workspace = true
 publish.workspace = true
 
 [features]
-iam = ["dep:cv-iam", "dep:tracing"]
+iam = ["dep:tracing"]
 
 [dependencies]
 async-trait = "0.1"
 axum = { version = "0.8", features = ["http2"] }
-cv-iam = { path = "../cv-iam", optional = true }
+cv-iam = { path = "../cv-iam" }
 cv-meta = { path = "../cv-meta", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

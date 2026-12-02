@@ -33,7 +33,6 @@ use listener::BoundListener;
 use tokens::Tokens;
 
 const ADMIN_PROJECT: &str = "first-project";
-const LEGACY_CREATION_PARENT: &str = "control-admin";
 const ADMIN_ACCOUNT: &str = "admin";
 
 #[derive(Parser)]
@@ -148,12 +147,9 @@ fn app(
         repo: repo.clone(),
         tokens,
     });
-    cv_api::router(
-        ApiState::new(store.clone(), auth.clone(), auth.clone())
-            .with_legacy_creation_parent(LEGACY_CREATION_PARENT),
-    )
-    .merge(iam_routes::router(store, repo, auth.clone(), auth.clone()))
-    .merge(tokens::router(auth))
+    cv_api::router(ApiState::new(store.clone(), auth.clone(), auth.clone()))
+        .merge(iam_routes::router(store, repo, auth.clone(), auth.clone()))
+        .merge(tokens::router(auth))
 }
 
 async fn run_maintenance(store: Arc<dyn MetaStore>, repo: Arc<IamRepo<dyn MetaStore>>) {
