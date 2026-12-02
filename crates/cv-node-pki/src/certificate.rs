@@ -13,7 +13,7 @@ use rustls::{
     RootCertStore, SignatureScheme,
 };
 use webpki::{EndEntityCert, KeyUsage, ALL_VERIFICATION_ALGS};
-use x509_parser::{parse_x509_certificate, prelude::GeneralName};
+use x509_parser::{certificate::X509Certificate, parse_x509_certificate, prelude::GeneralName};
 
 use crate::{Error, IssuedCertificate, Jitter, Result};
 
@@ -51,9 +51,11 @@ impl Identity {
         now: u64,
     ) -> Result<Self> {
         let (leaf, issuers) = chain.split_first().ok_or(Error::InvalidIdentity)?;
-        let (remaining, certificate) =
-            parse_x509_certificate(leaf).map_err(|_| Error::InvalidIdentity)?;
-        if !remaining.is_empty() || certificate.is_ca() {
+        let certificate = parse_der_cert(leaf)?;
+        for issuer in issuers {
+            parse_der_cert(issuer)?;
+        }
+        if certificate.is_ca() {
             return Err(Error::InvalidIdentity);
         }
         let not_before = u64::try_from(certificate.validity().not_before.timestamp())
@@ -160,6 +162,14 @@ impl Identity {
         let age = jitter(nominal - variation, nominal + variation);
         self.not_before + age.min(self.lifetime() - 1)
     }
+}
+
+fn parse_der_cert(der: &[u8]) -> Result<X509Certificate<'_>> {
+    let (remaining, cert) = parse_x509_certificate(der).map_err(|_| Error::InvalidIdentity)?;
+    if !remaining.is_empty() {
+        return Err(Error::InvalidIdentity);
+    }
+    Ok(cert)
 }
 
 pub(crate) fn create_request(node_id: &str) -> Result<(String, Document)> {

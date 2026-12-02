@@ -39,6 +39,7 @@ struct MockBao {
     issuer: Issuer<'static, KeyPair>,
     issuer_pem: String,
     root_pem: String,
+    extra_chain_pem: Mutex<Option<&'static str>>,
     now: Arc<AtomicU64>,
     offline: AtomicBool,
     events: Mutex<Vec<Event>>,
@@ -131,7 +132,11 @@ impl SigningSession for MockSession {
                 Event::BootstrapSign
             });
         self.bao.check_reachable()?;
-        Ok(self.bao.sign_csr(csr, self.bao.now.load(Relaxed)))
+        let mut issued = self.bao.sign_csr(csr, self.bao.now.load(Relaxed));
+        if let Some(extra) = *self.bao.extra_chain_pem.lock().unwrap() {
+            issued.ca_chain.push(extra.into());
+        }
+        Ok(issued)
     }
 }
 
@@ -156,6 +161,7 @@ impl Fixture {
                 issuer: Issuer::new(issuer, issuer_key),
                 issuer_pem,
                 root_pem,
+                extra_chain_pem: Mutex::new(None),
                 now: Arc::new(AtomicU64::new(START)),
                 offline: AtomicBool::new(false),
                 events: Mutex::new(Vec::new()),
@@ -338,6 +344,31 @@ async fn cached_chain_untrusted_rejected() {
     assert_eq!(fixture.cached(START).unwrap().certified.cert[0], original);
 }
 
+#[tokio::test]
+async fn malformed_extra_chain_cert_rejected() {
+    let fixture = Fixture::new();
+    // The PEM decodes, but its DER contains an empty sequence rather than a certificate.
+    *fixture.bao.extra_chain_pem.lock().unwrap() =
+        Some("-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n");
+    assert!(matches!(
+        fixture.load(true).await,
+        Err(Error::InvalidIdentity)
+    ));
+    assert!(!fixture.cache().exists());
+
+    let (csr, key) = certificate::create_request(NODE).unwrap();
+    let issued = fixture.bao.sign_csr(&csr, START);
+    let mut chain = certificate::issued_chain(&issued).unwrap();
+    let mut trailing_der = chain.last().unwrap().as_ref().to_vec();
+    trailing_der.push(0);
+    chain.push(trailing_der.into());
+    cache::store(&fixture.cache(), key.as_ref(), &chain).unwrap();
+    assert!(matches!(
+        fixture.load(false).await,
+        Err(Error::InvalidIdentity)
+    ));
+}
+
 #[test]
 fn leaf_policy_requires_exact_names_and_explicit_usages() {
     let fixture = Fixture::new();
@@ -417,10 +448,21 @@ fn renewal_and_retry_jitter_stay_within_the_expiry_budget() {
         START + RENEWAL_AGE + RENEWAL_AGE / 10
     );
     let remaining = Duration::from_millis(2_500);
-    assert_eq!(retry_delay(MAX_RETRY, remaining, |low, _| low), MIN_RETRY);
+    assert_eq!(
+        retry_delay(MAX_RETRY, remaining, |low, _| low),
+        Duration::ZERO
+    );
     assert_eq!(retry_delay(MAX_RETRY, remaining, |_, high| high), remaining);
-    let remaining = Duration::from_millis(500);
-    assert_eq!(retry_delay(MAX_RETRY, remaining, system_jitter), remaining);
+    assert_eq!(
+        retry_delay(RETRY_BASE, remaining, |_, high| high),
+        RETRY_BASE
+    );
+    let remaining = Duration::from_nanos(500);
+    assert_eq!(
+        retry_delay(MAX_RETRY, remaining, |low, _| low),
+        Duration::ZERO
+    );
+    assert_eq!(retry_delay(MAX_RETRY, remaining, |_, high| high), remaining);
     assert_eq!(
         retry_delay(MAX_RETRY, Duration::ZERO, |_, high| high),
         MAX_RETRY
@@ -443,7 +485,7 @@ async fn boot_with_openbao_down_uses_cached_cert() {
     );
 
     fixture.set_offline(false);
-    tokio::time::advance(MIN_RETRY).await;
+    tokio::time::advance(RETRY_BASE).await;
     eventually(|| resolve_client(resolver.as_ref()).unwrap().cert[0] != original).await;
     assert_eq!(
         *fixture.bao.events.lock().unwrap(),
@@ -502,7 +544,7 @@ async fn renewal_swaps_resolver_without_restart() {
     ));
 
     fixture.set_time(START + RENEWAL_AGE);
-    tokio::time::advance(MIN_RETRY).await;
+    tokio::time::advance(RETRY_BASE).await;
     eventually(|| !Arc::ptr_eq(&original, &resolve_client(client.as_ref()).unwrap())).await;
     let renewed = resolve_client(client.as_ref()).unwrap();
     assert_ne!(renewed.key.public_key(), original.key.public_key());
@@ -515,7 +557,7 @@ async fn renewal_swaps_resolver_without_restart() {
         renewed.cert
     );
 
-    tokio::time::advance(MIN_RETRY).await;
+    tokio::time::advance(RETRY_BASE).await;
     fixture.wait_for_events(4).await;
     assert_eq!(
         fixture.bao.events.lock().unwrap()[2..],

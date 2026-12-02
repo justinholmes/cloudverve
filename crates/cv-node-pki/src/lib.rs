@@ -29,7 +29,7 @@ use certificate::{Identity, CERTIFICATE_TTL_HOURS, FABRIC_NAME};
 
 /// The node PKI role used by the fabric deployment.
 pub const FABRIC_NODE_ROLE: &str = "fabric-node";
-const MIN_RETRY: Duration = Duration::from_secs(1);
+const RETRY_BASE: Duration = Duration::from_secs(1);
 const MAX_RETRY: Duration = Duration::from_secs(60);
 const CLOCK_RECHECK: Duration = Duration::from_secs(30 * 60);
 
@@ -310,7 +310,7 @@ async fn renew<S: SigningSession>(
     jitter: Jitter,
 ) {
     let mut session = None;
-    let mut retry = MIN_RETRY;
+    let mut retry = RETRY_BASE;
     let mut renew_at = resolver.current.load().renewal_time(jitter);
     loop {
         let attempt = async {
@@ -339,14 +339,14 @@ async fn renew<S: SigningSession>(
                 // Drop the token and connection pool so the next cert login presents
                 // the new leaf even when the previous TLS connection is still open.
                 session = None;
-                retry = MIN_RETRY;
-                MIN_RETRY
+                retry = RETRY_BASE;
+                RETRY_BASE
             }
             Ok(None) => {
-                retry = MIN_RETRY;
+                retry = RETRY_BASE;
                 Duration::from_secs(renew_at)
                     .saturating_sub((resolver.clock)())
-                    .clamp(MIN_RETRY, CLOCK_RECHECK)
+                    .clamp(RETRY_BASE, CLOCK_RECHECK)
             }
             Err(error) => {
                 let current = resolver.current.load();
@@ -367,11 +367,19 @@ async fn renew<S: SigningSession>(
 }
 
 fn system_jitter(low: u64, high: u64) -> u64 {
+    let width = high - low + 1;
+    // Discard the incomplete residue cycle to keep each result equally likely.
+    let threshold = width.wrapping_neg() % width;
     let mut bytes = [0; 8];
-    if aws_lc_rs::rand::fill(&mut bytes).is_err() {
-        return low + (high - low) / 2;
+    loop {
+        if aws_lc_rs::rand::fill(&mut bytes).is_err() {
+            return low + (high - low) / 2;
+        }
+        let draw = u64::from_le_bytes(bytes);
+        if draw >= threshold {
+            return low + draw % width;
+        }
     }
-    low + u64::from_le_bytes(bytes) % (high - low + 1)
 }
 
 fn retry_delay(backoff: Duration, remaining: Duration, jitter: Jitter) -> Duration {
@@ -381,10 +389,7 @@ fn retry_delay(backoff: Duration, remaining: Duration, jitter: Jitter) -> Durati
     } else {
         backoff.min(remaining)
     };
-    if cap < MIN_RETRY {
-        return cap;
-    }
-    Duration::from_millis(jitter(MIN_RETRY.as_millis() as u64, cap.as_millis() as u64))
+    Duration::from_nanos(jitter(0, cap.as_nanos() as u64))
 }
 
 #[cfg(all(test, unix))]
