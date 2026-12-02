@@ -7,12 +7,20 @@ publish.workspace = true
 
 [features]
 default = ["raft"]
+sim = ["raft", "dep:openraft-rt-tokio", "dep:rand"]
 raft = [
     "dep:cv-tls", "dep:hyper-util", "dep:openraft", "dep:postcard", "dep:prost", "dep:redb",
     "dep:rustls", "dep:serde", "dep:sha2", "dep:tempfile", "dep:tokio-rustls", "dep:tonic", "dep:tonic-prost",
     "dep:tonic-prost-build", "dep:protoc-bin-vendored",
     "tokio/fs", "tokio/io-util", "tokio/macros", "tokio/net", "tokio/rt", "tokio/time",
 ]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
+
+[[test]]
+name = "sim"
+required-features = ["sim"]
 
 [dependencies]
 async-trait = "0.1"
@@ -33,6 +41,10 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc
 tonic = { version = "0.14", features = ["tls-aws-lc"], optional = true }
 tonic-prost = { version = "0.14", optional = true }
 
+[target.'cfg(tokio_unstable)'.dependencies]
+openraft-rt-tokio = { version = "=0.10.2", optional = true }
+rand = { version = "0.10", optional = true }
+
 [build-dependencies]
 protoc-bin-vendored = { version = "3", optional = true }
 tonic-prost-build = { version = "0.14", optional = true }
@@ -43,3 +55,6 @@ h2 = "0.4"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }
+
+[target.'cfg(tokio_unstable)'.dev-dependencies]
+turmoil = "0.7"

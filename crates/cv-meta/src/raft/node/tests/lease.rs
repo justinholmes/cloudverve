@@ -28,12 +28,13 @@ fn applied_lease(state: &RedbStateMachine, lease: LeaseId) -> Lease {
 }
 
 async fn commit(raft: &MetaRaft, command: Command) -> CommandResponse {
+    let name = command.to_string();
     timeout(WAIT, raft.client_write(command))
         .await
         .unwrap()
         .unwrap()
         .data
-        .unwrap()
+        .unwrap_or_else(|error| panic!("{name}: {error}"))
 }
 
 #[tokio::test]
@@ -345,6 +346,9 @@ async fn scheduler_resets_and_rechecks_renewed_lease_before_expiry() {
     let mut watch = state.watch(b"leased", 2).await.unwrap();
     let started = lease::lease_deadline(0);
     let protocol = Arc::new(RwLock::new(()));
+    // The reset only needs a read guard. Hold ours from startup so expiry
+    // cannot submit a deletion before this test gets to the renewal.
+    let pending_renewal = protocol.read().await;
     let worker = tokio::spawn(lease::run(
         raft.clone(),
         state.clone(),
@@ -358,7 +362,6 @@ async fn scheduler_resets_and_rechecks_renewed_lease_before_expiry() {
     })
     .await;
     assert!(deadline >= started + 3_000);
-    let pending_renewal = timeout(WAIT, protocol.read()).await.unwrap();
     wait_until("queue the due expiry behind the active proposal", || {
         protocol.try_read().is_err().then_some(())
     })

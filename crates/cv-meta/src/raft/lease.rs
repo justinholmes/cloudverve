@@ -9,7 +9,7 @@
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use openraft::{
@@ -18,7 +18,7 @@ use openraft::{
 };
 use tokio::{
     sync::RwLock,
-    time::{interval, timeout, MissedTickBehavior},
+    time::{interval, timeout, Instant, MissedTickBehavior},
 };
 
 use crate::{LeaseId, MetaError};
@@ -55,8 +55,16 @@ type Leader = CommittedLeaderIdOf<TypeConfig>;
 /// Grants, renewals, resets and expiry share one epoch anchor per leadership term.
 /// Wall-clock steps within the term have no effect. On a new term, reset apply preserves
 /// any existing deadline later than the deadline computed from the new anchor.
-#[derive(Default)]
-pub(crate) struct LeaderClock(Mutex<Option<(Leader, Anchor)>>);
+pub(crate) struct LeaderClock {
+    current: Mutex<Option<(Leader, Anchor)>>,
+    epoch_ms: Box<dyn Fn() -> u64 + Send + Sync>,
+}
+
+impl Default for LeaderClock {
+    fn default() -> Self {
+        Self::new(epoch_ms)
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Anchor {
@@ -76,15 +84,22 @@ impl Anchor {
 }
 
 impl LeaderClock {
+    pub(super) fn new(epoch_ms: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
+        Self {
+            current: Mutex::default(),
+            epoch_ms: Box::new(epoch_ms),
+        }
+    }
+
     fn anchor(&self, leader: Leader) -> Option<Anchor> {
         self.anchor_with(leader, || Anchor {
-            base_ms: epoch_ms(),
+            base_ms: (self.epoch_ms)(),
             started: Instant::now(),
         })
     }
 
     fn anchor_with(&self, leader: Leader, sample: impl FnOnce() -> Anchor) -> Option<Anchor> {
-        let mut current = self.0.lock().expect("leader clock lock poisoned");
+        let mut current = self.current.lock().expect("leader clock lock poisoned");
         if let Some((previous, anchor)) = *current {
             if previous >= leader {
                 return (previous == leader).then_some(anchor);
@@ -183,7 +198,7 @@ async fn run_term(
     loop {
         tick.tick().await;
         let machine = state.clone();
-        let Ok(Ok(leases)) = tokio::task::spawn_blocking(move || machine.leases()).await else {
+        let Ok(Ok(leases)) = super::blocking_task(move || machine.leases()).await else {
             continue;
         };
         let now = clock.now_ms();

@@ -96,7 +96,14 @@ pub enum CommandResponse {
 /// An applied response or an application-level rejection of a committed command.
 pub type CommandResult = Result<CommandResponse, MetaError>;
 
+#[cfg(not(all(feature = "sim", tokio_unstable)))]
 openraft::declare_raft_types!(
     /// OpenRaft configuration for the metadata service.
     pub TypeConfig: D = Command, R = CommandResult
+);
+
+#[cfg(all(feature = "sim", tokio_unstable))]
+openraft::declare_raft_types!(
+    /// OpenRaft configuration for the metadata service with simulation hooks.
+    pub TypeConfig: D = Command, R = CommandResult, AsyncRuntime = super::sim_runtime::Runtime
 );
