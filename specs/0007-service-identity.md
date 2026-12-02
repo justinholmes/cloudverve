@@ -1,6 +1,6 @@
 # 0007 · Service identity: mTLS and OIDC service-account tokens
 
-- **Status** — Draft
+- **Status** — Accepted
 - **Milestone** — M4 (applies to every later milestone)
 
 Authenticate every internal cloudverve call with mTLS and a short-lived OIDC access JWT for the calling service account, bound to the TLS client leaf. Authorize the call through cloudverve IAM and the method's target and assignment checks. The meta-peer exception covers Raft replication and the side-effect-free `Probe`. The token exchange itself authenticates the client by mTLS.
