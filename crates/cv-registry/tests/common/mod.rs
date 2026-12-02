@@ -33,6 +33,7 @@ pub fn request(expected_generation: u64, id: u128) -> RegistrationRequest {
             version: "1.2.3".into(),
         },
         inventory: Inventory {
+            boot_id: None,
             cpu: Cpu {
                 model: None,
                 sockets: 1,

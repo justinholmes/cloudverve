@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::model::{
     validate_node_id, AgentRegistration, DrainState, NodeAssignment, NodeRecord, NodeStatus,
-    OperatorFields, RegistrationRequest, Role,
+    OperatorFields, PlacementConfig, PlacementNode, RegistrationRequest, Role,
 };
 
 const NODES: &str = "nodes/";
@@ -30,6 +30,8 @@ pub enum RegistryError {
     InvalidRegion,
     #[error("invalid zone ID")]
     InvalidZone,
+    #[error("invalid placement configuration")]
+    InvalidPlacement,
     #[error("lease TTL must be between 1 and 3600 seconds")]
     InvalidLeaseTtl,
     #[error("the node assignment belongs to a different region")]
@@ -197,6 +199,7 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
             assignment: assignment.clone(),
             operator,
             registration: None,
+            placement: None,
         };
         let id = assignment.assignment_id();
         let retired = self.retirement_key(id);
@@ -555,6 +558,34 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
             .await
     }
 
+    /// Writes operator-approved placement settings through the registry.
+    /// The calling control service supplies operator authorization.
+    pub async fn configure_placement(
+        &self,
+        node_id: &str,
+        placement: PlacementConfig,
+    ) -> Result<(), RegistryError> {
+        if !valid_id(&placement.failure_domain)
+            || placement.vcpu_per_thread == Some(0)
+            || placement
+                .nvme_port
+                .is_some_and(|port| port.id == 0 || !(1..=128).contains(&port.ana_groups))
+            || placement.pools.keys().any(|pool| !valid_id(pool))
+        {
+            return Err(RegistryError::InvalidPlacement);
+        }
+        let keys = NodeKeys::new(node_id)?;
+        let result = self
+            .update_node(&keys, &[], |node| node.placement = Some(placement.clone()))
+            .await;
+        if matches!(result, Err(RegistryError::NotAdmitted))
+            && self.store.get(&keys.legacy_retired).await?.is_some()
+        {
+            return Err(RegistryError::Retired);
+        }
+        result
+    }
+
     /// Commits retirement, the PKI fence and node removal at the same revision.
     /// Replays for the same node and retired UUID return the original success.
     pub async fn delete(&self, node_id: &str, assignment_id: Uuid) -> Result<(), RegistryError> {
@@ -746,7 +777,76 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
         }
     }
 
+    /// A live registration with leased inventory and its transaction fences.
+    /// Existing work can reconcile on a cordoned or draining node.
+    pub async fn registered_node(
+        &self,
+        node_id: &str,
+    ) -> Result<Option<PlacementNode>, RegistryError> {
+        Ok(self
+            .get_fenced(node_id)
+            .await?
+            .filter(|(status, _)| status.alive && status.inventory.is_some())
+            .map(|(status, compares)| PlacementNode {
+                status,
+                compares: compares.into(),
+            }))
+    }
+
     pub async fn list(&self) -> Result<Vec<NodeStatus>, RegistryError> {
+        let (records, children) = self.node_entries().await?;
+        records
+            .iter()
+            .map(|entry| {
+                let node = self.decode_node(entry)?;
+                let keys = NodeKeys::new(node.assignment.node_id())?;
+                node.into_status(children.get(&keys.alive), children.get(&keys.inventory))
+            })
+            .collect()
+    }
+
+    /// Selects live, eligible nodes from one registry snapshot. The caller
+    /// commits the fences for every node it uses before dispatching any work.
+    pub async fn placement_snapshot(
+        &self,
+        zone: &str,
+    ) -> Result<Vec<PlacementNode>, RegistryError> {
+        if !valid_id(zone) {
+            return Err(RegistryError::InvalidZone);
+        }
+        let (records, children) = self.node_entries().await?;
+        let mut candidates = Vec::new();
+        for entry in records {
+            let node: StoredNode = serde_json::from_slice(&entry.value)?;
+            if node.assignment.region() != self.region || node.operator.zone != zone {
+                continue;
+            }
+            let keys = NodeKeys::new(node.assignment.node_id())?;
+            let (Some(alive), Some(inventory)) =
+                (children.get(&keys.alive), children.get(&keys.inventory))
+            else {
+                continue;
+            };
+            let status = node.into_status(Some(alive), Some(inventory))?;
+            if status
+                .record
+                .operator
+                .roles
+                .iter()
+                .any(|role| status.placement_eligible(*role))
+            {
+                let compares = [&entry, alive, inventory]
+                    .map(|entry| Compare::ModRevision(entry.key.clone(), entry.mod_revision))
+                    .into();
+                candidates.push(PlacementNode { status, compares });
+            }
+        }
+        Ok(candidates)
+    }
+
+    async fn node_entries(
+        &self,
+    ) -> Result<(Vec<KeyValue>, BTreeMap<Vec<u8>, KeyValue>), RegistryError> {
         let (entries, _) = self.store.range(NODES.as_bytes(), usize::MAX).await?;
         let mut records = Vec::new();
         let mut children = BTreeMap::new();
@@ -757,14 +857,7 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
                 records.push(entry);
             }
         }
-        records
-            .iter()
-            .map(|entry| {
-                let node = self.decode_node(entry)?;
-                let keys = NodeKeys::new(node.assignment.node_id())?;
-                node.into_status(children.get(&keys.alive), children.get(&keys.inventory))
-            })
-            .collect()
+        Ok((records, children))
     }
 
     fn assignment_keys(&self, assignment: &NodeAssignment) -> Result<NodeKeys, RegistryError> {
@@ -844,12 +937,22 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
         update: impl Fn(&mut OperatorFields),
     ) -> Result<(), RegistryError> {
         let keys = NodeKeys::new(node_id)?;
+        self.update_node(&keys, authorization, |node| update(&mut node.operator))
+            .await
+    }
+
+    async fn update_node(
+        &self,
+        keys: &NodeKeys,
+        authorization: &[Compare],
+        update: impl Fn(&mut StoredNode),
+    ) -> Result<(), RegistryError> {
         loop {
             let (mut node, compare) = self
-                .read_node(&keys)
+                .read_node(keys)
                 .await?
                 .ok_or(RegistryError::NotAdmitted)?;
-            update(&mut node.operator);
+            update(&mut node);
             let result = self
                 .store
                 .txn(
@@ -879,6 +982,8 @@ struct StoredNode {
     assignment: NodeAssignment,
     operator: OperatorFields,
     registration: Option<StoredRegistration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    placement: Option<PlacementConfig>,
 }
 
 impl StoredNode {
@@ -915,6 +1020,7 @@ impl StoredNode {
             },
             alive: lease.is_some(),
             inventory,
+            placement: self.placement,
         })
     }
 }

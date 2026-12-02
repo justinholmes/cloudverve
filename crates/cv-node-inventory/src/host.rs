@@ -14,6 +14,13 @@ use crate::{
 // /proc/cpuinfo repeats the full feature list for each logical CPU.
 const MAX_CPUINFO_BYTES: usize = 16 * 1024 * 1024;
 
+pub(super) fn boot_id(root: &Root) -> Result<Option<uuid::Uuid>, Error> {
+    let path = root.path().join("proc/sys/kernel/random/boot_id");
+    root.optional_read(&path)?
+        .map(|value| value.trim().parse().map_err(|_| invalid(&path, "boot ID")))
+        .transpose()
+}
+
 fn read_number<T: std::str::FromStr>(
     root: &Root,
     path: &Path,
