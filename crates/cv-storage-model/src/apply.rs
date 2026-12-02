@@ -15,7 +15,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     nvmet::{
-        valid_nqn, HostNqn, Namespace, NamespaceBacking, NvmetConfig, Port, SecretRef, Subsystem,
+        valid_nqn, Geometry, HostNqn, Namespace, NamespaceBacking, NvmetConfig, Port, SecretRef,
+        Subsystem,
     },
     state::{AclDigest, Lifecycle, State, SubsystemRecord},
     StorageError,
@@ -199,12 +200,10 @@ fn apply_checked(
             }
             if authenticated
                 && !subsystem.hosts.is_empty()
-                && record.acl_digest != Some(acl_digests[nqn])
+                && (matches!(record.lifecycle, Lifecycle::Retired)
+                    || record.acl_digest != Some(acl_digests[nqn]))
             {
-                if record.pending_generation.is_some()
-                    || (record.acl_digest != Some(empty_acl)
-                        && !matches!(record.lifecycle, Lifecycle::Retired))
-                {
+                if record.pending_generation.is_some() || record.acl_digest != Some(empty_acl) {
                     return Err(StorageError::FenceRequired(nqn.into()));
                 }
                 applier.check_closed(nqn)?;
@@ -221,6 +220,11 @@ fn apply_checked(
                     .is_some_and(|uid| (record_nqn == nqn) != (uid == ns.disk_uid))
             }) {
                 return Err(StorageError::Invalid("disk namespace identity changed"));
+            }
+            if ns.enabled && !subsystem.hosts.is_empty() {
+                if let Some(previous) = state.subsystems.get(nqn).and_then(|rec| rec.geometry) {
+                    applier.validate_geometry_change(nqn, ns, previous, owned.contains(nqn))?;
+                }
             }
         }
     }
@@ -327,7 +331,7 @@ fn apply_checked(
         applier.unlink(&path)?;
     }
     let obsolete_namespaces =
-        applier.disable_namespaces(&owned, &desired_subsystems, &fenced, &removing)?;
+        applier.disable_namespaces(&owned, &desired_subsystems, &fenced, &removing, &state)?;
     for path in obsolete_namespaces.into_iter().chain(ports.obsolete_ana) {
         applier.rmdir(&path)?;
     }
@@ -467,7 +471,6 @@ fn retire(record: &mut SubsystemRecord, empty_acl: AclDigest) {
         .take()
         .unwrap_or(record.generation);
     record.acl_digest = completed_empty.then_some(empty_acl);
-    record.geometry = None;
 }
 
 fn acl_digest(subsystem: &Subsystem) -> AclDigest {
@@ -745,12 +748,38 @@ impl Applier<'_> {
         Ok(())
     }
 
+    fn validate_geometry_change(
+        &self,
+        nqn: &str,
+        ns: &Namespace,
+        previous: Geometry,
+        owned: bool,
+    ) -> Result<(), StorageError> {
+        if ns.geometry.size_bytes < previous.size_bytes {
+            return Err(StorageError::Invalid("NVMe namespace size cannot shrink"));
+        }
+        if ns.geometry.logical_block_size != previous.logical_block_size && owned {
+            let enable = Path::new("subsystems")
+                .join(nqn)
+                .join("namespaces")
+                .join(ns.nsid.to_string())
+                .join("enable");
+            if self.read(&enable)?.as_deref() == Some("1") {
+                return Err(StorageError::Invalid(
+                    "disable the NVMe namespace before changing its logical block size",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn disable_namespaces(
         &mut self,
         owned_subsystems: &BTreeSet<String>,
         desired_subsystems: &BTreeMap<&str, &Subsystem>,
         fenced: &BTreeSet<&str>,
         removing: &BTreeSet<String>,
+        state: &State,
     ) -> Result<Vec<PathBuf>, StorageError> {
         let mut obsolete = Vec::new();
         for nqn in owned_subsystems {
@@ -770,13 +799,18 @@ impl Applier<'_> {
                             self.read(&path.join("device_path"))?.as_deref()
                                 != ns.device_path.to_str()
                                 || (!ns.disk_uid.is_nil()
-                                    && self.read(&path.join("device_uuid"))?.as_deref()
-                                        != Some(&ns.disk_uid.to_string()))
+                                    && (state.subsystems[nqn].geometry.is_none()
+                                        || self.read(&path.join("device_uuid"))?.as_deref()
+                                            != Some(&ns.disk_uid.to_string())))
                         }
                         _ => true,
                     };
                 if disable && self.read(&path.join("enable"))?.as_deref() == Some("1") {
-                    self.write(&path.join("enable"), "0")?;
+                    let enable = path.join("enable");
+                    self.write(&enable, "0")?;
+                    if self.read(&enable)?.as_deref() != Some("0") {
+                        return Err(StorageError::Invalid("NVMe namespace did not disable"));
+                    }
                 }
                 if ns.is_none() {
                     obsolete.push(path);
@@ -922,7 +956,6 @@ impl Applier<'_> {
             record.generation = subsystem.fence_generation;
             record.pending_generation = None;
             record.acl_digest = Some(acl_digest);
-            record.geometry = None;
         }
         let identity_changed = identity.is_some() && record.disk_uid.is_none();
         if let Some(ns) = identity {
@@ -947,21 +980,8 @@ impl Applier<'_> {
         }
         let namespaces = dir.join("namespaces");
         self.mkdir(&namespaces)?;
-        let previous_geometry = state.subsystems[&subsystem.nqn].geometry;
         for ns in &subsystem.namespaces {
-            self.configure_namespace(
-                &namespaces.join(ns.nsid.to_string()),
-                ns,
-                !subsystem.hosts.is_empty(),
-                previous_geometry,
-            )?;
-        }
-        let geometry = identity
-            .filter(|ns| ns.enabled && !subsystem.hosts.is_empty())
-            .map(|ns| ns.geometry);
-        if geometry != previous_geometry {
-            state.subsystems.get_mut(&subsystem.nqn).unwrap().geometry = geometry;
-            state.save()?;
+            self.configure_namespace(&namespaces.join(ns.nsid.to_string()), ns, subsystem, state)?;
         }
         Ok(())
     }
@@ -970,8 +990,8 @@ impl Applier<'_> {
         &mut self,
         dir: &Path,
         ns: &Namespace,
-        authorized: bool,
-        previous_geometry: Option<crate::nvmet::Geometry>,
+        subsystem: &Subsystem,
+        state: &mut State,
     ) -> Result<(), StorageError> {
         self.mkdir(dir)?;
         // The validated model guarantees a UTF-8 path.
@@ -981,15 +1001,24 @@ impl Applier<'_> {
             self.set(&dir.join("device_uuid"), &ns.disk_uid.to_string())?;
         }
         let enable = dir.join("enable");
-        if !ns.enabled || !authorized {
+        if !ns.enabled || subsystem.hosts.is_empty() {
             return self.set(&enable, "0");
         }
+
         let was_enabled = self.read(&enable)?.as_deref() == Some("1");
-        self.set(&enable, "1")?;
-        if was_enabled && !ns.disk_uid.is_nil() && previous_geometry != Some(ns.geometry) {
-            self.write(&dir.join("revalidate_size"), "1")?;
+        let geometry_changed =
+            !ns.disk_uid.is_nil() && state.subsystems[&subsystem.nqn].geometry != Some(ns.geometry);
+        if geometry_changed {
+            if was_enabled {
+                // The preflight permits only growth with the same block format.
+                self.write(&dir.join("revalidate_size"), "1")?;
+            }
+            // Persist the verified geometry before enabling an offline namespace
+            // so a retry can identify the live block format.
+            state.subsystems.get_mut(&subsystem.nqn).unwrap().geometry = Some(ns.geometry);
+            state.save()?;
         }
-        Ok(())
+        self.set(&enable, "1")
     }
 
     fn directories(&self, dir: &Path) -> Result<Vec<String>, StorageError> {

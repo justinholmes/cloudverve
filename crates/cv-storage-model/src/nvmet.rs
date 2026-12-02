@@ -246,11 +246,13 @@ impl NvmetConfig {
         Ok(())
     }
 
-    /// Checks each complete node configuration plus identity and geometry shared by
-    /// paths for the same disk. A target may allocate a different ANA group.
+    /// Checks complete node configurations and the attachment, identity and
+    /// geometry shared by paths for the same disk. Each target can allocate
+    /// its own ANA group and must use its own controller credentials.
     pub fn validate_paths(nodes: &[Self]) -> Result<(), StorageError> {
         let mut exports = BTreeMap::new();
         let mut disk_names = BTreeMap::new();
+        let mut attachments = BTreeMap::new();
         let mut controller_refs = BTreeSet::new();
         let mut serving = BTreeSet::new();
         let mut tls_modes = BTreeMap::new();
@@ -281,6 +283,21 @@ impl NvmetConfig {
                     {
                         return Err(StorageError::Invalid("multiple serving NVMe endpoints"));
                     }
+                }
+                let initiators: BTreeMap<_, _> = subsystem
+                    .hosts
+                    .iter()
+                    .map(|host| (host.nqn.as_str(), host.dhchap_key.as_ref().unwrap()))
+                    .collect();
+                let attachment = (subsystem.fence_generation, initiators);
+                if let Some(expected) = attachments.get(&subsystem.nqn) {
+                    if expected != &attachment {
+                        return Err(StorageError::Invalid(
+                            "NVMe paths disagree on the attachment",
+                        ));
+                    }
+                } else {
+                    attachments.insert(&subsystem.nqn, attachment);
                 }
                 for host in &subsystem.hosts {
                     if !controller_refs.insert(host.dhchap_ctrl_key.as_ref().unwrap()) {

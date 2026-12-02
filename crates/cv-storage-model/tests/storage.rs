@@ -1623,3 +1623,175 @@ fn authenticated_replacement_requires_completed_empty_acl_fence() {
     run(&replacement).unwrap();
     assert!(verify_fence(target.path(), target.state(), SUBSYSTEM, 1).is_err());
 }
+
+#[test]
+fn retired_target_requires_a_durable_empty_acl_before_regrant() {
+    use crate::apply::apply_fixture_authenticated;
+
+    for reboot in [false, true] {
+        let target = Target::new();
+        let run = |config: &NvmetConfig| {
+            apply_fixture_authenticated(
+                target.path(),
+                target.state(),
+                config,
+                &test_key,
+                |_| Ok(()),
+            )
+        };
+        let granted = secured();
+        run(&granted).unwrap();
+        run(&NvmetConfig::default()).unwrap();
+        if reboot {
+            fs::remove_dir_all(target.path()).unwrap();
+            fs::create_dir(target.path()).unwrap();
+        }
+        assert!(verify_fence(target.path(), target.state(), SUBSYSTEM, 0).is_err());
+
+        let mut replacement = granted.clone();
+        replacement.subsystems[0].hosts[0] = HostNqn {
+            nqn: REVOKED.into(),
+            dhchap_key: Some(SecretRef("new-initiator".into())),
+            dhchap_ctrl_key: Some(SecretRef("new-controller".into())),
+        };
+        replacement.subsystems[0].fence_generation = 2;
+        assert!(matches!(
+            run(&replacement),
+            Err(StorageError::FenceRequired(_))
+        ));
+        let mut replay = granted.clone();
+        replay.subsystems[0].fence_generation = 2;
+        assert!(matches!(run(&replay), Err(StorageError::FenceRequired(_))));
+        assert!(!target.path().join(subsystem(SUBSYSTEM)).exists());
+
+        let mut empty = granted;
+        empty.subsystems[0].hosts.clear();
+        empty.subsystems[0].fence_generation = 1;
+        run(&empty).unwrap();
+        verify_fence(target.path(), target.state(), SUBSYSTEM, 1).unwrap();
+        run(&NvmetConfig::default()).unwrap();
+        verify_fence(target.path(), target.state(), SUBSYSTEM, 1).unwrap();
+
+        let mut same_generation = replacement.clone();
+        same_generation.subsystems[0].fence_generation = 1;
+        assert!(matches!(
+            run(&same_generation),
+            Err(StorageError::FencingGenerationReuse(_))
+        ));
+        run(&replacement).unwrap();
+        assert_link(
+            target.path(),
+            &subsystem(SUBSYSTEM).join("allowed_hosts").join(REVOKED),
+            &Path::new("hosts").join(REVOKED),
+        );
+        assert!(verify_fence(target.path(), target.state(), SUBSYSTEM, 1).is_err());
+    }
+}
+
+#[test]
+fn nvmet_paths_require_the_same_attachment_and_distinct_controllers() {
+    let serving = secured();
+    let mut passive = serving.clone();
+    passive.subsystems[0].namespaces[0].backing = NamespaceBacking::Passive;
+    passive.ports[0]
+        .ana_groups
+        .insert(2, AnaState::Inaccessible);
+    passive.subsystems[0].hosts[0].dhchap_ctrl_key = Some(SecretRef("other-controller".into()));
+    NvmetConfig::validate_paths(&[serving.clone(), passive.clone()]).unwrap();
+
+    let mut wrong_host = passive.clone();
+    wrong_host.subsystems[0].hosts[0].nqn = REVOKED.into();
+    let mut wrong_initiator = passive.clone();
+    wrong_initiator.subsystems[0].hosts[0].dhchap_key = Some(SecretRef("other-initiator".into()));
+    let mut wrong_generation = passive.clone();
+    wrong_generation.subsystems[0].fence_generation = 1;
+    let mut empty_acl = passive.clone();
+    empty_acl.subsystems[0].hosts.clear();
+    for inconsistent in [wrong_host, wrong_initiator, wrong_generation, empty_acl] {
+        inconsistent.validate().unwrap();
+        assert!(matches!(
+            NvmetConfig::validate_paths(&[serving.clone(), inconsistent]),
+            Err(StorageError::Invalid(
+                "NVMe paths disagree on the attachment"
+            ))
+        ));
+    }
+
+    passive.subsystems[0].hosts[0].dhchap_ctrl_key =
+        serving.subsystems[0].hosts[0].dhchap_ctrl_key.clone();
+    assert!(matches!(
+        NvmetConfig::validate_paths(&[serving, passive]),
+        Err(StorageError::Invalid(
+            "controller credentials must be target-specific"
+        ))
+    ));
+}
+
+#[test]
+fn enabled_nvmet_namespace_accepts_only_growth_and_requires_offline_format_verification() {
+    use crate::apply::{apply_fixture_authenticated, failpoints};
+
+    let target = Target::new();
+    let path = subsystem(SUBSYSTEM).join("namespaces/1");
+    let state = target.state().join("nvmet-state");
+    let run = |config: &NvmetConfig, probe| {
+        apply_fixture_authenticated(target.path(), target.state(), config, &test_key, probe)
+    };
+    let mut config = secured();
+    config.subsystems[0].namespaces[0].geometry.size_bytes = 8192;
+    run(&config, |_| Ok(())).unwrap();
+    let before = fs::read(&state).unwrap();
+
+    let mut new_format = config.clone();
+    new_format.subsystems[0].namespaces[0]
+        .geometry
+        .logical_block_size = 4096;
+    assert!(run(&new_format, |_| Ok(())).is_err());
+    assert_eq!(fs::read(&state).unwrap(), before);
+    assert_attr(target.path(), path.join("enable"), "1");
+    assert!(!target.path().join(path.join("revalidate_size")).exists());
+
+    let mut smaller = config.clone();
+    smaller.subsystems[0].namespaces[0].geometry.size_bytes = 4096;
+    assert!(run(&smaller, |_| Ok(())).is_err());
+    assert_eq!(fs::read(&state).unwrap(), before);
+
+    config.subsystems[0].namespaces[0].enabled = false;
+    run(&config, |_| {
+        panic!("disabled namespace should stay offline")
+    })
+    .unwrap();
+    assert_attr(target.path(), path.join("enable"), "0");
+    assert!(run(&smaller, |_| Ok(())).is_err());
+
+    let invalid_backing = |_: &Namespace| Err(StorageError::Invalid("fixture block size mismatch"));
+    assert!(run(&new_format, invalid_backing).is_err());
+    assert_attr(target.path(), path.join("enable"), "0");
+    assert_eq!(fs::read(&state).unwrap(), before);
+
+    failpoints::fail("persist", &state, 0);
+    assert!(run(&new_format, |_| Ok(())).is_err());
+    assert_attr(target.path(), path.join("enable"), "0");
+    run(&new_format, |_| Ok(())).unwrap();
+    assert_attr(target.path(), path.join("enable"), "1");
+    assert!(!target.path().join(path.join("revalidate_size")).exists());
+
+    new_format.subsystems[0].namespaces[0].geometry.size_bytes *= 2;
+    let report = run(&new_format, |_| Ok(())).unwrap();
+    assert_eq!(
+        report.operations,
+        [ApplyOperation::WriteAttr(path.join("revalidate_size"))]
+    );
+}
+
+#[test]
+fn drbd_rejects_metacharacters_in_peer_secrets() {
+    for ch in [
+        ' ', '{', '}', '"', '\n', '\r', '\t', '#', '\\', '\'', ';', '\0',
+    ] {
+        let mut resource = resource();
+        resource.peers[0].secret.0.push(ch);
+        assert!(resource.validate().is_err(), "{ch:?}");
+        assert!(resource.render().is_empty(), "{ch:?}");
+    }
+}

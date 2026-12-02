@@ -62,6 +62,7 @@ pub(crate) struct SubsystemRecord {
     /// Binds the highest accepted generation, including a pending fence.
     pub acl_digest: Option<AclDigest>,
     pub disk_uid: Option<Uuid>,
+    /// Last verified geometry, retained while the namespace is offline.
     pub geometry: Option<Geometry>,
 }
 

@@ -202,8 +202,8 @@ impl DrbdResource {
         let Quorum::Majority = self.quorum;
         let OnNoQuorum::IoError = self.on_no_quorum;
         let mut output = format!(
-            "resource \"{}\" {{\n    net {{\n        protocol C;\n        allow-two-primaries no;\n    }}\n    disk {{\n        disk-barrier no;\n        disk-flushes yes;\n        disk-drain yes;\n        md-flushes yes;\n    }}\n    options {{\n        auto-promote no;\n        quorum majority;\n        on-no-quorum io-error;\n        on-no-data-accessible io-error;\n    }}\n",
-            self.name
+            "resource {} {{\n    net {{\n        protocol C;\n        allow-two-primaries no;\n    }}\n    disk {{\n        disk-barrier no;\n        disk-flushes yes;\n        disk-drain yes;\n        md-flushes yes;\n    }}\n    options {{\n        auto-promote no;\n        quorum majority;\n        on-no-quorum io-error;\n        on-no-data-accessible io-error;\n    }}\n",
+            quoted(&self.name)
         );
         let nodes: BTreeMap<_, _> = self.nodes.iter().map(|node| (node.node_id, node)).collect();
         let mut volumes: Vec<_> = self.volumes.iter().collect();
@@ -214,17 +214,26 @@ impl DrbdResource {
             } else {
                 "ipv6"
             };
-            writeln!(output, "    on \"{}\" {{", node.host).unwrap();
+            writeln!(output, "    on {} {{", quoted(&node.host)).unwrap();
             writeln!(output, "        node-id {};", node.node_id).unwrap();
             writeln!(output, "        address {family} {};", node.address).unwrap();
             for volume in &volumes {
                 writeln!(output, "        volume {} {{", volume.number).unwrap();
                 writeln!(output, "            device /dev/drbd{};", volume.minor).unwrap();
                 if let Some(backing) = node.backing.get(&volume.number) {
-                    writeln!(output, "            disk \"{}\";", backing.data.display()).unwrap();
+                    writeln!(
+                        output,
+                        "            disk {};",
+                        quoted(backing.data.to_str().unwrap())
+                    )
+                    .unwrap();
                     if let Some(metadata) = &backing.metadata {
-                        writeln!(output, "            meta-disk \"{}\";", metadata.display())
-                            .unwrap();
+                        writeln!(
+                            output,
+                            "            meta-disk {};",
+                            quoted(metadata.to_str().unwrap())
+                        )
+                        .unwrap();
                     } else {
                         output.push_str("            meta-disk internal;\n");
                     }
@@ -241,15 +250,40 @@ impl DrbdResource {
             let [a, b] = sorted_pair(peer.node_ids);
             output.push_str("    connection {\n");
             for node in [nodes[&a], nodes[&b]] {
-                writeln!(output, "        host \"{}\" port {};", node.host, self.port).unwrap();
+                writeln!(
+                    output,
+                    "        host {} port {};",
+                    quoted(&node.host),
+                    self.port
+                )
+                .unwrap();
             }
             output.push_str("        net {\n            cram-hmac-alg sha256;\n");
-            writeln!(output, "            shared-secret \"{}\";", peer.secret.0).unwrap();
+            writeln!(
+                output,
+                "            shared-secret {};",
+                quoted(&peer.secret.0)
+            )
+            .unwrap();
             output.push_str("        }\n    }\n");
         }
         output.push_str("}\n");
         output
     }
+}
+
+/// Encode a quoted DRBD token independently of the field's input validation.
+fn quoted(value: &str) -> String {
+    let mut token = String::with_capacity(value.len() + 2);
+    token.push('"');
+    for ch in value.chars() {
+        if matches!(ch, '"' | '\\') {
+            token.push('\\');
+        }
+        token.push(ch);
+    }
+    token.push('"');
+    token
 }
 
 fn sorted_pair(mut ids: [u8; 2]) -> [u8; 2] {
@@ -265,4 +299,14 @@ fn valid_device(path: &Path) -> bool {
                 if part.to_str().is_some_and(|part| valid_name(part, 255)))
             })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quoted;
+
+    #[test]
+    fn escapes_quote_and_backslash_in_a_quoted_token() {
+        assert_eq!(quoted(r#"one"two\three"#), r#""one\"two\\three""#);
+    }
 }

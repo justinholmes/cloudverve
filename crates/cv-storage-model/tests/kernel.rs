@@ -19,7 +19,8 @@ const ROOT: &str = "/sys/kernel/config/nvmet";
 const NQN: &str = "nqn.2026-01.internal.example:cv:kernel-fence";
 const OLD_HOST: &str = "nqn.2026-01.internal.example:cv:kernel-fence-old";
 const NEW_HOST: &str = "nqn.2026-01.internal.example:cv:kernel-fence-new";
-const HOST_ID: &str = "00000000-0000-4000-8000-000000000089";
+const OLD_HOST_ID: &str = "00000000-0000-4000-8000-000000000089";
+const NEW_HOST_ID: &str = "00000000-0000-4000-8000-000000000090";
 const DISK_UID: Uuid = Uuid::from_u128(0xf31a_581e_2ea3_43a1_bc36_d4be_369f_190b);
 const PORT_ID: u16 = 6089;
 const SERVICE: u16 = 46089;
@@ -214,6 +215,19 @@ fn fixture_key(host: &str, role: &str) -> String {
 }
 
 fn connect(host: &str, keys: &impl Fn(&SecretRef) -> Option<String>) -> Output {
+    connect_with_keys(
+        host,
+        &keys(&SecretRef(format!("{host}/initiator"))).unwrap(),
+        &keys(&SecretRef(format!("{host}/controller"))).unwrap(),
+    )
+}
+
+fn connect_with_keys(host: &str, initiator: &str, controller: &str) -> Output {
+    let host_id = match host {
+        OLD_HOST => OLD_HOST_ID,
+        NEW_HOST => NEW_HOST_ID,
+        _ => panic!("unknown fixture host"),
+    };
     run(
         "nvme",
         &[
@@ -229,11 +243,11 @@ fn connect(host: &str, keys: &impl Fn(&SecretRef) -> Option<String>) -> Output {
             "--hostnqn",
             host,
             "--hostid",
-            HOST_ID,
+            host_id,
             "--dhchap-secret",
-            &keys(&SecretRef(format!("{host}/initiator"))).unwrap(),
+            initiator,
             "--dhchap-ctrl-secret",
-            &keys(&SecretRef(format!("{host}/controller"))).unwrap(),
+            controller,
             "--ctrl-loss-tmo",
             "0",
         ],
@@ -377,6 +391,42 @@ fn kernel_nvmet_fence_closes_live_controllers_and_gates_passive_paths() {
     text("dmsetup", &["resume", &lab.passive]);
     let passive = lab.config(3, Some(NEW_HOST), true, 2 * SIZE);
     apply(root, lab.state(), &passive, &key_source).unwrap();
+
+    let new_initiator = key_source(&SecretRef(format!("{NEW_HOST}/initiator"))).unwrap();
+    let new_controller = key_source(&SecretRef(format!("{NEW_HOST}/controller"))).unwrap();
+    let old_initiator = key_source(&SecretRef(format!("{OLD_HOST}/initiator"))).unwrap();
+    let old_controller_key = key_source(&SecretRef(format!("{OLD_HOST}/controller"))).unwrap();
+    for (host, initiator, controller_key, reason) in [
+        (
+            OLD_HOST,
+            &old_initiator,
+            &old_controller_key,
+            "unlisted host NQN",
+        ),
+        (
+            NEW_HOST,
+            &old_initiator,
+            &new_controller,
+            "wrong initiator credential",
+        ),
+        (
+            NEW_HOST,
+            &new_initiator,
+            &old_controller_key,
+            "wrong controller credential",
+        ),
+    ] {
+        let refused = connect_with_keys(host, initiator, controller_key);
+        assert!(
+            refused
+                .status
+                .code()
+                .is_some_and(|code| code != 0 && !(124..=127).contains(&code)),
+            "the live export must refuse {reason}"
+        );
+        wait_for(|| controller().is_none().then_some(()));
+    }
+
     let connected = connect(NEW_HOST, &key_source);
     assert!(
         connected.status.success(),
