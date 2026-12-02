@@ -57,7 +57,7 @@ pub enum Command {
 }
 
 impl Command {
-    pub(crate) fn transaction(compares: Vec<Compare>, success: Vec<Op>, failure: Vec<Op>) -> Self {
+    pub fn transaction(compares: Vec<Compare>, success: Vec<Op>, failure: Vec<Op>) -> Self {
         if compares
             .iter()
             .any(|compare| matches!(compare, Compare::BeforeDeadline(_)))
@@ -78,7 +78,7 @@ impl Command {
         }
     }
 
-    pub(crate) fn check_size(&self, limit: usize) -> Result<(), MetaError> {
+    pub fn check_size(&self, limit: usize) -> Result<(), MetaError> {
         let size = postcard::experimental::serialized_size(self)
             .map_err(|error| MetaError::Unavailable(error.to_string()))?;
         if size > limit {
@@ -88,7 +88,7 @@ impl Command {
     }
 
     #[cfg(feature = "raft")]
-    pub(crate) fn validate_client(&self) -> Result<(), MetaError> {
+    pub fn validate_client(&self) -> Result<(), MetaError> {
         match self {
             Self::Txn { .. }
             | Self::TimedTxn { .. }

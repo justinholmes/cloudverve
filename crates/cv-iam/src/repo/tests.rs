@@ -1294,7 +1294,7 @@ async fn project_owner_liveness_is_fenced_in_the_creation_transaction() {
 #[tokio::test]
 async fn appointment_txn_size_bounded_with_10k_accounts() {
     use crate::{ORGANIZATION_ADMIN, ORGANIZATION_ROOT};
-    use cv_meta::{raft::Command, MetaConfig};
+    use cv_meta_raft::{raft::Command, MetaConfig};
 
     fn appointment_command(plan: &super::IamMutation<Policy>) -> Command {
         Command::Txn {

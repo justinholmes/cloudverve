@@ -36,6 +36,13 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         Ok(self.iam_epoch().await?.compare())
     }
 
+    /// Subscribe after an authoritative snapshot of the epoch key.
+    pub async fn watch_authorization(&self) -> Result<cv_meta::WatchStream> {
+        let (_, revision) = self.store.range(KEY, 1).await?;
+        let next = revision.checked_add(1).ok_or(IamError::Unavailable)?;
+        Ok(self.store.watch(KEY, next).await?)
+    }
+
     /// Retry only when IAM state moved after the failed attempt's snapshot.
     pub async fn retry_epoch_conflict(
         &self,

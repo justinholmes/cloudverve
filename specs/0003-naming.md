@@ -73,7 +73,7 @@ The role table defines the registered permission sets that `cv-iam` implements. 
 
 The node permission registry contains `org:nodes.get`, `org:nodes.list`, `org:nodes.cordon`, `org:nodes.drain` and `org:nodes.delete`. Evaluate every node operator request at `org` using the permission for that action. [Node registry](0004-node-agent-and-fabric.md#registry)
 
-The M4 system permission registry contains `system:nodes.{register,renew,publish-inventory,report-event}`, `system:commands.{authorize,ping,describe}` and `system:registries.{write,manage-leases}`. Register these permissions in `cv-iam` and update its role fixture to match the exact grants and scopes below. Evaluate each system permission at `projects/cv-system` using direct grants there or inherited grants from `org`. Limit `system:commands.authorize` to commands targeting the node of the authenticated agent. Limit registry writes and leases to the regional registry's records. [Internal RPC authorization](0007-service-identity.md#internal-rpc-authorization)
+The M4 system permission registry contains `system:nodes.{register,renew,publish-inventory,report-event}`, `system:commands.{authorize,ping,describe}` and `system:registries.{write,manage-leases}`. Register these permissions in `cv-iam` and update its role fixture to match the exact grants and scopes below. Evaluate each system permission at `projects/cv-system` using direct grants there or inherited grants from `org`. Apply `system:commands.ping` to both `Ping` and `PingStream`. Limit `system:commands.authorize` to commands targeting the node of the authenticated agent. Limit registry writes and leases to the regional registry's records. [Internal RPC authorization](0007-service-identity.md#internal-rpc-authorization)
 
 The tenant networking permission registry contains `compute:networks.{create,delete,get,list,update,use}` and `compute:firewalls.{create,delete,get,list,update}`. M5 adds canonical `Network` and `Firewall` resource kinds to `cv-iam`. Evaluate create and list at the project, and get, update, delete and network use at the named resource using inherited project grants. [Tenant networking IAM](0005-tenant-networking.md#iam)
 
@@ -223,3 +223,5 @@ The access token `sub` claim identifies a live individual principal using its ca
 2026-12-02 — Reserved `cv-system` at bootstrap and registered M4 system permissions, roles and binding rules for service identity.
 
 2026-12-02 — Granted `system:commands.authorize` to `system.node-agent` for command decisions targeting the authenticated agent's own node.
+
+2026-12-02 — Clarified that both `Ping` and `PingStream` use `system:commands.ping`.

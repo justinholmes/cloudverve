@@ -50,13 +50,18 @@ pub enum ServiceResource {
 }
 
 impl ServiceResource {
+    pub const ALL: [Self; 4] = [Self::Registry, Self::NodeAgent, Self::Meta, Self::Control];
+
     pub fn from_uri(uri: &str) -> Option<Self> {
-        match uri {
-            "urn:cloudverve:registry" => Some(Self::Registry),
-            "urn:cloudverve:node-agent" => Some(Self::NodeAgent),
-            "urn:cloudverve:meta" => Some(Self::Meta),
-            "urn:cloudverve:control" => Some(Self::Control),
-            _ => None,
+        Self::ALL.into_iter().find(|resource| resource.uri() == uri)
+    }
+
+    pub fn uri(self) -> &'static str {
+        match self {
+            Self::Registry => "urn:cloudverve:registry",
+            Self::NodeAgent => "urn:cloudverve:node-agent",
+            Self::Meta => "urn:cloudverve:meta",
+            Self::Control => "urn:cloudverve:control",
         }
     }
 
@@ -70,7 +75,7 @@ impl ServiceResource {
     }
 
     pub fn is_internal_audience(audience: &str) -> bool {
-        [Self::Registry, Self::NodeAgent, Self::Meta, Self::Control]
+        Self::ALL
             .iter()
             .any(|resource| resource.audience() == audience)
     }
@@ -465,7 +470,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             .await?
             .ok_or_else(|| IamError::NotFound("system assignment not found".into()))?;
         let client_id: String = serde_json::from_slice(&entry.value)?;
-        let mut registration = self.read_system_instance(&client_id).await?;
+        let (mut registration, _) = self.read_system_instance(&client_id).await?;
         if registration.retired {
             return self.check_iam_epoch(epoch).await;
         }
@@ -490,6 +495,47 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             return Err(IamError::Unauthenticated);
         }
         let epoch = self.iam_epoch().await?;
+        let (principal, _) = self
+            .check_system_instance(client_id, identity, resource, issuer)
+            .await?;
+        self.check_iam_epoch(epoch).await?;
+        Ok(principal)
+    }
+
+    /// Resolve an RPC caller by its CA-signed assignment, with commit fences for
+    /// the registration and live account (including its credential epoch).
+    pub async fn authenticate_system_assignment(
+        &self,
+        identity: &InstanceIdentity,
+        resource: ServiceResource,
+        issuer: &str,
+    ) -> Result<(Principal, Vec<Compare>)> {
+        if !valid_uuid(&identity.assignment_id) {
+            return Err(IamError::Unauthenticated);
+        }
+        let epoch = self.iam_epoch().await?;
+        let entry = self
+            .store
+            .get(&assignment_key(&identity.assignment_id))
+            .await?
+            .ok_or(IamError::Unauthenticated)?;
+        let client_id: String = serde_json::from_slice(&entry.value)?;
+        let (principal, mut fences) = self
+            .check_system_instance(&client_id, identity, resource, issuer)
+            .await?;
+        self.check_iam_epoch(epoch).await?;
+        fences.push(Compare::ModRevision(entry.key, entry.mod_revision));
+        fences.push(epoch.compare());
+        Ok((principal, fences))
+    }
+
+    async fn check_system_instance(
+        &self,
+        client_id: &str,
+        identity: &InstanceIdentity,
+        resource: ServiceResource,
+        issuer: &str,
+    ) -> Result<(Principal, Vec<Compare>)> {
         let bootstrap = self
             .store
             .get(BOOTSTRAP)
@@ -498,8 +544,9 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         if serde_json::from_slice::<SystemBootstrap>(&bootstrap.value)?.issuer != issuer {
             return Err(IamError::Unavailable);
         }
-        let registration = self.read_system_instance(client_id).await?;
+        let (registration, fence) = self.read_system_instance(client_id).await?;
         if registration.retired
+            || registration.instance.client_id != client_id
             || registration.instance.identity != *identity
             || registration.instance.tls_client_auth_san_dns != identity.node_id
         {
@@ -515,23 +562,29 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         )
         .map_err(|_| IamError::Internal)?
         .with_credential_epoch(registration.credential_epoch);
-        self.live_principal_preconditions(&principal).await?;
-        self.check_iam_epoch(epoch).await?;
+        let mut fences = self.live_principal_preconditions(&principal).await?;
         if !registration.instance.resources.contains(&resource) {
             return Err(invalid_argument(
                 "resource is outside the client registration",
             ));
         }
-        Ok(principal)
+        fences.push(fence);
+        Ok((principal, fences))
     }
 
-    async fn read_system_instance(&self, client_id: &str) -> Result<InstanceRegistration> {
+    async fn read_system_instance(
+        &self,
+        client_id: &str,
+    ) -> Result<(InstanceRegistration, Compare)> {
         let entry = self
             .store
             .get(&client_key(client_id))
             .await?
             .ok_or(IamError::Unauthenticated)?;
-        Ok(serde_json::from_slice(&entry.value)?)
+        Ok((
+            serde_json::from_slice(&entry.value)?,
+            Compare::ModRevision(entry.key, entry.mod_revision),
+        ))
     }
 
     pub(super) async fn require_org_admin(&self, caller: &Principal) -> Result<()> {
