@@ -483,6 +483,30 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
             .succeeded)
     }
 
+    /// Check the current compute role and leased session in the same committed
+    /// view as the attachment and restore fences from this regional store.
+    pub async fn check_workload_session(
+        &self,
+        assignment: &NodeAssignment,
+        generation: u64,
+        fences: &[Compare],
+    ) -> Result<bool, RegistryError> {
+        let keys = self.assignment_keys(assignment)?;
+        let (node, compare) = self.load_assignment(assignment, &keys).await?;
+        if !node.operator.roles.contains(&Role::Compute)
+            || node.registration.as_ref().map(|r| r.agent.generation) != Some(generation)
+        {
+            return Ok(false);
+        }
+        let mut compares = fences.to_vec();
+        compares.extend([
+            compare,
+            Compare::Missing(revocation_key(assignment)),
+            Compare::Value(keys.alive, generation.to_be_bytes().to_vec()),
+        ]);
+        Ok(self.store.txn(compares, vec![], vec![]).await?.succeeded)
+    }
+
     /// Updates roles from trusted operator configuration.
     pub async fn set_roles(&self, node_id: &str, roles: Vec<Role>) -> Result<(), RegistryError> {
         self.update_operator(node_id, &[], |operator| operator.roles.clone_from(&roles))

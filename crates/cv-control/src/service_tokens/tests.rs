@@ -26,10 +26,15 @@ const ASSIGNMENT: &str = "d2db141e-95c2-42ba-9bc2-aca90970166b";
 const FORM: &str =
     "grant_type=client_credentials&client_id=controller-one&resource=urn%3Acloudverve%3Anode-agent";
 
-struct Keys(SigningKey);
+type SignHook = Box<dyn FnOnce() + Send>;
+
+struct Keys(SigningKey, std::sync::Mutex<Option<SignHook>>);
 
 impl SigningKeyProvider for Keys {
     fn current(&self) -> cv_token::Result<SigningKey> {
+        if let Some(hook) = self.1.lock().unwrap().take() {
+            hook();
+        }
         Ok(self.0.clone())
     }
 
@@ -44,6 +49,8 @@ struct Fixture {
     ca: Issuer<'static, KeyPair>,
     meta_ca: Issuer<'static, KeyPair>,
     meta_trust: TrustIdentity,
+    compute_ca: Issuer<'static, KeyPair>,
+    compute_trust: TrustIdentity,
     roots: RootCertStore,
     instance: InstanceSpec,
     keys: Arc<Keys>,
@@ -64,6 +71,8 @@ impl Fixture {
             issue_ca(dir.path(), "control", ComponentKind::Control);
         let (meta_ca, meta_trust, meta_file) =
             issue_ca(dir.path(), "meta-client", ComponentKind::MetaClient);
+        let (compute_ca, compute_trust, compute_file) =
+            issue_ca(dir.path(), "compute", ComponentKind::Compute);
         let region = control_trust.region.clone();
         let instance = InstanceSpec {
             client_id: CLIENT.into(),
@@ -85,6 +94,7 @@ impl Fixture {
                 .as_ref(),
             )
             .unwrap(),
+            Default::default(),
         ));
         let store: Arc<dyn MetaStore> = Arc::new(MemStore::new());
         let regional: Arc<dyn MetaStore> = Arc::new(MemStore::new());
@@ -96,7 +106,7 @@ impl Fixture {
                     endpoint: format!("https://{SERVER}/v1/token"),
                     registry_region: region.clone(),
                     tls,
-                    issuing_cas: vec![control_file, meta_file],
+                    issuing_cas: vec![control_file, meta_file, compute_file],
                     controls: vec![SystemControlSeed {
                         account: "controller".into(),
                         instance: instance.clone(),
@@ -116,6 +126,8 @@ impl Fixture {
             ca,
             meta_ca,
             meta_trust,
+            compute_ca,
+            compute_trust,
             roots,
             instance,
             keys,
@@ -153,10 +165,10 @@ impl Fixture {
             .push(ExtendedKeyUsagePurpose::ClientAuth);
         params.key_usages.push(KeyUsagePurpose::DigitalSignature);
         let key = KeyPair::generate().unwrap();
-        let ca = if component == "meta-client" {
-            &self.meta_ca
-        } else {
-            &self.ca
+        let ca = match component {
+            "meta-client" => &self.meta_ca,
+            "compute" => &self.compute_ca,
+            _ => &self.ca,
         };
         let cert = params.signed_by(&key, ca).unwrap();
         let files = write_pair(self._dir.path(), name, &cert, &key);
@@ -761,3 +773,5 @@ async fn client_exchange_adapter_uses_the_supplied_tls_leaf() {
     )
     .unwrap();
 }
+
+mod workload;

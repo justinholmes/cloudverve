@@ -586,6 +586,7 @@ dependencies = [
  "url",
  "uuid",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
@@ -719,12 +720,30 @@ dependencies = [
 name = "cv-net"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "aws-lc-rs",
+ "axum",
+ "bytes",
+ "cv-fabric",
  "cv-iam",
+ "cv-token",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tonic",
+ "tower",
+ "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

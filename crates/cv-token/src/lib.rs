@@ -3,10 +3,14 @@
 use std::{io, path::PathBuf};
 use thiserror::Error;
 
+mod delegation;
 mod jwt;
 mod keys;
 mod oidc;
 
+pub use delegation::{
+    mint_delegation, verified_delegation_expiry, verify_delegation, DelegationScope,
+};
 pub use jwt::{
     certificate_thumbprint, mint, verify, verify_certificate_bound, Audience,
     CertificateConfirmation, Claims, Expectations, TokenType, SERVICE_TOKEN_LIFETIME_SECONDS,

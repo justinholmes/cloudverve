@@ -66,18 +66,18 @@ impl MockBao {
         request.params.not_before = OffsetDateTime::from_unix_timestamp(issued_at as i64).unwrap();
         request.params.not_after = request.params.not_before + time::Duration::seconds(TTL as i64);
         request.params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        request
-            .params
-            .distinguished_name
-            .push(DnType::OrganizationalUnitName, "node-agent");
-        request.params.distinguished_name.push(
-            DnType::CustomDnType(vec![2, 5, 4, 5]),
-            Uuid::from_u128(1).to_string(),
-        );
-        request.params.distinguished_name.push(
-            DnType::CustomDnType(vec![0, 9, 2342, 19200300, 100, 1, 1]),
-            Uuid::from_u128(2).to_string(),
-        );
+        let subject = &mut request.params.distinguished_name;
+        if subject.get(&DnType::OrganizationalUnitName).is_none() {
+            subject.push(DnType::OrganizationalUnitName, "node-agent");
+            subject.push(
+                DnType::CustomDnType(vec![2, 5, 4, 5]),
+                Uuid::from_u128(1).to_string(),
+            );
+            subject.push(
+                DnType::CustomDnType(vec![0, 9, 2342, 19200300, 100, 1, 1]),
+                Uuid::from_u128(2).to_string(),
+            );
+        }
         request.params.extended_key_usages = vec![
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
@@ -127,8 +127,11 @@ impl SigningSession for MockSession {
         &self,
         mount: &str,
         role: &str,
-        request: &AssignmentCsr<'_>,
+        request: SigningRequest<'_>,
     ) -> Result<IssuedCertificate> {
+        let SigningRequest::Node(request) = request else {
+            panic!("expected a node signing request");
+        };
         assert_eq!(
             (mount, role, request.ttl),
             ("pki/fabric", "fabric-node", "72h")
@@ -641,4 +644,37 @@ fn cache_rejects_mismatched_keys_and_permissive_files() {
     fixture.seed(START);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(matches!(fixture.cached(START), Err(Error::InvalidIdentity)));
+}
+
+#[test]
+fn compute_identity_requires_client_only_leaf_and_matching_ids() {
+    let fixture = Fixture::new();
+    let scope = Scope::Compute {
+        instance: Uuid::from_u128(1),
+        assignment: Uuid::from_u128(2),
+    };
+    let (csr, key) = certificate::create_scoped_request(NODE, scope).unwrap();
+    let issued = fixture.bao.sign_csr_with(&csr, START, |params| {
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    });
+    let chain = certificate::issued_chain(&issued).unwrap();
+    let roots = certificate::load_roots(&fixture.trust()).unwrap();
+    assert!(Identity::new_scoped(chain.clone(), key.as_ref(), NODE, scope, &roots, START).is_ok());
+    assert!(Identity::new_scoped(
+        chain.clone(),
+        key.as_ref(),
+        NODE,
+        Scope::Node,
+        &roots,
+        START
+    )
+    .is_err());
+    let wrong = Scope::Compute {
+        instance: Uuid::from_u128(1),
+        assignment: Uuid::from_u128(3),
+    };
+    assert!(Identity::new_scoped(chain, key.as_ref(), NODE, wrong, &roots, START).is_err());
+    let both_usages = fixture.bao.sign_csr(&csr, START);
+    let chain = certificate::issued_chain(&both_usages).unwrap();
+    assert!(Identity::new_scoped(chain, key.as_ref(), NODE, scope, &roots, START).is_err());
 }

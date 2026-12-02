@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
+    future::Future,
     io,
     net::SocketAddr,
     path::PathBuf,
@@ -23,13 +24,15 @@ use cv_fabric::{
     CredentialKind, PeerIdentity,
 };
 use cv_iam::{
-    ComponentKind, IamError, IamMutation, IamRepo, ServiceResource, SystemBootstrap,
-    SystemControlSeed,
+    AuthorizationContext, ComponentKind, IamError, IamMutation, IamRepo, InstanceIdentity,
+    Principal, ResourceName, ServiceResource, SystemBootstrap, SystemControlSeed,
 };
-use cv_meta::MetaStore;
+use cv_meta::{Compare, MetaStore};
 use cv_registry::RegistryRepo;
 use cv_tls::ClientAuth;
-use cv_token::{Claims, SigningKeyProvider, TokenType, SERVICE_TOKEN_LIFETIME_SECONDS};
+use cv_token::{
+    Claims, DelegationScope, SigningKeyProvider, TokenType, SERVICE_TOKEN_LIFETIME_SECONDS,
+};
 use rustls::{
     pki_types::{CertificateDer, ServerName},
     ClientConfig, RootCertStore, ServerConfig,
@@ -56,6 +59,23 @@ pub struct IssuingCaFile {
     pub region: String,
     pub component: ComponentKind,
     pub cert: PathBuf,
+}
+
+pub(crate) struct IssuingClient {
+    pub identity: InstanceIdentity,
+    pub principal: Principal,
+    pub(crate) authorization: Compare,
+}
+
+pub(crate) enum IssuedClaims<'a> {
+    Access {
+        resource: ServiceResource,
+        leaf: &'a [u8],
+    },
+    Workload {
+        subject: &'a cv_iam::Member,
+        audience: &'a str,
+    },
 }
 
 /// One issuer and its dedicated mTLS transport. Both issuance paths use the same
@@ -209,55 +229,238 @@ impl ServiceTokens {
         client_id: &str,
         resource: ServiceResource,
     ) -> Result<ServiceToken, ExchangeError> {
+        let client = self.authenticate(leaf, Some(client_id), resource).await?;
+        let access_token = self
+            .finish_issuance(
+                &client,
+                IssuedClaims::Access {
+                    resource,
+                    leaf: leaf.as_ref(),
+                },
+                async { Ok::<_, ExchangeError>(()) },
+            )
+            .await?;
+        Ok(ServiceToken {
+            access_token,
+            token_type: "Bearer",
+            expires_in: SERVICE_TOKEN_LIFETIME_SECONDS,
+        })
+    }
+
+    pub(crate) async fn authenticate(
+        &self,
+        leaf: &CertificateDer<'_>,
+        client_id: Option<&str>,
+        resource: ServiceResource,
+    ) -> Result<IssuingClient, ExchangeError> {
         let peer = PeerIdentity::from_leaf(leaf).ok_or(ExchangeError::InvalidClient)?;
         let identity = self
             .trust
             .identify(leaf, peer.kind())
             .ok_or(ExchangeError::InvalidClient)?;
         if peer.kind() == CredentialKind::Command
-            && identity.trust.component != ComponentKind::Control
+            && (client_id.is_none() || identity.trust.component != ComponentKind::Control)
         {
             return Err(ExchangeError::InvalidClient);
         }
-        let snapshot = self.repo.authorization_precondition().await?;
+        let authorization = self.repo.authorization_precondition().await?;
+        let resolved;
+        let client_id = match client_id {
+            Some(id) => id,
+            None => {
+                resolved = self.repo.system_instance_client_id(&identity).await?;
+                &resolved
+            }
+        };
         let principal = self
             .repo
             .authenticate_system_instance(client_id, &identity, resource, &self.bootstrap.issuer)
             .await?;
-        let assignment_id =
+        self.require_active_assignment(&identity).await?;
+        Ok(IssuingClient {
+            identity,
+            principal,
+            authorization,
+        })
+    }
+
+    pub(crate) async fn require_active_assignment(
+        &self,
+        identity: &InstanceIdentity,
+    ) -> Result<(), ExchangeError> {
+        let id =
             Uuid::parse_str(&identity.assignment_id).map_err(|_| ExchangeError::InvalidClient)?;
-        let registry = self
-            .registries
-            .get(&identity.trust.region)
-            .ok_or(ExchangeError::Unavailable)?;
-        if registry
-            .is_assignment_retired(assignment_id)
+        if self
+            .registry(&identity.trust.region)?
+            .is_assignment_retired(id)
             .await
             .map_err(|_| ExchangeError::Unavailable)?
         {
             return Err(ExchangeError::InvalidClient);
         }
-        let claims = Claims::certificate_bound(
+        Ok(())
+    }
+
+    pub(crate) fn registry(
+        &self,
+        region: &str,
+    ) -> Result<&RegistryRepo<dyn MetaStore>, ExchangeError> {
+        self.registries
+            .get(region)
+            .ok_or(ExchangeError::Unavailable)
+    }
+
+    pub(crate) fn iam(&self) -> &IamRepo<dyn MetaStore> {
+        &self.repo
+    }
+
+    pub(crate) fn verify_caller_token(
+        &self,
+        client: &IssuingClient,
+        leaf: &[u8],
+        bearer: &str,
+        resource: ServiceResource,
+    ) -> Result<(), ExchangeError> {
+        let keys = self.verification_keys()?;
+        let claims = cv_token::verify_certificate_bound(
+            &keys,
+            bearer,
             &self.bootstrap.issuer,
-            &principal,
             resource,
-            &identity.node_id,
-            leaf.as_ref(),
+            &client.identity.node_id,
+            leaf,
         )
-        .map_err(|_| ExchangeError::Unavailable)?;
-        let access_token =
-            cv_token::mint(self.keys.as_ref(), &claims, TokenType::Access).map_err(|error| {
-                tracing::error!(%error, "Service token signing failed");
-                ExchangeError::Unavailable
-            })?;
-        if self.repo.authorization_precondition().await? != snapshot {
+        .map_err(|_| ExchangeError::InvalidClient)?;
+        if claims.access_member().as_ref() != Some(client.principal.member())
+            || claims.cv_epoch != Some(client.principal.credential_epoch())
+        {
+            return Err(ExchangeError::InvalidClient);
+        }
+        Ok(())
+    }
+
+    fn verification_keys(&self) -> Result<Vec<cv_token::VerificationKey>, ExchangeError> {
+        self.keys
+            .verification_keys()
+            .map_err(|_| ExchangeError::Unavailable)
+    }
+
+    pub(crate) async fn authorize_delegation_origin(
+        &self,
+        principal: &Principal,
+        target: ResourceName<'_>,
+        permission: &str,
+    ) -> Result<(), IamError> {
+        let (grants, _) = self
+            .repo
+            .authorize(principal, target, &[permission], AuthorizationContext::None)
+            .await?;
+        if grants.contains(permission) {
+            Ok(())
+        } else {
+            Err(IamError::PermissionDenied(
+                "Delegation origin lacks authority".into(),
+            ))
+        }
+    }
+
+    pub(crate) fn verify_delegation(
+        &self,
+        token: &str,
+        scope: &DelegationScope,
+        valid_until: i64,
+    ) -> Result<(), ExchangeError> {
+        self.delegation_expiry(token, scope, valid_until)
+            .map(|_| ())
+    }
+
+    fn delegation_expiry(
+        &self,
+        token: &str,
+        scope: &DelegationScope,
+        valid_until: i64,
+    ) -> Result<i64, ExchangeError> {
+        cv_token::verified_delegation_expiry(
+            &self.verification_keys()?,
+            token,
+            &self.bootstrap.issuer,
+            scope,
+            valid_until,
+        )
+        .map_err(|_| ExchangeError::InvalidClient)
+    }
+
+    /// Sign only after the controller has checked the originating operation.
+    pub(crate) async fn issue_delegation<E: From<ExchangeError>>(
+        &self,
+        authorization: Compare,
+        scope: &DelegationScope,
+        valid_until: i64,
+        recheck: impl Future<Output = Result<(), E>>,
+    ) -> Result<(String, i64), E> {
+        let token = self.signed(cv_token::mint_delegation(
+            self.keys.as_ref(),
+            &self.bootstrap.issuer,
+            scope,
+            valid_until,
+        ))?;
+        recheck.await?;
+        let expires_at = self.delegation_expiry(&token, scope, valid_until)?;
+        self.require_authorization(&authorization).await?;
+        tracing::info!(target: "cloudverve::audit", event = "delegation-issued", origin = %scope.principal,
+            action = %scope.action, resource_uid = %scope.resource_uid, operation = %scope.operation,
+            caller_registration = %scope.caller_registration, recipient_assignment = %scope.recipient_assignment);
+        Ok((token, expires_at))
+    }
+
+    fn signed(&self, result: cv_token::Result<String>) -> Result<String, ExchangeError> {
+        result.map_err(|error| {
+            tracing::error!(%error, "Service token signing failed");
+            ExchangeError::Unavailable
+        })
+    }
+
+    async fn require_authorization(&self, authorization: &Compare) -> Result<(), ExchangeError> {
+        if self.repo.authorization_precondition().await? != *authorization {
             return Err(ExchangeError::Unavailable);
         }
-        Ok(ServiceToken {
-            access_token,
-            token_type: "Bearer",
-            expires_in: SERVICE_TOKEN_LIFETIME_SECONDS,
-        })
+        Ok(())
+    }
+
+    /// Sign and release tokens through one issuer, with a final authority fence
+    /// and one audit event for every successfully issued token.
+    pub(crate) async fn finish_issuance<E: From<ExchangeError>>(
+        &self,
+        client: &IssuingClient,
+        target: IssuedClaims<'_>,
+        recheck: impl Future<Output = Result<(), E>>,
+    ) -> Result<String, E> {
+        let issuer = &self.bootstrap.issuer;
+        let (claims, kind) = match target {
+            IssuedClaims::Access { resource, leaf } => (
+                Claims::certificate_bound(
+                    issuer,
+                    &client.principal,
+                    resource,
+                    &client.identity.node_id,
+                    leaf,
+                )
+                .map_err(|_| ExchangeError::Unavailable)?,
+                TokenType::Access,
+            ),
+            IssuedClaims::Workload { subject, audience } => (
+                Claims::new(issuer, subject.to_string(), audience),
+                TokenType::Identity,
+            ),
+        };
+        let token = self.signed(cv_token::mint(self.keys.as_ref(), &claims, kind))?;
+        self.require_active_assignment(&client.identity).await?;
+        recheck.await?;
+        self.require_authorization(&client.authorization).await?;
+        tracing::info!(target: "cloudverve::audit", event = "token-issued",
+            caller = %client.principal.stable_identity(), assignment = %client.identity.assignment_id,
+            subject = %claims.sub, audience = ?claims.aud, token_id = %claims.jti);
+        Ok(token)
     }
 }
 
