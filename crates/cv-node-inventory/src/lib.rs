@@ -46,6 +46,9 @@ pub enum Error {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Inventory {
+    /// Linux boot identity, carried under the same lease as the inventory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<uuid::Uuid>,
     pub cpu: Cpu,
     pub memory: Memory,
     pub block_devices: Vec<BlockDevice>,
@@ -256,6 +259,7 @@ pub fn collect_with_probes(
         })
         .collect::<Result<_, Error>>()?;
     let inventory = Inventory {
+        boot_id: host::boot_id(&root)?,
         cpu,
         memory,
         block_devices,

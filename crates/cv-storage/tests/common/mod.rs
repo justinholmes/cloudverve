@@ -1,0 +1,666 @@
+#![allow(dead_code)]
+
+use std::{collections::BTreeMap, sync::Arc, time::SystemTime};
+
+use async_trait::async_trait;
+use cv_api::{
+    values::{DiskType, PerformanceClass},
+    ApiError,
+};
+use cv_iam::{Binding, IamRepo, Principal, Provenance};
+use cv_kms::KeyRef;
+use cv_meta::{Compare, ManualClock, MemStore};
+use cv_node_inventory::{
+    storage::{
+        DataPathProfile, DiskfulMedia, MeasuredIo, MediaKind, PoolQualification, PoolUsage,
+        ReplicationMode, StorageInventory, ThinPoolUsage, WorkloadMeasurement,
+    },
+    Component, ComponentStatus, Cpu, Inventory, Memory, NetworkInterface,
+};
+use cv_registry::{
+    AgentFields, ApprovedPool, AttachmentCapability, DrainState, NodeAssignment, NvmePort,
+    OperatorFields, PlacementConfig, RegistrationRequest, RegistryRepo, Role, StorageLink,
+};
+use cv_storage::{
+    admission::{CreateDisk, QuorumObservation},
+    model::{DeploymentProfile, NodeBoot, RequestedLimits},
+    placement::Placement,
+    repo::ProjectQuota,
+    AdmissionChecks, MutationRequest, StorageMutation, StorageRepo,
+};
+use uuid::Uuid;
+
+pub const PROJECT: &str = "tenant-one";
+pub const SCOPE: &str = "projects/tenant-one";
+pub const REGION: &str = "region-one";
+pub const ZONE: &str = "zone-one";
+pub const DISK: &str = "projects/tenant-one/zones/zone-one/disks/disk";
+pub const SNAPSHOT: &str = "projects/tenant-one/zones/zone-one/disks/disk/snapshots/capture";
+pub const VM: &str = "projects/tenant-one/zones/zone-one/vms/vm-one";
+pub const GIB: u64 = 1 << 30;
+
+pub fn identity(email: &str) -> Principal {
+    Principal::new(
+        format!("user:{email}@example.test").parse().unwrap(),
+        vec![],
+        Provenance::Native,
+    )
+    .unwrap()
+}
+
+pub fn create(size_gib: u64) -> CreateDisk {
+    CreateDisk {
+        size_gib,
+        disk_type: DiskType::Zonal,
+        layout: None,
+        class: PerformanceClass::Standard,
+        limits: RequestedLimits::default(),
+        cmek: None,
+    }
+}
+
+pub fn request(target: &str, mutation: StorageMutation) -> MutationRequest {
+    MutationRequest {
+        request_id: Uuid::new_v4(),
+        target: target.into(),
+        mutation,
+    }
+}
+
+pub struct Fixture {
+    pub clock: ManualClock,
+    pub meta: Arc<MemStore>,
+    pub repo: StorageRepo,
+    pub iam: IamRepo<MemStore>,
+    pub registry: RegistryRepo<MemStore>,
+    pub owner: Principal,
+}
+
+impl Fixture {
+    pub async fn new() -> Self {
+        let clock = ManualClock::new();
+        let meta = Arc::new(MemStore::with_clock(clock.clone()));
+        let repo = StorageRepo::new(meta.clone());
+        let registry = RegistryRepo::new(meta.clone(), REGION).unwrap();
+        let iam = IamRepo::from_shared(meta.clone());
+        let owner = identity("owner");
+        iam.create_project(PROJECT).await.unwrap();
+        let mut policy = iam.get_iam_policy(SCOPE).await.unwrap();
+        policy.bindings.push(Binding {
+            role: "project.owner".into(),
+            members: vec![owner.member().clone()],
+            import_pair: None,
+        });
+        iam.set_iam_policy(SCOPE, policy).await.unwrap();
+        repo.set_project_quota(
+            PROJECT,
+            ProjectQuota {
+                disks: 64,
+                disk_gib: 1_024,
+                snapshots: 64,
+                snapshot_gib: 1_024,
+                vms: 64,
+            },
+        )
+        .await
+        .unwrap();
+        Self {
+            clock,
+            meta,
+            repo,
+            iam,
+            registry,
+            owner,
+        }
+    }
+
+    pub async fn storage_nodes(&self) -> Vec<(NodeAssignment, Inventory, PlacementConfig)> {
+        let mut nodes = Vec::new();
+        for name in ["store-a", "store-b", "store-c"] {
+            nodes.push(self.node(name, Role::Storage, |_, _| {}).await);
+        }
+        nodes
+    }
+
+    pub async fn node(
+        &self,
+        name: &str,
+        role: Role,
+        tune: impl FnOnce(&mut Inventory, &mut PlacementConfig),
+    ) -> (NodeAssignment, Inventory, PlacementConfig) {
+        self.node_with_roles(name, vec![role], tune).await
+    }
+
+    pub async fn node_with_roles(
+        &self,
+        name: &str,
+        roles: Vec<Role>,
+        tune: impl FnOnce(&mut Inventory, &mut PlacementConfig),
+    ) -> (NodeAssignment, Inventory, PlacementConfig) {
+        let mut inventory = inventory();
+        let mut settings = placement();
+        settings.failure_domain = format!("rack-{name}");
+        tune(&mut inventory, &mut settings);
+        let assignment = NodeAssignment::new(REGION, name, Uuid::new_v4()).unwrap();
+        self.registry
+            .admit(
+                &assignment,
+                OperatorFields {
+                    zone: ZONE.into(),
+                    roles,
+                    labels: BTreeMap::new(),
+                    schedulable: true,
+                    drain: DrainState::None,
+                },
+            )
+            .await
+            .unwrap();
+        self.registry
+            .configure_placement(name, settings.clone())
+            .await
+            .unwrap();
+        self.registry
+            .register(
+                &assignment,
+                &RegistrationRequest {
+                    expected_generation: 0,
+                    request_id: Uuid::new_v4(),
+                    agent: AgentFields {
+                        fabric_address: format!("{name}:1000"),
+                        version: "1".into(),
+                    },
+                    inventory: inventory.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        (assignment, inventory, settings)
+    }
+
+    pub async fn advance_with_live_storage(&self, seconds: u64) {
+        self.advance_with_live_nodes(seconds, &[Role::Storage])
+            .await;
+    }
+
+    pub async fn advance_with_live_nodes(&self, seconds: u64, roles: &[Role]) {
+        let mut remaining = seconds;
+        while remaining > 0 {
+            let interval = remaining.min(10);
+            self.clock.advance(std::time::Duration::from_secs(interval));
+            remaining -= interval;
+            for node in self.registry.list().await.unwrap() {
+                if node.alive
+                    && roles
+                        .iter()
+                        .any(|role| node.record.operator.roles.contains(role))
+                {
+                    let generation = node.record.agent.unwrap().generation;
+                    self.registry
+                        .renew(&node.record.assignment, generation)
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    pub async fn compute(&self) -> NodeBoot {
+        let (assignment, inventory, _) = self.node("compute-a", Role::Compute, |_, _| {}).await;
+        NodeBoot {
+            node_id: assignment.node_id().into(),
+            boot_id: inventory.boot_id.unwrap(),
+        }
+    }
+}
+
+fn evidence() -> PoolQualification {
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let io = MeasuredIo {
+        iops: 100_000,
+        mbps: 2_000,
+    };
+    let point = WorkloadMeasurement {
+        fio_version: "test-fixture".into(),
+        io_engine: "io_uring".into(),
+        direct_io: true,
+        block_size_bytes: 4096,
+        io_depth: 64,
+        jobs: 4,
+        working_set_bytes: GIB,
+        read_percent: 50,
+        warmup_seconds: 20,
+        duration_seconds: 60,
+        read: io,
+        write: io,
+    };
+    PoolQualification {
+        pool_id: "pool-a".into(),
+        media: DiskfulMedia {
+            kind: MediaKind::Nvme,
+            power_loss_protection: true,
+        },
+        profile: profile(),
+        thin_pool: ThinPoolUsage {
+            data: PoolUsage {
+                total_bytes: 100 * GIB,
+                used_bytes: 0,
+            },
+            metadata: PoolUsage {
+                total_bytes: GIB,
+                used_bytes: 0,
+            },
+        },
+        measured_at_unix_ms: now.saturating_sub(1_000),
+        valid_until_unix_ms: now + 600_000,
+        sustained_read: io,
+        sustained_write: io,
+        random_4k: vec![point.clone()],
+        sequential: vec![WorkloadMeasurement {
+            block_size_bytes: 1024 * 1024,
+            ..point.clone()
+        }],
+        mixed_workload: vec![point],
+        rebuild: io,
+        copy: io,
+    }
+}
+
+fn inventory() -> Inventory {
+    Inventory {
+        boot_id: Some(Uuid::new_v4()),
+        cpu: Cpu {
+            model: None,
+            sockets: 1,
+            cores: 8,
+            threads: 8,
+            numa_nodes: 1,
+            flags: Default::default(),
+        },
+        memory: Memory {
+            total_bytes: 10 * GIB,
+            allocatable_bytes: 8 * GIB,
+        },
+        block_devices: vec![],
+        network_interfaces: vec![NetworkInterface {
+            name: "fabric".into(),
+            mac: String::new(),
+            mtu: 9_000,
+            speed_mbps: Some(10_000),
+            addresses: vec![],
+        }],
+        kernel_version: "test-kernel".into(),
+        components: [
+            Component::Nftables,
+            Component::CloudHypervisor,
+            Component::Drbd,
+            Component::Drbdadm,
+            Component::Nvmet,
+        ]
+        .into_iter()
+        .map(|component| (component, ComponentStatus::Present { version: None }))
+        .collect(),
+        storage: Some(StorageInventory {
+            drbd_ready: true,
+            nvme_tcp_target: true,
+            nvme_tcp_initiator: true,
+            nvme_tcp_tls: true,
+            drbd_diskless_consumer: true,
+            pools: vec![evidence()],
+        }),
+    }
+}
+
+fn profile() -> DataPathProfile {
+    DataPathProfile {
+        kernel_version: "test-kernel".into(),
+        pool_configuration: "thin".into(),
+        data_path_configuration: "qualified".into(),
+        link_interface: "fabric".into(),
+        link_mbps: 10_000,
+        link_mtu: 9_000,
+        replication: ReplicationMode::DrbdProtocolC,
+        flush: true,
+        fua: true,
+    }
+}
+
+fn placement() -> PlacementConfig {
+    let approved = ApprovedPool {
+        profile: profile(),
+        volume_overhead_bytes: 32 << 20,
+        volume_metadata_bytes: 1 << 20,
+        data_headroom_bytes: GIB,
+        metadata_headroom_bytes: 32 << 20,
+        copy_headroom: MeasuredIo { iops: 10, mbps: 1 },
+        rebuild_headroom: MeasuredIo { iops: 10, mbps: 1 },
+        per_volume_ceiling: None,
+    };
+    PlacementConfig {
+        attachment: Some(AttachmentCapability::NvmeTcp),
+        vcpu_per_thread: Some(1),
+        failure_domain: "rack-a".into(),
+        storage_link: Some(StorageLink {
+            interface: "fabric".into(),
+            mbps: 10_000,
+            mtu: 9_000,
+            headroom_mbps: 100,
+        }),
+        nvme_port: Some(NvmePort {
+            id: 1,
+            ana_groups: 128,
+        }),
+        pools: [("pool-a".into(), approved)].into(),
+    }
+}
+
+pub struct Checks;
+
+#[async_trait]
+impl AdmissionChecks for Checks {
+    fn region(&self) -> &str {
+        REGION
+    }
+    fn deployment_profile(&self) -> DeploymentProfile {
+        DeploymentProfile::Production
+    }
+    async fn validate_placement(&self, _: &Placement) -> Result<(), ApiError> {
+        Ok(())
+    }
+    async fn diskless_quorum(
+        &self,
+        placement: &Placement,
+        membership_revision: u64,
+    ) -> Result<Vec<QuorumObservation>, ApiError> {
+        use cv_storage::model::{ReplicaObservation, ReplicaState};
+
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        Ok(placement
+            .members
+            .iter()
+            .map(|member| QuorumObservation {
+                disk_uid: placement.disk_uid,
+                node: member.boot.clone(),
+                observed_at_unix_ms: now,
+                storage_peers: placement
+                    .members
+                    .iter()
+                    .filter(|peer| peer.boot != member.boot)
+                    .map(|peer| peer.boot.node_id.clone())
+                    .collect(),
+                replica: ReplicaObservation {
+                    boot_id: member.boot.boot_id,
+                    membership_revision,
+                    state: if member.record.backing.is_some() {
+                        ReplicaState::Current
+                    } else {
+                        ReplicaState::Diskless
+                    },
+                    connected: true,
+                    quorum: true,
+                },
+            })
+            .collect())
+    }
+    async fn key_preconditions(&self, _: &str, _: &KeyRef) -> Result<Vec<Compare>, ApiError> {
+        Err(ApiError::PermissionDenied(
+            "sensitive-cmek-detail internal-key-service:1234".into(),
+        ))
+    }
+}
+
+use cv_api::OperationUpdate;
+use cv_storage::{
+    model::{DiskLifecycle, DiskRecord},
+    operation::{
+        CommittedStep, EvidenceBinding, EvidenceKind, ReceiptOutcome, ReservationDelta,
+        StepAdvance, StepPhase, StepReceipt, WorkerClaim, ADMITTED_STEP,
+    },
+};
+use serde_json::json;
+
+pub async fn advance(repo: &StorageRepo, op: &str, id: &str, phase: StepPhase) -> StepAdvance {
+    let mut transition = repo.current_step(op).await.unwrap().transition;
+    transition.phase = phase;
+    transition.required_evidence.clear();
+    StepAdvance {
+        step_id: id.into(),
+        transition,
+        receipts: vec![],
+        disks: vec![],
+        snapshot: None,
+        reservations: vec![],
+        operation: OperationUpdate::Running,
+    }
+}
+
+pub fn receipts(claim: &WorkerClaim, step: &CommittedStep) -> Vec<StepReceipt> {
+    step.transition.required_evidence.iter().map(|evidence| {
+        let proof = match (&evidence.kind, &evidence.binding) {
+            (EvidenceKind::Fence, EvidenceBinding::Disk(binding)) => {
+                json!({"durable": true, "access_closed": true, "revoked_through": binding.attachment_generation})
+            }
+            (EvidenceKind::PrimaryBootFenced, EvidenceBinding::Disk(binding)) => {
+                json!({"durable": true, "access_closed": true, "non_serving": true, "fenced_epoch": binding.primary_epoch})
+            }
+            (EvidenceKind::DiskRemoved | EvidenceKind::SnapshotRemoved(_) | EvidenceKind::VmRemoved, _) => json!({"object_absent": true}),
+            (EvidenceKind::DisklessPrimaryExcluded, _) => json!({
+                "peer_disconnected": true, "reconnect_blocked_durably": true,
+                "storage_membership_unchanged": true, "storage_quorum": true,
+                "last_member_quorum_excluded": true,
+            }),
+            _ => json!({"verified": true}),
+        };
+        StepReceipt {
+            claim_id: claim.id(),
+            operation_id: step.operation_id.clone(),
+            step_id: step.step_id.clone(),
+            evidence: evidence.clone(),
+            outcome: ReceiptOutcome::Verified,
+            proof,
+        }
+    }).collect()
+}
+
+pub async fn following(
+    repo: &StorageRepo,
+    claim: &WorkerClaim,
+    id: &str,
+    phase: StepPhase,
+) -> StepAdvance {
+    let op = claim.operation_id();
+    let mut next = advance(repo, op, id, phase).await;
+    next.receipts = receipts(claim, &repo.current_step(op).await.unwrap());
+    next
+}
+
+pub async fn commit_phase(
+    repo: &StorageRepo,
+    claim: &WorkerClaim,
+    id: &str,
+    phase: StepPhase,
+) -> cv_meta::Revision {
+    let next = following(repo, claim, id, phase).await;
+    repo.commit_step(claim, next).await.unwrap()
+}
+
+pub async fn mark_ready(repo: &StorageRepo, op: &str) -> DiskRecord {
+    use cv_storage::model::{Redundancy, ReplicaObservation, ReplicaRole, ReplicaState};
+
+    let mut initial = repo.read_intent(op, ADMITTED_STEP).await.unwrap();
+    let mut disk = initial.observed_disks.remove(0);
+    disk.lifecycle = DiskLifecycle::Detached;
+    disk.applied = Some(disk.desired);
+    disk.redundancy = Redundancy::Full;
+    disk.envelope = Some(cv_kms::WrappedDek {
+        key_version: "test-version".into(),
+        ciphertext: "wrapped-fixture".into(),
+    });
+    for member in &initial.transition.disks[0].placement.members {
+        disk.observed_replicas.insert(
+            member.record.node_id.clone(),
+            ReplicaObservation {
+                boot_id: member.boot.boot_id,
+                membership_revision: disk.membership.revision,
+                state: if member.record.role == ReplicaRole::Diskful {
+                    ReplicaState::Current
+                } else {
+                    ReplicaState::Diskless
+                },
+                connected: true,
+                quorum: true,
+            },
+        );
+    }
+    let claim = repo.claim(op).await.unwrap();
+    commit_phase(repo, &claim, "prepare", StepPhase::Prepare).await;
+    commit_phase(repo, &claim, "initialize", StepPhase::Initialize).await;
+    if initial.kind == cv_storage::operation::MutationKind::Clone {
+        commit_phase(repo, &claim, "copy", StepPhase::Copy).await;
+    }
+    commit_phase(repo, &claim, "verify", StepPhase::Verify).await;
+    let mut ready = following(repo, &claim, "ready", StepPhase::Finalize).await;
+    ready.disks.push(disk.clone());
+    ready.operation = OperationUpdate::Succeeded(json!(null));
+    repo.commit_step(&claim, ready).await.unwrap();
+    repo.release_claim(claim).await.unwrap();
+    disk
+}
+
+pub async fn plan_remove(repo: &StorageRepo, claim: &WorkerClaim) -> cv_meta::Revision {
+    commit_phase(repo, claim, "prepare", StepPhase::Prepare).await;
+    commit_phase(repo, claim, "fence", StepPhase::Fence).await;
+    commit_phase(repo, claim, "remove", StepPhase::Remove).await
+}
+
+pub async fn complete_removal(repo: &StorageRepo, op: &str) {
+    let claim = repo.claim(op).await.unwrap();
+    plan_remove(repo, &claim).await;
+    let uid = repo.current_step(op).await.unwrap().transition.disks[0]
+        .intended
+        .uid;
+    commit_phase(repo, &claim, "verify", StepPhase::Verify).await;
+    let mut finish = following(repo, &claim, "removed", StepPhase::Finalize).await;
+    finish.reservations.push(ReservationDelta::ReleaseDisk(uid));
+    finish.operation = OperationUpdate::Succeeded(json!({"address": "internal-host"}));
+    repo.commit_step(&claim, finish).await.unwrap();
+    repo.release_claim(claim).await.unwrap();
+}
+
+pub async fn allocate_vm(
+    f: &Fixture,
+    name: &str,
+    compute: NodeBoot,
+    disks: Vec<cv_storage::admission::VmDiskRequest>,
+) -> (cv_api::Operation, cv_storage::VmAllocation) {
+    let allocation = cv_storage::VmAllocation {
+        name: name.into(),
+        uid: Uuid::new_v4(),
+        compute,
+        ram_bytes: GIB,
+        vcpus: 1,
+        disks,
+    };
+    let canonical =
+        cv_api::CanonicalRequest::new(Uuid::new_v4(), name, json!({"ram": GIB})).unwrap();
+    let scope = cv_api::IdemScope {
+        method: "vm.create",
+        principal: f.owner.stable_identity(),
+    };
+    let (op, _) = cv_api::Idempotency::new(f.meta.clone())
+        .execute_with_revision(
+            &scope,
+            &canonical,
+            ApiError::Aborted("VM admission conflict".into()),
+            || f.repo.plan_vm_admission(&f.owner, &allocation, &Checks),
+        )
+        .await
+        .unwrap();
+    (op, allocation)
+}
+
+pub async fn ready_vm(f: &Fixture, name: &str, compute: NodeBoot) {
+    let (op, _) = allocate_vm(f, name, compute, vec![]).await;
+    let claim = f.repo.claim(&op.name).await.unwrap();
+    commit_phase(&f.repo, &claim, "prepare", StepPhase::Prepare).await;
+    commit_phase(&f.repo, &claim, "verify", StepPhase::Verify).await;
+    let mut finish = following(&f.repo, &claim, "finish", StepPhase::Finalize).await;
+    finish.operation = OperationUpdate::Succeeded(json!(null));
+    f.repo.commit_step(&claim, finish).await.unwrap();
+    f.repo.release_claim(claim).await.unwrap();
+}
+
+pub async fn create_ready(f: &Fixture, name: &str, size: u64) -> DiskRecord {
+    let op = f
+        .repo
+        .admit(
+            &f.owner,
+            &request(name, StorageMutation::Create { disk: create(size) }),
+            &Checks,
+        )
+        .await
+        .unwrap();
+    mark_ready(&f.repo, &op.name).await
+}
+
+pub async fn promote_step(repo: &StorageRepo, claim: &WorkerClaim, id: &str) -> StepAdvance {
+    let mut promote = following(repo, claim, id, StepPhase::Promote).await;
+    for disk in &mut promote.transition.disks {
+        let consumer = disk.intended.attachment.as_ref().unwrap();
+        let node = if consumer.method == cv_api::values::AttachMethod::DrbdDiskless {
+            consumer.compute.clone()
+        } else {
+            disk.placement
+                .members
+                .iter()
+                .find(|member| member.record.backing.is_some())
+                .unwrap()
+                .boot
+                .clone()
+        };
+        let epoch = disk.intended.primary_epoch + 1;
+        disk.intended.primary_epoch = epoch;
+        disk.intended.primary = Some(cv_storage::model::ServingPrimary { node, epoch });
+    }
+    promote
+}
+
+pub async fn attach_disk(f: &Fixture, disk: &str, vm: &str) {
+    let op = f
+        .repo
+        .admit(
+            &f.owner,
+            &request(disk, StorageMutation::Attach { vm: vm.into() }),
+            &Checks,
+        )
+        .await
+        .unwrap();
+    let claim = f.repo.claim(&op.name).await.unwrap();
+    commit_phase(&f.repo, &claim, "prepare", StepPhase::Prepare).await;
+    let promote = promote_step(&f.repo, &claim, "promote").await;
+    f.repo.commit_step(&claim, promote).await.unwrap();
+    let step = f.repo.current_step(&op.name).await.unwrap();
+    let mut mapped = following(&f.repo, &claim, "map", StepPhase::Map).await;
+    let mut disk = step.observed_disks[0].clone();
+    disk.primary
+        .clone_from(&step.transition.disks[0].intended.primary);
+    mapped.disks.push(disk);
+    f.repo.commit_step(&claim, mapped).await.unwrap();
+    commit_phase(&f.repo, &claim, "apply", StepPhase::ApplyLimits).await;
+    commit_phase(&f.repo, &claim, "verify", StepPhase::Verify).await;
+    let step = f.repo.current_step(&op.name).await.unwrap();
+    let mut disk = step.observed_disks[0].clone();
+    disk.lifecycle = DiskLifecycle::Attached;
+    disk.attachment
+        .clone_from(&step.transition.disks[0].intended.attachment);
+    let mut finish = following(&f.repo, &claim, "finish", StepPhase::Finalize).await;
+    finish.disks.push(disk);
+    finish.operation = OperationUpdate::Succeeded(json!(null));
+    f.repo.commit_step(&claim, finish).await.unwrap();
+    f.repo.release_claim(claim).await.unwrap();
+}

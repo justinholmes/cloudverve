@@ -274,6 +274,7 @@ fn assignment(node: &str) -> NodeAssignment {
 
 fn inventory_bytes() -> Vec<u8> {
     Inventory {
+        boot_id: None,
         cpu: Cpu {
             model: None,
             sockets: 1,

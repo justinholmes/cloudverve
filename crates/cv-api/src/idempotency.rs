@@ -31,6 +31,7 @@ pub struct IdemScope {
 }
 
 /// The canonical target and validated payload of a mutation.
+#[derive(Clone)]
 pub struct CanonicalRequest {
     request_id: Uuid,
     target: String,
@@ -74,6 +75,13 @@ impl CanonicalRequest {
     }
 }
 
+/// Canonicalization for state-dependent defaults and an equivalent encoding
+/// for receipts written before the context was persisted.
+pub struct RequestDefaults<C, L> {
+    pub canonicalize: C,
+    pub legacy_alternative: L,
+}
+
 /// A pure plan for one metadata transaction. Use `Operations::plan_create` or
 /// `Operations::plan_reference` for results that return an operation resource.
 pub struct MutationPlan<T> {
@@ -87,6 +95,8 @@ struct Record<T> {
     hash: [u8; 32],
     expires_at: u64,
     result: T,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context: Option<Value>,
 }
 
 pub struct Idempotency<S: ?Sized> {
@@ -151,9 +161,58 @@ impl<S: MetaStore + ?Sized> Idempotency<S> {
         T: Serialize + DeserializeOwned,
         F: Future<Output = Result<MutationPlan<T>, ApiError>>,
     {
+        self.execute_with_context(
+            scope,
+            request,
+            conflict,
+            RequestDefaults {
+                canonicalize: |_: &Value| Ok(request.clone()),
+                legacy_alternative: no_legacy_alternative,
+            },
+            || async { Ok((plan().await?, None)) },
+        )
+        .await
+    }
+
+    /// When defaults depend on committed resource state, store the context in
+    /// the same transaction as the receipt. On replay, canonicalize against
+    /// that context before comparing the request hash.
+    pub async fn execute_with_context<T, F, C, L, LegacyFuture>(
+        &self,
+        scope: &IdemScope,
+        request: &CanonicalRequest,
+        conflict: ApiError,
+        defaults: RequestDefaults<C, L>,
+        plan: impl FnOnce() -> F,
+    ) -> Result<(T, Revision), ApiError>
+    where
+        T: Serialize + DeserializeOwned,
+        F: Future<Output = Result<(MutationPlan<T>, Option<Value>), ApiError>>,
+        C: Fn(&Value) -> Result<CanonicalRequest, ApiError>,
+        L: Fn(T) -> LegacyFuture,
+        LegacyFuture: Future<Output = Result<Option<CanonicalRequest>, ApiError>>,
+    {
+        let check_identity = |normalized: CanonicalRequest| {
+            if normalized.target != request.target || normalized.request_id != request.request_id {
+                return Err(ApiError::Internal(
+                    "Idempotency context changed request identity".into(),
+                ));
+            }
+            Ok(normalized.hash)
+        };
+        let hash = |context: Option<&Value>| match context {
+            Some(context) => check_identity((defaults.canonicalize)(context)?),
+            None => Ok(request.hash),
+        };
+        let legacy = |result| async {
+            (defaults.legacy_alternative)(result)
+                .await?
+                .map(check_identity)
+                .transpose()
+        };
         tokio::time::timeout(
             EXECUTION_TIMEOUT,
-            self.execute_inner(scope, request, conflict, plan),
+            self.execute_inner(scope, request, conflict, hash, legacy, plan),
         )
         .await
         .map_err(|_| ApiError::Unavailable("Idempotent transaction timed out".into()))?
@@ -167,31 +226,39 @@ impl<S: MetaStore + ?Sized> Idempotency<S> {
         scope: &IdemScope,
         request: &CanonicalRequest,
     ) -> Result<bool, ApiError> {
-        match self.replay::<()>(&request.key(scope)?, request).await {
+        match self
+            .replay::<(), _>(&request.key(scope)?, &|_| Ok(request.hash), &|_| {
+                std::future::ready(Ok(None))
+            })
+            .await
+        {
             Ok(result) => Ok(result.is_some()),
             Err(ApiError::Aborted(_)) => Ok(false),
             Err(error) => Err(error),
         }
     }
 
-    async fn execute_inner<T, F>(
+    async fn execute_inner<T, F, LegacyFuture>(
         &self,
         scope: &IdemScope,
         request: &CanonicalRequest,
         conflict: ApiError,
+        hash: impl Fn(Option<&Value>) -> Result<[u8; 32], ApiError>,
+        legacy: impl Fn(T) -> LegacyFuture,
         plan: impl FnOnce() -> F,
     ) -> Result<(T, Revision), ApiError>
     where
         T: Serialize + DeserializeOwned,
-        F: Future<Output = Result<MutationPlan<T>, ApiError>>,
+        F: Future<Output = Result<(MutationPlan<T>, Option<Value>), ApiError>>,
+        LegacyFuture: Future<Output = Result<Option<[u8; 32]>, ApiError>>,
     {
         let key = request.key(scope)?;
-        if let Some(replay) = self.replay(&key, request).await? {
+        if let Some(replay) = self.replay(&key, &hash, &legacy).await? {
             return Ok(replay);
         }
-        let mut plan = match plan().await {
+        let (mut plan, context) = match plan().await {
             Ok(plan) => plan,
-            Err(error) => return self.replay(&key, request).await?.ok_or(error),
+            Err(error) => return self.replay(&key, &hash, &legacy).await?.ok_or(error),
         };
         if plan.ops.iter().any(touches_reserved_key) {
             return Err(ApiError::InvalidArgument(
@@ -204,9 +271,10 @@ impl<S: MetaStore + ?Sized> Idempotency<S> {
             .map_err(|_| ApiError::Internal("Cannot encode mutation result".into()))?;
         let result = decode_result(encoded_result.as_ref())?;
         let record = Record {
-            hash: request.hash,
+            hash: hash(context.as_ref())?,
             expires_at,
             result: encoded_result.as_ref(),
+            context,
         };
         let value = serde_json::to_vec(&record)
             .map_err(|_| ApiError::Internal("Cannot encode mutation result".into()))?;
@@ -223,14 +291,19 @@ impl<S: MetaStore + ?Sized> Idempotency<S> {
             Err(error @ MetaError::PermissionDenied(_)) => return Err(error.into()),
             Err(error) => error.into(),
         };
-        self.replay(&key, request).await?.ok_or(failure)
+        self.replay(&key, &hash, &legacy).await?.ok_or(failure)
     }
 
-    async fn replay<T: DeserializeOwned>(
+    async fn replay<T, LegacyFuture>(
         &self,
         key: &[u8],
-        request: &CanonicalRequest,
-    ) -> Result<Option<(T, Revision)>, ApiError> {
+        hash: &impl Fn(Option<&Value>) -> Result<[u8; 32], ApiError>,
+        legacy: &impl Fn(T) -> LegacyFuture,
+    ) -> Result<Option<(T, Revision)>, ApiError>
+    where
+        T: DeserializeOwned,
+        LegacyFuture: Future<Output = Result<Option<[u8; 32]>, ApiError>>,
+    {
         for _ in 0..3 {
             let Some(entry) = self.store.get(key).await? else {
                 return Ok(None);
@@ -238,10 +311,20 @@ impl<S: MetaStore + ?Sized> Idempotency<S> {
             let record: Record<&RawValue> = serde_json::from_slice(&entry.value)
                 .map_err(|_| ApiError::Internal("Invalid idempotency record".into()))?;
             if record.expires_at > unix_ms(SystemTime::now())? {
-                if record.hash != request.hash {
-                    return Err(ApiError::Aborted(
-                        "Request ID already used for a different request".into(),
-                    ));
+                if record.hash != hash(record.context.as_ref())? {
+                    let equivalent = if record.context.is_none() {
+                        match decode_result(record.result) {
+                            Ok(result) => legacy(result).await? == Some(record.hash),
+                            Err(_) => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if !equivalent {
+                        return Err(ApiError::Aborted(
+                            "Request ID already used for a different request".into(),
+                        ));
+                    }
                 }
                 return decode_result(record.result)
                     .map(|result| Some((result, entry.mod_revision)));
@@ -266,6 +349,10 @@ impl<S: MetaStore + ?Sized> Idempotency<S> {
             "Idempotency record changed during expiry".into(),
         ))
     }
+}
+
+async fn no_legacy_alternative<T>(_: T) -> Result<Option<CanonicalRequest>, ApiError> {
+    Ok(None)
 }
 
 fn decode_result<T: DeserializeOwned>(result: &RawValue) -> Result<T, ApiError> {

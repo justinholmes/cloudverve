@@ -120,6 +120,7 @@ impl Fixture {
                             version: "1".into(),
                         },
                         inventory: Inventory {
+                            boot_id: None,
                             cpu: Cpu {
                                 model: None,
                                 sockets: 1,

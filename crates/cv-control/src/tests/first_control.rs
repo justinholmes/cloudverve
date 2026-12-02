@@ -132,6 +132,7 @@ impl Ca {
 
 fn inventory() -> Vec<u8> {
     Inventory {
+        boot_id: None,
         cpu: Cpu {
             model: None,
             sockets: 1,

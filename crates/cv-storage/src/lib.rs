@@ -1,4 +1,11 @@
-//! Block storage metadata and tenant views.
+//! Block storage metadata, atomic admission, and the operation journal.
 
+pub mod admission;
 pub mod model;
+pub mod operation;
+pub mod placement;
+pub mod repo;
 pub mod views;
+
+pub use admission::{AdmissionChecks, MutationRequest, StorageMutation, VmAllocation};
+pub use repo::StorageRepo;

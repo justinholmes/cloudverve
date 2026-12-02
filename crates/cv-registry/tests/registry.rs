@@ -469,3 +469,55 @@ async fn signed_assignment_retirement_fences_only_the_retired_uuid() {
     ));
     assert_eq!(repo.renew(&new, 1).await.unwrap(), 15);
 }
+
+#[tokio::test]
+async fn registered_node_fences_recovery_on_cordoned_nodes() {
+    let clock = ManualClock::new();
+    let store = Arc::new(MemStore::with_clock(clock.clone()));
+    let repo = RegistryRepo::new(store.clone(), REGION).unwrap();
+    let node = assignment();
+    repo.admit(&node, operator()).await.unwrap();
+    assert!(repo.registered_node(NODE).await.unwrap().is_none());
+    let initial = request(0, 1);
+    repo.register(&node, &initial).await.unwrap();
+    repo.cordon(NODE).await.unwrap();
+    repo.drain(NODE).await.unwrap();
+    assert!(repo
+        .placement_snapshot(&operator().zone)
+        .await
+        .unwrap()
+        .is_empty());
+    let current = repo.registered_node(NODE).await.unwrap().unwrap();
+    assert_eq!(current.compares.len(), 3);
+    assert!(
+        store
+            .txn(current.compares.clone(), vec![], vec![])
+            .await
+            .unwrap()
+            .succeeded
+    );
+    let mut replacement = request(1, 2);
+    replacement.inventory.boot_id = Some(uuid::Uuid::from_u128(42));
+    repo.register(&node, &replacement).await.unwrap();
+    assert!(
+        !store
+            .txn(current.compares, vec![], vec![])
+            .await
+            .unwrap()
+            .succeeded
+    );
+    let current = repo.registered_node(NODE).await.unwrap().unwrap();
+    assert_eq!(
+        current.status.inventory.unwrap().boot_id,
+        replacement.inventory.boot_id
+    );
+    clock.advance(Duration::from_secs(16));
+    assert!(repo.registered_node(NODE).await.unwrap().is_none());
+    assert!(
+        !store
+            .txn(current.compares, vec![], vec![])
+            .await
+            .unwrap()
+            .succeeded
+    );
+}

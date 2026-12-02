@@ -321,6 +321,7 @@ fn registration(previous: u64) -> RegistrationRequest {
             version: "1.0.0".into(),
         },
         inventory: Inventory {
+            boot_id: None,
             cpu: Cpu {
                 model: None,
                 sockets: 1,

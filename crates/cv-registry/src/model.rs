@@ -1,7 +1,11 @@
 use std::collections::BTreeMap;
 
 use cv_iam::resource::valid_id;
-use cv_node_inventory::Inventory;
+use cv_meta::Compare;
+use cv_node_inventory::{
+    storage::{DataPathProfile, MeasuredIo},
+    Inventory,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -155,16 +159,84 @@ pub struct NodeStatus {
     pub record: NodeRecord,
     pub alive: bool,
     pub inventory: Option<Inventory>,
+    pub placement: Option<PlacementConfig>,
 }
 
 impl NodeStatus {
     pub fn placement_eligible(&self, role: Role) -> bool {
         self.alive
             && self.record.operator.schedulable
+            && self.record.operator.drain == DrainState::None
             && self.record.operator.roles.contains(&role)
             && self
                 .inventory
                 .as_ref()
                 .is_some_and(|inventory| inventory.role_ready(role))
     }
+}
+
+/// Committed operator settings used together with the live agent inventory.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PlacementConfig {
+    pub failure_domain: String,
+    pub attachment: Option<AttachmentCapability>,
+    /// Defaults to four vCPUs per logical CPU when omitted.
+    #[serde(default)]
+    pub vcpu_per_thread: Option<u32>,
+    pub storage_link: Option<StorageLink>,
+    pub nvme_port: Option<NvmePort>,
+    pub pools: BTreeMap<String, ApprovedPool>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AttachmentCapability {
+    NvmeTcp,
+    DrbdDiskless,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StorageLink {
+    pub interface: String,
+    pub mbps: u32,
+    pub mtu: u32,
+    /// Link bandwidth kept available for rebuild and snapshot copies.
+    pub headroom_mbps: u64,
+}
+
+impl StorageLink {
+    pub fn matches_inventory(&self, inventory: &Inventory) -> bool {
+        self.mbps > 0
+            && inventory.network_interfaces.iter().any(|link| {
+                link.name == self.interface
+                    && link.speed_mbps == Some(self.mbps)
+                    && link.mtu == self.mtu
+            })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NvmePort {
+    pub id: u16,
+    /// Group IDs 1 through this value are available on the assigned port.
+    pub ana_groups: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ApprovedPool {
+    pub profile: DataPathProfile,
+    pub volume_overhead_bytes: u64,
+    pub volume_metadata_bytes: u64,
+    pub data_headroom_bytes: u64,
+    pub metadata_headroom_bytes: u64,
+    pub copy_headroom: MeasuredIo,
+    pub rebuild_headroom: MeasuredIo,
+    pub per_volume_ceiling: Option<MeasuredIo>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlacementNode {
+    pub status: NodeStatus,
+    /// Registration and operator record, leased liveness, and leased inventory.
+    pub compares: Vec<Compare>,
 }
