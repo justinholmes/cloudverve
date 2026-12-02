@@ -643,6 +643,71 @@ async fn role_scope_is_checked_against_the_resource_template() {
 }
 
 #[tokio::test]
+async fn node_operator_permissions_require_an_org_node_role() {
+    use crate::{ResourceName, ORGANIZATION_ROOT};
+
+    let actions = [
+        "org:nodes.get",
+        "org:nodes.list",
+        "org:nodes.cordon",
+        "org:nodes.drain",
+        "org:nodes.delete",
+    ];
+    let repo = IamRepo::new(MemStore::new());
+    let bootstrap = repo
+        .plan_bootstrap_owner(PROJECT, "admin", false, false)
+        .await
+        .unwrap();
+    repo.commit(bootstrap, IamError::Internal).await.unwrap();
+    let owner = "user:owner@example.internal";
+    let viewer = "user:viewer@example.internal";
+    let admin = "user:admin@example.internal";
+
+    let mut root = repo.get_iam_policy(ORGANIZATION_ROOT).await.unwrap();
+    root.bindings.extend([
+        binding("org.node-viewer", viewer),
+        binding("org.node-admin", admin),
+    ]);
+    repo.set_iam_policy(ORGANIZATION_ROOT, root).await.unwrap();
+    let mut project = repo.get_iam_policy(RESOURCE).await.unwrap();
+    project.bindings.push(binding("project.owner", owner));
+    repo.set_iam_policy(RESOURCE, project).await.unwrap();
+
+    let org = ResourceName::parse(ORGANIZATION_ROOT).unwrap();
+    for (member, expected) in [(viewer, &actions[..2]), (admin, &actions[..]), (owner, &[])] {
+        let (granted, _) = repo
+            .authorize(&identity(member, vec![]), org, &actions, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            granted,
+            expected.iter().map(|action| (*action).into()).collect()
+        );
+    }
+
+    for target in [RESOURCE, "projects/sample-project/zones/zone-a/vms/worker"] {
+        for role in ["org.node-viewer", "org.node-admin"] {
+            let mut policy = repo.get_iam_policy(target).await.unwrap();
+            policy.bindings.push(binding(role, owner));
+            assert!(matches!(
+                repo.set_iam_policy(target, policy).await,
+                Err(IamError::InvalidArgument(_))
+            ));
+        }
+        let (granted, _) = repo
+            .authorize(
+                &identity(admin, vec![]),
+                ResourceName::parse(target).unwrap(),
+                &actions,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        assert!(granted.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn vm_attachment_requires_the_vm_disk_and_network_grants() {
     use crate::ResourceName;
     let repo = project_repo().await;

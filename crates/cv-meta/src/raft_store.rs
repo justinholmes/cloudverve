@@ -535,6 +535,24 @@ impl MetaStore for RaftStore {
         }
     }
 
+    async fn lease_keepalive_if(
+        &self,
+        id: LeaseId,
+        compare: Compare,
+    ) -> Result<Option<u32>, MetaError> {
+        match self
+            .propose(Command::LeaseKeepaliveIf {
+                id,
+                compare,
+                renewed_at_ms: 0,
+            })
+            .await?
+        {
+            CommandResponse::ConditionalLeaseKeptAlive(ttl_s) => Ok(ttl_s),
+            response => Err(unexpected(response)),
+        }
+    }
+
     async fn lease_revoke(&self, id: LeaseId) -> Result<(), MetaError> {
         match self.propose(Command::LeaseRevoke { id }).await? {
             CommandResponse::Done => Ok(()),

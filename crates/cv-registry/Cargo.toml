@@ -1,0 +1,23 @@
+[package]
+name = "cv-registry"
+version = "0.1.0"
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+cv-iam = { path = "../cv-iam" }
+cv-meta = { path = "../cv-meta", default-features = false }
+cv-node-inventory = { path = "../cv-node-inventory" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+uuid = { version = "1", default-features = false, features = ["serde"] }
+
+[dev-dependencies]
+cv-meta = { path = "../cv-meta", features = ["raft"] }
+futures = "0.3"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "time"] }

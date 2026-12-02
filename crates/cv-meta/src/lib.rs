@@ -88,6 +88,14 @@ pub trait MetaStore: Send + Sync {
     /// Renews a lease using its original TTL and returns that TTL in seconds.
     async fn lease_keepalive(&self, id: LeaseId) -> Result<u32, MetaError>;
 
+    /// Renews a lease atomically with a metadata precondition, returning its TTL in seconds.
+    /// A failed comparison leaves the deadline unchanged and returns `None`.
+    async fn lease_keepalive_if(
+        &self,
+        id: LeaseId,
+        compare: Compare,
+    ) -> Result<Option<u32>, MetaError>;
+
     /// Revokes a lease and atomically deletes its attached keys, advancing the revision only if keys were deleted.
     async fn lease_revoke(&self, id: LeaseId) -> Result<(), MetaError>;
 

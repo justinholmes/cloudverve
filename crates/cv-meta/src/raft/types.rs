@@ -44,6 +44,12 @@ pub enum Command {
     Compact { floor: Revision },
     /// Extend existing leases to at least this deadline in epoch milliseconds.
     LeaseResetDeadlines { ids: Vec<LeaseId>, deadline: u64 },
+    /// Renew one lease when the comparison passes at apply time.
+    LeaseKeepaliveIf {
+        id: LeaseId,
+        compare: Compare,
+        renewed_at_ms: u64,
+    },
 }
 
 impl Command {
@@ -55,6 +61,7 @@ impl Command {
             | Self::LeaseGrant { .. }
             | Self::LeaseKeepalive { .. }
             | Self::LeaseRevoke { .. } => Ok(()),
+            Self::LeaseKeepaliveIf { compare, .. } => crate::apply::validate_compare(compare),
             _ => Err(MetaError::InvalidArgument(format!(
                 "{self} is an internal Raft command"
             ))),
@@ -74,6 +81,7 @@ impl fmt::Display for Command {
             Self::LeaseExpire { .. } => "LeaseExpire",
             Self::Compact { .. } => "Compact",
             Self::LeaseResetDeadlines { .. } => "LeaseResetDeadlines",
+            Self::LeaseKeepaliveIf { .. } => "LeaseKeepaliveIf",
         })
     }
 }
@@ -91,6 +99,8 @@ pub enum CommandResponse {
     LeaseKeptAlive(u32),
     /// A command or Raft entry with no response data.
     Done,
+    /// The renewed lease's TTL, if the comparison passed.
+    ConditionalLeaseKeptAlive(Option<u32>),
 }
 
 /// An applied response or an application-level rejection of a committed command.
