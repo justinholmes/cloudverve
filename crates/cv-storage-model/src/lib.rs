@@ -7,10 +7,18 @@ mod state;
 
 use std::{io, path::PathBuf};
 
-pub use apply::{apply, AppliedFence, ApplyOperation, ApplyReport, SecretSource};
-pub use drbd::{DrbdNode, DrbdResource, DrbdVolume, OnNoQuorum, Protocol, Quorum};
+#[cfg(test)]
+#[path = "../tests/storage.rs"]
+mod tests;
+
+pub use apply::{apply, verify_fence, AppliedFence, ApplyOperation, ApplyReport, SecretSource};
+pub use drbd::{
+    DrbdBacking, DrbdNode, DrbdPeer, DrbdPeerSecret, DrbdResource, DrbdRole, DrbdVolume,
+    OnNoQuorum, Protocol, Quorum,
+};
 pub use nvmet::{
-    AdrFam, AnaState, HostNqn, Namespace, NvmetConfig, Port, SecretRef, Subsystem, TrType,
+    AdrFam, AnaState, Geometry, HostNqn, Namespace, NamespaceBacking, NvmetConfig, Port, SecretRef,
+    Subsystem, TrType,
 };
 
 /// Validation and configfs reconciliation failures.
@@ -28,6 +36,10 @@ pub enum StorageError {
         "fence generation is already assigned to a different, unknown, or retired ACL for {0}"
     )]
     FencingGenerationReuse(String),
+    #[error("replacement ACL requires a completed empty-ACL fence for {0}")]
+    FenceRequired(String),
+    #[error("durable nvmet fence and kernel postconditions could not be verified")]
+    UnverifiedFence,
     #[error("another nvmet apply holds the state directory lock")]
     Busy,
     #[error("cannot access nvmet state at {path:?}: {source}")]
@@ -36,7 +48,7 @@ pub enum StorageError {
         #[source]
         source: io::Error,
     },
-    #[error("DH-HMAC-CHAP secret is unavailable or invalid")]
+    #[error("storage authentication credential is unavailable or invalid")]
     Secret,
     #[error("cannot {action} {path:?}: {source}")]
     ConfigFs {

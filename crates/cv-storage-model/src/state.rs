@@ -8,15 +8,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{nvmet::valid_nqn, StorageError};
+use uuid::Uuid;
 
-const VERSION: &str = "cv-nvmet-state-v3";
+use crate::{
+    nvmet::{valid_nqn, Geometry},
+    StorageError,
+};
+
+const VERSION: &str = "cv-nvmet-state-v4";
 
 pub(crate) type AclDigest = [u8; 32];
 
 #[derive(Clone, Copy)]
 pub(crate) enum Lifecycle {
     Creating,
+    Retired,
     Owned { device: u64, inode: u64 },
     Removing { device: u64, inode: u64 },
 }
@@ -26,6 +32,7 @@ impl Lifecycle {
         dir.is_dir()
             && match self {
                 Self::Creating => true,
+                Self::Retired => false,
                 Self::Owned { device, inode } | Self::Removing { device, inode } => {
                     dir.dev() == device && dir.ino() == inode
                 }
@@ -54,6 +61,8 @@ pub(crate) struct SubsystemRecord {
     pub pending_generation: Option<u64>,
     /// Binds the highest accepted generation, including a pending fence.
     pub acl_digest: Option<AclDigest>,
+    pub disk_uid: Option<Uuid>,
+    pub geometry: Option<Geometry>,
 }
 
 impl SubsystemRecord {
@@ -63,6 +72,8 @@ impl SubsystemRecord {
             generation,
             pending_generation: None,
             acl_digest: Some(acl_digest),
+            disk_uid: None,
+            geometry: None,
         }
     }
 }
@@ -128,6 +139,8 @@ impl State {
     }
 
     fn write_atomic(&self) -> io::Result<()> {
+        #[cfg(test)]
+        crate::apply::failpoints::check("persist", &self.path)?;
         let temp = self.path.with_extension("tmp");
         // The lock excludes other writers. This can be left by a crash.
         match fs::remove_file(&temp) {
@@ -144,6 +157,7 @@ impl State {
         writeln!(file, "{VERSION}")?;
         for (nqn, record) in &self.subsystems {
             let (status, device, inode) = match record.lifecycle {
+                Lifecycle::Retired => ("retired", "-".into(), "-".into()),
                 Lifecycle::Creating => ("creating", "-".into(), "-".into()),
                 Lifecycle::Owned { device, inode } => {
                     ("owned", device.to_string(), inode.to_string())
@@ -157,6 +171,22 @@ impl State {
                 for byte in digest {
                     write!(file, "{byte:02x}")?;
                 }
+            } else {
+                write!(file, "-")?;
+            }
+            write!(
+                file,
+                "\t{}\t",
+                record
+                    .disk_uid
+                    .map_or_else(|| "-".into(), |uid| uid.to_string())
+            )?;
+            if let Some(geometry) = record.geometry {
+                write!(
+                    file,
+                    "{}:{}",
+                    geometry.size_bytes, geometry.logical_block_size
+                )?;
             } else {
                 write!(file, "-")?;
             }
@@ -192,7 +222,8 @@ fn decode(contents: &str) -> io::Result<BTreeMap<String, SubsystemRecord>> {
     let version = match lines.next() {
         Some("cv-nvmet-state-v1") => 1,
         Some("cv-nvmet-state-v2") => 2,
-        Some(VERSION) => 3,
+        Some("cv-nvmet-state-v3") => 3,
+        Some(VERSION) => 4,
         _ => return Err(invalid()),
     };
     if !contents.ends_with('\n') {
@@ -201,22 +232,31 @@ fn decode(contents: &str) -> io::Result<BTreeMap<String, SubsystemRecord>> {
     let mut records = BTreeMap::new();
     for line in lines {
         let fields: Vec<_> = line.split('\t').collect();
-        let (nqn, status, device, inode, digest, generation, pending) = match *fields.as_slice() {
-            [nqn, device, inode, generation, pending] if version == 1 => {
-                (nqn, "owned", device, inode, "-", generation, pending)
-            }
-            [nqn, status, device, inode, generation, pending] if version == 2 => {
-                (nqn, status, device, inode, "-", generation, pending)
-            }
-            [nqn, status, device, inode, digest, generation, pending] if version == 3 => {
-                (nqn, status, device, inode, digest, generation, pending)
-            }
-            _ => return Err(invalid()),
-        };
+        let (nqn, status, device, inode, digest, uid, geometry, generation, pending) =
+            match *fields.as_slice() {
+                [nqn, device, inode, generation, pending] if version == 1 => (
+                    nqn, "owned", device, inode, "-", "-", "-", generation, pending,
+                ),
+                [nqn, status, device, inode, generation, pending] if version == 2 => (
+                    nqn, status, device, inode, "-", "-", "-", generation, pending,
+                ),
+                [nqn, status, device, inode, digest, generation, pending] if version == 3 => (
+                    nqn, status, device, inode, digest, "-", "-", generation, pending,
+                ),
+                [nqn, status, device, inode, digest, uid, geometry, generation, pending]
+                    if version == 4 =>
+                {
+                    (
+                        nqn, status, device, inode, digest, uid, geometry, generation, pending,
+                    )
+                }
+                _ => return Err(invalid()),
+            };
         if !valid_nqn(nqn) {
             return Err(invalid());
         }
         let lifecycle = match status {
+            "retired" if version == 4 && device == "-" && inode == "-" => Lifecycle::Retired,
             "creating" if device == "-" && inode == "-" => Lifecycle::Creating,
             "owned" | "removing" => {
                 let device = device.parse().map_err(|_| invalid())?;
@@ -236,14 +276,40 @@ fn decode(contents: &str) -> io::Result<BTreeMap<String, SubsystemRecord>> {
                 "-" => None,
                 value => Some(decode_digest(value).ok_or_else(invalid)?),
             },
+            disk_uid: match uid {
+                "-" => None,
+                value => Some(
+                    value
+                        .parse::<Uuid>()
+                        .ok()
+                        .filter(|uid| !uid.is_nil())
+                        .ok_or_else(invalid)?,
+                ),
+            },
+            geometry: match geometry {
+                "-" => None,
+                value => {
+                    let (size, block) = value.split_once(':').ok_or_else(invalid)?;
+                    let geometry = Geometry {
+                        size_bytes: size.parse().map_err(|_| invalid())?,
+                        logical_block_size: block.parse().map_err(|_| invalid())?,
+                    };
+                    if !geometry.valid() {
+                        return Err(invalid());
+                    }
+                    Some(geometry)
+                }
+            },
             pending_generation: match pending {
                 "-" => None,
                 value => Some(value.parse().map_err(|_| invalid())?),
             },
         };
-        if record
-            .pending_generation
-            .is_some_and(|pending| pending < record.generation)
+        if (matches!(record.lifecycle, Lifecycle::Retired) && record.pending_generation.is_some())
+            || (record.geometry.is_some() && record.disk_uid.is_none())
+            || record
+                .pending_generation
+                .is_some_and(|pending| pending < record.generation)
         {
             return Err(invalid());
         }

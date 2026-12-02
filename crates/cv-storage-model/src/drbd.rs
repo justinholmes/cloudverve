@@ -1,6 +1,11 @@
 //! Validation and rendering for replicated DRBD 9 resources.
 
-use std::{collections::BTreeSet, fmt::Write, net::SocketAddr, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +36,7 @@ pub struct DrbdResource {
     pub on_no_quorum: OnNoQuorum,
     pub nodes: Vec<DrbdNode>,
     pub volumes: Vec<DrbdVolume>,
+    pub peers: Vec<DrbdPeer>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -38,14 +44,46 @@ pub struct DrbdNode {
     pub host: String,
     pub node_id: u8,
     pub address: SocketAddr,
-    pub diskless: bool,
+    pub role: DrbdRole,
+    /// Reserved devices keyed by volume number. Both diskless roles have an empty map.
+    pub backing: BTreeMap<u16, DrbdBacking>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DrbdVolume {
     pub number: u16,
     pub minor: u32,
-    pub backing_disk: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DrbdRole {
+    Diskful,
+    Tiebreaker,
+    Consumer,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DrbdBacking {
+    pub data: PathBuf,
+    pub metadata: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DrbdPeer {
+    pub node_ids: [u8; 2],
+    pub secret: DrbdPeerSecret,
+}
+
+/// Per-resource connection credential. The rendered file contains this value.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct DrbdPeerSecret(pub String);
+
+impl std::fmt::Debug for DrbdPeerSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DrbdPeerSecret([redacted])")
+    }
 }
 
 impl DrbdResource {
@@ -53,22 +91,40 @@ impl DrbdResource {
         if !valid_name(&self.name, 48) {
             return Err(StorageError::Invalid("invalid DRBD resource name"));
         }
-        if self.port == 0 || self.nodes.iter().filter(|node| !node.diskless).count() < 2 {
-            return Err(StorageError::Invalid(
-                "DRBD requires a nonzero port and at least two diskful nodes",
-            ));
+        let diskful = self
+            .nodes
+            .iter()
+            .filter(|node| node.role == DrbdRole::Diskful)
+            .count();
+        let tiebreakers = self
+            .nodes
+            .iter()
+            .filter(|node| node.role == DrbdRole::Tiebreaker)
+            .count();
+        let consumers = self
+            .nodes
+            .iter()
+            .filter(|node| node.role == DrbdRole::Consumer)
+            .count();
+        if self.port == 0 || !matches!((diskful, tiebreakers), (2, 1) | (3, 0)) || consumers > 1 {
+            return Err(StorageError::Invalid("invalid DRBD layout or port"));
         }
         let mut hosts = BTreeSet::new();
         let mut node_ids = BTreeSet::new();
         let mut addresses = BTreeSet::new();
         for node in &self.nodes {
-            if !valid_name(&node.host, 48) || !hosts.insert(&node.host) {
+            if !valid_name(&node.host, 64)
+                || node.host.starts_with('-')
+                || !hosts.insert(&node.host)
+            {
                 return Err(StorageError::Invalid("invalid or duplicate DRBD host name"));
             }
             if node.node_id > 31 || !node_ids.insert(node.node_id) {
                 return Err(StorageError::Invalid("invalid or duplicate DRBD node ID"));
             }
             if node.address.port() != self.port
+                || node.address.ip().is_unspecified()
+                || node.address.ip().is_multicast()
                 || matches!(node.address, SocketAddr::V6(addr) if addr.scope_id() != 0)
                 || !addresses.insert(node.address.ip())
             {
@@ -80,7 +136,6 @@ impl DrbdResource {
         }
         let mut numbers = BTreeSet::new();
         let mut minors = BTreeSet::new();
-        let mut disks = BTreeSet::new();
         for volume in &self.volumes {
             if volume.number == u16::MAX || volume.minor > 1_048_575 {
                 return Err(StorageError::Invalid(
@@ -92,19 +147,46 @@ impl DrbdResource {
                     "duplicate DRBD volume number or minor",
                 ));
             }
-            let Some(disk) = volume.backing_disk.to_str() else {
-                return Err(StorageError::Invalid("invalid DRBD backing disk path"));
+        }
+        for node in &self.nodes {
+            let expected = if node.role == DrbdRole::Diskful {
+                numbers.len()
+            } else {
+                0
             };
-            if !volume.backing_disk.is_absolute()
-                || disk
-                    .chars()
-                    .any(|ch| ch.is_whitespace() || ch.is_control() || "{}\"'\\;#".contains(ch))
-                || !disks.insert(&volume.backing_disk)
+            if node.backing.len() != expected
+                || !node.backing.keys().all(|number| numbers.contains(number))
             {
+                return Err(StorageError::Invalid("invalid DRBD backing assignment"));
+            }
+            let mut paths = BTreeSet::new();
+            for backing in node.backing.values() {
+                for path in std::iter::once(&backing.data).chain(backing.metadata.iter()) {
+                    if !valid_device(path) || !paths.insert(path) {
+                        return Err(StorageError::Invalid(
+                            "invalid or duplicate DRBD backing device",
+                        ));
+                    }
+                }
+            }
+        }
+        let mut pairs = BTreeSet::new();
+        let mut secrets = BTreeSet::new();
+        for peer in &self.peers {
+            let [a, b] = sorted_pair(peer.node_ids);
+            if a == b || !node_ids.contains(&a) || !node_ids.contains(&b) || !pairs.insert([a, b]) {
+                return Err(StorageError::Invalid("invalid or duplicate DRBD peer pair"));
+            }
+            let secret = &peer.secret.0;
+            if !valid_name(secret, 64) || !secrets.insert(secret) {
                 return Err(StorageError::Invalid(
-                    "invalid or duplicate DRBD backing disk path",
+                    "invalid or reused DRBD peer credential",
                 ));
             }
+        }
+        let count = self.nodes.len();
+        if pairs.len() != count * (count - 1) / 2 {
+            return Err(StorageError::Invalid("incomplete DRBD peer configuration"));
         }
         Ok(())
     }
@@ -120,10 +202,13 @@ impl DrbdResource {
         let Quorum::Majority = self.quorum;
         let OnNoQuorum::IoError = self.on_no_quorum;
         let mut output = format!(
-            "resource \"{}\" {{\n    net {{\n        protocol C;\n    }}\n    options {{\n        quorum majority;\n        on-no-quorum io-error;\n        on-no-data-accessible io-error;\n    }}\n",
+            "resource \"{}\" {{\n    net {{\n        protocol C;\n        allow-two-primaries no;\n    }}\n    disk {{\n        disk-barrier no;\n        disk-flushes yes;\n        disk-drain yes;\n        md-flushes yes;\n    }}\n    options {{\n        auto-promote no;\n        quorum majority;\n        on-no-quorum io-error;\n        on-no-data-accessible io-error;\n    }}\n",
             self.name
         );
-        for node in &self.nodes {
+        let nodes: BTreeMap<_, _> = self.nodes.iter().map(|node| (node.node_id, node)).collect();
+        let mut volumes: Vec<_> = self.volumes.iter().collect();
+        volumes.sort_unstable_by_key(|volume| volume.number);
+        for node in nodes.values() {
             let family = if node.address.is_ipv4() {
                 "ipv4"
             } else {
@@ -132,29 +217,52 @@ impl DrbdResource {
             writeln!(output, "    on \"{}\" {{", node.host).unwrap();
             writeln!(output, "        node-id {};", node.node_id).unwrap();
             writeln!(output, "        address {family} {};", node.address).unwrap();
-            for volume in &self.volumes {
+            for volume in &volumes {
                 writeln!(output, "        volume {} {{", volume.number).unwrap();
                 writeln!(output, "            device /dev/drbd{};", volume.minor).unwrap();
-                if node.diskless {
-                    output.push_str("            disk none;\n");
+                if let Some(backing) = node.backing.get(&volume.number) {
+                    writeln!(output, "            disk \"{}\";", backing.data.display()).unwrap();
+                    if let Some(metadata) = &backing.metadata {
+                        writeln!(output, "            meta-disk \"{}\";", metadata.display())
+                            .unwrap();
+                    } else {
+                        output.push_str("            meta-disk internal;\n");
+                    }
                 } else {
-                    writeln!(
-                        output,
-                        "            disk \"{}\";",
-                        volume.backing_disk.display()
-                    )
-                    .unwrap();
-                    output.push_str("            meta-disk internal;\n");
+                    output.push_str("            disk none;\n");
                 }
                 output.push_str("        }\n");
             }
             output.push_str("    }\n");
         }
-        output.push_str("    connection-mesh {\n        hosts");
-        for node in &self.nodes {
-            write!(output, " \"{}\"", node.host).unwrap();
+        let mut peers: Vec<_> = self.peers.iter().collect();
+        peers.sort_unstable_by_key(|peer| sorted_pair(peer.node_ids));
+        for peer in peers {
+            let [a, b] = sorted_pair(peer.node_ids);
+            output.push_str("    connection {\n");
+            for node in [nodes[&a], nodes[&b]] {
+                writeln!(output, "        host \"{}\" port {};", node.host, self.port).unwrap();
+            }
+            output.push_str("        net {\n            cram-hmac-alg sha256;\n");
+            writeln!(output, "            shared-secret \"{}\";", peer.secret.0).unwrap();
+            output.push_str("        }\n    }\n");
         }
-        output.push_str(";\n    }\n}\n");
+        output.push_str("}\n");
         output
     }
+}
+
+fn sorted_pair(mut ids: [u8; 2]) -> [u8; 2] {
+    ids.sort_unstable();
+    ids
+}
+
+fn valid_device(path: &Path) -> bool {
+    path.strip_prefix("/dev").is_ok_and(|name| {
+        name.components().count() > 0
+            && name.components().all(|component| {
+                matches!(component, std::path::Component::Normal(part)
+                if part.to_str().is_some_and(|part| valid_name(part, 255)))
+            })
+    })
 }
