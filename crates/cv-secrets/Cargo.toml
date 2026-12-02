@@ -12,6 +12,7 @@ base64 = "0.22"
 cv-api = { path = "../cv-api", features = ["iam"] }
 cv-bao = { path = "../cv-bao" }
 cv-iam = { path = "../cv-iam" }
+cv-kms = { path = "../cv-kms" }
 cv-meta = { path = "../cv-meta", default-features = false }
 secrecy = { version = "0.10", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
@@ -23,6 +24,7 @@ uuid = { version = "1", features = ["serde", "v4"] }
 zeroize = "1"
 
 [dev-dependencies]
+cv-bao = { path = "../cv-bao", features = ["test-support"] }
 cv-tls = { path = "../cv-tls" }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tempfile = "3"

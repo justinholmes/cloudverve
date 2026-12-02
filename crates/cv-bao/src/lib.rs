@@ -440,4 +440,14 @@ pub mod test_support {
             .update(&[mount], &serde_json::json!({"type": "transit"}))
             .await
     }
+
+    pub async fn enable_kv_v2(client: &BaoClient, mount: &str) -> Result<()> {
+        client
+            .mount("sys/mounts")?
+            .update(
+                &[mount],
+                &serde_json::json!({"type": "kv", "options": {"version": "2"}}),
+            )
+            .await
+    }
 }

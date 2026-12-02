@@ -732,6 +732,7 @@ dependencies = [
  "cv-api",
  "cv-bao",
  "cv-iam",
+ "cv-kms",
  "cv-meta",
  "cv-tls",
  "rcgen",

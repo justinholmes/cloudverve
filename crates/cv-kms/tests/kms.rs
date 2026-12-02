@@ -15,8 +15,11 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use cv_api::{ApiError, AuthenticatedPrincipal, PolicyDecision, PolicySource, TokenVerifier};
 use cv_bao::{transit::SecretBytes, BaoError};
 use cv_iam::{Binding, IamRepo, ImportPair, Provenance, ResourceName};
-use cv_kms::{routes, Algorithm, Labels, Purpose, Transit, UpdateKey, VersionState, VersionUpdate};
-use cv_meta::{Compare, ManualClock, MetaStore, Op};
+use cv_kms::{
+    routes, Algorithm, Envelope, EnvelopeResource, KeyRef, Labels, Purpose, Transit, UpdateKey,
+    VersionState, VersionUpdate, DEK_CACHE_TTL,
+};
+use cv_meta::{Clock, Compare, ManualClock, MetaStore, Op};
 use secrecy::ExposeSecret;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -36,6 +39,7 @@ struct MockTransit {
     fail_trim: std::sync::atomic::AtomicBool,
     drop_generate_response: std::sync::atomic::AtomicBool,
     late_backings: Mutex<Vec<String>>,
+    platform_generate_gate: Option<Arc<tokio::sync::Barrier>>,
 }
 
 impl MockTransit {
@@ -58,6 +62,11 @@ impl MockTransit {
 impl Transit for MockTransit {
     async fn generate(&self, name: &str, _: Algorithm) -> cv_bao::Result<()> {
         self.call("generate", name);
+        if name.starts_with("cv-pm-") {
+            if let Some(gate) = &self.platform_generate_gate {
+                gate.wait().await;
+            }
+        }
         if self
             .drop_generate_response
             .swap(false, std::sync::atomic::Ordering::Relaxed)
@@ -186,6 +195,164 @@ async fn key_fixture_at(clock: ManualClock) -> (Fixture, Arc<MockTransit>) {
         .await
         .unwrap();
     (fixture, transit)
+}
+
+const DISK: &str = "projects/sample-project/zones/east-a/disks/disk";
+const COMPUTE_AGENT: &str = "agent:sample-project/compute";
+
+async fn grant_compute(fixture: &Fixture) {
+    let agent =
+        cv_iam::Principal::new(COMPUTE_AGENT.parse().unwrap(), vec![], Provenance::Native).unwrap();
+    fixture.grant(KEY, "kms.key-user", &agent, None).await;
+}
+
+#[tokio::test]
+async fn hot_path_no_openbao_calls() {
+    let (fixture, transit) = key_fixture().await;
+    grant_compute(&fixture).await;
+    let envelope = Envelope::new(fixture.kms);
+    let disk = EnvelopeResource::new(DISK, b"disk-generation").unwrap();
+    let (_, wrapped) = envelope
+        .new_dek(disk, KeyRef::Cmek { key: KEY.into() })
+        .await
+        .unwrap();
+    assert_eq!(wrapped.key_version, V1);
+    assert_eq!(transit.names("encrypt").len(), 1);
+    let before = transit.calls.lock().unwrap().len();
+    for _ in 0..64 {
+        let dek = envelope.unwrap(disk, &wrapped).await.unwrap();
+        let sealed = dek.seal(b"local data", b"disk block").unwrap();
+        assert_eq!(
+            dek.open(&sealed, b"disk block").unwrap().as_slice(),
+            b"local data"
+        );
+    }
+    assert_eq!(transit.calls.lock().unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn cache_expiry_then_disabled_version_refused() {
+    let clock = ManualClock::at(now());
+    let (fixture, transit) = key_fixture_at(clock.clone()).await;
+    grant_compute(&fixture).await;
+    let envelope = Envelope::new(fixture.kms.clone());
+    let disk = EnvelopeResource::new(DISK, b"generation").unwrap();
+    let (held, wrapped) = envelope
+        .new_dek(disk, KeyRef::Cmek { key: KEY.into() })
+        .await
+        .unwrap();
+    let kms = &fixture.kms;
+    let replacement = kms.create_version(&fixture.owner, KEY).await.unwrap();
+    kms.update_primary(&fixture.owner, KEY, &replacement.name)
+        .await
+        .unwrap();
+    kms.update_version(&fixture.owner, V1, VersionUpdate::Disabled)
+        .await
+        .unwrap();
+    clock.advance(DEK_CACHE_TTL - Duration::from_secs(1));
+    assert!(envelope.unwrap(disk, &wrapped).await.is_ok());
+    clock.advance(Duration::from_secs(1));
+    assert!(matches!(
+        envelope.unwrap(disk, &wrapped).await,
+        Err(ApiError::FailedPrecondition(_))
+    ));
+    assert!(transit.names("decrypt").is_empty());
+    assert!(held.seal(b"running workload", b"").is_ok());
+
+    kms.update_version(&fixture.owner, V1, VersionUpdate::Enabled)
+        .await
+        .unwrap();
+    let cold = envelope.unwrap(disk, &wrapped).await.unwrap();
+    assert!(cold.expose_secret() == held.expose_secret());
+    assert_eq!(
+        transit.names("decrypt"),
+        vec![transit.names("encrypt")[0].clone()]
+    );
+
+    let scheduled = kms
+        .destroy_version(&fixture.owner, V1, clock.wall_time())
+        .await
+        .unwrap();
+    clock.advance(DEK_CACHE_TTL);
+    assert!(matches!(
+        envelope.unwrap(disk, &wrapped).await,
+        Err(ApiError::FailedPrecondition(_))
+    ));
+    let until = UNIX_EPOCH + Duration::from_secs(scheduled.restore_until.unwrap());
+    clock.advance(until.duration_since(clock.wall_time()).unwrap() + Duration::from_secs(61));
+    assert_eq!(
+        kms.get_version(&fixture.owner, V1).await.unwrap().state,
+        VersionState::Destroyed
+    );
+    assert!(matches!(
+        envelope.unwrap(disk, &wrapped).await,
+        Err(ApiError::FailedPrecondition(_))
+    ));
+    kms.sweep_once(clock.wall_time()).await.unwrap();
+    assert!(matches!(
+        envelope.unwrap(disk, &wrapped).await,
+        Err(ApiError::FailedPrecondition(_))
+    ));
+    assert_eq!(transit.names("decrypt").len(), 1);
+}
+
+#[tokio::test]
+async fn cached_dek_checks_binding_and_service_agent_grant() {
+    let (fixture, transit) = key_fixture().await;
+    grant_compute(&fixture).await;
+    let envelope = Envelope::new(fixture.kms);
+    let disk = EnvelopeResource::new(DISK, b"generation").unwrap();
+    let other_incarnation = EnvelopeResource::new(DISK, b"other-generation").unwrap();
+    let (_, wrapped) = envelope
+        .new_dek(disk, KeyRef::Cmek { key: KEY.into() })
+        .await
+        .unwrap();
+    assert!(matches!(
+        envelope.unwrap(other_incarnation, &wrapped).await,
+        Err(ApiError::InvalidArgument(_))
+    ));
+    assert_eq!(transit.names("decrypt").len(), 1);
+    let mut policy = fixture.iam.get_iam_policy(KEY).await.unwrap();
+    policy.bindings.clear();
+    fixture.iam.set_iam_policy(KEY, policy).await.unwrap();
+    assert!(matches!(
+        envelope.unwrap(disk, &wrapped).await,
+        Err(ApiError::InvalidArgument(_))
+    ));
+    assert_eq!(transit.names("decrypt").len(), 1);
+}
+
+#[tokio::test]
+async fn platform_key_created_lazily_once() {
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    let transit = Arc::new(MockTransit {
+        platform_generate_gate: Some(gate.clone()),
+        ..Default::default()
+    });
+    let fixture = Fixture::new(transit.clone(), ManualClock::at(now())).await;
+    let second_replica =
+        cv_kms::Kms::new(fixture.store.clone(), fixture.iam.clone(), transit.clone());
+    let envelopes = [Envelope::new(fixture.kms), Envelope::new(second_replica)];
+    assert!(transit.calls.lock().unwrap().is_empty());
+    let disk = EnvelopeResource::new(DISK, b"generation").unwrap();
+    let select = || KeyRef::PlatformManaged {
+        project: PROJECT.into(),
+    };
+    let (first, second, ()) = tokio::join!(
+        envelopes[0].new_dek(disk, select()),
+        envelopes[1].new_dek(disk, select()),
+        async {
+            gate.wait().await;
+        },
+    );
+    let (first_dek, first) = first.unwrap();
+    let (_, second) = second.unwrap();
+    assert_eq!(first.key_version, second.key_version);
+    assert_ne!(first.ciphertext, second.ciphertext);
+    assert_eq!(transit.names("generate"), ["cv-pm-sample-project"]);
+    assert_eq!(transit.names("exists"), ["cv-pm-sample-project"]);
+    let cold = envelopes[1].unwrap(disk, &first).await.unwrap();
+    assert!(cold.expose_secret() == first_dek.expose_secret());
 }
 
 struct Verifier;

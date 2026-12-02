@@ -117,8 +117,17 @@ async fn serve(
     args: &Args,
 ) -> Result<(), Box<dyn Error>> {
     let repo = Arc::new(IamRepo::from_shared(store.clone()));
+    let kms = kms.map(|backend| {
+        cv_kms::Kms::new(store.clone(), repo.clone(), backend.transit)
+            .with_clock_skew_allowance(backend.clock_skew_allowance)
+    });
     let secrets = secrets
-        .map(|settings| settings.connect(store.clone()))
+        .map(|settings| {
+            let kms = kms.clone().ok_or(config::ConfigError::Invalid(
+                "Secrets requires KMS Transit configuration",
+            ))?;
+            settings.connect(store.clone(), cv_kms::Envelope::new(kms))
+        })
         .transpose()?;
     if args.init_admin {
         let mut stdout = io::stdout();
@@ -138,10 +147,6 @@ async fn serve(
         )
         .await?;
     }
-    let kms = kms.map(|backend| {
-        cv_kms::Kms::new(store.clone(), repo.clone(), backend.transit)
-            .with_clock_skew_allowance(backend.clock_skew_allowance)
-    });
     let kms_worker = kms
         .clone()
         .map(|worker| tokio::spawn(async move { worker.run_worker().await }));

@@ -20,7 +20,10 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cv_api::ApiError;
 use cv_bao::{test_support, BaoClient};
-use cv_kms::{Algorithm, BaoTransit, CreateKey, Labels, Purpose, VersionState, VersionUpdate};
+use cv_kms::{
+    Algorithm, BaoTransit, CreateKey, Envelope, EnvelopeResource, KeyRef, Labels, Purpose,
+    VersionState, VersionUpdate, DEK_CACHE_TTL,
+};
 use cv_meta::ManualClock;
 use secrecy::ExposeSecret;
 use serde_json::{json, Value};
@@ -128,6 +131,10 @@ async fn mock_crypto(
 }
 
 async fn openbao() -> (Fixture, BaoClient, String) {
+    openbao_with_clock(ManualClock::new()).await
+}
+
+async fn openbao_with_clock(clock: ManualClock) -> (Fixture, BaoClient, String) {
     let addr = std::env::var("BAO_ADDR")
         .expect("set BAO_ADDR for the disposable server")
         .parse()
@@ -138,7 +145,7 @@ async fn openbao() -> (Fixture, BaoClient, String) {
     test_support::enable_transit(&client, &mount).await.unwrap();
     let fixture = Fixture::new(
         Arc::new(BaoTransit::new(client.clone(), client.clone(), mount.clone()).unwrap()),
-        ManualClock::new(),
+        clock,
     )
     .await;
     fixture
@@ -147,6 +154,73 @@ async fn openbao() -> (Fixture, BaoClient, String) {
         .await
         .unwrap();
     (fixture, client, mount)
+}
+
+#[tokio::test]
+#[ignore = "requires the disposable OpenBao dev server"]
+async fn real_envelope_cold_unwrap_and_platform_key_reuse() {
+    let clock = ManualClock::new();
+    let (fixture, client, mount) = openbao_with_clock(clock.clone()).await;
+    let kms = &fixture.kms;
+    let owner = &fixture.owner;
+    kms.create_key(owner, KEY, symmetric(), SystemTime::now())
+        .await
+        .unwrap();
+    let agent = cv_iam::Principal::new(
+        "agent:sample-project/compute".parse().unwrap(),
+        vec![],
+        cv_iam::Provenance::Native,
+    )
+    .unwrap();
+    fixture.grant(KEY, "kms.key-user", &agent, None).await;
+
+    let writer = Envelope::new(kms.clone());
+    let reader = Envelope::new(kms.clone());
+    let resource = EnvelopeResource::new(
+        "projects/sample-project/zones/east-a/disks/disk",
+        b"test incarnation",
+    )
+    .unwrap();
+    let (dek, wrapped) = writer
+        .new_dek(resource, KeyRef::Cmek { key: KEY.into() })
+        .await
+        .unwrap();
+    assert_eq!(wrapped.key_version, V1);
+    let ciphertext = dek.seal(b"local data", b"block").unwrap();
+    let cold = reader.unwrap(resource, &wrapped).await.unwrap();
+    assert_eq!(
+        cold.open(&ciphertext, b"block").unwrap().as_slice(),
+        b"local data"
+    );
+    kms.update_version(owner, V1, VersionUpdate::Disabled)
+        .await
+        .unwrap();
+    assert!(reader.unwrap(resource, &wrapped).await.is_ok());
+    clock.advance(DEK_CACHE_TTL);
+    assert!(matches!(
+        reader.unwrap(resource, &wrapped).await,
+        Err(ApiError::FailedPrecondition(_))
+    ));
+
+    let platform = || KeyRef::PlatformManaged {
+        project: PROJECT.into(),
+    };
+    let (first, second) = tokio::join!(
+        writer.new_dek(resource, platform()),
+        reader.new_dek(resource, platform())
+    );
+    let (first_dek, first) = first.unwrap();
+    let (_, second) = second.unwrap();
+    assert_eq!(first.key_version, second.key_version);
+    let reopened = reader.unwrap(resource, &first).await.unwrap();
+    assert!(first_dek.expose_secret() == reopened.expose_secret());
+    let backing = client
+        .transit(&mount)
+        .unwrap()
+        .read_key("cv-pm-sample-project")
+        .await
+        .unwrap();
+    assert_eq!(backing.latest_version, 1);
 }
 
 #[tokio::test]
