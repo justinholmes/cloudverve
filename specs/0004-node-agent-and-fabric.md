@@ -50,10 +50,10 @@ Inventory values come from the host's own interfaces (`/proc`, `/sys`, component
 ## Fabric
 
 - The fabric is gRPC over TLS from `cv-tls` (TLS 1.3, hybrid post-quantum key exchange, session resumption disabled, mutual authentication with the node CA).
-- **Agent → control plane.** Register, request lease renewal, publish inventory and report events. Event reports cannot modify registry fields.
+- **Agent → control plane.** Register, request lease renewal, publish inventory and report events. Event reports cannot modify registry fields. Workload milestones define additional methods and their service credential requirements. [M5 workload identity](0005-tenant-networking.md#metadata-and-dns)
 - **Control plane → agent.** Later milestones define commands for the host's roles. M4 defines the service, authentication, timeouts, a `Ping` call and a `Describe` call (node ID, version, roles, uptime).
 - On every control-plane call to an agent, verify the caller's current operator-assigned `control` role, the authenticated credential's authority to issue the method and the target's eligibility to execute it. Deny the call if authorization cannot be established. Role removal applies to calls on already-open connections. Protect command private keys and their issuance and renewal credentials from other services on co-located hosts. Credentials issued to other services on the same node carry no command authority.
-- Requests carry a deadline. Mutating commands carry an idempotency key scoped to the authenticated caller, target and method. Record the key and arguments before executing. Reject key reuse with different arguments, coalesce identical requests in progress and return the recorded result for completed requests. Reconcile uncertain outcomes across agent restarts before repeating a side effect.
+- Requests carry a deadline. Mutating commands carry an idempotency key scoped to the authenticated caller, target and method. Record the key and arguments before executing. Reject key reuse with different arguments, coalesce identical requests in progress and return the recorded result for completed requests that pass applicable workload revision checks. Reconcile uncertain outcomes across agent restarts before repeating a side effect.
 - Limit each RPC message to 4 MiB.
 
 ## Agent restarts and upgrades
