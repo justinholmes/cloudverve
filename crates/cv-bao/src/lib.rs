@@ -64,9 +64,20 @@ impl BaoClient {
             return Err(BaoError::Configuration("expected an HTTPS API address"));
         }
 
-        let builder = Transport::builder(cfg.timeout)
-            .https_only(true)
-            .tls_backend_preconfigured(auth::tls_config(&cfg.ca_pem, &cfg.auth)?);
+        let roots = cv_tls::load_roots(&cfg.ca_pem)
+            .map_err(|_| BaoError::Configuration("invalid CA certificate"))?;
+        let tls = cv_tls::client_config(
+            roots,
+            match &cfg.auth {
+                AuthMethod::Cert { cert, key } => Some(
+                    cv_tls::load_cert_resolver(cert, key)
+                        .map_err(|_| BaoError::Configuration("invalid client TLS identity"))?,
+                ),
+                AuthMethod::CertResolver(resolver) => Some(Arc::clone(resolver)),
+                _ => None,
+            },
+        );
+        let builder = Transport::builder(cfg.timeout, tls).https_only(true);
         let transport = Transport::new(
             cfg.addr,
             builder,
@@ -191,8 +202,9 @@ struct Transport {
 }
 
 impl Transport {
-    fn builder(timeout: Duration) -> reqwest::ClientBuilder {
+    fn builder(timeout: Duration, tls: Arc<rustls::ClientConfig>) -> reqwest::ClientBuilder {
         reqwest::Client::builder()
+            .tls_backend_preconfigured(Arc::unwrap_or_clone(tls))
             .timeout(timeout)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())

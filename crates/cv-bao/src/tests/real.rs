@@ -351,7 +351,8 @@ async fn real_kv_versions_destroy() {
 #[ignore = "requires the disposable OpenBao dev server"]
 async fn real_pki_sign_csr() {
     use rustls::{
-        pki_types::{pem::PemObject, CertificateDer},
+        crypto::aws_lc_rs,
+        pki_types::{pem::PemObject, CertificateDer, PrivatePkcs8KeyDer},
         sign::CertifiedKey,
     };
 

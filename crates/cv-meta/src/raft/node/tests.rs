@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     fs,
     future::{ready, Ready},
-    io,
+    io::{self, Write},
     path::Path,
     sync::Arc,
     task::{Context, Poll},
@@ -115,7 +115,16 @@ impl Certificates {
         let key = root.join(format!("{name}.key"));
         fs::write(&cert, certificate.pem())
             .unwrap_or_else(|error| panic!("{name}, write certificate: {error:?}"));
-        fs::write(&key, key_pair.serialize_pem())
+        let mut key_file = fs::OpenOptions::new();
+        key_file.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            key_file.mode(0o600);
+        }
+        key_file
+            .open(&key)
+            .and_then(|mut file| file.write_all(key_pair.serialize_pem().as_bytes()))
             .unwrap_or_else(|error| panic!("{name}, write key: {error:?}"));
         TlsPaths {
             ca: self.ca.clone(),

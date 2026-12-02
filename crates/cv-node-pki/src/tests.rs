@@ -13,10 +13,7 @@ use rcgen::{
     BasicConstraints, CertificateParams, CertificateSigningRequestParams, DnType,
     ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType,
 };
-use rustls::{
-    crypto::aws_lc_rs, pki_types::CertificateDer, server::Acceptor, version::TLS13, ClientConfig,
-    ClientConnection, RootCertStore,
-};
+use rustls::{pki_types::CertificateDer, server::Acceptor, ClientConnection, RootCertStore};
 use tempfile::TempDir;
 use time::OffsetDateTime;
 
@@ -279,12 +276,8 @@ fn resolve_client(resolver: &dyn ResolvesClientCert) -> Option<Arc<CertifiedKey>
 
 fn resolve_server(resolver: &dyn ResolvesServerCert) -> Option<Arc<CertifiedKey>> {
     // Let rustls parse a real ClientHello without opening any sockets.
-    let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-        .with_protocol_versions(&[&TLS13])
-        .unwrap()
-        .with_root_certificates(RootCertStore::empty())
-        .with_no_client_auth();
-    let mut client = ClientConnection::new(Arc::new(config), NODE.try_into().unwrap()).unwrap();
+    let config = cv_tls::client_config(RootCertStore::empty(), None);
+    let mut client = ClientConnection::new(config, NODE.try_into().unwrap()).unwrap();
     let mut hello = Vec::new();
     client.write_tls(&mut hello).unwrap();
     let mut acceptor = Acceptor::default();

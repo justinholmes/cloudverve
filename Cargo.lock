@@ -519,6 +519,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
+ "cv-tls",
  "rcgen",
  "reqwest",
  "rustls",
@@ -555,6 +556,7 @@ dependencies = [
  "cv-config",
  "cv-iam",
  "cv-meta",
+ "cv-tls",
  "cv-token",
  "rcgen",
  "rustix",
@@ -602,6 +604,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "cv-config",
+ "cv-tls",
  "futures",
  "h2",
  "hyper-util",
@@ -630,6 +633,7 @@ dependencies = [
  "arc-swap",
  "aws-lc-rs",
  "cv-bao",
+ "cv-tls",
  "rcgen",
  "rustix",
  "rustls",
@@ -653,6 +657,19 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "cv-tls"
+version = "0.1.0"
+dependencies = [
+ "rcgen",
+ "rustix",
+ "rustls",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]

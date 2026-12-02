@@ -1,19 +1,8 @@
-use std::{
-    future::Future,
-    io,
-    net::SocketAddr,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{future::Future, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{serve::Listener, Router};
-use rustls::{
-    crypto::{aws_lc_rs, CryptoProvider},
-    pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
-    version::TLS13,
-    ServerConfig,
-};
+use cv_tls::{load_cert_resolver, server_config, ClientAuth};
+use rustls::ServerConfig;
 use serde::{Deserialize, Serialize};
 use tokio::{net::TcpListener, task::JoinSet, time::timeout};
 use tokio_rustls::{server::TlsStream, TlsAcceptor};
@@ -99,62 +88,11 @@ where
         .await
 }
 
-pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
-    let mut provider = aws_lc_rs::default_provider();
-    provider.kx_groups = vec![
-        aws_lc_rs::kx_group::X25519MLKEM768,
-        aws_lc_rs::kx_group::X25519,
-    ];
-    Arc::new(provider)
-}
-
 fn tls_config(files: &TlsFiles) -> io::Result<Arc<ServerConfig>> {
-    let certs = CertificateDer::pem_file_iter(&files.cert)
-        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-        .map_err(io::Error::other)?;
-    let key = private_key(&files.key)?;
-    let mut config = ServerConfig::builder_with_provider(crypto_provider())
-        .with_protocol_versions(&[&TLS13])
-        .map_err(io::Error::other)?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(io::Error::other)?;
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(Arc::new(config))
-}
-
-#[cfg(unix)]
-fn private_key(path: &Path) -> io::Result<PrivateKeyDer<'static>> {
-    use rustix::{
-        fs::{open, Mode, OFlags},
-        process::geteuid,
-    };
-    use std::{fs::File, os::unix::fs::MetadataExt};
-
-    let file = File::from(open(
-        path,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-        Mode::empty(),
-    )?);
-    let metadata = file.metadata()?;
-    if !metadata.is_file()
-        || !matches!(metadata.uid(), 0) && metadata.uid() != geteuid().as_raw()
-        || metadata.mode() & 0o077 != 0
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "TLS key must be an owner-only regular file",
-        ));
-    }
-    PrivateKeyDer::from_pem_reader(io::BufReader::new(file)).map_err(io::Error::other)
-}
-
-#[cfg(not(unix))]
-fn private_key(_path: &Path) -> io::Result<PrivateKeyDer<'static>> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "TLS key permission checks require Unix",
-    ))
+    let resolver = load_cert_resolver(&files.cert, &files.key)?;
+    let mut config = server_config(resolver, ClientAuth::None).map_err(io::Error::other)?;
+    Arc::make_mut(&mut config).alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(config)
 }
 
 type Accepted<I, A> = (TlsStream<I>, A);

@@ -14,6 +14,7 @@ cv-api = { path = "../cv-api", features = ["iam"] }
 cv-config = { path = "../cv-config" }
 cv-iam = { path = "../cv-iam" }
 cv-meta = { path = "../cv-meta" }
+cv-tls = { path = "../cv-tls" }
 cv-token = { path = "../cv-token" }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 serde = { version = "1", features = ["derive"] }

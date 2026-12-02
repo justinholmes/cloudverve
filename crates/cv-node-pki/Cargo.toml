@@ -25,6 +25,7 @@ rustix = { version = "1", features = ["fs"] }
 tempfile = "3"
 
 [dev-dependencies]
+cv-tls = { path = "../cv-tls" }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 time = "0.3"
 tokio = { version = "1", features = ["macros", "test-util"] }

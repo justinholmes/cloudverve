@@ -17,11 +17,9 @@ use axum::{
     serve::Listener,
     Json, Router,
 };
+use cv_tls::{client_config, load_cert_resolver, server_config, ClientAuth};
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
-use rustls::{
-    crypto::aws_lc_rs, pki_types::PrivatePkcs8KeyDer, server::WebPkiClientVerifier, version::TLS13,
-    RootCertStore, ServerConfig,
-};
+use rustls::RootCertStore;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::{
@@ -59,9 +57,10 @@ impl Drop for Mock {
 }
 
 fn test_client(addr: Url, method: AuthMethod) -> BaoClient {
+    let tls = client_config(RootCertStore::empty(), None);
     let transport = Transport::new(
         addr,
-        Transport::builder(Duration::from_secs(5)),
+        Transport::builder(Duration::from_secs(5), tls),
         DEFAULT_MAX_RESPONSE_BYTES,
     )
     .unwrap();
@@ -129,7 +128,7 @@ impl Listener for TlsListener {
 }
 
 impl TestTls {
-    async fn new() -> Self {
+    async fn new(require_client_cert: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut ca_params = CertificateParams::default();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -154,32 +153,23 @@ impl TestTls {
         );
         private_file(&dir.path().join("wrapped"), b"mock-wrapping-value\n");
 
-        let mut provider = aws_lc_rs::default_provider();
-        provider.kx_groups = vec![
-            aws_lc_rs::kx_group::X25519MLKEM768,
-            aws_lc_rs::kx_group::X25519,
-        ];
-        let provider = Arc::new(provider);
+        let server_cert_file = dir.path().join("server.pem");
+        let server_key_file = dir.path().join("server-key.pem");
+        fs::write(&server_cert_file, server_cert.pem()).unwrap();
+        private_file(&server_key_file, server_key.serialize_pem().as_bytes());
+        let resolver = load_cert_resolver(&server_cert_file, &server_key_file).unwrap();
         let mut roots = RootCertStore::empty();
         roots.add(ca_cert.der().clone()).unwrap();
-        let verifier =
-            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
-                .allow_unauthenticated()
-                .build()
-                .unwrap();
-        let config = ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&TLS13])
-            .unwrap()
-            .with_client_cert_verifier(verifier)
-            .with_single_cert(
-                vec![server_cert.der().clone()],
-                PrivatePkcs8KeyDer::from(server_key.serialize_der()).into(),
-            )
-            .unwrap();
+        let client_auth = if require_client_cert {
+            ClientAuth::Required(roots)
+        } else {
+            ClientAuth::None
+        };
+        let config = server_config(resolver, client_auth).unwrap();
         let cert_connections = Arc::new(AtomicUsize::new(0));
         let listener = TlsListener {
             tcp: mock_tcp().await,
-            acceptor: TlsAcceptor::from(Arc::new(config)),
+            acceptor: TlsAcceptor::from(config),
             cert_connections: Arc::clone(&cert_connections),
         };
 
@@ -268,8 +258,8 @@ fn key_metadata() -> Json<Value> {
 #[cfg(unix)]
 #[tokio::test]
 async fn approle_login_then_cert_login() {
-    let tls = TestTls::new().await;
-    let cert_connections = Arc::clone(&tls.cert_connections);
+    let cert_tls = TestTls::new(true).await;
+    let cert_connections = Arc::clone(&cert_tls.cert_connections);
     let app_logins = Arc::new(AtomicUsize::new(0));
     let app_logins_on_server = Arc::clone(&app_logins);
     let router = Router::new().fallback(move |headers: axum::http::HeaderMap, request: Request| {
@@ -322,7 +312,7 @@ async fn approle_login_then_cert_login() {
             }
         }
     });
-    let (dir, server) = tls.serve(router);
+    let (dir, server) = TestTls::new(false).await.serve(router.clone());
     let client = tls_client(
         &server,
         dir.path(),
@@ -331,6 +321,7 @@ async fn approle_login_then_cert_login() {
     client.login().await.unwrap();
     client.login().await.unwrap();
     assert_eq!(app_logins.load(Ordering::SeqCst), 1);
+    let (dir, server) = cert_tls.serve(router);
     let cert_client = tls_client(&server, dir.path(), cert_method(dir.path()));
     cert_client.login().await.unwrap();
 }
@@ -338,12 +329,7 @@ async fn approle_login_then_cert_login() {
 #[cfg(unix)]
 #[tokio::test]
 async fn custom_auth_mounts_with_client_cert_resolver() {
-    use rustls::{
-        pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
-        sign::{CertifiedKey, SingleCertAndKey},
-    };
-
-    let tls = TestTls::new().await;
+    let tls = TestTls::new(true).await;
     let cert_connections = Arc::clone(&tls.cert_connections);
     let router = Router::new().fallback(move |request: Request| {
         let cert_connections = Arc::clone(&cert_connections);
@@ -367,12 +353,11 @@ async fn custom_auth_mounts_with_client_cert_resolver() {
             }
         }
     });
-    let (dir, server) = tls.serve(router);
-    let connect = |auth, mount| {
+    let connect = |server: &Mock, dir: &Path, auth, mount: &str| {
         BaoClient::new_with_auth_mount(
             BaoConfig {
                 addr: server.addr.clone(),
-                ca_pem: dir.path().join("ca.pem"),
+                ca_pem: dir.join("ca.pem"),
                 timeout: Duration::from_secs(5),
                 auth,
                 max_response_bytes: None,
@@ -381,19 +366,32 @@ async fn custom_auth_mounts_with_client_cert_resolver() {
         )
         .unwrap()
     };
-    connect(approle_method(dir.path(), None), "fabric/bootstrap")
-        .login()
-        .await
-        .unwrap();
+    let (dir, server) = TestTls::new(false).await.serve(router.clone());
+    connect(
+        &server,
+        dir.path(),
+        approle_method(dir.path(), None),
+        "fabric/bootstrap",
+    )
+    .login()
+    .await
+    .unwrap();
 
-    let chain = vec![CertificateDer::from_pem_file(dir.path().join("client.pem")).unwrap()];
-    let der = PrivateKeyDer::from_pem_file(dir.path().join("client-key.pem")).unwrap();
-    let identity = CertifiedKey::from_der(chain, der, &aws_lc_rs::default_provider()).unwrap();
-    let resolver = Arc::new(SingleCertAndKey::from(identity));
-    connect(AuthMethod::CertResolver(resolver), "fabric/cert")
-        .login()
-        .await
-        .unwrap();
+    let (dir, server) = tls.serve(router);
+    let resolver = load_cert_resolver(
+        &dir.path().join("client.pem"),
+        &dir.path().join("client-key.pem"),
+    )
+    .unwrap();
+    connect(
+        &server,
+        dir.path(),
+        AuthMethod::CertResolver(resolver),
+        "fabric/cert",
+    )
+    .login()
+    .await
+    .unwrap();
 }
 
 #[cfg(unix)]
@@ -405,7 +403,7 @@ async fn wrong_creation_path_rejected() {
         assert_eq!(request.headers()[TOKEN_HEADER], "mock-wrapping-value");
         Json(json!({"data": {"creation_path": "auth/approle/role/other/secret-id"}}))
     });
-    let (dir, server) = TestTls::new().await.serve(router);
+    let (dir, server) = TestTls::new(false).await.serve(router);
     let client = tls_client(&server, dir.path(), approle_method(dir.path(), None));
     assert_eq!(client.login().await, Err(BaoError::UnexpectedWrappingPath));
 }
@@ -435,7 +433,7 @@ async fn reusable_secret_id_rejected() {
             _ => panic!("unexpected request path"),
         }
     });
-    let (dir, server) = TestTls::new().await.serve(router);
+    let (dir, server) = TestTls::new(false).await.serve(router);
     for token in [None, Some("mock-denied-token")] {
         let client = tls_client(&server, dir.path(), approle_method(dir.path(), token));
         let error = client.login().await.unwrap_err();
@@ -462,7 +460,7 @@ async fn token_renewed_at_two_thirds() {
             }
         }
     });
-    let (dir, server) = TestTls::new().await.serve(router);
+    let (dir, server) = TestTls::new(true).await.serve(router);
     let client = tls_client(&server, dir.path(), cert_method(dir.path()));
     let started = Instant::now();
     client.login().await.unwrap();
@@ -516,7 +514,7 @@ async fn token_expiry_relogin_retries_reads_only() {
             }
         }
     });
-    let (dir, server) = TestTls::new().await.serve(router);
+    let (dir, server) = TestTls::new(true).await.serve(router);
     let client = tls_client(&server, dir.path(), cert_method(dir.path()));
     let transit = client.transit("transit").unwrap();
 
@@ -582,7 +580,7 @@ async fn cancelled_refresh_then_concurrent_get_relogins() {
             }
         }
     });
-    let (dir, server) = TestTls::new().await.serve(router);
+    let (dir, server) = TestTls::new(true).await.serve(router);
     let client = tls_client(&server, dir.path(), cert_method(dir.path()));
     client.login().await.unwrap();
     let first = tokio::spawn({
