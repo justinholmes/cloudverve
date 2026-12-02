@@ -4,7 +4,7 @@ use cv_iam::{Member, Provenance};
 
 use super::*;
 
-const KEY_USER_PERMISSIONS: &[&str] = &["kms:keys.encrypt", "kms:keys.decrypt"];
+const KEY_USER_ROLE: &str = "kms.key-user";
 
 pub struct CmekResolver {
     kms: Kms,
@@ -31,22 +31,14 @@ impl CmekResolver {
             return Err(invalid("CMEK requires a service agent"));
         }
         let target = resource(key, ResourceKind::Key)?;
-        let (grants, fences) = self
+        let (granted, fences) = self
             .kms
             .iam
-            .authorize(
-                service_agent,
-                target,
-                KEY_USER_PERMISSIONS,
-                AuthorizationContext::None,
-            )
+            .authorize_direct_role(service_agent, target, KEY_USER_ROLE)
             .await?;
-        if !KEY_USER_PERMISSIONS
-            .iter()
-            .all(|permission| grants.contains(*permission))
-        {
+        if !granted {
             return Err(invalid(&format!(
-                "{} requires kms.key-user on {key}",
+                "{} requires {KEY_USER_ROLE} on {key}",
                 service_agent.member()
             )));
         }

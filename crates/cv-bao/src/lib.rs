@@ -7,6 +7,7 @@ mod auth;
 mod error;
 pub mod kv;
 pub mod pki;
+mod secret_http;
 pub mod transit;
 
 pub use auth::AuthMethod;
@@ -83,10 +84,10 @@ impl BaoClient {
                 _ => None,
             },
         );
-        let builder = Transport::builder(cfg.timeout, tls).https_only(true);
         let transport = Transport::new(
             cfg.addr,
-            builder,
+            cfg.timeout,
+            tls,
             cfg.max_response_bytes.unwrap_or(DEFAULT_MAX_RESPONSE_BYTES),
         )?;
         transport.url(std::iter::once("auth").chain(mount.split('/')))?;
@@ -148,15 +149,22 @@ impl Mount<'_> {
     }
 
     async fn write<T: DeserializeOwned>(&self, path: &[&str], body: &impl Serialize) -> Result<T> {
-        let body = self
-            .request(
-                Method::POST,
-                append(self.url.clone(), path.iter().copied())?,
-                Some(encode(body)?),
-                StatusHandling::Standard,
-            )
-            .await?;
-        data(&body)
+        data(&self.post(path, body, StatusHandling::Standard).await?)
+    }
+
+    async fn post(
+        &self,
+        path: &[&str],
+        body: &impl Serialize,
+        handling: StatusHandling,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        self.request(
+            Method::POST,
+            append(self.url.clone(), path.iter().copied())?,
+            Some(encode(body)?),
+            handling,
+        )
+        .await
     }
 
     async fn update(&self, path: &[&str], body: &impl Serialize) -> Result<()> {
@@ -213,26 +221,32 @@ impl Mount<'_> {
 struct Transport {
     addr: Url,
     http: reqwest::Client,
+    tls: Arc<rustls::ClientConfig>,
+    timeout: Duration,
     max_response_bytes: usize,
 }
 
 impl Transport {
-    fn builder(timeout: Duration, tls: Arc<rustls::ClientConfig>) -> reqwest::ClientBuilder {
-        reqwest::Client::builder()
-            .tls_backend_preconfigured(Arc::unwrap_or_clone(tls))
+    fn new(
+        addr: Url,
+        timeout: Duration,
+        tls: Arc<rustls::ClientConfig>,
+        max_response_bytes: usize,
+    ) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .tls_backend_preconfigured((*tls).clone())
+            .https_only(addr.scheme() == "https")
             .timeout(timeout)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
-    }
-
-    fn new(addr: Url, builder: reqwest::ClientBuilder, max_response_bytes: usize) -> Result<Self> {
-        let http = builder
             .build()
             .map_err(|_| BaoError::Configuration("unable to build HTTP client"))?;
         Ok(Self {
             addr,
             http,
+            tls,
+            timeout,
             max_response_bytes,
         })
     }
@@ -249,13 +263,54 @@ impl Transport {
         body: Option<Bytes>,
         status_handling: StatusHandling,
     ) -> std::result::Result<Zeroizing<Vec<u8>>, Rejection> {
+        let token = token
+            .map(|token| {
+                let storage = Zeroizing::new(token.expose_secret().as_bytes().to_vec());
+                let mut header = HeaderValue::from_maybe_shared(Bytes::from_owner(storage))
+                    .map_err(|_| BaoError::Decode)?;
+                header.set_sensitive(true);
+                Ok::<_, BaoError>(header)
+            })
+            .transpose()?;
+        let (status, body) = if status_handling.secret_body() {
+            tokio::time::timeout(
+                self.timeout,
+                secret_http::request(
+                    &method,
+                    &url,
+                    token.as_ref(),
+                    body.as_deref(),
+                    &self.tls,
+                    self.max_response_bytes,
+                ),
+            )
+            .await
+            .map_err(|_| BaoError::Timeout)??
+        } else {
+            self.request_buffered(method, url, token, body).await?
+        };
+        // OpenBao includes per-item results in partially failed batch responses.
+        if status.is_success()
+            || (status_handling.is_batch()
+                && status == StatusCode::BAD_REQUEST
+                && has_batch_results(&body))
+        {
+            Ok(body)
+        } else {
+            Err(Rejection::from_response(status, &body, status_handling))
+        }
+    }
+
+    async fn request_buffered(
+        &self,
+        method: Method,
+        url: Url,
+        token: Option<HeaderValue>,
+        body: Option<Bytes>,
+    ) -> Result<(StatusCode, Zeroizing<Vec<u8>>)> {
         let mut request = self.http.request(method, url);
         if let Some(token) = token {
-            let storage = Zeroizing::new(token.expose_secret().as_bytes().to_vec());
-            let mut header = HeaderValue::from_maybe_shared(Bytes::from_owner(storage))
-                .map_err(|_| BaoError::Decode)?;
-            header.set_sensitive(true);
-            request = request.header(TOKEN_HEADER, header);
+            request = request.header(TOKEN_HEADER, token);
         }
         if let Some(body) = body {
             request = request.header(CONTENT_TYPE, "application/json").body(body);
@@ -277,17 +332,7 @@ impl Transport {
         while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
             buffer.append(&chunk)?;
         }
-        let body = buffer.bytes;
-        // OpenBao includes per-item results in partially failed batch responses.
-        if status.is_success()
-            || (status_handling == StatusHandling::TransitBatch
-                && status == StatusCode::BAD_REQUEST
-                && has_batch_results(&body))
-        {
-            Ok(body)
-        } else {
-            Err(Rejection::from_response(status, &body, status_handling))
-        }
+        Ok((status, buffer.bytes))
     }
 }
 
@@ -422,7 +467,8 @@ pub mod test_support {
         let tls = cv_tls::client_config(rustls::RootCertStore::empty(), None);
         let transport = Transport::new(
             addr,
-            Transport::builder(Duration::from_secs(5), tls),
+            Duration::from_secs(5),
+            tls,
             DEFAULT_MAX_RESPONSE_BYTES,
         )?;
         Ok(BaoClient {

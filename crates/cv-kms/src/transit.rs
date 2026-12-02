@@ -8,7 +8,9 @@ use cv_bao::{
     BaoClient, BaoError,
 };
 
-use crate::Algorithm;
+use zeroize::Zeroizing;
+
+use crate::{envelope::DEK_LEN, Algorithm};
 
 #[async_trait]
 pub trait Transit: Send + Sync {
@@ -32,6 +34,14 @@ pub trait Transit: Send + Sync {
         ciphertext: &str,
         aad: Option<&[u8]>,
     ) -> cv_bao::Result<SecretBytes>;
+    /// Decodes a wrapped DEK into a caller-owned, zeroizing allocation.
+    async fn decrypt_dek(
+        &self,
+        backing: &str,
+        ciphertext: &str,
+        aad: Option<&[u8]>,
+        output: &mut Zeroizing<[u8; DEK_LEN]>,
+    ) -> cv_bao::Result<()>;
     async fn sign(
         &self,
         backing: &str,
@@ -149,6 +159,28 @@ impl Transit for BaoTransit {
             .await?
             .pop()
             .ok_or(BaoError::Decode)?
+    }
+
+    async fn decrypt_dek(
+        &self,
+        backing: &str,
+        ciphertext: &str,
+        aad: Option<&[u8]>,
+        output: &mut Zeroizing<[u8; DEK_LEN]>,
+    ) -> cv_bao::Result<()> {
+        self.crypto()?
+            .decrypt_into(
+                backing,
+                &DecryptInput {
+                    ciphertext,
+                    options: CipherOptions {
+                        associated_data: aad,
+                        ..Default::default()
+                    },
+                },
+                output,
+            )
+            .await
     }
 
     async fn sign(

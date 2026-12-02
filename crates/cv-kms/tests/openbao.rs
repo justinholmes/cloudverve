@@ -2,7 +2,10 @@ mod support;
 
 use std::{
     net::Ipv4Addr,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, SystemTime},
 };
 
@@ -12,8 +15,9 @@ use aws_lc_rs::{
     rsa::{OaepPublicEncryptingKey, PublicEncryptingKey, OAEP_SHA256_MGF1SHA256},
 };
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Request, State},
     http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
     routing::post,
     Json, Router,
 };
@@ -130,6 +134,99 @@ async fn mock_crypto(
     Json(json!({"data": {"batch_results": [response]}}))
 }
 
+#[tokio::test]
+#[ignore = "Controller: requires loopback TCP sockets"]
+async fn hot_path_no_openbao_calls_over_bao_transit() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let router = Router::new()
+        .route("/v1/transit/keys/{name}", post(mock_generate))
+        .route("/v1/transit/{action}/{name}", post(
+            |Path((action, _)): Path<(String, String)>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers["x-vault-token"], "crypto-session");
+                let item = &body["batch_input"][0];
+                let response = match action.as_str() {
+                    "encrypt" => json!({"ciphertext": format!("vault:v1:{}", item["plaintext"].as_str().unwrap())}),
+                    "decrypt" => json!({"plaintext": item["ciphertext"].as_str().unwrap().strip_prefix("vault:v1:").unwrap()}),
+                    _ => panic!("unexpected Transit operation"),
+                };
+                Json(json!({"data": {"batch_results": [response]}}))
+            },
+        ))
+        .with_state(Calls::default())
+        .layer(middleware::from_fn({
+            let count = count.clone();
+            move |request: Request, next: Next| {
+                count.fetch_add(1, Ordering::SeqCst);
+                async move { next.run(request).await }
+            }
+        }));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client =
+        |token: &str| test_support::loopback_client(addr.parse().unwrap(), token.into()).unwrap();
+    let transit = Arc::new(
+        BaoTransit::new(
+            client("crypto-session"),
+            client("lifecycle-session"),
+            "transit".into(),
+        )
+        .unwrap(),
+    );
+    let fixture = Fixture::new(transit, ManualClock::new()).await;
+    fixture
+        .kms
+        .create_key_ring(&fixture.owner, RING, Labels::new())
+        .await
+        .unwrap();
+    fixture
+        .kms
+        .create_key(&fixture.owner, KEY, symmetric(), SystemTime::now())
+        .await
+        .unwrap();
+    grant_compute_agent(&fixture).await;
+
+    let writer = Envelope::new(fixture.kms.clone());
+    let reader = Envelope::new(fixture.kms.clone());
+    let resource = EnvelopeResource::new(
+        "projects/sample-project/zones/east-a/disks/disk",
+        b"incarnation",
+    )
+    .unwrap();
+    let (dek, wrapped) = writer
+        .new_dek(resource, KeyRef::Cmek { key: KEY.into() })
+        .await
+        .unwrap();
+    let ciphertext = dek.seal(b"test data", b"block").unwrap();
+    let cold = reader.unwrap(resource, &wrapped).await.unwrap();
+    assert_eq!(
+        cold.open(&ciphertext, b"block").unwrap().as_slice(),
+        b"test data"
+    );
+    let before = count.load(Ordering::SeqCst);
+    assert_eq!(before, 3);
+    for _ in 0..64 {
+        let cached = reader.unwrap(resource, &wrapped).await.unwrap();
+        let ciphertext = cached.seal(b"hot data", b"block").unwrap();
+        assert_eq!(
+            cached.open(&ciphertext, b"block").unwrap().as_slice(),
+            b"hot data"
+        );
+    }
+    assert_eq!(count.load(Ordering::SeqCst), before);
+    server.abort();
+}
+
+async fn grant_compute_agent(fixture: &Fixture) {
+    let agent = cv_iam::Principal::new(
+        "agent:sample-project/compute".parse().unwrap(),
+        vec![],
+        cv_iam::Provenance::Native,
+    )
+    .unwrap();
+    fixture.grant(KEY, "kms.key-user", &agent, None).await;
+}
+
 async fn openbao() -> (Fixture, BaoClient, String) {
     openbao_with_clock(ManualClock::new()).await
 }
@@ -166,13 +263,7 @@ async fn real_envelope_cold_unwrap_and_platform_key_reuse() {
     kms.create_key(owner, KEY, symmetric(), SystemTime::now())
         .await
         .unwrap();
-    let agent = cv_iam::Principal::new(
-        "agent:sample-project/compute".parse().unwrap(),
-        vec![],
-        cv_iam::Provenance::Native,
-    )
-    .unwrap();
-    fixture.grant(KEY, "kms.key-user", &agent, None).await;
+    grant_compute_agent(&fixture).await;
 
     let writer = Envelope::new(kms.clone());
     let reader = Envelope::new(kms.clone());

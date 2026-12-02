@@ -5,7 +5,6 @@ use aws_lc_rs::{
     digest::{digest, SHA256},
     rand,
 };
-use secrecy::ExposeSecret;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
@@ -22,7 +21,7 @@ const PLATFORM_KEYS: &str = "/kms/platform-keys/";
 const PLATFORM_LOCKS: &str = "/kms/platform-locks/";
 const PLATFORM_LOCK_TTL: u32 = 60;
 const PLATFORM_POLL: Duration = Duration::from_millis(25);
-const DEK_LEN: usize = 32;
+pub(super) const DEK_LEN: usize = 32;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum KeyRef {
@@ -98,23 +97,25 @@ impl Drop for DekMaterial {
 }
 
 impl DekHandle {
-    fn new(bytes: Zeroizing<[u8; DEK_LEN]>) -> Self {
+    fn empty() -> Self {
         Self(Arc::new(DekMaterial {
-            bytes,
+            bytes: Zeroizing::new([0; DEK_LEN]),
             #[cfg(test)]
             zeroized: None,
         }))
     }
 
+    fn material_mut(&mut self) -> &mut DekMaterial {
+        Arc::get_mut(&mut self.0).expect("DEK is still being initialized")
+    }
+
     #[cfg(test)]
-    pub(super) fn with_drop_hook(
-        bytes: Zeroizing<[u8; DEK_LEN]>,
-        zeroized: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Self {
-        Self(Arc::new(DekMaterial {
-            bytes,
-            zeroized: Some(zeroized),
-        }))
+    pub(super) fn with_drop_hook(zeroized: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        let mut dek = Self::empty();
+        let material = dek.material_mut();
+        material.bytes.fill(7);
+        material.zeroized = Some(zeroized);
+        dek
     }
 
     pub fn expose_secret(&self) -> &[u8; DEK_LEN] {
@@ -210,16 +211,15 @@ impl Envelope {
             }
         };
         let aad = resource.aad(&version.0.version.name);
-        let mut bytes = Zeroizing::new([0; DEK_LEN]);
-        rand::fill(bytes.as_mut()).map_err(|_| internal())?;
+        let mut dek = DekHandle::empty();
+        rand::fill(dek.material_mut().bytes.as_mut()).map_err(|_| internal())?;
         let ciphertext =
             bao(self
                 .kms
                 .transit
-                .encrypt(&version.0.backing, bytes.as_ref(), Some(&aad)))
+                .encrypt(&version.0.backing, dek.expose_secret(), Some(&aad)))
             .await?;
         check_ciphertext(&ciphertext)?;
-        let dek = DekHandle::new(bytes);
         let wrapped = WrappedDek {
             key_version: version.0.version.name,
             ciphertext,
@@ -274,18 +274,14 @@ impl Envelope {
         };
         fences.push(version.fence());
         self.kms.commit(fences, vec![]).await?;
-        let bytes =
-            bao(self
-                .kms
-                .transit
-                .decrypt(&version.0.backing, &wrapped.ciphertext, Some(&aad)))
-            .await?;
-        let mut dek = Zeroizing::new([0; DEK_LEN]);
-        if bytes.expose_secret().len() != DEK_LEN {
-            return Err(internal());
-        }
-        dek.copy_from_slice(bytes.expose_secret());
-        let dek = DekHandle::new(dek);
+        let mut dek = DekHandle::empty();
+        bao(self.kms.transit.decrypt_dek(
+            &version.0.backing,
+            &wrapped.ciphertext,
+            Some(&aad),
+            &mut dek.material_mut().bytes,
+        ))
+        .await?;
         self.cache.insert(digest, binding, dek.clone(), started);
         Ok(dek)
     }

@@ -520,6 +520,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "cv-tls",
+ "httparse",
  "rcgen",
  "reqwest",
  "rustls",

@@ -269,7 +269,7 @@ impl Session {
                 self.transport.url(["sys", "wrapping", action])?,
                 Some(token),
                 None,
-                StatusHandling::Standard,
+                StatusHandling::Secret,
             )
             .await
             .map_err(|error| error.error)?;

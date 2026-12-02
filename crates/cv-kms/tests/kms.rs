@@ -24,6 +24,7 @@ use secrecy::ExposeSecret;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use support::*;
 
@@ -55,6 +56,23 @@ impl MockTransit {
             .filter(|(op, _)| op == verb)
             .map(|(_, key)| key.clone())
             .collect()
+    }
+
+    fn encoded_plaintext<'a>(
+        &self,
+        name: &str,
+        ciphertext: &'a str,
+        aad: Option<&[u8]>,
+    ) -> cv_bao::Result<&'a str> {
+        self.call("decrypt", name);
+        let (encoded_aad, plaintext) = ciphertext
+            .strip_prefix("vault:v1:")
+            .and_then(|value| value.split_once('.'))
+            .ok_or(BaoError::BatchItem)?;
+        if STANDARD.encode(aad.unwrap_or_default()) != encoded_aad {
+            return Err(BaoError::BatchItem);
+        }
+        Ok(plaintext)
     }
 }
 
@@ -106,18 +124,28 @@ impl Transit for MockTransit {
         ciphertext: &str,
         aad: Option<&[u8]>,
     ) -> cv_bao::Result<SecretBytes> {
-        self.call("decrypt", name);
-        let (encoded_aad, plaintext) = ciphertext
-            .strip_prefix("vault:v1:")
-            .and_then(|value| value.split_once('.'))
-            .ok_or(BaoError::BatchItem)?;
-        if STANDARD.encode(aad.unwrap_or_default()) != encoded_aad {
-            return Err(BaoError::BatchItem);
-        }
+        let plaintext = self.encoded_plaintext(name, ciphertext, aad)?;
         let decoded = STANDARD
             .decode(plaintext)
             .map_err(|_| BaoError::BatchItem)?;
         Ok(SecretBytes::new(decoded.into_boxed_slice()))
+    }
+
+    async fn decrypt_dek(
+        &self,
+        name: &str,
+        ciphertext: &str,
+        aad: Option<&[u8]>,
+        output: &mut Zeroizing<[u8; 32]>,
+    ) -> cv_bao::Result<()> {
+        let plaintext = self.encoded_plaintext(name, ciphertext, aad)?;
+        let len = STANDARD
+            .decode_slice(plaintext, output.as_mut())
+            .map_err(|_| BaoError::BatchItem)?;
+        if len != output.len() {
+            return Err(BaoError::Decode);
+        }
+        Ok(())
     }
 
     async fn sign(&self, name: &str, _: Algorithm, _: &[u8]) -> cv_bao::Result<String> {

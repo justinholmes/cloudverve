@@ -121,6 +121,35 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         Ok((grants, vec![epoch.compare()]))
     }
 
+    /// Checks an unconditional role binding to the exact principal at a valid scope.
+    /// Use this only where a service requires a direct binding to a named role.
+    pub async fn authorize_direct_role(
+        &self,
+        principal: &Principal,
+        target: ResourceName<'_>,
+        role_name: &str,
+    ) -> Result<(bool, Vec<Compare>)> {
+        let role = role(role_name).ok_or_else(|| invalid_argument("unknown role"))?;
+        let epoch = self.iam_epoch().await?;
+        let policies = self.authorization_policies(target).await?;
+        let granted = policies.policies.iter().any(|(scope, policy)| {
+            policy.version == Policy::VERSION
+                && role.scopes.iter().any(|s| s.matches(scope.kind(), false))
+                && policy.bindings.iter().any(|binding| {
+                    binding.role == role_name
+                        && binding.import_pair.is_none()
+                        && binding
+                            .members
+                            .iter()
+                            .any(|member| !member.is_wildcard() && member == principal.member())
+                })
+        });
+        let mut fences = self.live_principal_preconditions(principal).await?;
+        self.check_iam_epoch(epoch).await?;
+        fences.push(epoch.compare());
+        Ok((granted, fences))
+    }
+
     /// Authorize the VM mutation and each attached resource, pinning the grant revisions.
     /// Network grants are checked at the network's parent project.
     pub async fn authorize_vm_attachments(

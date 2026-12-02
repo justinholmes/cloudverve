@@ -4,6 +4,7 @@ use cv_kms::{
 };
 use cv_meta::ManualClock;
 use secrecy::ExposeSecret;
+use zeroize::Zeroizing;
 
 use super::*;
 
@@ -21,6 +22,24 @@ struct TransitEntry {
     key: String,
     aad: Vec<u8>,
     bytes: SecretBytes,
+}
+
+impl MemoryTransit {
+    fn with_plaintext<T>(
+        &self,
+        key: &str,
+        ciphertext: &str,
+        aad: Option<&[u8]>,
+        read: impl FnOnce(&[u8]) -> cv_bao::Result<T>,
+    ) -> cv_bao::Result<T> {
+        self.decrypts.fetch_add(1, Ordering::SeqCst);
+        let entries = self.wrapped.lock().unwrap();
+        let entry = entries.get(ciphertext).ok_or(BaoError::BatchItem)?;
+        if entry.key != key || Some(entry.aad.as_slice()) != aad {
+            return Err(BaoError::BatchItem);
+        }
+        read(entry.bytes.expose_secret())
+    }
 }
 
 #[async_trait]
@@ -54,13 +73,23 @@ impl Transit for MemoryTransit {
         ciphertext: &str,
         aad: Option<&[u8]>,
     ) -> cv_bao::Result<SecretBytes> {
-        self.decrypts.fetch_add(1, Ordering::SeqCst);
-        let entries = self.wrapped.lock().unwrap();
-        let entry = entries.get(ciphertext).ok_or(BaoError::BatchItem)?;
-        if entry.key != key || Some(entry.aad.as_slice()) != aad {
-            return Err(BaoError::BatchItem);
-        }
-        Ok(SecretBytes::new(entry.bytes.expose_secret().into()))
+        self.with_plaintext(key, ciphertext, aad, |bytes| {
+            Ok(SecretBytes::new(bytes.into()))
+        })
+    }
+
+    async fn decrypt_dek(
+        &self,
+        key: &str,
+        ciphertext: &str,
+        aad: Option<&[u8]>,
+        output: &mut Zeroizing<[u8; 32]>,
+    ) -> cv_bao::Result<()> {
+        self.with_plaintext(key, ciphertext, aad, |bytes| {
+            assert_eq!(bytes.len(), output.len());
+            output.copy_from_slice(bytes);
+            Ok(())
+        })
     }
 
     async fn exists(&self, _: &str) -> cv_bao::Result<bool> {
@@ -160,6 +189,43 @@ async fn cmek_without_service_agent_grant_rejected() {
     let (service, _, backend, transit, _) = fixture().await;
     grant_agent(&service, "kms.viewer", AGENT).await;
     grant_agent(&service, "kms.key-user", "agent:sample-project/compute").await;
+    assert_cmek_create_rejected(&service).await;
+    assert!(backend.items.lock().unwrap().is_empty());
+    assert!(transit.wrapped.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn wildcard_grant_does_not_satisfy_cmek() {
+    let (service, _, _, _, _) = fixture().await;
+    grant_agent(&service, "kms.key-user", "authenticated").await;
+    assert_cmek_create_rejected(&service).await;
+}
+
+#[tokio::test]
+async fn owner_on_unrelated_principal_does_not_satisfy_cmek() {
+    let (service, _, _, _, _) = fixture().await;
+    let scope = format!("projects/{PROJECT}");
+    let mut policy = service.iam.get_iam_policy(&scope).await.unwrap();
+    policy.bindings.push(binding("project.owner", ADMIN));
+    service.iam.set_iam_policy(&scope, policy).await.unwrap();
+    assert_cmek_create_rejected(&service).await;
+}
+
+#[tokio::test]
+async fn cmek_accepts_direct_role_at_ancestor_scope() {
+    for scope in [RING, "projects/sample-project"] {
+        let (service, _, _, _, _) = fixture().await;
+        let mut policy = service.iam.get_iam_policy(scope).await.unwrap();
+        policy.bindings.push(binding("kms.key-user", AGENT));
+        service.iam.set_iam_policy(scope, policy).await.unwrap();
+        service
+            .create(&principal(ADMIN), PROJECT, "export-key", cmek_settings())
+            .await
+            .unwrap();
+    }
+}
+
+async fn assert_cmek_create_rejected(service: &Secrets) {
     let app = router(service.clone(), Arc::new(TestVerifier));
     let response = request(
         &app,
@@ -176,8 +242,6 @@ async fn cmek_without_service_agent_grant_rejected() {
     assert!(message.contains("kms.key-user"));
     assert!(message.contains(AGENT));
     assert!(service.find_secret(NAME).await.unwrap().is_none());
-    assert!(backend.items.lock().unwrap().is_empty());
-    assert!(transit.wrapped.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

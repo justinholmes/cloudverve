@@ -121,7 +121,6 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use cv_meta::ManualClock;
-    use zeroize::Zeroizing;
 
     use super::*;
 
@@ -130,7 +129,7 @@ mod tests {
         let clock = Arc::new(ManualClock::new());
         let cache = DekCache::new(clock.clone());
         let zeroized = Arc::new(AtomicBool::new(false));
-        let dek = DekHandle::with_drop_hook(Zeroizing::new([7; 32]), zeroized.clone());
+        let dek = DekHandle::with_drop_hook(zeroized.clone());
         cache.insert([0; 32], [1; 32], dek, clock.now());
         clock.advance(DEK_CACHE_TTL - Duration::from_secs(1));
         assert!(cache.get([0; 32], [1; 32]).is_some());
