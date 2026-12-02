@@ -14,6 +14,7 @@ use url::Url;
 
 use cv_control::{
     listener::{Listen, TlsFiles},
+    network::NetworkSettings,
     service_tokens::ServiceIdentitySettings,
 };
 
@@ -108,6 +109,7 @@ pub struct Settings {
     registry: Option<crate::nodes::Settings>,
     service_identity: Option<ServiceIdentitySettings>,
     bootstrap: Option<crate::bootstrap::Settings>,
+    network: Option<NetworkSettings>,
 }
 
 impl Default for Settings {
@@ -126,6 +128,7 @@ impl Default for Settings {
             registry: None,
             service_identity: None,
             bootstrap: None,
+            network: None,
         }
     }
 }
@@ -143,6 +146,7 @@ pub struct Config {
     pub registry: Option<crate::nodes::Settings>,
     pub service_identity: Option<ServiceIdentitySettings>,
     pub bootstrap: Option<crate::bootstrap::Settings>,
+    pub network: Option<NetworkSettings>,
 }
 
 #[derive(Debug, Error)]
@@ -238,6 +242,7 @@ impl TryFrom<Settings> for Config {
             registry: settings.registry,
             service_identity: settings.service_identity,
             bootstrap: settings.bootstrap,
+            network: settings.network,
         })
     }
 }
