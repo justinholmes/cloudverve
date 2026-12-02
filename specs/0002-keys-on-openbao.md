@@ -88,6 +88,8 @@ A node that has no valid cached identity uses AppRole with its `role_id` and a s
 
 The node caches its certificate and private key on disk with mode `0600` [design], replaces the cache atomically and syncs its parent directory. Certificates are valid for 72 hours [design]. Renewal starts at 2/3 [design] of the certificate lifetime and atomically swaps the client and server certificate resolvers without restarting the node. The OpenBao address, trust CA and mount names are configured. An example endpoint is `https://openbao.example.internal`.
 
+Provision a distinct OpenBao PKI role named `meta-peer` for control-plane MetaStore processes. Restrict each role grant to its assigned node ID. Issue a leaf with the node ID as CN and exactly the DNS SANs `cloudverve-meta` and the node ID. Store its private key in an owner-only file readable by the control-plane service user. Keep the MetaStore issuance and renewal credentials scoped to that service. Command callers use `cloudverve-command` leaves from a separate command issuing CA. Scope their credential access to the command-issuing service. [Service credentials](0004-node-agent-and-fabric.md#node-identity)
+
 OpenBao session tokens are memory-only and renewal starts at 2/3 [design] of their TTL. On token expiry the client logs in again using cert auth and retries an idempotent read at most once [design]. Non-idempotent operations surface the error to the caller without automatic replay.
 
 ## Hybrid post-quantum TLS
@@ -129,3 +131,5 @@ The cold unwrap performance target on a local network is p99 [design] ≤ 3 ms [
 ## Revisions
 
 2026-12-02 — Restored Accepted status and aligned key and secret naming, cryptographic permissions and requirement provenance with the naming review.
+
+2026-12-02 — Added the service-scoped `meta-peer` PKI role and command credential requirements.

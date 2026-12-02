@@ -5,7 +5,8 @@ use tokio::{io::DuplexStream, time::timeout};
 use crate::{MetaError, MetaStore, Op, RaftStore, Revision, WatchBatch, WatchEvent};
 
 use super::{
-    bootstrap, id, local_config, put, watch_batch, Certificates, Cluster, Command, MetaConfig, WAIT,
+    id, local_config, put, wait_for_initial_leader, watch_batch, Certificates, Cluster, Command,
+    MetaConfig, WAIT,
 };
 
 async fn single_node(configure: impl FnOnce(&mut MetaConfig)) -> (TempDir, RaftStore) {
@@ -19,8 +20,8 @@ async fn single_node(configure: impl FnOnce(&mut MetaConfig)) -> (TempDir, RaftS
         })
         .await
         .unwrap();
-    bootstrap(&node.raft, &cfg).await;
-    (root, RaftStore::from_node(node, Default::default()))
+    wait_for_initial_leader(&node.raft, cfg.node_id).await;
+    (root, RaftStore::from_node(node))
 }
 
 async fn write(store: &RaftStore, key: &[u8], value: &[u8]) -> Revision {

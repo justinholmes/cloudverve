@@ -12,6 +12,516 @@ use super::*;
 use crate::raft::rpc::{Payload, ProbeRequest, ReadIndexRequest, SnapshotHeader};
 
 #[tokio::test]
+async fn node_fabric_leaf_rejected_by_metastore() {
+    let root = tempfile::tempdir().unwrap();
+    let ca = Certificates::new(root.path(), "cluster-ca");
+    let cfg = local_config(root.path(), &ca, 1);
+    let ordinary = ca.credential(root.path(), "node-1", cv_fabric::CredentialKind::Node);
+    let (_, client_tls) = tls::configs(&cfg.tls).unwrap();
+    let network = Network::new(
+        client_tls,
+        1,
+        WAIT,
+        WAIT,
+        cfg.max_rpc_message_bytes,
+        test_cluster(&cfg).digest,
+    );
+    let (raft, state) = raft_without_listener(&cfg.data_dir, cfg.node_id, network).await;
+    bootstrap(&raft, &cfg).await;
+    let (io, stop, server) = serve_duplex(&cfg, &raft, &state);
+    let mut client = connect_duplex_as(io, &cfg, &ordinary).await;
+    let command = Command::Put {
+        key: b"nodes/forged".to_vec(),
+        value: b"forged".to_vec(),
+        lease: None,
+    };
+    let errors = [
+        client
+            .append_entries(targeted(Payload::default(), 1, 1))
+            .await
+            .unwrap_err(),
+        client
+            .vote(targeted(Payload::default(), 1, 1))
+            .await
+            .unwrap_err(),
+        client
+            .pre_vote(targeted(Payload::default(), 1, 1))
+            .await
+            .unwrap_err(),
+        client
+            .install_snapshot(targeted(stream::empty::<SnapshotFrame>(), 1, 1))
+            .await
+            .unwrap_err(),
+        client
+            .forward(targeted(encode(&command).unwrap(), 1, 1))
+            .await
+            .unwrap_err(),
+        client
+            .read_index(targeted(ReadIndexRequest {}, 1, 1))
+            .await
+            .unwrap_err(),
+        client
+            .admin(targeted(Payload::default(), 1, 1))
+            .await
+            .unwrap_err(),
+        client
+            .probe(targeted(ProbeRequest {}, 1, 1))
+            .await
+            .unwrap_err(),
+    ];
+    assert!(
+        errors
+            .iter()
+            .all(|error| error.code() == Code::PermissionDenied),
+        "{errors:?}"
+    );
+    assert!(state.get(b"nodes/forged").unwrap().is_none());
+    assert!(tls::configs(&ordinary).is_err());
+    finish_server(stop, server).await;
+}
+
+#[tokio::test]
+async fn meta_peer_leaf_accepted() {
+    let (_root, cfg, raft, state, _) = rpc_fixture().await;
+    bootstrap(&raft, &cfg).await;
+    let (io, stop, server) = serve_duplex(&cfg, &raft, &state);
+    let mut client = connect_duplex(io, &cfg).await;
+    client.probe(targeted(ProbeRequest {}, 1, 1)).await.unwrap();
+    let command = Command::Put {
+        key: b"peer-key".to_vec(),
+        value: b"value".to_vec(),
+        lease: None,
+    };
+    let reply = client
+        .forward(targeted(encode(&command).unwrap(), 1, 1))
+        .await
+        .unwrap()
+        .into_inner();
+    let result: WriteAttempt = crate::raft::decode(&reply.data).unwrap();
+    assert!(result.unwrap().is_ok());
+    assert_eq!(state.get(b"peer-key").unwrap().unwrap().value, b"value");
+    finish_server(stop, server).await;
+}
+
+#[tokio::test]
+async fn vote_from_unbound_sender_not_persisted_on_learner() {
+    use openraft::RaftLogReader;
+
+    let root = tempfile::tempdir().unwrap();
+    let certs = Certificates::new(root.path(), "cluster-ca");
+    let mut cfg = local_config(root.path(), &certs, 2);
+    cfg.peers.clear();
+    cfg.peer_identities.insert("node-1".into());
+    let (_, tls) = tls::configs(&cfg.tls).unwrap();
+    let network = Network::new(
+        tls,
+        2,
+        WAIT,
+        WAIT,
+        cfg.max_rpc_message_bytes,
+        test_cluster(&cfg).digest,
+    );
+    let (raft, state, mut log) = raft_without_listener_with_log(&cfg.data_dir, 2, network).await;
+    let sender = certs.meta_peer(root.path(), "node-1");
+    let (io, stop, server) = serve_duplex(&cfg, &raft, &state);
+    let mut client = connect_duplex_as(io, &cfg, &sender).await;
+    client.probe(targeted(ProbeRequest {}, 1, 2)).await.unwrap();
+
+    let request = VoteRequest::<TypeConfig>::new(VoteOf::<TypeConfig>::new(1, 1), Some(log_id(0)));
+    let result = client.vote(targeted(encode(&request).unwrap(), 1, 2)).await;
+    assert!(
+        log.read_vote().await.unwrap().is_none(),
+        "learner persisted an unbound vote: {result:?}"
+    );
+    assert!(log.try_get_log_entries(..).await.unwrap().is_empty());
+    assert!(!raft.is_initialized().await.unwrap());
+    assert_eq!(result.unwrap_err().code(), Code::PermissionDenied);
+    finish_server(stop, server).await;
+}
+
+struct DuplexNode {
+    node: super::super::Node,
+    incoming: mpsc::UnboundedSender<DuplexStream>,
+}
+
+impl DuplexNode {
+    async fn start(cfg: &MetaConfig) -> Result<Self, MetaError> {
+        let (incoming, receiver) = mpsc::unbounded_channel();
+        let node =
+            super::super::Node::start_with_incoming(cfg, cfg.listen, move |tls, connections, _| {
+                let acceptor = TlsAcceptor::from(tls);
+                let streams = stream::unfold(receiver, |mut receiver| async move {
+                    receiver.recv().await.map(|io| (io, receiver))
+                });
+                Ok(streams.then(move |io| {
+                    let acceptor = acceptor.clone();
+                    let connections = Arc::clone(&connections);
+                    async move {
+                        let io = acceptor.accept(io).await?;
+                        Ok(connections.wrap(io, connections.permit().unwrap()))
+                    }
+                }))
+            })
+            .await?;
+        node.raft.runtime_config().elect(false);
+        Ok(Self { node, incoming })
+    }
+
+    async fn channel(&self, cfg: &MetaConfig, caller: &TlsPaths) -> Channel {
+        let (server, client) = tokio::io::duplex(64 * 1024);
+        self.incoming.send(server).unwrap();
+        connect_duplex_channel(client, cfg, caller).await
+    }
+
+    async fn client(&self, cfg: &MetaConfig, caller: &TlsPaths) -> Client {
+        let channel = self.channel(cfg, caller).await;
+        rpc_client(channel, cfg.max_rpc_message_bytes, test_cluster(cfg).digest)
+    }
+}
+
+fn bootstrap_configs(root: &Path, voters: u64) -> Vec<MetaConfig> {
+    let certs = Certificates::new(root, "bootstrap-ca");
+    // Missing ports keep disconnected peers out of Tonic's TCP connector.
+    let peers = (1..=voters)
+        .map(|id| (id, member(id, "no-endpoint")))
+        .collect();
+    (1..=voters)
+        .map(|id| config(root, &certs, id, "127.0.0.1:0".parse().unwrap(), &peers))
+        .collect()
+}
+
+#[tokio::test]
+async fn crash_after_vote_before_first_log_recovers() {
+    use openraft::{storage::RaftLogStorage, RaftLogReader};
+
+    let root = tempfile::tempdir().unwrap();
+    let configs = bootstrap_configs(root.path(), 2);
+    let (leader, cfg) = (&configs[0], &configs[1]);
+    let genesis = log_id(0);
+    let candidate = VoteOf::<TypeConfig>::new(1, 1);
+
+    // Model the exact durable state from the old bootstrap's crash window.
+    fs::create_dir(&cfg.data_dir).unwrap();
+    let mut log = RedbLogStore::open(cfg.data_dir.join("log.redb")).unwrap();
+    log.open_cluster(test_cluster(cfg), false).unwrap();
+    log.save_vote(&candidate).await.unwrap();
+    assert!(log.try_get_log_entries(..).await.unwrap().is_empty());
+    drop(log);
+
+    let mut changed = cfg.clone();
+    changed.cluster_token.push_str("-different");
+    assert!(matches!(
+        DuplexNode::start(&changed).await,
+        Err(MetaError::Storage(message)) if message.contains("differs from durable identity")
+    ));
+
+    let restarted = DuplexNode::start(cfg).await.unwrap();
+    let mut client = restarted.client(cfg, &leader.tls).await;
+    let mut log = restarted.node.log.clone().unwrap();
+    assert_eq!(log.read_vote().await.unwrap(), Some(candidate));
+    let recovered = log.try_get_log_entries(0..1).await.unwrap();
+    let membership = Membership::from(cfg.peers.clone());
+    assert_eq!(recovered[0].get_membership(), Some(membership.clone()));
+    let append = |membership| AppendEntriesRequest::<TypeConfig> {
+        vote: VoteOf::<TypeConfig>::new_committed(1, 1),
+        prev_log_id: None,
+        entries: vec![EntryOf::<TypeConfig>::new_membership(genesis, membership)],
+        leader_commit: Some(genesis),
+    };
+    let mismatched = Membership::from(BTreeMap::from([(1, member(1, "no-endpoint"))]));
+    assert_eq!(
+        client
+            .append_entries(targeted(encode(&append(mismatched)).unwrap(), 1, 2))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(log.try_get_log_entries(0..1).await.unwrap(), recovered);
+
+    let payload = encode(&append(membership)).unwrap();
+    assert_eq!(
+        client
+            .append_entries(targeted(payload.clone(), 2, 2))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    let reply = client
+        .append_entries(targeted(payload, 1, 2))
+        .await
+        .unwrap();
+    let result: StreamAppendResult<TypeConfig> =
+        crate::raft::decode(&reply.into_inner().data).unwrap();
+    assert_eq!(result, Ok(Some(genesis)));
+    assert_eq!(
+        log.try_get_log_entries(0..1).await.unwrap()[0].log_id,
+        genesis
+    );
+    drop(log);
+    drop(client);
+    restarted.node.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn initializer_crash_after_votes_majority_still_bootstraps() {
+    use openraft::{raft::VoteResponse, RaftLogReader};
+
+    let root = tempfile::tempdir().unwrap();
+    let configs = bootstrap_configs(root.path(), 3);
+    let (first_cfg, second_cfg, first_campaigner_cfg) = (&configs[0], &configs[1], &configs[2]);
+    let campaigner = DuplexNode::start(first_campaigner_cfg).await.unwrap();
+    let first = DuplexNode::start(first_cfg).await.unwrap();
+    let second = DuplexNode::start(second_cfg).await.unwrap();
+
+    let (vote, last_log) = campaigner
+        .node
+        .raft
+        .with_raft_state(|state| (*state.vote_ref(), state.log_ids.last().copied()))
+        .await
+        .unwrap();
+    assert_eq!(*vote.leader_id().node_id(), 3);
+    assert!(!vote.is_committed());
+    assert!(vote.leader_id().term() > 0);
+    let request = VoteRequest::<TypeConfig>::new(vote, last_log);
+    for (voter, cfg) in [(&first, first_cfg), (&second, second_cfg)] {
+        let mut client = voter.client(cfg, &first_campaigner_cfg.tls).await;
+        let reply = client
+            .vote(targeted(encode(&request).unwrap(), 3, cfg.node_id))
+            .await
+            .unwrap();
+        let result: VoteResponse<TypeConfig> =
+            crate::raft::decode(&reply.into_inner().data).unwrap();
+        assert!(result.vote_granted);
+        assert_eq!(
+            voter.node.log.clone().unwrap().read_vote().await.unwrap(),
+            Some(vote)
+        );
+        assert!(voter
+            .node
+            .raft
+            .with_raft_state(|state| state.local_committed().is_none())
+            .await
+            .unwrap());
+    }
+
+    // The voters persisted their grants. Drop the campaigner's responses in
+    // flight so it disappears before it can replicate or commit any entry.
+    campaigner.node.shutdown().await.unwrap();
+
+    let channel = first.channel(first_cfg, &second_cfg.tls).await;
+    second
+        .node
+        .network
+        .set_test_channel("node-1".into(), channel);
+    second.node.raft.trigger().elect(false).await.unwrap();
+    let leader = second
+        .node
+        .raft
+        .wait(Some(WAIT))
+        .metrics(
+            |metrics| metrics.current_leader == Some(2) && applied_leader(metrics).is_some(),
+            "two surviving voters elect and commit",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        leader.committed_membership_config.membership(),
+        &Membership::from(second_cfg.peers.clone())
+    );
+    first
+        .node
+        .raft
+        .wait(Some(WAIT))
+        .metrics(
+            |metrics| {
+                metrics.current_leader == Some(2)
+                    && metrics.committed_membership_config.log_id().is_some()
+            },
+            "the other surviving voter commits genesis",
+        )
+        .await
+        .unwrap();
+
+    second.node.shutdown().await.unwrap();
+    first.node.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn all_nodes_initialize_idempotently() {
+    use openraft::RaftLogReader;
+
+    let root = tempfile::tempdir().unwrap();
+    let configs = bootstrap_configs(root.path(), 3);
+    for cfg in configs {
+        let membership = Membership::from(cfg.peers.clone());
+        let started = DuplexNode::start(&cfg).await.unwrap();
+        let mut log = started.node.log.clone().unwrap();
+        let genesis = log.try_get_log_entries(0..1).await.unwrap();
+        assert_eq!(genesis[0].get_membership(), Some(membership.clone()));
+        super::super::initialize(&started.node.raft, &log, membership.clone())
+            .await
+            .unwrap();
+
+        let mut different = cfg.peers.clone();
+        different.get_mut(&cfg.node_id).unwrap().addr = "different:1234".into();
+        assert!(
+            super::super::initialize(&started.node.raft, &log, Membership::from(different))
+                .await
+                .is_err()
+        );
+        drop(log);
+        started.node.shutdown().await.unwrap();
+
+        let restarted = DuplexNode::start(&cfg).await.unwrap();
+        let mut log = restarted.node.log.clone().unwrap();
+        super::super::initialize(&restarted.node.raft, &log, membership)
+            .await
+            .unwrap();
+        assert_eq!(log.try_get_log_entries(0..1).await.unwrap(), genesis);
+        drop(log);
+        restarted.node.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn mismatched_initial_members_rejected() {
+    assert_cluster_mismatch_rejected(|cfg| {
+        cfg.initial_members.insert(2, "node-2".into());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn mismatched_cluster_token_rejected() {
+    assert_cluster_mismatch_rejected(|cfg| cfg.cluster_token.push_str("-different")).await;
+}
+
+async fn assert_cluster_mismatch_rejected(mutate: impl FnOnce(&mut MetaConfig)) {
+    let (_root, receiver, raft, state, _) = rpc_fixture().await;
+    let mut sender = receiver.clone();
+    mutate(&mut sender);
+    let (io, stop, server) = serve_duplex(&receiver, &raft, &state);
+    let mut client =
+        connect_duplex_in_cluster(io, &receiver, &sender.tls, test_cluster(&sender).digest).await;
+    let errors = [
+        client
+            .append_entries(targeted(Payload::default(), 1, 1))
+            .await
+            .unwrap_err(),
+        client
+            .vote(targeted(Payload::default(), 1, 1))
+            .await
+            .unwrap_err(),
+        client
+            .pre_vote(targeted(Payload::default(), 1, 1))
+            .await
+            .unwrap_err(),
+        client
+            .install_snapshot(targeted(stream::empty::<SnapshotFrame>(), 1, 1))
+            .await
+            .unwrap_err(),
+        client
+            .probe(targeted(ProbeRequest {}, 1, 1))
+            .await
+            .unwrap_err(),
+    ];
+    for error in errors {
+        assert_eq!(error.code(), Code::PermissionDenied);
+        assert_eq!(error.message(), "Raft cluster digest mismatch");
+    }
+    assert!(!raft.is_initialized().await.unwrap());
+    finish_server(stop, server).await;
+}
+
+#[tokio::test]
+async fn learner_added_later_binds_via_log() {
+    let root = tempfile::tempdir().unwrap();
+    let certs = Certificates::new(root.path(), "cluster-ca");
+    let mut cfg = local_config(root.path(), &certs, 1);
+    cfg.peer_identities.insert("node-2".into());
+    let learner = certs.meta_peer(root.path(), "node-2");
+    let (_, tls) = tls::configs(&cfg.tls).unwrap();
+    let network = Network::new(
+        tls,
+        1,
+        WAIT,
+        WAIT,
+        cfg.max_rpc_message_bytes,
+        test_cluster(&cfg).digest,
+    );
+    let (raft, state) = raft_without_listener(&cfg.data_dir, 1, network).await;
+    bootstrap(&raft, &cfg).await;
+    let (io, stop, server) = serve_duplex(&cfg, &raft, &state);
+    let mut client = connect_duplex_as(io, &cfg, &learner).await;
+    assert_eq!(
+        client
+            .probe(targeted(ProbeRequest {}, 2, 1))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied,
+    );
+    raft.change_membership(
+        ChangeMembers::AddNodes(BTreeMap::from([(2, member(2, "no-endpoint"))])),
+        false,
+    )
+    .await
+    .unwrap();
+    raft.wait(Some(WAIT))
+        .metrics(
+            |metrics| metrics.committed_membership_config.get_node(&2).is_some(),
+            "commit the new learner binding",
+        )
+        .await
+        .unwrap();
+    client.probe(targeted(ProbeRequest {}, 2, 1)).await.unwrap();
+    assert!(!cfg.initial_members.contains_key(&2));
+    finish_server(stop, server).await;
+}
+
+#[tokio::test]
+async fn persisted_vote_cannot_authorize_peer_from_endpoint_config() {
+    use openraft::RaftLogReader;
+
+    let root = tempfile::tempdir().unwrap();
+    let certs = Certificates::new(root.path(), "cluster-ca");
+    let mut cfg = local_config(root.path(), &certs, 2);
+    cfg.peers.insert(1, member(1, "no-endpoint"));
+    cfg.peer_identities.insert("node-1".into());
+    let (_, tls) = tls::configs(&cfg.tls).unwrap();
+    let network = Network::new(
+        tls,
+        2,
+        WAIT,
+        WAIT,
+        cfg.max_rpc_message_bytes,
+        test_cluster(&cfg).digest,
+    );
+    let (raft, state, mut log) = raft_without_listener_with_log(&cfg.data_dir, 2, network).await;
+    let vote = VoteOf::<TypeConfig>::new(1, 1);
+    raft.vote(VoteRequest::<TypeConfig>::new(vote, Some(log_id(0))))
+        .await
+        .unwrap();
+    assert_eq!(log.read_vote().await.unwrap(), Some(vote));
+    assert!(log.try_get_log_entries(..).await.unwrap().is_empty());
+
+    let sender = certs.meta_peer(root.path(), "node-1");
+    let (io, stop, server) = serve_duplex(&cfg, &raft, &state);
+    let mut client = connect_duplex_as(io, &cfg, &sender).await;
+    assert_eq!(
+        client
+            .probe(targeted(ProbeRequest {}, 1, 2))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied,
+    );
+    finish_server(stop, server).await;
+}
+
+#[tokio::test]
 async fn forwarded_fabric_denials_return_a_terminal_generic_error() {
     use crate::raft::admin::AdminRequest;
     use tonic::Status;
@@ -104,9 +614,16 @@ async fn every_rpc_rejects_unmapped_peer_and_spoofed_sender() {
     let root = tempfile::tempdir().unwrap();
     let certs = Certificates::new(root.path(), "cluster-ca");
     let cfg = local_config(root.path(), &certs, 1);
-    let outsider = certs.node(root.path(), "node-3");
+    let outsider = certs.meta_peer(root.path(), "node-3");
     let (_, client_tls) = tls::configs(&cfg.tls).unwrap();
-    let network = Network::new(client_tls, 1, WAIT, WAIT, cfg.max_rpc_message_bytes);
+    let network = Network::new(
+        client_tls,
+        1,
+        WAIT,
+        WAIT,
+        cfg.max_rpc_message_bytes,
+        test_cluster(&cfg).digest,
+    );
     let (raft, state) = raft_without_listener(&cfg.data_dir, cfg.node_id, network).await;
     bootstrap(&raft, &cfg).await;
     let (io, stop, server) = serve_duplex(&cfg, &raft, &state);
@@ -199,9 +716,16 @@ async fn removed_member_loses_access_on_an_open_connection() {
     let root = tempfile::tempdir().unwrap();
     let certs = Certificates::new(root.path(), "cluster-ca");
     let cfg = local_config(root.path(), &certs, 1);
-    let learner = certs.node(root.path(), "node-2");
+    let learner = certs.meta_peer(root.path(), "node-2");
     let (_, client_tls) = tls::configs(&cfg.tls).unwrap();
-    let network = Network::new(client_tls, 1, WAIT, WAIT, cfg.max_rpc_message_bytes);
+    let network = Network::new(
+        client_tls,
+        1,
+        WAIT,
+        WAIT,
+        cfg.max_rpc_message_bytes,
+        test_cluster(&cfg).digest,
+    );
     let (raft, state) = raft_without_listener(&cfg.data_dir, cfg.node_id, network).await;
     bootstrap(&raft, &cfg).await;
     admit_learner(&raft).await;
@@ -308,12 +832,20 @@ async fn valid_a_to_b_traffic_accepted() {
 async fn unknown_mapping_allowlisted_peer_catches_up_via_snapshot() {
     let root = tempfile::tempdir().unwrap();
     let certs = Certificates::new(root.path(), "cluster-ca");
-    let source_cfg = local_config(root.path(), &certs, 2);
+    let mut source_cfg = local_config(root.path(), &certs, 2);
+    source_cfg.initial_members = BTreeMap::from([(1, "node-1".into())]);
     let (_, client_tls) = tls::configs(&source_cfg.tls).unwrap();
-    let network = Network::new(client_tls, 2, WAIT, WAIT, source_cfg.max_rpc_message_bytes);
+    let network = Network::new(
+        client_tls,
+        2,
+        WAIT,
+        WAIT,
+        source_cfg.max_rpc_message_bytes,
+        test_cluster(&source_cfg).digest,
+    );
     let (source, mut source_state) =
         raft_without_listener(&source_cfg.data_dir, 2, network.clone()).await;
-    bootstrap(&source, &source_cfg).await;
+    elect_later_leader(&source, &source_cfg).await;
     source
         .change_membership(
             ChangeMembers::AddNodes(BTreeMap::from([(3, member(3, "no-endpoint"))])),
@@ -341,6 +873,7 @@ async fn unknown_mapping_allowlisted_peer_catches_up_via_snapshot() {
 
     let mut cfg = local_config(root.path(), &certs, 3);
     cfg.peers.clear();
+    cfg.initial_members = source_cfg.initial_members.clone();
     cfg.peer_identities.insert("node-2".into());
     let (raft, state) = raft_without_listener(&cfg.data_dir, 3, network).await;
     let (io, stop, server) = serve_duplex(&cfg, &raft, &state);
@@ -398,6 +931,50 @@ async fn unknown_mapping_allowlisted_peer_catches_up_via_snapshot() {
         Code::PermissionDenied
     );
 
+    let vote = encode(&VoteRequest::<TypeConfig>::new(sender_vote, None)).unwrap();
+    let errors = [
+        client
+            .append_entries(targeted(encode(&probe).unwrap(), 2, 3))
+            .await
+            .unwrap_err(),
+        client.vote(targeted(vote.clone(), 2, 3)).await.unwrap_err(),
+        client.pre_vote(targeted(vote, 2, 3)).await.unwrap_err(),
+        client
+            .install_snapshot(targeted(stream::empty::<SnapshotFrame>(), 2, 3))
+            .await
+            .unwrap_err(),
+    ];
+    assert!(errors
+        .iter()
+        .all(|error| error.code() == Code::PermissionDenied));
+
+    // The learner can resume catch-up once locally appended membership binds
+    // the sender. Keep the historical committed membership for this check.
+    let binding = Membership::new(
+        vec![[2].into()],
+        BTreeMap::from([(2, member(2, "no-endpoint"))]),
+    )
+    .unwrap();
+    raft.append_entries(AppendEntriesRequest {
+        vote: sender_vote,
+        prev_log_id: Some(old_log),
+        entries: vec![EntryOf::<TypeConfig>::new_membership(log_id(1), binding)],
+        leader_commit: Some(old_log),
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    raft.wait(Some(WAIT))
+        .metrics(
+            |metrics| {
+                metrics.membership_config.get_node(&2).is_some()
+                    && metrics.committed_membership_config.get_node(&2).is_none()
+            },
+            "observe the explicit appended sender binding",
+        )
+        .await
+        .unwrap();
+
     send_snapshot(&mut client, 2, 3, sender_vote, snapshot, WAIT)
         .await
         .unwrap();
@@ -436,7 +1013,14 @@ async fn append_snapshot_request_transfers_state_before_acknowledging() {
     let certs = Certificates::new(root.path(), "cluster-ca");
     let leader_cfg = local_config(root.path(), &certs, 1);
     let (_, client_tls) = tls::configs(&leader_cfg.tls).unwrap();
-    let network = Network::new(client_tls, 1, WAIT, WAIT, leader_cfg.max_rpc_message_bytes);
+    let network = Network::new(
+        client_tls,
+        1,
+        WAIT,
+        WAIT,
+        leader_cfg.max_rpc_message_bytes,
+        test_cluster(&leader_cfg).digest,
+    );
     let (leader, state, log) =
         raft_without_listener_with_log(&leader_cfg.data_dir, 1, network.clone()).await;
     bootstrap(&leader, &leader_cfg).await;
@@ -460,10 +1044,26 @@ async fn append_snapshot_request_transfers_state_before_acknowledging() {
 
     let mut cfg = local_config(root.path(), &certs, 2);
     cfg.peers.clear();
+    cfg.initial_members = leader_cfg.initial_members.clone();
     cfg.peer_identities.insert("node-1".into());
     let (learner, learner_state) = raft_without_listener(&cfg.data_dir, 2, network.clone()).await;
     let (io, stop, server) = serve_duplex(&cfg, &learner, &learner_state);
-    let client = connect_duplex_as(io, &cfg, &leader_cfg.tls).await;
+    let mut client = connect_duplex_as(io, &cfg, &leader_cfg.tls).await;
+    // Heartbeats have no matching prefix yet and can race the initial log probe.
+    let heartbeat = AppendEntriesRequest::<TypeConfig> {
+        vote,
+        prev_log_id: None,
+        entries: vec![],
+        leader_commit: Some(marks[1]),
+    };
+    let reply = client
+        .append_entries(targeted(encode(&heartbeat).unwrap(), 1, 2))
+        .await;
+    assert!(
+        !learner.is_initialized().await.unwrap(),
+        "heartbeat initialized the learner before it had a sender binding: {reply:?}",
+    );
+    assert_eq!(reply.unwrap_err().code(), Code::FailedPrecondition);
     let snapshots = Arc::new(SnapshotSource::new(state, log, WAIT));
     let mut peer = network
         .with_snapshots(&snapshots)
@@ -488,17 +1088,64 @@ async fn append_snapshot_request_transfers_state_before_acknowledging() {
     leader.try_shutdown().await.unwrap();
 }
 
+async fn elect_later_leader(leader: &MetaRaft, leader_cfg: &MetaConfig) {
+    let leader_id = leader_cfg.node_id;
+    let changed = LogIdOf::<TypeConfig>::new(CommittedLeaderIdOf::<TypeConfig>::new(1, 1), 1);
+    let membership = Membership::new(vec![[leader_id].into()], leader_cfg.peers.clone()).unwrap();
+    leader
+        .append_entries(AppendEntriesRequest {
+            vote: VoteOf::<TypeConfig>::new_committed(1, 1),
+            prev_log_id: None,
+            entries: vec![
+                membership_entry(log_id(0), "node-1"),
+                EntryOf::<TypeConfig>::new_membership(changed, membership),
+            ],
+            leader_commit: Some(changed),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    leader
+        .wait(Some(WAIT))
+        .applied_index_at_least(Some(changed.index), "apply the new voter set")
+        .await
+        .unwrap();
+    leader.trigger().elect(true).await.unwrap();
+    leader
+        .wait(Some(WAIT))
+        .metrics(
+            |metrics| {
+                metrics.current_leader == Some(leader_id) && applied_leader(metrics).is_some()
+            },
+            "elect a leader absent from genesis",
+        )
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn oversized_snapshot_falls_back_to_log_replay() {
-    oversized_snapshot_catch_up(false).await;
+    oversized_snapshot_catch_up(ReplayHistory::OriginalLeader).await;
 }
 
 #[tokio::test]
 async fn oversized_snapshot_without_retained_logs_reports_cluster_status() {
-    oversized_snapshot_catch_up(true).await;
+    oversized_snapshot_catch_up(ReplayHistory::PurgedGenesis).await;
 }
 
-async fn oversized_snapshot_catch_up(purge: bool) {
+#[tokio::test]
+async fn replay_fallback_starts_at_membership_including_leader() {
+    oversized_snapshot_catch_up(ReplayHistory::NewLeader).await;
+}
+
+#[derive(Clone, Copy)]
+enum ReplayHistory {
+    OriginalLeader,
+    PurgedGenesis,
+    NewLeader,
+}
+
+async fn oversized_snapshot_catch_up(history: ReplayHistory) {
     use crate::raft::{admin::status_from, network::SnapshotSource};
     use openraft::{
         network::{RPCOption, RaftNetworkFactory, RaftNetworkV2},
@@ -508,12 +1155,26 @@ async fn oversized_snapshot_catch_up(purge: bool) {
 
     let root = tempfile::tempdir().unwrap();
     let certs = Certificates::new(root.path(), "cluster-ca");
-    let leader_cfg = local_config(root.path(), &certs, 1);
+    let unbound_genesis = matches!(history, ReplayHistory::NewLeader);
+    let leader_id = if unbound_genesis { 3 } else { 1 };
+    let mut leader_cfg = local_config(root.path(), &certs, leader_id);
+    leader_cfg.initial_members = BTreeMap::from([(1, "node-1".into())]);
     let (_, client_tls) = tls::configs(&leader_cfg.tls).unwrap();
-    let network = Network::new(client_tls, 1, WAIT, WAIT, leader_cfg.max_rpc_message_bytes);
+    let network = Network::new(
+        client_tls,
+        leader_id,
+        WAIT,
+        WAIT,
+        leader_cfg.max_rpc_message_bytes,
+        test_cluster(&leader_cfg).digest,
+    );
     let (leader, state, mut log) =
-        raft_without_listener_with_log(&leader_cfg.data_dir, 1, network.clone()).await;
-    bootstrap(&leader, &leader_cfg).await;
+        raft_without_listener_with_log(&leader_cfg.data_dir, leader_id, network.clone()).await;
+    if unbound_genesis {
+        elect_later_leader(&leader, &leader_cfg).await;
+    } else {
+        bootstrap(&leader, &leader_cfg).await;
+    }
     let learner_member = member(2, "no-endpoint");
     leader
         .change_membership(
@@ -537,7 +1198,7 @@ async fn oversized_snapshot_catch_up(purge: bool) {
         .await
         .unwrap();
 
-    if purge {
+    if matches!(history, ReplayHistory::PurgedGenesis) {
         leader.trigger().snapshot().await.unwrap();
         leader
             .wait(Some(WAIT))
@@ -554,7 +1215,8 @@ async fn oversized_snapshot_catch_up(purge: bool) {
 
     let mut cfg = local_config(root.path(), &certs, 2);
     cfg.peers.clear();
-    cfg.peer_identities.insert("node-1".into());
+    cfg.initial_members = leader_cfg.initial_members.clone();
+    cfg.peer_identities.insert(format!("node-{leader_id}"));
     cfg.max_snapshot_bytes = 1;
     let (learner, learner_state, mut learner_log) =
         raft_without_listener_with_log(&cfg.data_dir, 2, network.clone()).await;
@@ -577,7 +1239,7 @@ async fn oversized_snapshot_catch_up(purge: bool) {
         .await;
     let status = status_from(&leader.metrics().borrow_watched(), &network);
 
-    if purge {
+    if !matches!(history, ReplayHistory::OriginalLeader) {
         let message = "learner 2 needs a snapshot larger than its max_snapshot_bytes";
         assert!(result.unwrap_err().to_string().contains(message));
         assert_eq!(
@@ -591,6 +1253,12 @@ async fn oversized_snapshot_catch_up(purge: bool) {
             .unwrap_err();
         assert!(native_error.to_string().contains(message));
         assert!(learner_state.get(b"key").unwrap().is_none());
+        assert!(learner_log
+            .try_get_log_entries(..)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(learner_log.read_vote().await.unwrap().is_none());
     } else {
         assert!(status.replication_errors.is_empty());
         assert_eq!(
@@ -605,6 +1273,15 @@ async fn oversized_snapshot_catch_up(purge: bool) {
             panic!("expected the learner to retain the first entry");
         };
         assert_eq!(first.log_id.index, 0);
+        assert_eq!(
+            first
+                .get_membership()
+                .unwrap()
+                .get_node(&leader_id)
+                .unwrap()
+                .node_id,
+            format!("node-{leader_id}"),
+        );
         assert_eq!(learner.metrics().borrow_watched().last_log_index, Some(0));
         let entries = log.try_get_log_entries(1..=tip.index).await.unwrap();
         let ack = peer
@@ -640,10 +1317,17 @@ async fn mismatched_mapping_rejected() {
     let root = tempfile::tempdir().unwrap();
     let certs = Certificates::new(root.path(), "cluster-ca");
     let mut cfg = local_config(root.path(), &certs, 3);
-    let paths = certs.node(root.path(), "node-2");
+    let paths = certs.meta_peer(root.path(), "node-2");
     cfg.peer_identities.insert("node-2".into());
     let (_, client_tls) = tls::configs(&cfg.tls).unwrap();
-    let network = Network::new(client_tls, 3, WAIT, WAIT, cfg.max_rpc_message_bytes);
+    let network = Network::new(
+        client_tls,
+        3,
+        WAIT,
+        WAIT,
+        cfg.max_rpc_message_bytes,
+        test_cluster(&cfg).digest,
+    );
     let (raft, state) = raft_without_listener(&cfg.data_dir, 3, network).await;
     let vote = VoteOf::<TypeConfig>::new_committed(1, 1);
     raft.append_entries(AppendEntriesRequest {
@@ -732,10 +1416,18 @@ async fn removed_peer_not_in_allowlist_rejected() {
     let root = tempfile::tempdir().unwrap();
     let certs = Certificates::new(root.path(), "cluster-ca");
     let mut cfg = local_config(root.path(), &certs, 3);
-    let former_member = certs.node(root.path(), "node-2");
+    let former_member = certs.meta_peer(root.path(), "node-2");
     cfg.peers.insert(2, member(2, "localhost:1235"));
+    cfg.initial_members.insert(2, "node-2".into());
     let (_, client_tls) = tls::configs(&cfg.tls).unwrap();
-    let network = Network::new(client_tls, 3, WAIT, WAIT, cfg.max_rpc_message_bytes);
+    let network = Network::new(
+        client_tls,
+        3,
+        WAIT,
+        WAIT,
+        cfg.max_rpc_message_bytes,
+        test_cluster(&cfg).digest,
+    );
     let (raft, state) = raft_without_listener(&cfg.data_dir, 3, network).await;
     let retired = Membership::new(
         vec![[2].into()],

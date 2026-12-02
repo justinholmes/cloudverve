@@ -73,8 +73,8 @@ fn requires_matching_common_name_and_exact_dns_sans() {
     let name = "node-a";
     for sans in [[FABRIC_NAME, name], [name, FABRIC_NAME]] {
         assert_eq!(
-            certificate_node_id(&leaf(&issuer, name, &sans).0),
-            Some(name)
+            certificate_identity(&leaf(&issuer, name, &sans).0),
+            Some((name, CredentialKind::Node))
         );
     }
     for (cn, sans) in [
@@ -87,7 +87,7 @@ fn requires_matching_common_name_and_exact_dns_sans() {
         ("Node-a", vec![FABRIC_NAME, "Node-a"]),
         (FABRIC_NAME, vec![FABRIC_NAME, FABRIC_NAME]),
     ] {
-        assert_eq!(certificate_node_id(&leaf(&issuer, cn, &sans).0), None);
+        assert_eq!(certificate_identity(&leaf(&issuer, cn, &sans).0), None);
     }
 }
 
@@ -176,4 +176,25 @@ async fn server_verification_checks_both_chain_and_node_id() {
             Some(&Error::InvalidCertificate(certificate_error)),
         );
     }
+}
+
+#[test]
+fn service_markers_classify_credentials_and_cannot_be_node_ids() {
+    let (_, issuer) = ca("regional-ca");
+    let name = "node-a";
+    for kind in [
+        CredentialKind::Node,
+        CredentialKind::MetaPeer,
+        CredentialKind::Command,
+    ] {
+        assert!(!valid_node_id(kind.san()));
+        for sans in [[kind.san(), name], [name, kind.san()]] {
+            let (cert, _) = leaf(&issuer, name, &sans);
+            let identity = PeerIdentity::from_leaf(&cert).unwrap();
+            assert_eq!(identity.kind(), kind);
+            assert_eq!(identity.node_id(), name);
+        }
+    }
+    let (mixed, _) = leaf(&issuer, name, &[name, META_NAME, FABRIC_NAME]);
+    assert!(PeerIdentity::from_leaf(&mixed).is_none());
 }

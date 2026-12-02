@@ -1,10 +1,16 @@
 #![cfg(unix)]
 
 mod common;
+#[path = "../../cv-meta/test-support/raft_config.rs"]
+mod raft_config;
 
-use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap, fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path, sync::Arc,
+    time::Duration,
+};
 
-use cv_meta::{MetaConfig, MetaStore, RaftStore, TlsPaths, WatchEvent};
+use cv_fabric::{CredentialKind, PeerIdentity};
+use cv_meta::{MemberNode, MetaConfig, MetaStore, RaftStore, TlsPaths, WatchEvent};
 use cv_node_inventory::MAX_INVENTORY_BYTES;
 use cv_registry::{RegistryError, RegistryRepo, Role};
 use futures::StreamExt;
@@ -23,7 +29,8 @@ fn config(root: &Path) -> MetaConfig {
     let ca_key = KeyPair::generate().unwrap();
     let ca_pem = ca_params.self_signed(&ca_key).unwrap().pem();
     let issuer = Issuer::new(ca_params, ca_key);
-    let mut leaf = CertificateParams::new(vec!["cloudverve-fabric".into(), NODE.into()]).unwrap();
+    let mut leaf =
+        CertificateParams::new(vec![CredentialKind::MetaPeer.san().into(), NODE.into()]).unwrap();
     leaf.distinguished_name.push(DnType::CommonName, NODE);
     leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     leaf.extended_key_usages = vec![
@@ -33,11 +40,15 @@ fn config(root: &Path) -> MetaConfig {
     let key = KeyPair::generate().unwrap();
     let paths = TlsPaths {
         ca: root.join("ca.pem"),
-        cert: root.join("node.pem"),
-        key: root.join("node.key"),
+        cert: root.join("meta-peer.pem"),
+        key: root.join("meta-peer.key"),
     };
     fs::write(&paths.ca, ca_pem).unwrap();
-    fs::write(&paths.cert, leaf.signed_by(&key, &issuer).unwrap().pem()).unwrap();
+    let leaf = leaf.signed_by(&key, &issuer).unwrap();
+    let peer = PeerIdentity::from_leaf(leaf.der()).unwrap();
+    assert_eq!(peer.kind(), CredentialKind::MetaPeer);
+    assert_eq!(peer.node_id(), NODE);
+    fs::write(&paths.cert, leaf.pem()).unwrap();
     fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -46,20 +57,25 @@ fn config(root: &Path) -> MetaConfig {
         .unwrap()
         .write_all(key.serialize_pem().as_bytes())
         .unwrap();
-    serde_json::from_value(serde_json::json!({
-        "node_id": 1,
-        "listen": "127.0.0.1:0",
-        "data_dir": root.join("raft"),
-        "peers": { "1": { "addr": "localhost:1234", "node_id": NODE } },
-        "peer_identities": [NODE],
-        "tls": paths,
-    }))
-    .unwrap()
+    let peers = BTreeMap::from([(
+        1,
+        MemberNode {
+            addr: "localhost:1234".into(),
+            node_id: NODE.into(),
+        },
+    )]);
+    raft_config::config(
+        &root.join("raft"),
+        1,
+        NODE,
+        "127.0.0.1:0".parse().unwrap(),
+        paths,
+        &peers,
+    )
 }
 
 async fn start(config: MetaConfig) -> Arc<RaftStore> {
     let store = RaftStore::start(config).await.unwrap();
-    store.initialize().await.unwrap();
     // Wait for a linearizable read before starting the test leases.
     store.get(NODE_KEY).await.unwrap();
     Arc::new(store)

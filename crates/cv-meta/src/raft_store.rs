@@ -10,7 +10,7 @@ use openraft::async_runtime::watch::WatchReceiver;
 use serde::{Deserialize, Serialize};
 use tokio::{
     net::TcpListener,
-    time::{timeout, timeout_at, Instant},
+    time::{timeout_at, Instant},
 };
 
 use crate::{
@@ -38,7 +38,12 @@ pub struct MetaConfig {
     pub listen: SocketAddr,
     /// Directory containing the node's durable Raft log and applied state.
     pub data_dir: PathBuf,
-    /// Initial voters, keyed by Raft ID, with distinct endpoints and certificate node IDs.
+    /// Original voter identity bindings, shared by voters and later learners.
+    #[serde(with = "peer_ids")]
+    pub initial_members: BTreeMap<u64, String>,
+    /// Operator-chosen identifier unique to this cluster.
+    pub cluster_token: String,
+    /// Original voter endpoints and certificate node IDs, required on fresh initial voters.
     #[serde(default, with = "peer_ids")]
     pub peers: BTreeMap<u64, MemberNode>,
     /// Required non-empty allowlist of certificate node IDs for Raft traffic.
@@ -193,20 +198,20 @@ pub(crate) const fn default_shutdown_grace_ms() -> u64 {
 mod peer_ids {
     use super::*;
 
-    pub(super) fn serialize<S: serde::Serializer>(
-        peers: &BTreeMap<u64, MemberNode>,
+    pub(super) fn serialize<T: Serialize, S: serde::Serializer>(
+        peers: &BTreeMap<u64, T>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         serializer.collect_map(peers.iter().map(|(id, address)| (id.to_string(), address)))
     }
 
-    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+    pub(super) fn deserialize<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<BTreeMap<u64, MemberNode>, D::Error> {
+    ) -> Result<BTreeMap<u64, T>, D::Error> {
         use serde::de::Error;
 
         let mut peers = BTreeMap::new();
-        for (id, address) in BTreeMap::<String, MemberNode>::deserialize(deserializer)? {
+        for (id, address) in BTreeMap::<String, T>::deserialize(deserializer)? {
             let id = id.parse::<u64>().map_err(D::Error::custom)?;
             if peers.insert(id, address).is_some() {
                 return Err(D::Error::custom(format!("duplicate Raft peer ID {id}")));
@@ -229,11 +234,10 @@ mod peer_ids {
 pub struct RaftStore {
     pub(crate) node: Node,
     node_id: u64,
-    peers: BTreeMap<u64, MemberNode>,
 }
 
 impl RaftStore {
-    /// Opens the node's durable state and starts listening. Initialize a new cluster once.
+    /// Opens durable state, initializes a fresh initial voter, and starts listening.
     pub async fn start(config: MetaConfig) -> Result<Self, MetaError> {
         let listener = TcpListener::bind(config.listen)
             .await
@@ -266,31 +270,14 @@ impl RaftStore {
             }
         }
         let node = Node::start(&config, listener).await?;
-        Ok(Self::from_node(node, config.peers))
+        Ok(Self::from_node(node))
     }
 
-    pub(crate) fn from_node(node: Node, peers: BTreeMap<u64, MemberNode>) -> Self {
+    pub(crate) fn from_node(node: Node) -> Self {
         Self {
             node_id: *node.raft.node_id(),
             node,
-            peers,
         }
-    }
-
-    /// Bootstraps a new cluster from the configured initial voter set, including this node.
-    pub async fn initialize(&self) -> Result<(), MetaError> {
-        if !self.peers.contains_key(&self.node_id) {
-            return Err(MetaError::InvalidArgument(
-                "initial voters must include the local Raft node".into(),
-            ));
-        }
-        timeout(
-            self.node.rpc_timeout,
-            self.node.raft.initialize(self.peers.clone()),
-        )
-        .await
-        .map_err(unavailable)?
-        .map_err(unavailable)
     }
 
     /// Returns the address bound by the gRPC listener.

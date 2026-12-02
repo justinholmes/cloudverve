@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     future::{ready, Ready},
     io::{self, Write},
@@ -38,21 +38,13 @@ use tonic::{
 use crate::{
     raft::{
         network::{
-            rpc_client, send_snapshot, snapshot_header, snapshot_id, targeted, WriteAttempt,
-            SNAPSHOT_CHUNK_BYTES,
+            rpc_client, send_snapshot, snapshot_header, snapshot_id, targeted, Client,
+            WriteAttempt, SNAPSHOT_CHUNK_BYTES,
         },
-        rpc::{
-            meta_rpc_client::MetaRpcClient, snapshot_frame::Frame, snapshot_reply::Reply,
-            SnapshotChunk, SnapshotFrame,
-        },
+        rpc::{snapshot_frame::Frame, snapshot_reply::Reply, SnapshotChunk, SnapshotFrame},
         Command, MemberNode, RedbLogStore, RedbStateMachine, TypeConfig,
     },
-    raft_store::{
-        default_http2_keepalive_interval_ms, default_http2_keepalive_timeout_ms,
-        default_max_command_bytes, default_max_concurrent_streams, default_max_connections,
-        default_max_rpc_message_bytes, default_max_snapshot_bytes, default_shutdown_grace_ms,
-        default_snapshot_transfer_ttl_ms, default_watch_compaction_interval_ms,
-    },
+    raft_store::{default_max_command_bytes, default_max_rpc_message_bytes},
     tls, Compare, MetaConfig, MetaError, MetaStore, Op, RaftStore, TlsPaths, WatchEvent,
 };
 
@@ -63,6 +55,8 @@ use super::{
 mod admin;
 mod fabric;
 mod lease;
+#[path = "../../../test-support/raft_config.rs"]
+mod raft_config;
 mod watch;
 
 const WAIT: Duration = Duration::from_secs(45);
@@ -96,10 +90,13 @@ impl Certificates {
         }
     }
 
-    fn node(&self, root: &Path, name: &str) -> TlsPaths {
-        let mut params =
-            CertificateParams::new(vec![cv_fabric::FABRIC_NAME.to_owned(), name.to_owned()])
-                .unwrap_or_else(|error| panic!("{name}, set certificate SAN: {error:?}"));
+    fn meta_peer(&self, root: &Path, name: &str) -> TlsPaths {
+        self.credential(root, name, cv_fabric::CredentialKind::MetaPeer)
+    }
+
+    fn credential(&self, root: &Path, name: &str, kind: cv_fabric::CredentialKind) -> TlsPaths {
+        let mut params = CertificateParams::new(vec![kind.san().to_owned(), name.to_owned()])
+            .unwrap_or_else(|error| panic!("{name}, set certificate SAN: {error:?}"));
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, name);
@@ -113,8 +110,8 @@ impl Certificates {
         let certificate = params
             .signed_by(&key_pair, &self.issuer)
             .unwrap_or_else(|error| panic!("{name}, sign certificate: {error:?}"));
-        let cert = root.join(format!("{name}.pem"));
-        let key = root.join(format!("{name}.key"));
+        let cert = root.join(format!("{name}-{}.pem", kind.san()));
+        let key = root.join(format!("{name}-{}.key", kind.san()));
         fs::write(&cert, certificate.pem())
             .unwrap_or_else(|error| panic!("{name}, write certificate: {error:?}"));
         let mut key_file = fs::OpenOptions::new();
@@ -148,36 +145,56 @@ fn config(
     certs: &Certificates,
     node_id: u64,
     listen: std::net::SocketAddr,
-    peers: BTreeMap<u64, MemberNode>,
+    peers: &BTreeMap<u64, MemberNode>,
 ) -> MetaConfig {
-    let mut peer_identities: std::collections::BTreeSet<_> =
-        peers.values().map(|peer| peer.node_id.clone()).collect();
-    peer_identities.insert(format!("node-{node_id}"));
-    MetaConfig {
+    let certificate_id = format!("node-{node_id}");
+    let mut config = raft_config::config(
+        &root.join(&certificate_id),
         node_id,
+        &certificate_id,
         listen,
-        data_dir: root.join(format!("node-{node_id}")),
+        certs.meta_peer(root, &certificate_id),
         peers,
-        peer_identities,
-        admin_identities: Default::default(),
-        tls: certs.node(root, &format!("node-{node_id}")),
-        snapshot_every: 10_000,
-        watch_history: 100_000,
-        watch_compaction_interval_ms: default_watch_compaction_interval_ms(),
-        election_timeout_min_ms: 3_000,
-        election_timeout_max_ms: 6_000,
-        heartbeat_interval_ms: 250,
-        rpc_timeout_ms: RPC_TIMEOUT_MS,
-        max_rpc_message_bytes: default_max_rpc_message_bytes(),
-        max_command_bytes: default_max_command_bytes(),
-        max_snapshot_bytes: default_max_snapshot_bytes(),
-        snapshot_transfer_ttl_ms: default_snapshot_transfer_ttl_ms(),
-        max_connections: default_max_connections(),
-        max_concurrent_streams: default_max_concurrent_streams(),
-        http2_keepalive_interval_ms: default_http2_keepalive_interval_ms(),
-        http2_keepalive_timeout_ms: default_http2_keepalive_timeout_ms(),
-        shutdown_grace_ms: default_shutdown_grace_ms(),
-        promotion_max_lag: crate::raft::admin::default_promotion_max_lag(),
+    );
+    config.election_timeout_min_ms = 3_000;
+    config.election_timeout_max_ms = 6_000;
+    config.rpc_timeout_ms = RPC_TIMEOUT_MS;
+    config
+}
+
+#[test]
+fn tcp_cluster_config_issues_meta_peer_leaves() {
+    use cv_fabric::{CredentialKind, PeerIdentity};
+
+    let root = tempfile::tempdir().unwrap();
+    let certs = Certificates::new(root.path(), "cluster-ca");
+    let members: BTreeMap<_, _> = (1..=4)
+        .map(|id| (id, member(id, format!("127.0.0.1:{}", 8000 + id))))
+        .collect();
+    let peers: BTreeMap<_, _> = members
+        .range(..=3)
+        .map(|(&id, node)| (id, node.clone()))
+        .collect();
+    let expected_members: BTreeMap<_, _> = peers
+        .iter()
+        .map(|(&id, peer)| (id, peer.node_id.clone()))
+        .collect();
+    let mut cluster_digest = None;
+    for (id, expected) in &members {
+        let cfg = config(
+            root.path(),
+            &certs,
+            *id,
+            expected.addr.parse().unwrap(),
+            &peers,
+        );
+        assert_eq!(cfg.initial_members, expected_members);
+        let actual_digest = test_cluster(&cfg).digest;
+        assert_eq!(*cluster_digest.get_or_insert(actual_digest), actual_digest);
+        let chain = cv_tls::load_cert_chain(&cfg.tls.cert).unwrap();
+        let leaf = PeerIdentity::from_leaf(&chain[0]).unwrap();
+        assert_eq!(leaf.kind(), CredentialKind::MetaPeer);
+        assert_eq!(leaf.node_id(), expected.node_id);
     }
 }
 
@@ -189,6 +206,38 @@ fn id(store: &RaftStore) -> u64 {
     *store.node().raft.node_id()
 }
 
+async fn cluster_configs(voters: u64, count: u64) -> (TempDir, Vec<(MetaConfig, TcpListener)>) {
+    assert!((1..=count).contains(&voters));
+    let root = tempfile::tempdir().expect("create tempdir for cluster nodes");
+    let certs = Certificates::new(root.path(), "cluster-ca");
+    let mut listeners = Vec::new();
+    let mut peers = BTreeMap::new();
+    for node_id in 1..=count {
+        let listener = check(
+            node_id,
+            "bind TCP listener",
+            TcpListener::bind((LOOPBACK, 0)).await,
+        );
+        let address = check(node_id, "read bound address", listener.local_addr());
+        if node_id <= voters {
+            peers.insert(node_id, member(node_id, address));
+        }
+        listeners.push((node_id, address, listener));
+    }
+    let peer_identities: BTreeSet<_> = (1..=count).map(|id| format!("node-{id}")).collect();
+    let admin_identities: BTreeSet<_> = peers.values().map(|peer| peer.node_id.clone()).collect();
+    let nodes = listeners
+        .into_iter()
+        .map(|(node_id, address, listener)| {
+            let mut cfg = config(root.path(), &certs, node_id, address, &peers);
+            cfg.peer_identities = peer_identities.clone();
+            cfg.admin_identities = admin_identities.clone();
+            (cfg, listener)
+        })
+        .collect();
+    (root, nodes)
+}
+
 struct Cluster {
     nodes: Vec<RaftStore>,
     _root: TempDir,
@@ -196,42 +245,20 @@ struct Cluster {
 
 impl Cluster {
     async fn start(count: u64) -> Self {
-        let root = tempfile::tempdir().expect("create tempdir for cluster nodes");
-        let certs = Certificates::new(root.path(), "cluster-ca");
-        let mut listeners = Vec::new();
-        let mut peers = BTreeMap::new();
-        for node_id in 1..=count {
-            let listener = check(
-                node_id,
-                "bind TCP listener",
-                TcpListener::bind((LOOPBACK, 0)).await,
-            );
-            let address = check(node_id, "read bound address", listener.local_addr());
-            peers.insert(node_id, member(node_id, address));
-            listeners.push((node_id, listener));
-        }
+        Self::start_with(count, |_| {}).await
+    }
 
+    async fn start_with(count: u64, configure: impl Fn(&mut MetaConfig)) -> Self {
+        let (root, configs) = cluster_configs(count, count).await;
         let mut nodes = Vec::new();
-        for (node_id, listener) in listeners {
-            let mut cfg = config(
-                root.path(),
-                &certs,
-                node_id,
-                check(node_id, "read address for config", listener.local_addr()),
-                peers.clone(),
-            );
-            cfg.admin_identities = peers.values().map(|peer| peer.node_id.clone()).collect();
+        for (mut cfg, listener) in configs {
+            configure(&mut cfg);
             nodes.push(check(
-                node_id,
+                cfg.node_id,
                 "start RaftStore",
                 RaftStore::start_with_listener(cfg, listener).await,
             ));
         }
-        check(
-            id(&nodes[0]),
-            "initialize voters",
-            nodes[0].initialize().await,
-        );
         Self { nodes, _root: root }
     }
 
@@ -495,14 +522,18 @@ async fn txn_vs_lease_expiry_serializable() {
 async fn tls_hybrid_group_negotiated() {
     let root = tempfile::tempdir().unwrap();
     let certs = Certificates::new(root.path(), "cluster-ca");
-    let (server, _) = tls::configs(&certs.node(root.path(), "server")).unwrap();
-    let (_, client) = tls::configs(&certs.node(root.path(), "client")).unwrap();
+    let (server, _) = tls::configs(&certs.meta_peer(root.path(), "server")).unwrap();
+    let (_, client) = tls::configs(&certs.meta_peer(root.path(), "client")).unwrap();
     let (server_io, client_io) = tokio::io::duplex(16 * 1024);
     let (server, client) = timeout(WAIT, async {
         tokio::join!(
             TlsAcceptor::from(server).accept(server_io),
-            TlsConnector::from(client.for_node("server").unwrap())
-                .connect(ServerName::try_from(LOOPBACK).unwrap(), client_io),
+            TlsConnector::from(
+                client
+                    .for_peer("server", cv_fabric::CredentialKind::MetaPeer)
+                    .unwrap()
+            )
+            .connect(ServerName::try_from(LOOPBACK).unwrap(), client_io),
         )
     })
     .await
@@ -537,16 +568,20 @@ async fn untrusted_client_cert_rejected() {
     let root = tempfile::tempdir().unwrap();
     let trusted = Certificates::new(root.path(), "cluster-ca");
     let untrusted = Certificates::new(root.path(), "other-ca");
-    let (server, _) = tls::configs(&trusted.node(root.path(), "server")).unwrap();
-    let mut paths = untrusted.node(root.path(), "outsider");
+    let (server, _) = tls::configs(&trusted.meta_peer(root.path(), "server")).unwrap();
+    let mut paths = untrusted.meta_peer(root.path(), "outsider");
     paths.ca = trusted.ca;
     let (_, client) = tls::configs(&paths).unwrap();
     let (server_io, client_io) = tokio::io::duplex(16 * 1024);
     let (server, _) = timeout(WAIT, async {
         tokio::join!(
             TlsAcceptor::from(server).accept(server_io),
-            TlsConnector::from(client.for_node("server").unwrap())
-                .connect(ServerName::try_from(LOOPBACK).unwrap(), client_io),
+            TlsConnector::from(
+                client
+                    .for_peer("server", cv_fabric::CredentialKind::MetaPeer)
+                    .unwrap()
+            )
+            .connect(ServerName::try_from(LOOPBACK).unwrap(), client_io),
         )
     })
     .await
@@ -566,13 +601,7 @@ async fn untrusted_client_cert_rejected() {
 async fn data_dir_created_durably() {
     let root = check(1, "create tempdir for durable open", tempfile::tempdir());
     let certs = Certificates::new(root.path(), "cluster-ca");
-    let mut cfg = config(
-        root.path(),
-        &certs,
-        1,
-        std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
-        BTreeMap::new(),
-    );
+    let mut cfg = local_config(root.path(), &certs, 1);
     cfg.data_dir = root.path().join("missing/levels/meta");
     assert!(
         !cfg.data_dir.exists(),
@@ -589,10 +618,10 @@ async fn data_dir_created_durably() {
         0,
         "node {node}, bind ephemeral port"
     );
-    assert_eq!(
+    check(
+        node,
+        "write after automatic initialization",
         store.put(b"key".to_vec(), b"value".to_vec(), None).await,
-        Err(MetaError::NotLeader { leader: None }),
-        "node {node}, write without initialized voters"
     );
     check(node, "shut down after durable open", store.shutdown().await);
     assert!(
@@ -659,31 +688,34 @@ async fn raft_without_listener_with_log(
 async fn write_waits_for_initial_election_and_applies_once() {
     let root = tempfile::tempdir().unwrap();
     let certs = Certificates::new(root.path(), "cluster-ca");
-    let (_, client_tls) = tls::configs(&certs.node(root.path(), "node")).unwrap();
-    let network = Network::new(client_tls, 1, WAIT, WAIT, default_max_rpc_message_bytes());
-    let (raft, state) = raft_without_listener(&root.path().join("data"), 1, network.clone()).await;
-    let store = RaftStore::from_node(
-        super::Node {
-            raft,
-            state,
-            admin: Arc::new(crate::raft::admin::Admin::new(
-                network.clone(),
-                Default::default(),
-            )),
-            network,
-            address: std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
-            rpc_timeout: WAIT,
-            max_command_bytes: default_max_command_bytes(),
-            protocol: Arc::new(RwLock::new(())),
-            lease_clock: Arc::default(),
-            stop: None,
-            worker: None,
-            runtime: tokio::runtime::Handle::current(),
-            #[cfg(debug_assertions)]
-            log: None,
-        },
-        BTreeMap::from([(1, member(1, "localhost:1234"))]),
+    let (_, client_tls) = tls::configs(&certs.meta_peer(root.path(), "node")).unwrap();
+    let network = Network::new(
+        client_tls,
+        1,
+        WAIT,
+        WAIT,
+        default_max_rpc_message_bytes(),
+        [0; 32],
     );
+    let (raft, state) = raft_without_listener(&root.path().join("data"), 1, network.clone()).await;
+    let store = RaftStore::from_node(super::Node {
+        raft,
+        state,
+        admin: Arc::new(crate::raft::admin::Admin::new(
+            network.clone(),
+            Default::default(),
+        )),
+        network,
+        address: std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+        rpc_timeout: WAIT,
+        max_command_bytes: default_max_command_bytes(),
+        protocol: Arc::new(RwLock::new(())),
+        lease_clock: Arc::default(),
+        stop: None,
+        worker: None,
+        runtime: tokio::runtime::Handle::current(),
+        log: None,
+    });
 
     {
         let write = store.put(b"key".to_vec(), b"value".to_vec(), None);
@@ -692,7 +724,12 @@ async fn write_waits_for_initial_election_and_applies_once() {
             futures::poll!(&mut write).is_pending(),
             "startup write failed or completed before election"
         );
-        store.initialize().await.unwrap();
+        store
+            .node()
+            .raft
+            .initialize(BTreeMap::from([(1, member(1, "localhost:1234"))]))
+            .await
+            .unwrap();
         assert_eq!(write.await.unwrap(), 1);
     }
     let entry = store.get(b"key").await.unwrap().unwrap();
@@ -715,6 +752,10 @@ fn discarded_log_entry_cannot_be_retried_as_a_redirect() {
     ));
 }
 
+fn test_cluster(cfg: &MetaConfig) -> super::ClusterIdentity {
+    super::ClusterIdentity::from_config(cfg).unwrap()
+}
+
 fn local_config(root: &Path, certs: &Certificates, node: u64) -> MetaConfig {
     let listen = (std::net::Ipv4Addr::LOCALHOST, 0).into();
     config(
@@ -722,7 +763,7 @@ fn local_config(root: &Path, certs: &Certificates, node: u64) -> MetaConfig {
         certs,
         node,
         listen,
-        BTreeMap::from([(node, member(node, "localhost:1234"))]),
+        &BTreeMap::from([(node, member(node, "localhost:1234"))]),
     )
 }
 
@@ -753,8 +794,9 @@ fn serve_duplex_with_protocol(
     let rpc = Rpc {
         authorization: super::Authorization::new(
             raft.clone(),
-            cfg.peers.clone(),
+            Arc::new(test_cluster(cfg)),
             cfg.peer_identities.clone(),
+            false,
         ),
         raft: raft.clone(),
         machine: state.clone(),
@@ -770,6 +812,7 @@ fn serve_duplex_with_protocol(
                 WAIT,
                 WAIT,
                 cfg.max_rpc_message_bytes,
+                test_cluster(cfg).digest,
             ),
             cfg.admin_identities.clone(),
         )),
@@ -808,28 +851,45 @@ async fn duplex_tls(
     paths: &TlsPaths,
     expected: &str,
 ) -> tokio_rustls::client::TlsStream<DuplexStream> {
-    let (_, client) = tls::configs(paths).unwrap();
-    TlsConnector::from(client.for_node(expected).unwrap())
-        .connect(ServerName::try_from(LOOPBACK).unwrap(), io)
-        .await
-        .unwrap()
+    let client = cv_fabric::ClientTls::new(
+        cv_tls::load_roots(&paths.ca).unwrap(),
+        cv_tls::load_cert_resolver(&paths.cert, &paths.key).unwrap(),
+        vec![b"h2".to_vec()],
+    );
+    TlsConnector::from(
+        client
+            .for_peer(expected, cv_fabric::CredentialKind::MetaPeer)
+            .unwrap(),
+    )
+    .connect(ServerName::try_from(LOOPBACK).unwrap(), io)
+    .await
+    .unwrap()
 }
 
-async fn connect_duplex(io: DuplexStream, cfg: &MetaConfig) -> MetaRpcClient<Channel> {
+async fn connect_duplex(io: DuplexStream, cfg: &MetaConfig) -> Client {
     connect_duplex_as(io, cfg, &cfg.tls).await
 }
 
-async fn connect_duplex_as(
+async fn connect_duplex_as(io: DuplexStream, cfg: &MetaConfig, paths: &TlsPaths) -> Client {
+    connect_duplex_in_cluster(io, cfg, paths, test_cluster(cfg).digest).await
+}
+
+async fn connect_duplex_in_cluster(
     io: DuplexStream,
     cfg: &MetaConfig,
     paths: &TlsPaths,
-) -> MetaRpcClient<Channel> {
+    digest: super::super::cluster_identity::ClusterDigest,
+) -> Client {
+    let channel = connect_duplex_channel(io, cfg, paths).await;
+    rpc_client(channel, cfg.max_rpc_message_bytes, digest)
+}
+
+async fn connect_duplex_channel(io: DuplexStream, cfg: &MetaConfig, paths: &TlsPaths) -> Channel {
     let io = duplex_tls(io, paths, &format!("node-{}", cfg.node_id)).await;
-    let channel = Endpoint::from_static("http://test.invalid")
+    Endpoint::from_static("http://test.invalid")
         .connect_with_connector(DuplexConnector(Some(io)))
         .await
-        .unwrap();
-    rpc_client(channel, cfg.max_rpc_message_bytes)
+        .unwrap()
 }
 
 async fn finish_server(stop: oneshot::Sender<()>, server: ServerTask) {
@@ -848,6 +908,7 @@ async fn rpc_fixture() -> (TempDir, MetaConfig, MetaRaft, RedbStateMachine, Netw
         WAIT,
         WAIT,
         cfg.max_rpc_message_bytes,
+        test_cluster(&cfg).digest,
     );
     let (raft, state) = raft_without_listener(&cfg.data_dir, cfg.node_id, network.clone()).await;
     (root, cfg, raft, state, network)
@@ -855,11 +916,13 @@ async fn rpc_fixture() -> (TempDir, MetaConfig, MetaRaft, RedbStateMachine, Netw
 
 async fn bootstrap(raft: &MetaRaft, cfg: &MetaConfig) {
     raft.initialize(cfg.peers.clone()).await.unwrap();
+    wait_for_initial_leader(raft, cfg.node_id).await;
+}
+
+async fn wait_for_initial_leader(raft: &MetaRaft, node_id: u64) {
     raft.wait(Some(WAIT))
         .metrics(
-            |metrics| {
-                metrics.current_leader == Some(cfg.node_id) && applied_leader(metrics).is_some()
-            },
+            |metrics| metrics.current_leader == Some(node_id) && applied_leader(metrics).is_some(),
             "single node has applied its first log",
         )
         .await
@@ -872,12 +935,17 @@ async fn oversized_rpc_frame_rejected_without_allocation() {
     let (io, stop, server) = serve_duplex(&cfg, &raft, &state);
     let io = duplex_tls(io, &cfg.tls, "node-1").await;
     let (mut client, connection) = h2::client::handshake(io).await.unwrap();
+    let cluster = tonic::metadata::MetadataValue::from_bytes(&test_cluster(&cfg).digest);
     let connection = tokio::spawn(connection);
     let request = || {
         http::Request::post("http://test.invalid/cloudverve.meta.v1.MetaRpc/Forward")
             .header("content-type", "application/grpc")
             .header("target-node-id", cfg.node_id.to_string())
             .header("sender-node-id", cfg.node_id.to_string())
+            .header(
+                crate::raft::network::CLUSTER_DIGEST,
+                cluster.as_encoded_bytes(),
+            )
             .header("te", "trailers")
             .body(())
             .unwrap()
@@ -927,28 +995,24 @@ async fn oversized_command_rejected_before_append() {
         .unwrap();
     let value = vec![1; 1024 * 1024];
     let ops = vec![put(b"a", &value, None), put(b"b", &value, None)];
-    let store = RaftStore::from_node(
-        super::Node {
-            raft: raft.clone(),
-            state: state.clone(),
-            admin: Arc::new(crate::raft::admin::Admin::new(
-                network.clone(),
-                Default::default(),
-            )),
-            network,
-            address: cfg.listen,
-            rpc_timeout: WAIT,
-            max_command_bytes: cfg.max_command_bytes,
-            protocol: Arc::new(RwLock::new(())),
-            lease_clock: Arc::default(),
-            stop: None,
-            worker: None,
-            runtime: tokio::runtime::Handle::current(),
-            #[cfg(debug_assertions)]
-            log: None,
-        },
-        BTreeMap::from([(cfg.node_id, member(cfg.node_id, "localhost:1234"))]),
-    );
+    let store = RaftStore::from_node(super::Node {
+        raft: raft.clone(),
+        state: state.clone(),
+        admin: Arc::new(crate::raft::admin::Admin::new(
+            network.clone(),
+            Default::default(),
+        )),
+        network,
+        address: cfg.listen,
+        rpc_timeout: WAIT,
+        max_command_bytes: cfg.max_command_bytes,
+        protocol: Arc::new(RwLock::new(())),
+        lease_clock: Arc::default(),
+        stop: None,
+        worker: None,
+        runtime: tokio::runtime::Handle::current(),
+        log: None,
+    });
     assert_eq!(
         store.txn(vec![], ops.clone(), vec![]).await,
         Err(MetaError::TooLarge)
@@ -1113,7 +1177,6 @@ async fn shutdown_releases_storage_for_reopen() {
     let root = tempfile::tempdir().unwrap();
     let certs = Certificates::new(root.path(), "reopen-ca");
     let cfg = local_config(root.path(), &certs, 1);
-    let peers = cfg.peers.clone();
     let mut stopped_watch: Option<crate::WatchStream> = None;
     for round in 0..=20 {
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
@@ -1140,11 +1203,9 @@ async fn shutdown_releases_storage_for_reopen() {
                 }
             }
         }
-        let store = RaftStore::from_node(node, peers.clone());
+        let store = RaftStore::from_node(node);
         let mut client = connect_duplex(client_io, &cfg).await;
-        if round == 0 {
-            store.initialize().await.unwrap();
-        } else {
+        if round > 0 {
             store.node().raft.trigger().elect(true).await.unwrap();
         }
         store
@@ -1188,11 +1249,20 @@ async fn shutdown_releases_storage_for_reopen() {
 
 #[tokio::test]
 async fn heartbeats_served_during_snapshot_staging() {
+    use openraft::{entry::RaftEntry, type_config::alias::EntryOf};
+
     let root = tempfile::tempdir().unwrap();
     let certs = Certificates::new(root.path(), "cluster-ca");
     let source_cfg = local_config(root.path(), &certs, 1);
     let (_, client_tls) = tls::configs(&source_cfg.tls).unwrap();
-    let network = Network::new(client_tls, 1, WAIT, WAIT, source_cfg.max_rpc_message_bytes);
+    let network = Network::new(
+        client_tls,
+        1,
+        WAIT,
+        WAIT,
+        source_cfg.max_rpc_message_bytes,
+        test_cluster(&source_cfg).digest,
+    );
     let (source, mut source_state) =
         raft_without_listener(&source_cfg.data_dir, 1, network.clone()).await;
     let mut cfg = source_cfg.clone();
@@ -1231,10 +1301,33 @@ async fn heartbeats_served_during_snapshot_staging() {
     let heartbeat_budget = Duration::from_millis(cfg.election_timeout_min_ms);
 
     cfg.node_id = 2;
-    cfg.tls = certs.node(root.path(), "node-2");
+    cfg.tls = certs.meta_peer(root.path(), "node-2");
     cfg.data_dir = root.path().join("follower");
     let (follower, follower_state) =
         raft_without_listener(&cfg.data_dir, cfg.node_id, network).await;
+    let membership = &snapshot.meta.last_membership;
+    let membership_log = membership.log_id().unwrap();
+    follower
+        .append_entries(AppendEntriesRequest {
+            vote,
+            prev_log_id: None,
+            entries: vec![EntryOf::<TypeConfig>::new_membership(
+                membership_log,
+                membership.membership().clone(),
+            )],
+            leader_commit: Some(membership_log),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    follower
+        .wait(Some(WAIT))
+        .metrics(
+            |metrics| metrics.committed_membership_config.get_node(&1).is_some(),
+            "bind snapshot sender before heartbeat checks",
+        )
+        .await
+        .unwrap();
     let protocol = Arc::new(RwLock::new(()));
     let (io, stop, server) =
         serve_duplex_with_protocol(&cfg, &follower, &follower_state, Arc::clone(&protocol));
@@ -1346,7 +1439,7 @@ async fn heartbeats_served_during_snapshot_staging() {
 }
 
 async fn check_heartbeat(
-    client: &mut MetaRpcClient<Channel>,
+    client: &mut Client,
     heartbeat: &crate::raft::rpc::Payload,
     budget: Duration,
     phase: &str,
@@ -1371,7 +1464,7 @@ async fn interrupted_snapshot_resumes_at_received_offset() {
 async fn snapshot_resume_roundtrip() {
     let root = tempfile::tempdir().unwrap();
     let certs = Certificates::new(root.path(), "cluster-ca");
-    let source_tls = certs.node(root.path(), "node-1");
+    let source_tls = certs.meta_peer(root.path(), "node-1");
     let (_, client_tls) = tls::configs(&source_tls).unwrap();
     let budget = Duration::from_millis(RPC_TIMEOUT_MS);
     let network = Network::new(
@@ -1380,6 +1473,7 @@ async fn snapshot_resume_roundtrip() {
         budget,
         budget,
         default_max_rpc_message_bytes(),
+        [0; 32],
     );
     let (source, mut source_state) =
         raft_without_listener(&root.path().join("source"), 1, network.clone()).await;
@@ -1420,6 +1514,7 @@ async fn snapshot_resume_roundtrip() {
 
     let mut cfg = local_config(root.path(), &certs, 2);
     cfg.peers = BTreeMap::from([(1, member(1, "localhost:1234"))]);
+    cfg.initial_members = BTreeMap::from([(1, "node-1".into())]);
     cfg.peer_identities.insert("node-1".into());
     cfg.data_dir = root.path().join("target");
     let (client_io, stop, server) = serve_duplex(&cfg, &target, &target_state);

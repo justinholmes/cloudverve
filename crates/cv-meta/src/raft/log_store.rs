@@ -11,16 +11,23 @@ use openraft::{
     type_config::alias::{EntryOf, LogIdOf, VoteOf},
     RaftLogReader,
 };
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
+use redb::{
+    Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+    WriteTransaction,
+};
 use serde::{de::DeserializeOwned, Serialize};
 
-use super::{blocking, decode, durable_write, read_value, sync_parent, write_value, TypeConfig};
+use super::{
+    blocking, cluster_identity::ClusterIdentity, decode, durable_write, read_value, sync_parent,
+    write_value, TypeConfig,
+};
 
 const ENTRIES: TableDefinition<u64, &[u8]> = TableDefinition::new("entries");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("log_meta");
 const VOTE: &str = "vote";
 const COMMITTED: &str = "committed";
 const LAST_PURGED: &str = "last_purged";
+const CLUSTER_IDENTITY: &str = "cluster_identity";
 
 /// A durable OpenRaft log and vote store backed by a dedicated redb database.
 #[derive(Clone)]
@@ -29,6 +36,42 @@ pub struct RedbLogStore {
 }
 
 impl RedbLogStore {
+    pub(super) fn open_cluster(
+        &self,
+        configured: ClusterIdentity,
+        has_applied_state: bool,
+    ) -> io::Result<ClusterIdentity> {
+        let txn = durable_write(&self.db)?;
+        let mut meta = txn.open_table(META).map_err(io::Error::other)?;
+        if let Some(persisted) = read_value::<_, ClusterIdentity>(&meta, CLUSTER_IDENTITY)? {
+            return if persisted == configured {
+                Ok(persisted)
+            } else {
+                Err(io::Error::other(
+                    "configured Raft cluster identity differs from durable identity",
+                ))
+            };
+        }
+        let entries = txn.open_table(ENTRIES).map_err(io::Error::other)?;
+        if has_applied_state
+            || !entries.is_empty().map_err(io::Error::other)?
+            || read_value::<_, VoteOf<TypeConfig>>(&meta, VOTE)?.is_some()
+            || read_value::<_, LogIdOf<TypeConfig>>(&meta, LAST_PURGED)?.is_some()
+            || read_value::<_, Option<LogIdOf<TypeConfig>>>(&meta, COMMITTED)?
+                .flatten()
+                .is_some()
+        {
+            return Err(io::Error::other(
+                "nonempty Raft storage is missing its cluster identity",
+            ));
+        }
+        drop(entries);
+        write_value(&mut meta, CLUSTER_IDENTITY, &configured)?;
+        drop(meta);
+        txn.commit().map_err(io::Error::other)?;
+        Ok(configured)
+    }
+
     #[cfg(debug_assertions)]
     pub(super) fn assert_database_unique(&self) {
         debug_assert_eq!(

@@ -15,13 +15,49 @@ use rustls::{
 use tonic::{transport::server::TlsConnectInfo, Request, Status};
 use x509_parser::{parse_x509_certificate, prelude::GeneralName};
 
+pub mod transport;
+
+#[allow(clippy::result_large_err)]
+pub mod node {
+    tonic::include_proto!("cloudverve.node.v1");
+}
+
+fn peer_certificates<T>(request: &Request<T>) -> Option<Arc<Vec<CertificateDer<'static>>>> {
+    request.peer_certs().or_else(|| {
+        request
+            .extensions()
+            .get::<TlsConnectInfo<()>>()
+            .and_then(TlsConnectInfo::peer_certs)
+    })
+}
+
 /// The shared DNS SAN on node certificates.
 pub const FABRIC_NAME: &str = "cloudverve-fabric";
+pub const META_NAME: &str = "cloudverve-meta";
+pub const COMMAND_NAME: &str = "cloudverve-command";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CredentialKind {
+    Node,
+    MetaPeer,
+    Command,
+}
+
+impl CredentialKind {
+    pub const fn san(self) -> &'static str {
+        match self {
+            Self::Node => FABRIC_NAME,
+            Self::MetaPeer => META_NAME,
+            Self::Command => COMMAND_NAME,
+        }
+    }
+}
 
 /// A node identity derived from an authenticated TLS peer's leaf certificate.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PeerIdentity {
     node_id: String,
+    kind: CredentialKind,
 }
 
 impl PeerIdentity {
@@ -29,20 +65,36 @@ impl PeerIdentity {
     ///
     /// The server transport must require and verify client certificates.
     pub fn from_request<T>(request: &Request<T>) -> Result<Self, Status> {
-        let chain = request.peer_certs().or_else(|| {
-            request
-                .extensions()
-                .get::<TlsConnectInfo<()>>()
-                .and_then(TlsConnectInfo::peer_certs)
-        });
+        let chain = peer_certificates(request);
         let identity = chain
             .as_ref()
             .and_then(|chain| chain.first())
-            .and_then(certificate_node_id)
+            .and_then(Self::from_leaf)
             .ok_or_else(|| Status::unauthenticated("missing or invalid fabric peer identity"))?;
-        Ok(Self {
-            node_id: identity.to_owned(),
+        Ok(identity)
+    }
+
+    /// Parses a leaf's identity and credential kind. The transport verifies the chain.
+    pub fn from_leaf(leaf: &CertificateDer<'_>) -> Option<Self> {
+        let (node_id, kind) = certificate_identity(leaf)?;
+        Some(Self {
+            node_id: node_id.into(),
+            kind,
         })
+    }
+
+    pub fn kind(&self) -> CredentialKind {
+        self.kind
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub fn require_kind(&self, kind: CredentialKind) -> Result<(), Status> {
+        if self.kind != kind {
+            return Err(Status::permission_denied(
+                "fabric credential kind is not authorized",
+            ));
+        }
+        Ok(())
     }
 
     /// Returns the canonical node ID from the leaf.
@@ -64,14 +116,14 @@ pub fn authorize_peer(peer: &PeerIdentity, expected: Option<&str>) -> Result<(),
 pub fn valid_node_id(id: &str) -> bool {
     let alphanumeric = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
     (1..=63).contains(&id.len())
-        && id != FABRIC_NAME
+        && ![FABRIC_NAME, META_NAME, COMMAND_NAME].contains(&id)
         && id.as_bytes().first().copied().is_some_and(alphanumeric)
         && id.as_bytes().last().copied().is_some_and(alphanumeric)
         && id.bytes().all(|byte| alphanumeric(byte) || byte == b'-')
         && id.bytes().any(|byte| !byte.is_ascii_digit())
 }
 
-fn certificate_node_id<'a>(leaf: &'a CertificateDer<'_>) -> Option<&'a str> {
+fn certificate_identity<'a>(leaf: &'a CertificateDer<'_>) -> Option<(&'a str, CredentialKind)> {
     let (remaining, cert) = parse_x509_certificate(leaf.as_ref()).ok()?;
     if !remaining.is_empty() || cert.is_ca() {
         return None;
@@ -82,15 +134,21 @@ fn certificate_node_id<'a>(leaf: &'a CertificateDer<'_>) -> Option<&'a str> {
         return None;
     }
     let san = cert.subject_alternative_name().ok()??;
-    match san.value.general_names.as_slice() {
-        [GeneralName::DNSName(first), GeneralName::DNSName(second)]
-            if (*first == FABRIC_NAME && *second == node_id)
-                || (*second == FABRIC_NAME && *first == node_id) =>
-        {
-            Some(node_id)
-        }
-        _ => None,
-    }
+    let [GeneralName::DNSName(first), GeneralName::DNSName(second)] =
+        san.value.general_names.as_slice()
+    else {
+        return None;
+    };
+    let kind = [
+        CredentialKind::Node,
+        CredentialKind::MetaPeer,
+        CredentialKind::Command,
+    ]
+    .into_iter()
+    .find(|kind| {
+        (*first == kind.san() && *second == node_id) || (*second == kind.san() && *first == node_id)
+    })?;
+    Some((node_id, kind))
 }
 
 /// Builds client configurations that verify the expected fabric identity with regional roots.
@@ -117,6 +175,15 @@ impl ClientTls {
 
     /// Pins a connection to a node ID independently of the address used to dial it.
     pub fn for_node(&self, expected: &str) -> Result<Arc<ClientConfig>, Error> {
+        self.for_peer(expected, CredentialKind::Node)
+    }
+
+    /// Pins both the certificate node ID and the service credential kind.
+    pub fn for_peer(
+        &self,
+        expected: &str,
+        kind: CredentialKind,
+    ) -> Result<Arc<ClientConfig>, Error> {
         if !valid_node_id(expected) {
             return Err(Error::General("invalid expected fabric node ID".into()));
         }
@@ -128,6 +195,7 @@ impl ClientTls {
                 roots: Arc::clone(&self.roots),
                 algorithms,
                 expected: expected.into(),
+                kind,
             }));
         Ok(Arc::new(config))
     }
@@ -138,6 +206,7 @@ struct ServerIdentityVerifier {
     roots: Arc<RootCertStore>,
     algorithms: WebPkiSupportedAlgorithms,
     expected: String,
+    kind: CredentialKind,
 }
 
 impl ServerCertVerifier for ServerIdentityVerifier {
@@ -156,7 +225,7 @@ impl ServerCertVerifier for ServerIdentityVerifier {
             now,
             self.algorithms.all,
         )?;
-        if certificate_node_id(leaf) != Some(self.expected.as_str()) {
+        if certificate_identity(leaf) != Some((self.expected.as_str(), self.kind)) {
             return Err(CertificateError::ApplicationVerificationFailure.into());
         }
         Ok(ServerCertVerified::assertion())

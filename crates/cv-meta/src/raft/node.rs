@@ -1,25 +1,22 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io,
-    net::SocketAddr,
-    sync::Arc,
-    thread,
-    time::Duration,
-};
+use std::{collections::BTreeSet, io, net::SocketAddr, sync::Arc, thread, time::Duration};
 
-use cv_fabric::{authorize_peer, PeerIdentity};
+use cv_fabric::{authorize_peer, CredentialKind, PeerIdentity};
 use futures::{stream, Stream, StreamExt};
 use openraft::{
     async_runtime::watch::WatchReceiver,
-    errors::{ClientWriteError, ForwardToLeader, RaftError},
+    entry::RaftEntry,
+    errors::{ClientWriteError, ForwardToLeader, InitializeError, RaftError},
     impls::ProgressResponder,
     raft::{
         AppendEntriesRequest, AppendError, AppendResult, ReadPolicy, SnapshotResponse,
         StreamAppendResult, VoteRequest, VoteResponse,
     },
-    type_config::alias::{CommittedLeaderIdOf, SnapshotMetaOf, SnapshotOf, VoteOf},
+    storage::{IOFlushed, RaftLogStorage, RaftStateMachine},
+    type_config::alias::{
+        CommittedLeaderIdOf, EntryOf, LeaderIdOf, LogIdOf, SnapshotMetaOf, SnapshotOf, VoteOf,
+    },
     vote::RaftLeaderId,
-    Config, LinearizerOption, Raft, RaftMetrics, SnapshotPolicy,
+    Config, LinearizerOption, Membership, Raft, RaftLogReader, RaftMetrics, SnapshotPolicy,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -40,11 +37,13 @@ use crate::{
 };
 
 use super::{
-    admin, blocking, lease,
+    admin, blocking,
+    cluster_identity::ClusterIdentity,
+    lease,
     network::{
-        claimed_sender, decode_request, encode, redact_meta_error, redact_write_failure,
-        snapshot_id, unavailable, verify_target, Network, WriteAttempt, WriteFailure,
-        APPEND_OVERHEAD, SNAPSHOT_CHUNK_BYTES,
+        claimed_sender, decode_request, encode, matches_cluster, redact_meta_error,
+        redact_write_failure, snapshot_id, unavailable, verify_target, Network, WriteAttempt,
+        WriteFailure, APPEND_OVERHEAD, SNAPSHOT_CHUNK_BYTES,
     },
     rpc::{
         meta_rpc_server::MetaRpc, snapshot_frame::Frame, snapshot_reply::Reply, Payload,
@@ -71,7 +70,7 @@ pub(crate) struct Node {
     stop: Option<oneshot::Sender<()>>,
     worker: Option<thread::JoinHandle<Result<(), MetaError>>>,
     runtime: Handle,
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, debug_assertions))]
     log: Option<RedbLogStore>,
 }
 
@@ -196,8 +195,9 @@ impl Node {
         I: Stream<Item = io::Result<Connection<T>>> + Send + 'static,
     {
         let rpc_timeout = Duration::from_millis(config.rpc_timeout_ms);
+        let configured_cluster = ClusterIdentity::from_config(&config)?;
         let config_for_disk = config.clone();
-        let (log, state, (server_tls, client_tls), staged) = blocking(move || {
+        let (mut log, mut state, (server_tls, client_tls), staged) = blocking(move || {
             let cfg = config_for_disk;
             let tls = tls::configs(&cfg.tls)?;
             super::create_dir_durable(&cfg.data_dir)?;
@@ -213,6 +213,57 @@ impl Node {
         })
         .await
         .map_err(|error| MetaError::Storage(error.to_string()))?;
+        let has_applied_state = state
+            .applied_state()
+            .await
+            .map_err(|error| MetaError::Storage(error.to_string()))?
+            .0
+            .is_some();
+        let bootstrap = if configured_cluster
+            .initial_members
+            .contains_key(&config.node_id)
+            && !has_applied_state
+            && log
+                .get_log_state()
+                .await
+                .map_err(storage_error)?
+                .last_log_id
+                .is_none()
+        {
+            let membership = Membership::from(config.peers.clone());
+            if !configured_cluster.matches(&membership) {
+                return Err(MetaError::InvalidArgument(
+                    "initial Raft peers must match durable initial_members".into(),
+                ));
+            }
+            Some(membership)
+        } else {
+            None
+        };
+        let cluster = {
+            let log = log.clone();
+            Arc::new(
+                blocking(move || log.open_cluster(configured_cluster, has_applied_state))
+                    .await
+                    .map_err(storage_error)?,
+            )
+        };
+        let had_vote = log.read_vote().await.map_err(storage_error)?.is_some();
+        if let Some(membership) = bootstrap.as_ref().filter(|_| had_vote) {
+            if log.read_committed().await.map_err(storage_error)?.is_some() {
+                return Err(MetaError::Storage(
+                    "committed Raft history is missing".into(),
+                ));
+            }
+            // Recover a voter left with a vote and no genesis by an interrupted bootstrap.
+            // Keep the stored vote and let the elected leader commit the membership.
+            let initial_leader = LeaderIdOf::<TypeConfig>::new(0, config.node_id);
+            let genesis = LogIdOf::<TypeConfig>::new(initial_leader.to_committed(), 0);
+            let entry = EntryOf::<TypeConfig>::new_membership(genesis, membership.clone());
+            log.append([entry], IOFlushed::noop())
+                .await
+                .map_err(storage_error)?;
+        }
 
         let connections = Arc::new(Connections::new(config.max_connections));
         let incoming = incoming(server_tls, Arc::clone(&connections), rpc_timeout)?;
@@ -230,10 +281,10 @@ impl Node {
             rpc_timeout,
             connect_timeout,
             config.max_rpc_message_bytes,
+            cluster.digest,
         )
         .with_snapshots(&snapshots);
-        #[cfg(debug_assertions)]
-        let log_for_shutdown = log.clone();
+        let local_log = log.clone();
         let raft = Raft::new(
             config.node_id,
             Arc::new(raft_config),
@@ -243,6 +294,16 @@ impl Node {
         )
         .await
         .map_err(unavailable)?;
+        if let Some(membership) = bootstrap {
+            let result = timeout(rpc_timeout, initialize(&raft, &local_log, membership))
+                .await
+                .map_err(unavailable)
+                .and_then(|result| result);
+            if let Err(error) = result {
+                raft.try_shutdown().await.map_err(unavailable)?;
+                return Err(error);
+            }
+        }
 
         let protocol = Arc::new(RwLock::new(()));
         let lease_clock = Arc::new(lease::LeaderClock::default());
@@ -253,8 +314,9 @@ impl Node {
         let rpc = Rpc {
             authorization: Authorization::new(
                 raft.clone(),
-                config.peers.clone(),
+                cluster,
                 config.peer_identities.clone(),
+                had_vote,
             ),
             raft: raft.clone(),
             machine: state.clone(),
@@ -296,8 +358,8 @@ impl Node {
             stop: None,
             worker: None,
             runtime: Handle::current(),
-            #[cfg(debug_assertions)]
-            log: Some(log_for_shutdown),
+            #[cfg(any(test, debug_assertions))]
+            log: Some(local_log),
         });
         let server = tokio::spawn(server::run(
             config,
@@ -358,6 +420,32 @@ impl Node {
     ) -> Result<WatchStream, MetaError> {
         watch::on_runtime(&self.runtime, &self.state, prefix, from).await
     }
+}
+
+async fn initialize(
+    raft: &MetaRaft,
+    log: &RedbLogStore,
+    membership: Membership<u64, MemberNode>,
+) -> Result<(), MetaError> {
+    match raft.initialize(membership.clone()).await {
+        Ok(()) => Ok(()),
+        Err(error @ RaftError::APIError(InitializeError::NotAllowed(_))) => {
+            let genesis = log
+                .clone()
+                .try_get_log_entries(0..1)
+                .await
+                .map_err(storage_error)?;
+            if genesis.first().and_then(RaftEntry::get_membership) == Some(membership) {
+                return Ok(());
+            }
+            Err(unavailable(error))
+        }
+        Err(error) => Err(unavailable(error)),
+    }
+}
+
+fn storage_error(error: io::Error) -> MetaError {
+    MetaError::Storage(error.to_string())
 }
 
 fn join_worker(worker: thread::JoinHandle<Result<(), MetaError>>) -> Result<(), MetaError> {
@@ -592,8 +680,9 @@ pub(super) async fn handle_pre_vote(
 #[derive(Clone)]
 pub(super) struct Authorization {
     raft: MetaRaft,
-    bootstrap_peers: Arc<BTreeMap<u64, MemberNode>>,
+    cluster: Arc<ClusterIdentity>,
     peer_identities: Arc<BTreeSet<String>>,
+    had_vote: bool,
 }
 
 #[derive(Clone)]
@@ -602,72 +691,176 @@ struct AuthenticatedSender {
     peer: PeerIdentity,
 }
 
+enum RaftBinding {
+    Bound,
+    Unbound,
+}
+
 impl Authorization {
     fn new(
         raft: MetaRaft,
-        bootstrap_peers: BTreeMap<u64, MemberNode>,
+        cluster: Arc<ClusterIdentity>,
         peer_identities: BTreeSet<String>,
+        had_vote: bool,
     ) -> Self {
         Self {
             raft,
-            bootstrap_peers: Arc::new(bootstrap_peers),
+            cluster,
             peer_identities: Arc::new(peer_identities),
+            had_vote,
         }
     }
 
     #[allow(clippy::result_large_err)]
     pub(super) fn authenticate<T>(&self, request: &mut Request<T>) -> Result<(), Status> {
         verify_target(request, *self.raft.node_id())?;
+        let peer = PeerIdentity::from_request(request)?;
+        peer.require_kind(CredentialKind::MetaPeer)?;
+        if !matches_cluster(request, &self.cluster.digest) {
+            return Err(Status::permission_denied("Raft cluster digest mismatch"));
+        }
         let sender = AuthenticatedSender {
             id: claimed_sender(request)?,
-            peer: PeerIdentity::from_request(request)?,
+            peer,
         };
         request.extensions_mut().insert(sender);
         Ok(())
     }
 
-    #[allow(clippy::result_large_err)]
-    fn member<'a, T>(&self, request: &'a Request<T>) -> Result<&'a AuthenticatedSender, Status> {
-        let sender = authenticated_sender(request)?;
-        let metrics = self.raft.metrics();
-        let current = metrics.borrow_watched();
-        let committed = &current.committed_membership_config;
-        let expected = if committed.log_id().is_none() {
-            self.bootstrap_peers.get(&sender.id)
-        } else {
-            committed.get_node(&sender.id)
-        };
-        authorize_peer(&sender.peer, expected.map(|node| node.node_id.as_str()))?;
-        Ok(sender)
-    }
-
-    #[allow(clippy::result_large_err)]
-    fn raft_sender<'a, T>(
+    async fn member<'a, T>(
         &self,
         request: &'a Request<T>,
     ) -> Result<&'a AuthenticatedSender, Status> {
         let sender = authenticated_sender(request)?;
-        self.authorize_raft_sender(sender)?;
+        {
+            let metrics = self.raft.metrics();
+            let current = metrics.borrow_watched();
+            let committed = &current.committed_membership_config;
+            if committed.log_id().is_some() {
+                let expected = committed
+                    .get_node(&sender.id)
+                    .map(|node| node.node_id.as_str());
+                authorize_peer(&sender.peer, expected)?;
+                return Ok(sender);
+            }
+        }
+        if !self.pristine().await? {
+            return Err(Status::permission_denied(
+                "Raft peer requires a committed membership binding",
+            ));
+        }
+        let expected = self
+            .cluster
+            .initial_members
+            .get(&sender.id)
+            .map(String::as_str);
+        authorize_peer(&sender.peer, expected)?;
         Ok(sender)
     }
 
+    async fn raft_sender<'a, T>(
+        &self,
+        request: &'a Request<T>,
+    ) -> Result<&'a AuthenticatedSender, Status> {
+        let sender = authenticated_sender(request)?;
+        self.authorize_raft_sender(sender).await?;
+        Ok(sender)
+    }
+
+    async fn authorize_raft_sender(
+        &self,
+        sender: &AuthenticatedSender,
+    ) -> Result<RaftBinding, Status> {
+        let binding = self.raft_binding(sender)?;
+        if matches!(binding, RaftBinding::Unbound) && !self.pristine().await? {
+            return Err(Status::permission_denied(
+                "Raft peer requires a membership binding",
+            ));
+        }
+        Ok(binding)
+    }
+
+    async fn pristine(&self) -> Result<bool, Status> {
+        if self.had_vote {
+            return Ok(false);
+        }
+        let initial_vote = VoteOf::<TypeConfig>::new(0, *self.raft.node_id());
+        self.raft
+            .with_raft_state(move |state| {
+                state.log_ids.last().is_none()
+                    && state.membership_state.effective().log_id().is_none()
+                    && state.membership_state.committed().log_id().is_none()
+                    && *state.vote_ref() == initial_vote
+            })
+            .await
+            .map_err(raft_status)
+    }
+
+    fn initialized(&self, metrics: &RaftMetrics<TypeConfig>) -> bool {
+        self.had_vote
+            || metrics.last_log_index.is_some()
+            || metrics.committed_membership_config.log_id().is_some()
+            || metrics.membership_config.log_id().is_some()
+            || metrics.current_term != 0
+            || metrics.vote != VoteOf::<TypeConfig>::new(0, metrics.id)
+    }
+
     #[allow(clippy::result_large_err)]
-    fn authorize_raft_sender(&self, sender: &AuthenticatedSender) -> Result<(), Status> {
+    fn raft_binding(&self, sender: &AuthenticatedSender) -> Result<RaftBinding, Status> {
         let identity = sender.peer.node_id();
+        if !self.peer_identities.contains(identity) {
+            tracing::debug!(
+                receiver = *self.raft.node_id(),
+                sender = sender.id,
+                peer = identity,
+                "Rejected Raft peer outside the allowlist"
+            );
+            return Err(Status::permission_denied("Raft peer is not allowlisted"));
+        }
         let metrics = self.raft.metrics();
         let current = metrics.borrow_watched();
-        if !self.peer_identities.contains(identity)
-            || [
-                &current.committed_membership_config,
-                &current.membership_config,
-            ]
+        let committed = current.committed_membership_config.get_node(&sender.id);
+        let appended = current.membership_config.get_node(&sender.id);
+        let denied = |reason| {
+            tracing::debug!(
+                receiver = current.id,
+                sender = sender.id,
+                peer = identity,
+                vote = %current.vote,
+                last_log = ?current.last_log_index,
+                reason,
+                "Rejected Raft peer"
+            );
+            Status::permission_denied("Raft peer is not authorized")
+        };
+        if [committed, appended]
             .into_iter()
-            .filter_map(|membership| membership.get_node(&sender.id))
+            .flatten()
             .any(|member| member.node_id != identity)
         {
-            return Err(Status::permission_denied("Raft peer is not authorized"));
+            return Err(denied("conflicting membership binding"));
         }
-        Ok(())
+        if committed.is_some() || appended.is_some() {
+            return Ok(RaftBinding::Bound);
+        }
+        if current.committed_membership_config.log_id().is_none() {
+            if let Some(expected) = self.cluster.initial_members.get(&sender.id) {
+                authorize_peer(&sender.peer, Some(expected))?;
+                return Ok(RaftBinding::Bound);
+            }
+        }
+        if self.initialized(&current) {
+            return Err(denied("missing local membership binding"));
+        }
+        if self
+            .cluster
+            .initial_members
+            .values()
+            .any(|member| member == identity)
+        {
+            return Err(denied("node identity is bound to another initial Raft ID"));
+        }
+        Ok(RaftBinding::Unbound)
     }
 }
 
@@ -713,13 +906,75 @@ impl Rpc {
 #[tonic::async_trait]
 impl MetaRpc for Rpc {
     async fn append_entries(&self, req: Request<Payload>) -> Result<Response<Payload>, Status> {
-        let sender = self.authorization.raft_sender(&req)?;
+        let sender = authenticated_sender(&req)?;
+        let unbound = matches!(
+            self.authorization.authorize_raft_sender(sender).await?,
+            RaftBinding::Unbound
+        );
         let append: AppendEntriesRequest<TypeConfig> = decode_request(&req.get_ref().data)?;
         verify_vote_sender(sender, &append.vote)?;
         let leader_has_commit = append.leader_commit.is_some();
-        let result = handle_append_entries(&self.raft, &self.protocol, append)
-            .await
-            .map_err(raft_status)?;
+        // An empty learner cannot match a committed prefix. Request the snapshot
+        // before recording the leader's vote, while the learner is still pristine.
+        let needs_first_log = unbound
+            || (!self
+                .authorization
+                .cluster
+                .initial_members
+                .contains_key(self.raft.node_id())
+                && self
+                    .raft
+                    .metrics()
+                    .borrow_watched()
+                    .last_log_index
+                    .is_none());
+        if leader_has_commit && append.prev_log_id.is_some() && needs_first_log {
+            tracing::debug!(
+                receiver = *self.raft.node_id(),
+                sender = sender.id,
+                prev_log = ?append.prev_log_id,
+                "Requesting a snapshot for an empty Raft learner"
+            );
+            return Err(super::network::snapshot_required());
+        }
+        // OpenRaft persists the vote even for an empty heartbeat or a log conflict.
+        // An unbound learner must stay pristine until it receives a log or snapshot.
+        if needs_first_log && (append.entries.is_empty() || append.prev_log_id.is_some()) {
+            tracing::debug!(
+                receiver = *self.raft.node_id(),
+                sender = sender.id,
+                vote = %append.vote,
+                prev_log = ?append.prev_log_id,
+                leader_commit = ?append.leader_commit,
+                "Declined Raft append before the learner received its first log"
+            );
+            return Err(Status::failed_precondition(
+                "Raft learner requires an initial log or snapshot",
+            ));
+        }
+        if let Some(first) = append
+            .entries
+            .first()
+            .filter(|entry| entry.log_id.index == 0)
+        {
+            let matches_initial = first
+                .get_membership()
+                .is_some_and(|membership| self.authorization.cluster.matches(&membership));
+            if !matches_initial {
+                return Err(Status::permission_denied(
+                    "first Raft log entry does not match durable initial_members",
+                ));
+            }
+        }
+        let result = if unbound {
+            // Only one unbound append or snapshot may consume the pristine state.
+            let _protocol = self.protocol.write().await;
+            self.authorization.authorize_raft_sender(sender).await?;
+            self.raft.append_entries(append).await
+        } else {
+            handle_append_entries(&self.raft, &self.protocol, append).await
+        }
+        .map_err(raft_status)?;
         if matches!(result, Err(AppendError::Conflict { .. }))
             && leader_has_commit
             && self
@@ -736,7 +991,15 @@ impl MetaRpc for Rpc {
     }
 
     async fn vote(&self, req: Request<Payload>) -> Result<Response<Payload>, Status> {
-        let sender = self.authorization.raft_sender(&req)?;
+        let sender = authenticated_sender(&req)?;
+        if matches!(
+            self.authorization.authorize_raft_sender(sender).await?,
+            RaftBinding::Unbound
+        ) {
+            return Err(Status::permission_denied(
+                "Raft vote requires a local membership binding",
+            ));
+        }
         let vote: VoteRequest<TypeConfig> = decode_request(&req.get_ref().data)?;
         verify_vote_sender(sender, &vote.vote)?;
         let result = handle_vote(&self.raft, vote).await.map_err(raft_status)?;
@@ -744,7 +1007,7 @@ impl MetaRpc for Rpc {
     }
 
     async fn pre_vote(&self, req: Request<Payload>) -> Result<Response<Payload>, Status> {
-        let sender = self.authorization.raft_sender(&req)?;
+        let sender = self.authorization.raft_sender(&req).await?;
         let vote: VoteRequest<TypeConfig> = decode_request(&req.get_ref().data)?;
         verify_vote_sender(sender, &vote.vote)?;
         let result = handle_pre_vote(&self.raft, vote)
@@ -754,7 +1017,7 @@ impl MetaRpc for Rpc {
     }
 
     async fn forward(&self, req: Request<Payload>) -> Result<Response<Payload>, Status> {
-        self.authorization.member(&req)?;
+        self.authorization.member(&req).await?;
         let data = req.into_inner().data;
         if data.len() > self.max_command_bytes {
             let result: WriteAttempt = Ok(Err(MetaError::TooLarge));
@@ -782,7 +1045,7 @@ impl MetaRpc for Rpc {
         &self,
         req: Request<ReadIndexRequest>,
     ) -> Result<Response<Payload>, Status> {
-        self.authorization.member(&req)?;
+        self.authorization.member(&req).await?;
         let result = read_index(&self.raft, self.rpc_timeout)
             .await
             .map_err(|error| redact_meta_error(error.into_meta_error()));
@@ -790,7 +1053,7 @@ impl MetaRpc for Rpc {
     }
 
     async fn admin(&self, req: Request<Payload>) -> Result<Response<Payload>, Status> {
-        let peer = self.authorization.member(&req)?.peer.clone();
+        let peer = self.authorization.member(&req).await?.peer.clone();
         self.admin
             .serve(
                 &self.raft,
@@ -814,9 +1077,9 @@ impl MetaRpc for Rpc {
             .log_id()
             .is_none()
         {
-            self.authorization.raft_sender(&req)?;
+            self.authorization.raft_sender(&req).await?;
         } else {
-            self.authorization.member(&req)?;
+            self.authorization.member(&req).await?;
         }
         let node_id = *self.raft.node_id();
         Ok(Response::new(ProbeResponse { node_id }))
@@ -828,7 +1091,7 @@ impl MetaRpc for Rpc {
         &self,
         req: Request<Streaming<SnapshotFrame>>,
     ) -> Result<Response<Self::InstallSnapshotStream>, Status> {
-        let sender = self.authorization.raft_sender(&req)?.clone();
+        let sender = self.authorization.raft_sender(&req).await?.clone();
         let mut input = req.into_inner();
         let budget = self.rpc_timeout;
         let first = timeout(budget, next_frame(&mut input))
@@ -846,6 +1109,19 @@ impl MetaRpc for Rpc {
         let vote: VoteOf<TypeConfig> = decode_request(&header.vote)?;
         verify_vote_sender(&sender, &vote)?;
         let meta: SnapshotMetaOf<TypeConfig> = decode_request(&header.metadata)?;
+        if meta
+            .last_membership
+            .log_id()
+            .is_some_and(|log| log.index == 0)
+            && !self
+                .authorization
+                .cluster
+                .matches(meta.last_membership.membership())
+        {
+            return Err(Status::permission_denied(
+                "snapshot initial membership does not match durable initial_members",
+            ));
+        }
         let id = snapshot_id(&header.metadata);
         let digest = header
             .sha256
@@ -912,15 +1188,15 @@ impl MetaRpc for Rpc {
             .await
             .map_err(snapshot_status)?;
 
-            authorization.authorize_raft_sender(&sender)?;
-            let installed = handle_install_snapshot(
+            let handoff = snapshot_handoff(&raft, &state, &protocol, metadata, budget)
+                .await
+                .map_err(SnapshotInstallError::into_status)?;
+            authorization.authorize_raft_sender(&sender).await?;
+            let installed = install_snapshot(
                 &raft,
-                &state,
-                &protocol,
                 vote,
                 SnapshotOf::<TypeConfig, _> { meta, snapshot },
-                metadata,
-                budget,
+                handoff,
             )
             .await
             .map_err(SnapshotInstallError::into_status)?;
@@ -961,16 +1237,26 @@ impl SnapshotInstallError {
     }
 }
 
+#[cfg(all(feature = "sim", tokio_unstable))]
 pub(super) async fn handle_install_snapshot(
     raft: &MetaRaft,
     state: &RedbStateMachine,
     protocol: &Arc<RwLock<()>>,
     vote: VoteOf<TypeConfig>,
-    mut snapshot: SnapshotOf<TypeConfig, SnapshotData>,
+    snapshot: SnapshotOf<TypeConfig, SnapshotData>,
     metadata: StateMeta,
     budget: Duration,
 ) -> Result<SnapshotResponse<TypeConfig>, SnapshotInstallError> {
     let handoff = snapshot_handoff(raft, state, protocol, metadata, budget).await?;
+    install_snapshot(raft, vote, snapshot, handoff).await
+}
+
+async fn install_snapshot(
+    raft: &MetaRaft,
+    vote: VoteOf<TypeConfig>,
+    mut snapshot: SnapshotOf<TypeConfig, SnapshotData>,
+    handoff: OwnedRwLockWriteGuard<()>,
+) -> Result<SnapshotResponse<TypeConfig>, SnapshotInstallError> {
     // OpenRaft's public future waits for durability. Give the guard to the
     // queued snapshot so the worker can release it on entry, or the core
     // can release it by discarding an unnecessary snapshot.

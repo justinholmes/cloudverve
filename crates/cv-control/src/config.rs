@@ -102,6 +102,7 @@ pub struct Settings {
     signing_key_dir: Option<PathBuf>,
     token_ttl_secs: u32,
     secrets: Option<SecretsSettings>,
+    registry: Option<crate::nodes::Settings>,
 }
 
 impl Default for Settings {
@@ -117,6 +118,7 @@ impl Default for Settings {
             signing_key_dir: None,
             token_ttl_secs: 900,
             secrets: None,
+            registry: None,
         }
     }
 }
@@ -131,6 +133,7 @@ pub struct Config {
     pub signing_key_dir: PathBuf,
     pub token_ttl_secs: u32,
     pub secrets: Option<SecretsSettings>,
+    pub registry: Option<crate::nodes::Settings>,
 }
 
 #[derive(Debug, Error)]
@@ -206,6 +209,7 @@ impl TryFrom<Settings> for Config {
             signing_key_dir,
             token_ttl_secs: settings.token_ttl_secs,
             secrets: settings.secrets,
+            registry: settings.registry,
         })
     }
 }

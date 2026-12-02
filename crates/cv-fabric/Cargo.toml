@@ -7,11 +7,22 @@ publish.workspace = true
 
 [dependencies]
 cv-tls = { path = "../cv-tls" }
+futures = "0.3"
+hyper-util = { version = "0.1", features = ["tokio"] }
+prost = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["net", "time"] }
+tokio-rustls = { version = "0.26", default-features = false }
+tonic-prost = "0.14"
+tower = { version = "0.5", features = ["util"] }
 tonic = { version = "0.14", features = ["tls-aws-lc"] }
 x509-parser = "0.18"
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio = { version = "1", features = ["io-util", "macros", "rt"] }
-tokio-rustls = { version = "0.26", default-features = false }
+
+[build-dependencies]
+protoc-bin-vendored = "3"
+tonic-prost-build = "0.14"
