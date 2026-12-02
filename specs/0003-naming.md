@@ -73,7 +73,7 @@ The role table defines the registered permission sets that `cv-iam` implements. 
 
 The node permission registry contains `org:nodes.get`, `org:nodes.list`, `org:nodes.cordon`, `org:nodes.drain` and `org:nodes.delete`. Evaluate every node operator request at `org` using the permission for that action. [Node registry](0004-node-agent-and-fabric.md#registry)
 
-The M4 system permission registry contains `system:nodes.{register,renew,publish-inventory,report-event}`, `system:commands.{ping,describe}` and `system:registries.{write,manage-leases}`. Register these permissions in `cv-iam` and update its role fixture to match the exact grants and scopes below. Evaluate each system permission at `projects/cv-system` using direct grants there or inherited grants from `org`. Limit registry writes and leases to the regional registry's records. [Internal RPC authorization](0007-service-identity.md#internal-rpc-authorization)
+The M4 system permission registry contains `system:nodes.{register,renew,publish-inventory,report-event}`, `system:commands.{authorize,ping,describe}` and `system:registries.{write,manage-leases}`. Register these permissions in `cv-iam` and update its role fixture to match the exact grants and scopes below. Evaluate each system permission at `projects/cv-system` using direct grants there or inherited grants from `org`. Limit `system:commands.authorize` to commands targeting the node of the authenticated agent. Limit registry writes and leases to the regional registry's records. [Internal RPC authorization](0007-service-identity.md#internal-rpc-authorization)
 
 The tenant networking permission registry contains `compute:networks.{create,delete,get,list,update,use}` and `compute:firewalls.{create,delete,get,list,update}`. M5 adds canonical `Network` and `Firewall` resource kinds to `cv-iam`. Evaluate create and list at the project, and get, update, delete and network use at the named resource using inherited project grants. [Tenant networking IAM](0005-tenant-networking.md#iam)
 
@@ -99,7 +99,7 @@ Each row specifies the complete permission set. Braces expand to one permission 
 | `org.project-creator` | `org` | `projects:projects.create`, `operations:operations.get` (the caller's own project-creation operations) |
 | `org.node-viewer` | `org` | `org:nodes.{get,list}` |
 | `org.node-admin` | `org` | `org:nodes.{get,list,cordon,drain,delete}` |
-| `system.node-agent` | `projects/cv-system`, `org` | `system:nodes.{register,renew,publish-inventory,report-event}` |
+| `system.node-agent` | `projects/cv-system`, `org` | `system:nodes.{register,renew,publish-inventory,report-event}`, `system:commands.authorize` (commands targeting the authenticated agent's own node) |
 | `system.control` | `projects/cv-system`, `org` | `system:commands.{ping,describe}` |
 | `system.registry` | `projects/cv-system`, `org` | `system:registries.{write,manage-leases}` |
 | `project.owner` | Project | `project.editor`, `projects:projects.{delete,update}`, `iam.policy-admin`, `iam.sa-admin`, `iam.sa-policy-admin`, `iam.sa-user`, `iam.sa-key-admin`, `iam.sa-token-creator`, `compute.admin`, `compute.tunnel-user`, `storage.admin`, `kms.admin`, `kms.key-user`, `kms.signer`, `kms.public-key-reader`, `secrets.admin`, `secrets.policy-admin` |
@@ -197,6 +197,7 @@ The access token `sub` claim identifies a live individual principal using its ca
 - Authorization tests cover per-project listing, atomic first-owner creation and creator-only polling under `org.project-creator`, both VM attachment checks and policy delegation through direct, project-wide and composite bindings. Test organization admin appointment, removal and preservation of the last usable admin. Exercise writer multipart ownership including part listing, object-admin listing and abort within scope, read-only version access and import-job and target-key pairing.
 - Check node permissions at `org` for both node roles, reject their bindings at project and descendant scopes, and deny every node operator action to a caller whose only grant is `project.owner`.
 - Check the exact system permission sets and the `cv-iam` role fixture, direct grants at `projects/cv-system` and inheritance from `org`. Reject system role bindings at other scopes or to anything except an explicit live UID-bound system account.
+- Verify `system:commands.authorize` for the authenticated agent's own node and deny lookups for other nodes, including nodes with the same ID in another region.
 - Check exact networking role grants and scope, inherited access to canonical targets and same-project attachment even with grants in both projects. Test that the network-admin operation grant permits polling only the caller's own firewall mutations in the bound project, including denial after service-account deletion and recreation.
 - Verify that neither networking role alone permits policy writes, VM attachment, tunnel access or token minting. Deny delegation without project policy-write authority and coverage of every delegated grant. Test denial when a caller delegates `compute:networks.use` to an assumable account whose existing VM update authority in that project exceeds the caller's.
 - Check expanded grants against the role table. Verify that `project.viewer` and `project.editor` can read and list snapshots and are denied snapshot mutations and `compute:disks.use-snapshot`. Deny every snapshot action to `compute.vm-admin` alone. Check disk create and list only at project scope and snapshot actions only at the parent disk. Reject disk role bindings at a VM or snapshot.
@@ -220,3 +221,5 @@ The access token `sub` claim identifies a live individual principal using its ca
 2026-12-02 — Specified disk policy UID binding, clone delegation and verb-specific authorization targets for M6.
 
 2026-12-02 — Reserved `cv-system` at bootstrap and registered M4 system permissions, roles and binding rules for service identity.
+
+2026-12-02 — Granted `system:commands.authorize` to `system.node-agent` for command decisions targeting the authenticated agent's own node.
