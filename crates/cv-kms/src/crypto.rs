@@ -178,7 +178,7 @@ impl Kms {
     }
 }
 
-fn require_purpose(key: &Key, purpose: Purpose) -> Result<()> {
+pub(super) fn require_purpose(key: &Key, purpose: Purpose) -> Result<()> {
     if key.purpose == purpose && key.algorithm.supports(purpose) {
         Ok(())
     } else {
@@ -186,7 +186,7 @@ fn require_purpose(key: &Key, purpose: Purpose) -> Result<()> {
     }
 }
 
-fn bound_aad(version: &str, aad: Option<&[u8]>) -> Vec<u8> {
+pub(super) fn bound_aad(version: &str, aad: Option<&[u8]>) -> Vec<u8> {
     // Canonical names contain no NUL. Bind the exact version to its ciphertext
     // even if two versions have been imported with identical material.
     let mut bound = b"cloudverve-kms\0".to_vec();
@@ -196,7 +196,7 @@ fn bound_aad(version: &str, aad: Option<&[u8]>) -> Vec<u8> {
     bound
 }
 
-fn split_tag(value: &str) -> Option<(u64, &str)> {
+pub(super) fn split_tag(value: &str) -> Option<(u64, &str)> {
     let (id, data) = value.strip_prefix("vault:v")?.split_once(':')?;
     if data.is_empty() || data.contains(':') {
         return None;

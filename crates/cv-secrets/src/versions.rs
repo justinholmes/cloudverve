@@ -3,8 +3,10 @@ use cv_iam::{
     resource::{parse_version, resolve_secret_version},
     Principal,
 };
+use cv_kms::{EnvelopeResource, KeyRef, WrappedDek};
 use cv_meta::{Compare, Revision};
 
+use crate::payload::{invalid_stored_payload, read_legacy, StoredPayload};
 use crate::{
     active, changed, invalid_metadata, now, put, secret_name, Entry, Op, Payload, Record, Result,
     Secrets, Version, Work,
@@ -68,6 +70,10 @@ impl<'a> VersionKey<'a> {
 
     pub fn row(&self) -> Vec<u8> {
         self.index_row("versions")
+    }
+
+    pub fn wrapping(&self) -> Vec<u8> {
+        self.index_row("wrapping")
     }
 
     fn index_row(&self, index: &str) -> Vec<u8> {
@@ -144,20 +150,42 @@ impl Secrets {
         payload: Payload,
     ) -> Result<Version> {
         let payload = payload.validate()?;
-        let (key, revision, due) = self.reserve(caller, name).await?;
-        self.payloads.put(&key.path()?, &payload).await?;
+        let (key, revision, due, cmek) = self.reserve(caller, name).await?;
+        let path = key.path()?;
+        let stored = if let Some(envelope) = &self.envelope {
+            let wrapping_key = match &cmek {
+                Some(key) => KeyRef::Cmek { key: key.clone() },
+                None => KeyRef::PlatformManaged {
+                    project: secret_name(name)?
+                        .project()
+                        .ok_or_else(invalid_metadata)?
+                        .into(),
+                },
+            };
+            let canonical = key.canonical();
+            let resource = EnvelopeResource::new(&canonical, key.generation.as_bytes())?;
+            let (dek, wrapped) = envelope.new_dek(resource, wrapping_key).await?;
+            StoredPayload::encrypt(&payload, &dek, wrapped, &path)?
+        } else {
+            StoredPayload::legacy(payload)
+        };
+        self.payloads.put(&path, &stored).await?;
+        let wrapping = stored.envelope.map(|encrypted| encrypted.wrapped_dek);
         for _ in 0..MAX_WRITE_ATTEMPTS {
             let (record, mut compares) = self.open(caller, name, "secrets:versions.add").await?;
-            if record.value.generation != key.generation {
+            if record.value.generation != key.generation || record.value.secret.cmek != cmek {
                 return Err(changed());
             }
             compares.push(Compare::ModRevision(key.row(), revision));
-            let ops = vec![
+            let mut ops = vec![
                 record.save()?,
                 put(key.row(), &VersionStatus::Enabled)?,
                 put(key.enabled(), &())?,
                 Work::purge(&key, due).remove(),
             ];
+            if let Some(wrapped) = &wrapping {
+                ops.push(put(key.wrapping(), wrapped)?);
+            }
             if self.store.txn(compares, ops, vec![]).await?.succeeded {
                 return key.view(VersionStatus::Enabled);
             }
@@ -169,7 +197,7 @@ impl Secrets {
         &self,
         caller: &Principal,
         name: &'a str,
-    ) -> Result<(VersionKey<'a>, Revision, u64)> {
+    ) -> Result<(VersionKey<'a>, Revision, u64, Option<String>)> {
         for _ in 0..MAX_WRITE_ATTEMPTS {
             let (mut record, compares) = self.open(caller, name, "secrets:versions.add").await?;
             let id = record.value.last_version.checked_add(1).ok_or_else(|| {
@@ -189,7 +217,7 @@ impl Secrets {
             ];
             let txn = self.store.txn(compares, ops, vec![]).await?;
             if txn.succeeded {
-                return Ok((key, txn.revision, due));
+                return Ok((key, txn.revision, due, record.value.secret.cmek));
             }
         }
         Err(changed())
@@ -230,7 +258,7 @@ impl Secrets {
         name: &str,
         selector: &str,
     ) -> Result<(Version, Payload)> {
-        let (record, id, entry, compares) = self
+        let (record, id, entry, mut compares) = self
             .select(caller, name, selector, "secrets:versions.access")
             .await?;
         let key = VersionKey::new(&record, id);
@@ -241,12 +269,30 @@ impl Secrets {
             ));
         }
         check_expiry(&record.value.secret)?;
-        let payload = self.payloads.get(&key.path()?).await;
+        let wrapping = self.entry::<WrappedDek>(&key.wrapping()).await?;
+        compares.push(match &wrapping {
+            Some(entry) => entry.compare(),
+            None => Compare::Missing(key.wrapping()),
+        });
+        let path = key.path()?;
+        let stored = self.payloads.get(&path).await;
         // Recheck the snapshot and IAM before returning payload bytes, even when the
         // backend call overlaps revocation, expiry, alias changes, or destruction.
-        self.commit(compares, vec![]).await?;
+        self.commit(compares.clone(), vec![]).await?;
         check_expiry(&record.value.secret)?;
-        Ok((version, payload?))
+        let StoredPayload { data, envelope } = stored?;
+        let payload = match (data, envelope, wrapping) {
+            (Some(data), None, None) => read_legacy(data)?,
+            (None, Some(encrypted), Some(wrapping)) if encrypted.wrapped_dek == wrapping.value => {
+                let resource = EnvelopeResource::new(&version.name, key.generation.as_bytes())?;
+                let dek = self.envelope()?.unwrap(resource, &wrapping.value).await;
+                self.commit(compares, vec![]).await?;
+                check_expiry(&record.value.secret)?;
+                encrypted.decrypt(&dek?, &path)?
+            }
+            _ => return Err(invalid_stored_payload()),
+        };
+        Ok((version, payload))
     }
 
     pub async fn change_version(

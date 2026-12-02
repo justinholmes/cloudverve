@@ -2776,10 +2776,7 @@ async fn bootstrap_rotation_reuses_one_credential_under_iam_writes() {
     ));
 }
 
-#[tokio::test]
-async fn control_mounts_kms_routes_with_shared_iam() {
-    let fixture = Fixture::memory();
-    let token = fixture.admin_token().await;
+fn test_kms(fixture: &Fixture) -> cv_kms::Kms {
     let client = cv_bao::test_support::loopback_client(
         "http://127.0.0.1:8200".parse().unwrap(),
         "test-session".into(),
@@ -2787,7 +2784,14 @@ async fn control_mounts_kms_routes_with_shared_iam() {
     .unwrap();
     let transit =
         Arc::new(cv_kms::BaoTransit::new(client.clone(), client, "transit".into()).unwrap());
-    let kms = cv_kms::Kms::new(fixture.store.clone(), fixture.repo.clone(), transit);
+    cv_kms::Kms::new(fixture.store.clone(), fixture.repo.clone(), transit)
+}
+
+#[tokio::test]
+async fn control_mounts_kms_routes_with_shared_iam() {
+    let fixture = Fixture::memory();
+    let token = fixture.admin_token().await;
+    let kms = test_kms(&fixture);
     let router = app(fixture.store, fixture.repo, fixture.tokens, Some(kms), None);
     let path = format!("/v1/projects/{ADMIN_PROJECT}/regions/east/kms/key-rings");
     let response = router
@@ -2837,12 +2841,14 @@ async fn secrets_routes_are_mounted_with_configured_backend() {
         "kv_mount": "secrets"
     }))
     .unwrap();
+    let kms = test_kms(&fixture);
+    let envelope = cv_kms::Envelope::new(kms.clone());
     fixture.app = app(
         fixture.store.clone(),
         fixture.repo.clone(),
         fixture.tokens.clone(),
-        None,
-        Some(secrets.connect(fixture.store.clone()).unwrap()),
+        Some(kms),
+        Some(secrets.connect(fixture.store.clone(), envelope).unwrap()),
     );
     let path = format!("/v1/projects/{ADMIN_PROJECT}/secrets");
     assert_eq!(

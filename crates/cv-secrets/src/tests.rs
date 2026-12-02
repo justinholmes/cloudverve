@@ -1,3 +1,4 @@
+mod envelope;
 mod tcp;
 
 use std::{
@@ -26,6 +27,7 @@ use tokio::{sync::Notify, time::Instant};
 use tower::ServiceExt;
 
 use super::*;
+use crate::payload::StoredPayload;
 
 const PROJECT: &str = "sample-project";
 const NAME: &str = "projects/sample-project/secrets/export-key";
@@ -50,7 +52,7 @@ impl Gate {
 
 #[derive(Default)]
 struct MemoryPayloads {
-    items: Mutex<BTreeMap<String, Option<Payload>>>,
+    items: Mutex<BTreeMap<String, Option<StoredPayload>>>,
     reads: AtomicUsize,
     offline: AtomicBool,
     put_gate: Option<Arc<Gate>>,
@@ -62,7 +64,7 @@ struct MemoryPayloads {
 
 #[async_trait]
 impl PayloadStore for MemoryPayloads {
-    async fn put(&self, path: &str, payload: &Payload) -> Result<()> {
+    async fn put(&self, path: &str, payload: &StoredPayload) -> Result<()> {
         if let Some(gate) = &self.put_gate {
             gate.wait().await;
         }
@@ -74,7 +76,7 @@ impl PayloadStore for MemoryPayloads {
         Ok(())
     }
 
-    async fn get(&self, path: &str) -> Result<Payload> {
+    async fn get(&self, path: &str) -> Result<StoredPayload> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         let payload = self.items.lock().unwrap().get(path).cloned().flatten();
         if let Some(gate) = &self.read_gate {
@@ -140,7 +142,7 @@ async fn fixture_with(
     rotation: Arc<dyn RotationSink>,
     settings: SecretSettings,
 ) -> Secrets {
-    let service = Secrets::with_payloads(Arc::new(MemStore::new()), backend, rotation);
+    let service = Secrets::with_payloads(Arc::new(MemStore::new()), backend, rotation, None);
     seed(&service).await;
     service
         .create(&principal(ADMIN), PROJECT, "export-key", settings)
@@ -689,7 +691,7 @@ async fn cmek_and_noncanonical_wire_values_are_rejected() {
     assert!(error["error"]["message"]
         .as_str()
         .unwrap()
-        .contains("not available until M3.4"));
+        .contains("requires a configured KMS backend"));
     let path = format!("/v1/{NAME}");
     let response = request(
         &app,
@@ -787,6 +789,7 @@ async fn retry_after_503_does_not_destroy_next_version() {
         service.store.clone(),
         backend.clone(),
         Arc::new(TracingRotationSink),
+        None,
     );
     let app = router(service.clone(), Arc::new(TestVerifier));
     service
@@ -913,6 +916,7 @@ async fn failing_purge_does_not_block_later_jobs() {
         service.store.clone(),
         backend.clone(),
         Arc::new(TracingRotationSink),
+        None,
     );
     restarted.maintain_purges(at, &lease.fence()).await.unwrap();
     assert_eq!(backend.purge_attempts.load(Ordering::SeqCst), attempts);

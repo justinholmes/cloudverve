@@ -183,7 +183,13 @@ impl Secrets {
         };
         self.commit(
             with_fence(vec![entry.compare()], fence),
-            vec![final_state, job.remove()],
+            vec![
+                final_state,
+                Op::Delete {
+                    key: key.wrapping(),
+                },
+                job.remove(),
+            ],
         )
         .await
     }
@@ -389,7 +395,12 @@ impl Secrets {
                 }
                 _ => self.payloads.purge(&key.path()?, false).await?,
             }
-            let mut ops = vec![Op::Delete { key: key.row() }];
+            let mut ops = vec![
+                Op::Delete { key: key.row() },
+                Op::Delete {
+                    key: key.wrapping(),
+                },
+            ];
             if let Some(due) = entry.value.cleanup() {
                 ops.push(Work::purge(&key, due).remove());
             }

@@ -19,6 +19,7 @@ use cv_bao::BaoClient;
 use cv_iam::{
     AuthorizationContext, IamMutation, IamRepo, Policy, Principal, ResourceKind, ResourceName,
 };
+use cv_kms::Envelope;
 use cv_meta::{Compare, KeyValue, MetaStore, Op};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use uuid::Uuid;
@@ -35,6 +36,7 @@ pub struct Secrets {
     store: Arc<dyn MetaStore>,
     iam: Arc<IamRepo<dyn MetaStore>>,
     payloads: Arc<dyn PayloadStore>,
+    envelope: Option<Envelope>,
     rotation: Arc<dyn RotationSink>,
     purge_cursor: Arc<tokio::sync::Mutex<Option<maintenance::PurgeCursor>>>,
 }
@@ -77,12 +79,14 @@ impl Secrets {
         client: BaoClient,
         mount: String,
         rotation: Arc<dyn RotationSink>,
+        envelope: Envelope,
     ) -> std::result::Result<Self, cv_bao::BaoError> {
         client.kv(&mount)?;
         Ok(Self::with_payloads(
             store,
             Arc::new(KvPayloads { client, mount }),
             rotation,
+            Some(envelope),
         ))
     }
 
@@ -90,11 +94,13 @@ impl Secrets {
         store: Arc<dyn MetaStore>,
         payloads: Arc<dyn PayloadStore>,
         rotation: Arc<dyn RotationSink>,
+        envelope: Option<Envelope>,
     ) -> Self {
         Self {
             iam: Arc::new(IamRepo::from_shared(store.clone())),
             store,
             payloads,
+            envelope,
             rotation,
             purge_cursor: Arc::default(),
         }
@@ -120,6 +126,9 @@ impl Secrets {
             return Err(ApiError::InvalidArgument(
                 "Secret version alias targets do not exist".into(),
             ));
+        }
+        if let Some(key) = &secret.cmek {
+            compares.extend(self.envelope()?.check_cmek(&name, key).await?);
         }
         let key = secret_key(&name);
         compares.push(Compare::Missing(key.clone()));
@@ -178,7 +187,10 @@ impl Secrets {
         name: &str,
         settings: SecretSettings,
     ) -> Result<Secret> {
-        let (mut entry, compares) = self.open(caller, name, "secrets:secrets.update").await?;
+        let (mut entry, mut compares) = self.open(caller, name, "secrets:secrets.update").await?;
+        if let Some(key) = &settings.cmek {
+            compares.extend(self.envelope()?.check_cmek(name, key).await?);
+        }
         let previous = entry.value.secret.rotation.clone();
         entry.value.secret.apply(settings)?;
         let secret = &entry.value.secret;
@@ -253,6 +265,12 @@ impl Secrets {
     async fn find_secret(&self, name: &str) -> Result<Option<Entry<Record>>> {
         secret_name(name)?;
         self.entry(&secret_key(name)).await
+    }
+
+    fn envelope(&self) -> Result<&Envelope> {
+        self.envelope.as_ref().ok_or_else(|| {
+            ApiError::FailedPrecondition("Per-secret CMEK requires a configured KMS backend".into())
+        })
     }
 
     async fn project_fence(&self, target: ResourceName<'_>) -> Result<Compare> {

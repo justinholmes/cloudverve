@@ -83,10 +83,8 @@ impl Secret {
 
     pub(crate) fn apply(&mut self, settings: SecretSettings) -> Result<(), ApiError> {
         let invalid = |message: &str| ApiError::InvalidArgument(message.into());
-        if settings.cmek.is_some() {
-            return Err(ApiError::FailedPrecondition(
-                "Per-secret CMEK is not available until M3.4".into(),
-            ));
+        if let Some(key) = settings.cmek {
+            self.cmek = Some(key);
         }
         if let Some(labels) = settings.labels {
             self.labels = labels;

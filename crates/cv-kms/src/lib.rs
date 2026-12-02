@@ -1,6 +1,9 @@
 //! Project-scoped KMS metadata, authorization and OpenBao Transit operations.
 
+pub mod cmek;
 mod crypto;
+mod dek_cache;
+pub mod envelope;
 mod model;
 pub mod routes;
 mod transit;
@@ -22,6 +25,7 @@ use cv_meta::{Clock, Compare, KeyValue, MetaStore, Op, Revision, SystemClock};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use envelope::{DekHandle, Envelope, EnvelopeResource, KeyRef, WrappedDek, DEK_CACHE_TTL};
 pub use model::*;
 pub use transit::{BaoTransit, Transit};
 
@@ -174,6 +178,12 @@ impl Kms {
         now: SystemTime,
     ) -> Result<Key> {
         let target = resource(name, ResourceKind::Key)?;
+        if target
+            .project()
+            .is_some_and(|project| envelope::platform_key(project) == name)
+        {
+            return Err(invalid("Key name is reserved for platform encryption"));
+        }
         if target.as_str().rsplit('/').next() != Some(input.key_id.as_str()) {
             return Err(invalid("Key ID does not match the key name"));
         }
@@ -634,10 +644,19 @@ impl Kms {
             return Err(invalid("Version must belong to the target key"));
         }
         let entry = self.read_version(version).await?;
-        if entry.0.version.state != VersionState::Enabled {
+        self.require_enabled(&entry.0.version)?;
+        Ok(entry)
+    }
+
+    fn require_enabled(&self, version: &KeyVersion) -> Result<()> {
+        let effective = version.clone().effective_at(
+            time_since_epoch(self.clock.wall_time())?,
+            self.clock_skew_allowance,
+        );
+        if effective.state != VersionState::Enabled {
             return Err(precondition("Key version must be enabled"));
         }
-        Ok(entry)
+        Ok(())
     }
 
     async fn read_version(&self, name: &str) -> Result<Entry<VersionRecord>> {

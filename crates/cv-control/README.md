@@ -188,6 +188,8 @@ encrypt permits use of existing keys.
 ```hcl
 path "kms-transit/encrypt/cv-kms-*" { capabilities = ["update"] }
 path "kms-transit/decrypt/cv-kms-*" { capabilities = ["update"] }
+path "kms-transit/encrypt/cv-pm-*"  { capabilities = ["update"] }
+path "kms-transit/decrypt/cv-pm-*"  { capabilities = ["update"] }
 path "kms-transit/sign/cv-kms-*"    { capabilities = ["update"] }
 path "kms-transit/hmac/cv-kms-*"    { capabilities = ["update"] }
 path "kms-transit/verify/cv-kms-*"  { capabilities = ["update"] }
@@ -270,8 +272,8 @@ binding.
 
 ## Secrets
 
-Configure an OpenBao KV v2 mount and a service certificate to enable the
-authenticated Secrets routes. The client logs in on demand using the
+Configure an OpenBao KV v2 mount, a service certificate and the KMS Transit
+backend to enable the authenticated Secrets routes. The client logs in on demand using the
 configured cert auth mount. Set the KV mount's automatic version deletion
 interval to zero and grant the service identity create, read, and update access to
 `data/cloudverve/secrets/*` plus update access to
@@ -309,8 +311,13 @@ version. To retry an alias-based destroy, send the same selector and
 by the first committed attempt, including when OpenBao returns HTTP 503.
 `replication` accepts a `type` of `automatic` or `user-managed`.
 For `user-managed`, supply `locations`. These settings record placement
-intent for M13. Per-secret `cmek` configuration returns `FAILED_PRECONDITION`
-until M3.4.
+intent for M13. Set `cmek` to the canonical name of a
+`symmetric-encrypt` KMS key. Grant `kms.key-user` on that key to
+`agent:{project}/secrets`, where `project` is the secret's project. Each
+version records the exact wrapping key version selected when it was added.
+Changing the selection applies to future secret versions. Omitting `cmek`
+on create selects the platform-managed key for the project. The KMS lifecycle
+identity creates that key on the first version write.
 
 Set `rotation` to an object with `next_rotation_time` as RFC 3339 and
 `rotation_period` in seconds, or set it to null to clear the schedule.

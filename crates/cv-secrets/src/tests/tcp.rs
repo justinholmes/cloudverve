@@ -189,13 +189,15 @@ impl Mock {
 
 async fn start() -> (Mock, Secrets, Router) {
     let (mock, client) = Mock::start().await;
-    let service = Secrets::new(
+    let service = Secrets::with_payloads(
         Arc::new(MemStore::new()),
-        client,
-        "fixture-kv".into(),
+        Arc::new(KvPayloads {
+            client,
+            mount: "fixture-kv".into(),
+        }),
         Arc::new(TracingRotationSink),
-    )
-    .unwrap();
+        None,
+    );
     seed(&service).await;
     let router = router(service.clone(), Arc::new(TestVerifier));
     let root = format!("/v1/projects/{PROJECT}/secrets");

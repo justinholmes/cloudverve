@@ -49,9 +49,21 @@ pub enum BaoError {
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum StatusHandling {
     Standard,
+    Secret,
     KvWrite,
     TransitBatch,
+    TransitDecrypt,
     TransitImport,
+}
+
+impl StatusHandling {
+    pub fn secret_body(self) -> bool {
+        matches!(self, Self::Secret | Self::TransitDecrypt)
+    }
+
+    pub fn is_batch(self) -> bool {
+        matches!(self, Self::TransitBatch | Self::TransitDecrypt)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

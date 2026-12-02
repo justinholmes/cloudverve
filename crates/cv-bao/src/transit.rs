@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::Method;
-use secrecy::{ExposeSecret, SecretBox, SecretString};
+use secrecy::{ExposeSecretMut, SecretBox};
 use serde::{de::DeserializeOwned, Deserialize, Serialize, Serializer};
-use zeroize::Zeroizing;
+use serde_json::value::RawValue;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{append, data, encode, BaoError, Mount, Result, StatusHandling};
 
@@ -291,7 +292,14 @@ impl Transit<'_> {
         name: &str,
         input: &[EncryptInput<'_>],
     ) -> Result<Vec<Result<Ciphertext>>> {
-        self.batch("encrypt", name, input).await
+        self.batch(
+            "encrypt",
+            name,
+            input,
+            StatusHandling::TransitBatch,
+            decode_item,
+        )
+        .await
     }
 
     /// Returns zeroizing plaintext for successful items in input order.
@@ -300,23 +308,42 @@ impl Transit<'_> {
         name: &str,
         input: &[DecryptInput<'_>],
     ) -> Result<Vec<Result<SecretBytes>>> {
-        #[derive(Deserialize)]
-        struct Plaintext {
-            plaintext: SecretString,
-        }
-
-        let results: Vec<Result<Plaintext>> = self.batch("decrypt", name, input).await?;
-        Ok(results
-            .into_iter()
-            .map(|item| item.and_then(|item| decode_base64(&item.plaintext)))
-            .collect())
+        self.batch(
+            "decrypt",
+            name,
+            input,
+            StatusHandling::TransitDecrypt,
+            |item| decode_base64(plaintext(item)?),
+        )
+        .await
     }
 
-    async fn batch<I: Serialize, O: DeserializeOwned>(
+    /// Decodes one plaintext directly into its final zeroizing allocation.
+    pub async fn decrypt_into<const N: usize>(
+        &self,
+        name: &str,
+        input: &DecryptInput<'_>,
+        output: &mut Zeroizing<[u8; N]>,
+    ) -> Result<()> {
+        self.batch(
+            "decrypt",
+            name,
+            std::slice::from_ref(input),
+            StatusHandling::TransitDecrypt,
+            |item| decode_base64_into(plaintext(item)?, output.as_mut()),
+        )
+        .await?
+        .pop()
+        .ok_or(BaoError::Decode)?
+    }
+
+    async fn batch<I: Serialize, O>(
         &self,
         operation: &str,
         name: &str,
         input: &[I],
+        handling: StatusHandling,
+        mut decode_item: impl FnMut(&[u8]) -> Result<O>,
     ) -> Result<Vec<Result<O>>> {
         #[derive(Serialize)]
         struct BatchRequest<'a, I> {
@@ -339,12 +366,7 @@ impl Transit<'_> {
         let request = encode(&BatchRequest { batch_input: input })?;
         let body = self
             .0
-            .request(
-                Method::POST,
-                url,
-                Some(request),
-                StatusHandling::TransitBatch,
-            )
+            .request(Method::POST, url, Some(request), handling)
             .await?;
         let response: BatchResponse<'_> = data(&body)?;
         if response.batch_results.len() != input.len() {
@@ -358,7 +380,7 @@ impl Transit<'_> {
                 if crate::decode::<Item>(item.as_bytes())?.error.is_some() {
                     return Err(BaoError::BatchItem);
                 }
-                crate::decode(item.as_bytes())
+                decode_item(item.as_bytes())
             })
             .collect())
     }
@@ -378,22 +400,28 @@ impl Transit<'_> {
             options: &'a CipherOptions<'a>,
         }
         #[derive(Deserialize)]
-        struct Response {
+        struct Response<'a> {
             ciphertext: String,
             key_version: Option<u32>,
-            plaintext: Option<SecretString>,
+            #[serde(borrow)]
+            plaintext: Option<&'a RawValue>,
         }
 
         let path = match mode {
             DatakeyMode::Plaintext => "plaintext",
             DatakeyMode::Wrapped => "wrapped",
         };
-        let response: Response = self
+        let body = self
             .0
-            .write(&["datakey", path, name], &Request { bits, options })
+            .post(
+                &["datakey", path, name],
+                &Request { bits, options },
+                StatusHandling::Secret,
+            )
             .await?;
+        let response: Response<'_> = data(&body)?;
         let plaintext = match (mode, response.plaintext) {
-            (DatakeyMode::Plaintext, Some(value)) => Some(decode_base64(&value)?),
+            (DatakeyMode::Plaintext, Some(value)) => Some(decode_base64(base64_text(value)?)?),
             (DatakeyMode::Wrapped, None) => None,
             _ => return Err(BaoError::Decode),
         };
@@ -584,18 +612,75 @@ fn optional_base64<S: Serializer>(
     }
 }
 
-fn decode_base64(value: &SecretString) -> Result<SecretBytes> {
-    let text = value.expose_secret();
-    let mut bytes = Zeroizing::new(vec![0; base64::decoded_len_estimate(text.len())]);
-    let size = STANDARD
-        .decode_slice(text, &mut bytes)
-        .map_err(|_| BaoError::Decode)?;
-    Ok(SecretBox::new(bytes[..size].into()))
+fn decode_item<O: DeserializeOwned>(item: &[u8]) -> Result<O> {
+    crate::decode(item)
+}
+
+fn plaintext(item: &[u8]) -> Result<&str> {
+    #[derive(Deserialize)]
+    struct Plaintext<'a> {
+        #[serde(borrow)]
+        plaintext: &'a RawValue,
+    }
+
+    base64_text(crate::decode::<Plaintext<'_>>(item)?.plaintext)
+}
+
+fn base64_text(value: &RawValue) -> Result<&str> {
+    // OpenBao emits base64 without JSON escapes. Borrow the raw string so a
+    // deserializer never creates a separate copy of the encoded plaintext.
+    value
+        .get()
+        .strip_prefix('"')
+        .and_then(|quoted| quoted.strip_suffix('"'))
+        .ok_or(BaoError::Decode)
+}
+
+fn decode_base64(text: &str) -> Result<SecretBytes> {
+    if !text.len().is_multiple_of(4) {
+        return Err(BaoError::Decode);
+    }
+    let size = text.len() / 4 * 3;
+    let padding = text
+        .bytes()
+        .rev()
+        .take(2)
+        .take_while(|&byte| byte == b'=')
+        .count();
+    let mut bytes = SecretBox::new(vec![0; size - padding].into_boxed_slice());
+    decode_base64_into(text, bytes.expose_secret_mut())?;
+    Ok(bytes)
+}
+
+fn decode_base64_into(text: &str, bytes: &mut [u8]) -> Result<()> {
+    match STANDARD.decode_slice(text, bytes) {
+        Ok(size) if size == bytes.len() => Ok(()),
+        _ => {
+            bytes.zeroize();
+            Err(BaoError::Decode)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use secrecy::ExposeSecret;
+
+    #[test]
+    fn plaintext_decodes_into_exact_size_secret_allocation() {
+        for data in [b"".as_slice(), b"a", b"ab", b"abc", &[0xab; 32]] {
+            let encoded = STANDARD.encode(data);
+            let secret = decode_base64(&encoded).unwrap();
+            assert_eq!(secret.expose_secret(), data);
+            let mut oversized = Zeroizing::new(vec![0xff; data.len() + 1]);
+            assert_eq!(
+                decode_base64_into(&encoded, &mut oversized),
+                Err(BaoError::Decode)
+            );
+            assert!(oversized.iter().all(|&byte| byte == 0));
+        }
+    }
 
     #[test]
     fn hmac_metadata_can_omit_the_keys_map() {

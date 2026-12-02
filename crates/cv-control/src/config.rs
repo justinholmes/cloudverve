@@ -58,6 +58,7 @@ impl SecretsSettings {
     pub fn connect(
         self,
         store: Arc<dyn cv_meta::MetaStore>,
+        envelope: cv_kms::Envelope,
     ) -> Result<cv_secrets::Secrets, ConfigError> {
         let address = Url::parse(&self.address)
             .map_err(|_| ConfigError::Invalid("secrets.address must be an HTTPS API address"))?;
@@ -83,6 +84,7 @@ impl SecretsSettings {
             client,
             self.kv_mount,
             Arc::new(cv_secrets::TracingRotationSink),
+            envelope,
         )?)
     }
 }

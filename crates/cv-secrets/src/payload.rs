@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cv_api::ApiError;
 use cv_bao::{kv::KvSecret, BaoClient, BaoError};
+use cv_kms::{DekHandle, WrappedDek};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{ser::SerializeStruct, Deserialize, Serialize, Serializer};
 use zeroize::Zeroizing;
@@ -53,10 +54,85 @@ fn invalid_payload() -> ApiError {
     ApiError::InvalidArgument("Invalid base64 payload or payload exceeds 64 KiB".into())
 }
 
+#[derive(Deserialize, Serialize)]
+#[cfg_attr(test, derive(Clone))]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StoredPayload {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_data"
+    )]
+    pub data: Option<SecretString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<EncryptedPayload>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[cfg_attr(test, derive(Clone))]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EncryptedPayload {
+    pub wrapped_dek: WrappedDek,
+    ciphertext: String,
+}
+
+fn serialize_data<S: Serializer>(
+    data: &Option<SecretString>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    data.as_ref()
+        .map(ExposeSecret::expose_secret)
+        .serialize(serializer)
+}
+
+impl StoredPayload {
+    pub fn legacy(payload: Payload) -> Self {
+        Self {
+            data: Some(payload.data),
+            envelope: None,
+        }
+    }
+
+    pub fn encrypt(
+        payload: &Payload,
+        dek: &DekHandle,
+        wrapped_dek: WrappedDek,
+        path: &str,
+    ) -> Result<Self, ApiError> {
+        let ciphertext = dek.seal(payload.data.expose_secret().as_bytes(), path.as_bytes())?;
+        Ok(Self {
+            data: None,
+            envelope: Some(EncryptedPayload {
+                wrapped_dek,
+                ciphertext: STANDARD.encode(ciphertext),
+            }),
+        })
+    }
+}
+
+impl EncryptedPayload {
+    pub fn decrypt(self, dek: &DekHandle, path: &str) -> Result<Payload, ApiError> {
+        let ciphertext = STANDARD
+            .decode(self.ciphertext)
+            .map_err(|_| invalid_stored_payload())?;
+        let plaintext = dek.open(&ciphertext, path.as_bytes())?;
+        let data = std::str::from_utf8(&plaintext).map_err(|_| invalid_stored_payload())?;
+        read_legacy(data.to_owned().into())
+    }
+}
+
+pub(crate) fn read_legacy(data: SecretString) -> Result<Payload, ApiError> {
+    Payload::from_base64(data).map_err(|_| invalid_stored_payload())
+}
+
+pub(crate) fn invalid_stored_payload() -> ApiError {
+    ApiError::Internal("Invalid stored secret payload".into())
+}
+
 #[async_trait]
 pub(crate) trait PayloadStore: Send + Sync {
-    async fn put(&self, path: &str, payload: &Payload) -> Result<(), ApiError>;
-    async fn get(&self, path: &str) -> Result<Payload, ApiError>;
+    async fn put(&self, path: &str, payload: &StoredPayload) -> Result<(), ApiError>;
+    async fn get(&self, path: &str) -> Result<StoredPayload, ApiError>;
     async fn purge(&self, path: &str, seal: bool) -> Result<(), ApiError>;
 }
 
@@ -67,7 +143,7 @@ pub(crate) struct KvPayloads {
 
 #[async_trait]
 impl PayloadStore for KvPayloads {
-    async fn put(&self, path: &str, payload: &Payload) -> Result<(), ApiError> {
+    async fn put(&self, path: &str, payload: &StoredPayload) -> Result<(), ApiError> {
         let kv = self.client.kv(&self.mount).map_err(backend_error)?;
         let object = KvSecret::from_serializable(payload).map_err(backend_error)?;
         let version = kv
@@ -80,16 +156,13 @@ impl PayloadStore for KvPayloads {
         Ok(())
     }
 
-    async fn get(&self, path: &str) -> Result<Payload, ApiError> {
+    async fn get(&self, path: &str) -> Result<StoredPayload, ApiError> {
         let kv = self.client.kv(&self.mount).map_err(backend_error)?;
         let version = kv.get(path, Some(1)).await.map_err(backend_error)?;
         if version.metadata.version != 1 || version.metadata.state.destroyed {
             return Err(backend_error(BaoError::Decode));
         }
-        let payload: Payload = version.secret.expose_as().map_err(backend_error)?;
-        payload
-            .validate()
-            .map_err(|_| ApiError::Internal("Invalid stored secret payload".into()))
+        version.secret.expose_as().map_err(backend_error)
     }
 
     async fn purge(&self, path: &str, seal: bool) -> Result<(), ApiError> {

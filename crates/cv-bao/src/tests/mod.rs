@@ -60,7 +60,8 @@ fn test_client(addr: Url, method: AuthMethod) -> BaoClient {
     let tls = client_config(RootCertStore::empty(), None);
     let transport = Transport::new(
         addr,
-        Transport::builder(Duration::from_secs(5), tls),
+        Duration::from_secs(5),
+        tls,
         DEFAULT_MAX_RESPONSE_BYTES,
     )
     .unwrap();
