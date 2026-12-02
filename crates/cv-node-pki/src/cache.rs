@@ -2,15 +2,29 @@ use std::{io, path::Path};
 
 use rustls::{pki_types::CertificateDer, RootCertStore};
 
-use crate::{certificate::Identity, Result};
+use crate::{
+    certificate::{Identity, Scope},
+    Result,
+};
 
 #[cfg(unix)]
-pub(crate) use unix::{load, store};
+pub(crate) use unix::{load_scoped, store};
+
+#[cfg(all(test, unix))]
+pub(crate) fn load(
+    path: &Path,
+    node_id: &str,
+    roots: &RootCertStore,
+    now: u64,
+) -> Result<Identity> {
+    load_scoped(path, node_id, Scope::Node, roots, now)
+}
 
 #[cfg(not(unix))]
-pub(crate) fn load(
+pub(crate) fn load_scoped(
     _path: &Path,
     _node_id: &str,
+    _scope: Scope,
     _roots: &RootCertStore,
     _now: u64,
 ) -> Result<Identity> {
@@ -40,9 +54,10 @@ mod unix {
     const MAX_CACHE_BYTES: usize = 1024 * 1024;
     const PRIVATE_MODE: u32 = 0o600;
 
-    pub(crate) fn load(
+    pub(crate) fn load_scoped(
         path: &Path,
         node_id: &str,
+        scope: Scope,
         roots: &RootCertStore,
         now: u64,
     ) -> Result<Identity> {
@@ -82,7 +97,7 @@ mod unix {
             chain.push(CertificateDer::from(cert.to_vec()));
             records = rest;
         }
-        Identity::new(chain, key, node_id, roots, now)
+        Identity::new_scoped(chain, key, node_id, scope, roots, now)
     }
 
     fn take_record(bytes: &[u8]) -> Result<(&[u8], &[u8])> {

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BTreeMap, io, sync::Arc};
 
 use axum::{
     extract::{rejection::FormRejection, Form, State},
@@ -12,8 +12,11 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cv_api::ApiError;
-use cv_control::service_tokens::has_forwarded_certificate;
+use cv_control::service_tokens::{
+    has_forwarded_certificate, ServiceIdentitySettings, ServiceTokens,
+};
 use cv_iam::{IamError, Member, ServiceResource};
+use cv_meta::MetaStore;
 use cv_token::{Claims, SigningKeyProvider, TokenType, VerificationKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -70,8 +73,20 @@ impl Tokens {
         })
     }
 
-    pub fn signing_keys(&self) -> Arc<dyn SigningKeyProvider> {
-        self.keys.clone()
+    /// Build the service issuer from the same issuer and key provider as discovery and JWKS.
+    pub fn service_issuer(
+        &self,
+        settings: ServiceIdentitySettings,
+        store: Arc<dyn MetaStore>,
+        regional_stores: BTreeMap<String, Arc<dyn MetaStore>>,
+    ) -> io::Result<ServiceTokens> {
+        ServiceTokens::new(
+            settings,
+            self.issuer.clone(),
+            self.keys.clone(),
+            store,
+            regional_stores,
+        )
     }
 
     pub fn advertise_mtls(&mut self, endpoint: &Url) -> cv_token::Result<()> {

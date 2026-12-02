@@ -1,6 +1,8 @@
 //! Controller-side tenant networking.
 
+pub mod bootstrap;
 pub mod ipam;
+pub mod mint;
 pub mod network_routes;
 mod topology;
 

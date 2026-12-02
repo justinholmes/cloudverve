@@ -18,6 +18,7 @@ pub enum ComponentKind {
     Control,
     Registry,
     MetaClient,
+    Compute,
 }
 
 /// A regional trust domain and its component-specific issuing CA.
@@ -686,6 +687,17 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         Ok((principal, fences))
     }
 
+    /// Resolve the client registration by the CA-signed instance identifier.
+    pub async fn system_instance_client_id(&self, identity: &InstanceIdentity) -> Result<String> {
+        let key = instance_key(&identity.instance_id);
+        let entry = self
+            .store
+            .get(&key)
+            .await?
+            .ok_or(IamError::Unauthenticated)?;
+        Ok(serde_json::from_slice(&entry.value)?)
+    }
+
     async fn read_system_instance(
         &self,
         client_id: &str,
@@ -774,9 +786,13 @@ fn plan_registration(registration: &InstanceRegistration) -> Result<(Vec<Compare
 fn registration_keys(spec: &InstanceSpec) -> [Vec<u8>; 3] {
     [
         client_key(&spec.client_id),
-        format!("/iam/system/instances/{}", spec.identity.instance_id).into_bytes(),
+        instance_key(&spec.identity.instance_id),
         assignment_key(&spec.identity.assignment_id),
     ]
+}
+
+fn instance_key(instance: &str) -> Vec<u8> {
+    format!("/iam/system/instances/{instance}").into_bytes()
 }
 
 fn client_key(client: &str) -> Vec<u8> {

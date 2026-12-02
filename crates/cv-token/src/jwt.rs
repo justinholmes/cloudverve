@@ -251,11 +251,19 @@ pub fn mint(
     token_type: TokenType,
 ) -> Result<String> {
     claims.validate(token_type)?;
+    sign_payload(provider, claims, token_type.as_str())
+}
+
+pub(crate) fn sign_payload(
+    provider: &dyn SigningKeyProvider,
+    claims: &impl Serialize,
+    typ: &str,
+) -> Result<String> {
     let key = provider.current()?;
     let header = Header {
         alg: SIGNING_ALGORITHM.into(),
         kid: key.verification_key().kid().to_owned(),
-        typ: token_type.as_str().into(),
+        typ: typ.into(),
     };
     let header = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header)?);
     let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims)?);
@@ -277,6 +285,25 @@ pub fn verify(
     token: &str,
     expected: &Expectations<'_>,
 ) -> Result<Claims> {
+    let payload = verified_payload(keys, token, expected.token_type.as_str())?;
+    let has_federated_issuer = payload.get("cv_federated_issuer").is_some();
+    let claims: Claims = serde_json::from_value(payload).map_err(|_| Error::InvalidClaims)?;
+    claims.validate(expected.token_type)?;
+    if has_federated_issuer && claims.cnf.is_some() {
+        return Err(Error::InvalidClaims);
+    }
+    if claims.iss != expected.issuer {
+        return Err(Error::IssuerMismatch);
+    }
+    if !claims.aud.contains(expected.audience) {
+        return Err(Error::AudienceMismatch);
+    }
+
+    validate_time(claims.iat, claims.nbf, claims.exp, expected.leeway)?;
+    Ok(claims)
+}
+
+pub(crate) fn verified_payload(keys: &[VerificationKey], token: &str, typ: &str) -> Result<Value> {
     if token.len() > MAX_TOKEN_SIZE {
         return Err(Error::TokenTooLarge);
     }
@@ -291,7 +318,7 @@ pub fn verify(
     if header.alg != SIGNING_ALGORITHM {
         return Err(Error::InvalidToken);
     }
-    if header.typ != expected.token_type.as_str() {
+    if header.typ != typ {
         return Err(Error::TokenTypeMismatch);
     }
     let key = keys
@@ -302,30 +329,19 @@ pub fn verify(
         .verify(input.as_bytes(), &decode_segment(signature)?)
         .map_err(|_| Error::InvalidSignature)?;
 
-    let payload: Value =
-        decode_object(&decode_segment(payload)?).map_err(|_| Error::InvalidClaims)?;
-    let has_federated_issuer = payload.get("cv_federated_issuer").is_some();
-    let claims: Claims = serde_json::from_value(payload).map_err(|_| Error::InvalidClaims)?;
-    claims.validate(expected.token_type)?;
-    if has_federated_issuer && claims.cnf.is_some() {
-        return Err(Error::InvalidClaims);
-    }
-    if claims.iss != expected.issuer {
-        return Err(Error::IssuerMismatch);
-    }
-    if !claims.aud.contains(expected.audience) {
-        return Err(Error::AudienceMismatch);
-    }
+    decode_object(&decode_segment(payload)?).map_err(|_| Error::InvalidClaims)
+}
 
+pub(crate) fn validate_time(iat: i64, nbf: i64, exp: i64, leeway: Duration) -> Result<()> {
     let now = i128::from(OffsetDateTime::now_utc().unix_timestamp());
-    let leeway = i128::from(expected.leeway.as_secs());
-    if now - leeway >= i128::from(claims.exp) {
+    let leeway = i128::from(leeway.as_secs());
+    if now - leeway >= i128::from(exp) {
         return Err(Error::Expired);
     }
-    if now + leeway < i128::from(claims.iat.max(claims.nbf)) {
+    if now + leeway < i128::from(iat.max(nbf)) {
         return Err(Error::NotYetValid);
     }
-    Ok(claims)
+    Ok(())
 }
 
 /// Verify a service access token against the exact resource and authenticated leaf.

@@ -381,6 +381,14 @@ pub struct MintWorkloadIdentityReply {
     pub token: String,
 }
 
+impl std::fmt::Debug for MintWorkloadIdentityReply {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MintWorkloadIdentityReply")
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

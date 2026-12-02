@@ -28,6 +28,8 @@ use crate::{authorize_peer, peer_certificates, ClientTls, CredentialKind, PeerId
 pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(3);
 
+pub const DELEGATION: &str = "cv-delegation";
+
 const SENDER: &str = "sender-node-id";
 const TARGET: &str = "target-node-id";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -42,10 +44,21 @@ pub struct FabricEndpoint {
 
 impl FabricEndpoint {
     pub fn channel(&self, tls: &ClientTls) -> io::Result<Channel> {
+        self.connect(tls.for_node(&self.node_id).map_err(io::Error::other)?)
+    }
+
+    pub fn control_channel(&self, tls: &ClientTls, assignment: &str) -> io::Result<Channel> {
+        self.connect(
+            tls.for_control_instance(&self.node_id, assignment)
+                .map_err(io::Error::other)?,
+        )
+    }
+
+    fn connect(&self, tls: Arc<rustls::ClientConfig>) -> io::Result<Channel> {
         let authority = parse_address(&self.address)?;
         let host = authority.host().trim_matches(['[', ']']).to_owned();
         let port = authority.port_u16().expect("validated port");
-        let tls = TlsConnector::from(tls.for_node(&self.node_id).map_err(io::Error::other)?);
+        let tls = TlsConnector::from(tls);
         let server_name = ServerName::try_from(self.node_id.clone()).map_err(io::Error::other)?;
         let endpoint =
             Endpoint::from_shared(format!("http://{authority}")).map_err(io::Error::other)?;
@@ -138,6 +151,9 @@ pub struct BoundPeer {
     identity: PeerIdentity,
     chain: Arc<Vec<CertificateDer<'static>>>,
     deadline: Instant,
+    recipient: String,
+    bearer: Option<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>,
+    delegation: Option<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>,
 }
 
 #[allow(clippy::result_large_err)]
@@ -167,6 +183,9 @@ impl BoundPeer {
             identity,
             chain,
             deadline: Instant::now() + budget.min(RPC_TIMEOUT),
+            recipient: local.into(),
+            bearer: single_metadata(request, "authorization"),
+            delegation: single_metadata(request, DELEGATION),
         };
         peer.ensure_current()?;
         Ok(peer)
@@ -201,6 +220,23 @@ impl BoundPeer {
             .map_err(|_| invalid())
     }
 
+    /// Read the single bearer header carried on this authenticated request.
+    pub fn bearer_token(&self) -> Option<&str> {
+        let (scheme, token) = self.bearer.as_ref()?.to_str().ok()?.split_once(' ')?;
+        (scheme.eq_ignore_ascii_case("Bearer")
+            && !token.is_empty()
+            && !token.bytes().any(|byte| byte.is_ascii_whitespace()))
+        .then_some(token)
+    }
+
+    pub fn recipient(&self) -> &str {
+        &self.recipient
+    }
+
+    pub fn delegation(&self) -> Option<&str> {
+        self.delegation.as_ref()?.to_str().ok()
+    }
+
     pub fn deadline(&self) -> Instant {
         self.deadline
     }
@@ -219,6 +255,19 @@ impl BoundPeer {
         }
         Ok(())
     }
+}
+
+fn single_metadata<T>(
+    request: &Request<T>,
+    name: &'static str,
+) -> Option<tonic::metadata::MetadataValue<tonic::metadata::Ascii>> {
+    let mut values = request.metadata().get_all(name).into_iter();
+    let mut value = values.next()?.clone();
+    if values.next().is_some() {
+        return None;
+    }
+    value.set_sensitive(true);
+    Some(value)
 }
 
 fn grpc_timeout(value: &str) -> Option<Duration> {

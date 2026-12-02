@@ -193,13 +193,7 @@ async fn prepare_service(
     let service = settings
         .map(|settings| {
             let regional_stores = [(settings.registry_region.clone(), local.clone())].into();
-            ServiceTokens::new(
-                settings,
-                tokens.issuer.clone(),
-                tokens.signing_keys(),
-                local.clone(),
-                regional_stores,
-            )
+            tokens.service_issuer(settings, local.clone(), regional_stores)
         })
         .transpose()?;
     init_system(local, raft, service.as_ref(), bootstrap).await?;

@@ -270,3 +270,22 @@ message MintWorkloadIdentityRequest {
 message MintWorkloadIdentityReply {
   string token = 1;
 }
+
+// Renew one previously provisioned delegation. Require its live signed proof
+// in cv-delegation alongside the same certificate-bound compute credentials.
+message RefreshWorkloadDelegationRequest {
+  bytes attachment_id = 1;
+  uint64 assignment_generation = 2;
+  uint64 registry_generation = 3;
+}
+
+message RefreshWorkloadDelegationReply {
+  string token = 1;
+  int64 expires_at_unix_s = 2;
+  bool renewable = 3;
+}
+
+service WorkloadIdentity {
+  rpc MintWorkloadIdentity(MintWorkloadIdentityRequest) returns (MintWorkloadIdentityReply);
+  rpc RefreshWorkloadDelegation(RefreshWorkloadDelegationRequest) returns (RefreshWorkloadDelegationReply);
+}

@@ -13,7 +13,9 @@ use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, Error, RootCertStore, SignatureScheme,
 };
 use tonic::{transport::server::TlsConnectInfo, Request, Status};
-use x509_parser::{parse_x509_certificate, prelude::GeneralName};
+use x509_parser::{
+    oid_registry::OID_X509_SERIALNUMBER, parse_x509_certificate, prelude::GeneralName,
+};
 
 pub mod network;
 pub mod service;
@@ -194,6 +196,27 @@ impl ClientTls {
         expected: &str,
         kind: CredentialKind,
     ) -> Result<Arc<ClientConfig>, Error> {
+        self.for_identity(expected, kind, None)
+    }
+
+    /// Pin the issuer to the control component and its CA-signed assignment.
+    pub fn for_control_instance(
+        &self,
+        node: &str,
+        assignment: &str,
+    ) -> Result<Arc<ClientConfig>, Error> {
+        if assignment.is_empty() {
+            return Err(Error::General("missing control assignment".into()));
+        }
+        self.for_identity(node, CredentialKind::Node, Some(assignment))
+    }
+
+    fn for_identity(
+        &self,
+        expected: &str,
+        kind: CredentialKind,
+        control_assignment: Option<&str>,
+    ) -> Result<Arc<ClientConfig>, Error> {
         if !valid_node_id(expected) {
             return Err(Error::General("invalid expected fabric node ID".into()));
         }
@@ -206,6 +229,7 @@ impl ClientTls {
                 algorithms,
                 expected: expected.into(),
                 kind,
+                control_assignment: control_assignment.map(str::to_owned),
             }));
         Ok(Arc::new(config))
     }
@@ -217,6 +241,7 @@ struct ServerIdentityVerifier {
     algorithms: WebPkiSupportedAlgorithms,
     expected: String,
     kind: CredentialKind,
+    control_assignment: Option<String>,
 }
 
 impl ServerCertVerifier for ServerIdentityVerifier {
@@ -235,7 +260,12 @@ impl ServerCertVerifier for ServerIdentityVerifier {
             now,
             self.algorithms.all,
         )?;
-        if certificate_identity(leaf) != Some((self.expected.as_str(), self.kind)) {
+        if certificate_identity(leaf) != Some((self.expected.as_str(), self.kind))
+            || self
+                .control_assignment
+                .as_deref()
+                .is_some_and(|assignment| !control_instance(leaf, assignment))
+        {
             return Err(CertificateError::ApplicationVerificationFailure.into());
         }
         Ok(ServerCertVerified::assertion())
@@ -262,6 +292,21 @@ impl ServerCertVerifier for ServerIdentityVerifier {
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.algorithms.supported_schemes()
     }
+}
+
+fn control_instance(leaf: &CertificateDer<'_>, expected: &str) -> bool {
+    let Ok((_, certificate)) = parse_x509_certificate(leaf.as_ref()) else {
+        return false;
+    };
+    let subject = certificate.subject();
+    subject
+        .iter_organizational_unit()
+        .map(|attr| attr.as_str().ok())
+        .eq([Some("control")])
+        && subject
+            .iter_by_oid(&OID_X509_SERIALNUMBER)
+            .map(|attr| attr.as_str().ok())
+            .eq([Some(expected)])
 }
 
 #[cfg(test)]

@@ -315,3 +315,49 @@ fn network_replies_bind_the_emitting_session() {
     assert!(bind_reply(&mint, &issuer.node, &issuer).is_ok());
     assert!(bind_reply(&mint, "control-c", &issuer).is_err());
 }
+
+#[tokio::test]
+async fn mint_client_pins_control_component_and_assignment() {
+    const NODE: &str = "issuer-node";
+    const ASSIGNMENT: &str = "7ced02a6-9edf-4c6e-9e92-5f845dd3bf41";
+    let (roots, issuer) = ca("regional-issuer-ca");
+    let (_, client) = leaf(&issuer, "compute-a", &[FABRIC_NAME, "compute-a"]);
+    let client = ClientTls::new(roots.clone(), client, vec![])
+        .for_control_instance(NODE, ASSIGNMENT)
+        .unwrap();
+    for (component, assignment, accepted) in [
+        ("control", ASSIGNMENT, true),
+        ("node-agent", ASSIGNMENT, false),
+        ("control", "0bc8cebc-034b-46dd-8817-bffed3afdbc8", false),
+    ] {
+        let mut params = CertificateParams::new(vec![FABRIC_NAME.into(), NODE.into()]).unwrap();
+        params.distinguished_name.push(DnType::CommonName, NODE);
+        params
+            .distinguished_name
+            .push(DnType::OrganizationalUnitName, component);
+        params
+            .distinguished_name
+            .push(DnType::CustomDnType(vec![2, 5, 4, 5]), assignment);
+        params
+            .extended_key_usages
+            .push(ExtendedKeyUsagePurpose::ServerAuth);
+        let key = KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &issuer).unwrap();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+        let certified =
+            CertifiedKey::new(vec![cert.der().clone()], any_supported_type(&key).unwrap());
+        let server = cv_tls::server_config(
+            Arc::new(SingleCertAndKey::from(certified)),
+            cv_tls::ClientAuth::Required(roots.clone()),
+        )
+        .unwrap();
+        let (server_io, client_io) = duplex(16 * 1024);
+        let (server, client) = tokio::join!(
+            TlsAcceptor::from(server).accept(server_io),
+            TlsConnector::from(client.clone())
+                .connect(ServerName::try_from("127.0.0.1").unwrap(), client_io)
+        );
+        assert_eq!(client.is_ok(), accepted);
+        assert_eq!(server.is_ok(), accepted);
+    }
+}

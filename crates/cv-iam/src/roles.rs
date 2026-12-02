@@ -149,6 +149,11 @@ const DEFINITIONS: &[(&str, &[Scope], &[Rule])] = &[
         ],
     ),
     (
+        "system.compute",
+        &[Scope::SystemProject, Scope::Org],
+        &[Grant("system:workload-identities.mint")],
+    ),
+    (
         "system.registry",
         &[Scope::SystemProject, Scope::Org],
         &[

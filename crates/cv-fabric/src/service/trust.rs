@@ -117,6 +117,7 @@ impl ServiceTrust {
             ComponentKind::Control => "control",
             ComponentKind::Registry => "registry",
             ComponentKind::MetaClient => "meta-client",
+            ComponentKind::Compute => "compute",
         };
         if component != expected_component {
             return None;

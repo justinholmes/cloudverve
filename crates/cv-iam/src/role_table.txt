@@ -4,6 +4,7 @@
 | `org.node-admin` | `org` | `org:nodes.{get,list,cordon,drain,delete}` |
 | `system.node-agent` | `projects/cv-system`, `org` | `system:nodes.{register,renew,publish-inventory,report-event}`, `system:commands.authorize` (commands targeting the authenticated agent's own node) |
 | `system.control` | `projects/cv-system`, `org` | `system:commands.{ping,describe}` |
+| `system.compute` | `projects/cv-system`, `org` | `system:workload-identities.mint` (live, assigned workloads only) |
 | `system.registry` | `projects/cv-system`, `org` | `system:registries.{write,manage-leases}` |
 | `project.owner` | Project | `project.editor`, `projects:projects.{delete,update}`, `iam.policy-admin`, `iam.sa-admin`, `iam.sa-policy-admin`, `iam.sa-user`, `iam.sa-key-admin`, `iam.sa-token-creator`, `compute.admin`, `compute.tunnel-user`, `storage.admin`, `kms.admin`, `kms.key-user`, `kms.signer`, `kms.public-key-reader`, `secrets.admin`, `secrets.policy-admin` |
 | `project.editor` | Project | `project.viewer`, `compute:disks.{create,delete,update,use}`, `compute:firewalls.{create,delete,update}`, `compute:networks.{create,delete,update,use}`, `compute:vms.{create,delete,update}`, `storage:buckets.{create,delete,update}`, `storage.object-writer`, `storage:objects.{delete,update}`, `kms:key-rings.create`, `kms:keys.{create,update}`, `secrets:secrets.{create,delete,update}` |

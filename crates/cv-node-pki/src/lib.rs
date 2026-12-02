@@ -29,10 +29,11 @@ use tokio::{task::JoinHandle, time::sleep};
 use url::Url;
 use uuid::Uuid;
 
-use certificate::{Identity, CERTIFICATE_TTL_HOURS};
+use certificate::{Identity, Scope, CERTIFICATE_TTL_HOURS};
 
 /// The node PKI role used by the fabric deployment.
 pub const FABRIC_NODE_ROLE: &str = "fabric-node";
+pub const COMPUTE_SERVICE_ROLE: &str = "compute-service";
 const RETRY_BASE: Duration = Duration::from_secs(1);
 const MAX_RETRY: Duration = Duration::from_secs(60);
 const CLOCK_RECHECK: Duration = Duration::from_secs(30 * 60);
@@ -111,11 +112,52 @@ pub struct NodeIdentity {
     renewal: JoinHandle<()>,
 }
 
+/// A client-only identity for the compute service. Use a dedicated issuing CA,
+/// bootstrap credential, certificate renewal policy and private cache path.
+pub struct ComputeIdentity(NodeIdentity);
+
+impl ComputeIdentity {
+    pub async fn load_or_bootstrap(
+        cfg: NodePkiConfig,
+        instance: Uuid,
+        assignment: Uuid,
+    ) -> Result<Self> {
+        if cfg.pki_role != COMPUTE_SERVICE_ROLE || instance.is_nil() || assignment.is_nil() {
+            return Err(Error::InvalidIdentity);
+        }
+        NodeIdentity::bootstrap(
+            cfg,
+            Scope::Compute {
+                instance,
+                assignment,
+            },
+        )
+        .await
+        .map(Self)
+    }
+
+    /// Snapshot the current leaf and key for one service-token exchange and its
+    /// pinned compute channel. The returned identity never follows renewal.
+    pub fn pin_client(&self) -> Option<Arc<CertifiedKey>> {
+        self.0
+            .resolver
+            .resolve(&[SignatureScheme::ECDSA_NISTP256_SHA256])
+    }
+
+    pub fn client_resolver(&self) -> Arc<dyn ResolvesClientCert> {
+        self.0.client_resolver()
+    }
+}
+
 impl NodeIdentity {
     /// Loads a usable identity from disk, or obtains and caches one using AppRole.
     /// A cached identity can serve TLS before the background worker reaches OpenBao.
     /// An expired cache returns [`Error::NeedsBootstrap`]. See the crate README.
     pub async fn load_or_bootstrap(cfg: NodePkiConfig) -> Result<Self> {
+        Self::bootstrap(cfg, Scope::Node).await
+    }
+
+    async fn bootstrap(cfg: NodePkiConfig, scope: Scope) -> Result<Self> {
         let openbao = cfg.openbao.clone();
         let connect = move |auth, mount: &str| {
             BaoClient::new_with_auth_mount(
@@ -135,7 +177,7 @@ impl NodeIdentity {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
         });
-        Self::load(cfg, connect, clock, system_jitter).await
+        Self::load_scoped(cfg, scope, connect, clock, system_jitter).await
     }
 
     /// Resolves the current certified key for incoming TLS handshakes.
@@ -148,8 +190,19 @@ impl NodeIdentity {
         self.resolver.clone()
     }
 
+    #[cfg(all(test, unix))]
     async fn load<S: SigningSession>(
+        cfg: NodePkiConfig,
+        connect: impl Fn(AuthMethod, &str) -> Result<S> + Send + Sync + 'static,
+        clock: Clock,
+        jitter: Jitter,
+    ) -> Result<Self> {
+        Self::load_scoped(cfg, Scope::Node, connect, clock, jitter).await
+    }
+
+    async fn load_scoped<S: SigningSession>(
         mut cfg: NodePkiConfig,
+        scope: Scope,
         connect: impl Fn(AuthMethod, &str) -> Result<S> + Send + Sync + 'static,
         clock: Clock,
         jitter: Jitter,
@@ -157,7 +210,8 @@ impl NodeIdentity {
         if !valid_node_id(&cfg.node_id) {
             return Err(Error::InvalidNodeId);
         }
-        if cfg.assignment_id.is_nil() || cfg.instance_id.is_nil() {
+        if matches!(scope, Scope::Node) && (cfg.assignment_id.is_nil() || cfg.instance_id.is_nil())
+        {
             return Err(Error::InvalidAssignment);
         }
         let path = cfg.cache_path.clone();
@@ -168,8 +222,12 @@ impl NodeIdentity {
         let cache_clock = Arc::clone(&clock);
         let (roots, cached) = tokio::task::spawn_blocking(move || {
             let roots = certificate::load_roots(&ca_path)?;
-            let cached = cache::load(&path, &node_id, &roots, cache_clock().as_secs())
-                .and_then(|identity| identity.for_assignment(assignment_id, instance_id));
+            let cached =
+                cache::load_scoped(&path, &node_id, scope, &roots, cache_clock().as_secs())
+                    .and_then(|identity| match scope {
+                        Scope::Node => identity.for_assignment(assignment_id, instance_id),
+                        Scope::Compute { .. } => Ok(identity),
+                    });
             Ok::<_, Error>((roots, cached))
         })
         .await
@@ -201,14 +259,21 @@ impl NodeIdentity {
                     },
                     &approle.auth_mount,
                 )?;
-                issue(&cfg, &roots, &session, &clock).await?
+                issue(&cfg, scope, &roots, &session, &clock).await?
             }
         };
         let resolver = Arc::new(IdentityResolver {
             current: ArcSwap::from_pointee(identity),
             clock,
         });
-        let renewal = tokio::spawn(renew(cfg, roots, connect, Arc::clone(&resolver), jitter));
+        let renewal = tokio::spawn(renew(
+            cfg,
+            scope,
+            roots,
+            connect,
+            Arc::clone(&resolver),
+            jitter,
+        ));
         Ok(Self { resolver, renewal })
     }
 }
@@ -263,13 +328,18 @@ impl ResolvesClientCert for IdentityResolver {
     }
 }
 
+enum SigningRequest<'a> {
+    Node(AssignmentCsr<'a>),
+    Compute { csr: &'a str, ttl: &'a str },
+}
+
 trait SigningSession: Sync + Send + 'static {
     fn login(&self) -> impl Future<Output = Result<()>> + Send;
     fn sign(
         &self,
         mount: &str,
         role: &str,
-        request: &AssignmentCsr<'_>,
+        request: SigningRequest<'_>,
     ) -> impl Future<Output = Result<IssuedCertificate>> + Send;
 }
 
@@ -282,33 +352,58 @@ impl SigningSession for BaoClient {
         &self,
         mount: &str,
         role: &str,
-        request: &AssignmentCsr<'_>,
+        request: SigningRequest<'_>,
     ) -> Result<IssuedCertificate> {
-        Ok(self.pki(mount)?.issue_assignment(role, request).await?)
+        let pki = self.pki(mount)?;
+        Ok(match request {
+            SigningRequest::Node(request) => pki.issue_assignment(role, &request).await?,
+            SigningRequest::Compute { csr, ttl } => pki.issue(role, csr, Some(ttl)).await?,
+        })
     }
 }
 
 async fn issue(
     cfg: &NodePkiConfig,
+    scope: Scope,
     roots: &RootCertStore,
     session: &impl SigningSession,
     clock: &Clock,
 ) -> Result<Identity> {
-    let (csr, key) = certificate::create_request(&cfg.node_id)?;
-    let request = AssignmentCsr {
-        csr: &csr,
-        common_name: &cfg.node_id,
-        alt_names: &format!("{FABRIC_NAME},{}", cfg.node_id),
-        serial_number: &cfg.assignment_id.to_string(),
-        user_ids: &cfg.instance_id.to_string(),
-        ttl: &format!("{CERTIFICATE_TTL_HOURS}h"),
+    let (csr, key) = certificate::create_scoped_request(&cfg.node_id, scope)?;
+    let ttl = format!("{CERTIFICATE_TTL_HOURS}h");
+    let issued = match scope {
+        Scope::Node => {
+            let request = SigningRequest::Node(AssignmentCsr {
+                csr: &csr,
+                common_name: &cfg.node_id,
+                alt_names: &format!("{FABRIC_NAME},{}", cfg.node_id),
+                serial_number: &cfg.assignment_id.to_string(),
+                user_ids: &cfg.instance_id.to_string(),
+                ttl: &ttl,
+            });
+            session.sign(&cfg.pki_mount, &cfg.pki_role, request).await?
+        }
+        Scope::Compute { .. } => {
+            let request = SigningRequest::Compute {
+                csr: &csr,
+                ttl: &ttl,
+            };
+            session.sign(&cfg.pki_mount, &cfg.pki_role, request).await?
+        }
     };
-    let issued = session
-        .sign(&cfg.pki_mount, &cfg.pki_role, &request)
-        .await?;
     let chain = certificate::issued_chain(&issued)?;
-    let identity = Identity::new(chain, key.as_ref(), &cfg.node_id, roots, clock().as_secs())?
-        .for_assignment(cfg.assignment_id, cfg.instance_id)?;
+    let identity = Identity::new_scoped(
+        chain,
+        key.as_ref(),
+        &cfg.node_id,
+        scope,
+        roots,
+        clock().as_secs(),
+    )?;
+    let identity = match scope {
+        Scope::Node => identity.for_assignment(cfg.assignment_id, cfg.instance_id)?,
+        Scope::Compute { .. } => identity,
+    };
 
     let path = cfg.cache_path.clone();
     let certified = Arc::clone(&identity.certified);
@@ -323,6 +418,7 @@ async fn issue(
 
 async fn renew<S: SigningSession>(
     cfg: NodePkiConfig,
+    scope: Scope,
     roots: RootCertStore,
     connect: impl Fn(AuthMethod, &str) -> Result<S>,
     resolver: Arc<IdentityResolver>,
@@ -345,7 +441,9 @@ async fn renew<S: SigningSession>(
                 }
             };
             if (resolver.clock)().as_secs() >= renew_at {
-                return issue(&cfg, &roots, client, &resolver.clock).await.map(Some);
+                return issue(&cfg, scope, &roots, client, &resolver.clock)
+                    .await
+                    .map(Some);
             }
             Ok(None)
         }

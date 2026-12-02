@@ -23,11 +23,41 @@ pub fn preflight_message(message: &impl prost::Message) -> Result<(), tonic::Sta
     Ok(())
 }
 
+const DELEGATION_REJECTED: &str = "cv-delegation-rejected";
+
+/// Preserve the authentication status code while identifying a rejected proof.
+pub fn delegation_rejected() -> tonic::Status {
+    let mut status = tonic::Status::unauthenticated("Invalid workload delegation");
+    status.metadata_mut().insert(
+        DELEGATION_REJECTED,
+        tonic::metadata::MetadataValue::from_static("true"),
+    );
+    status
+}
+
+pub fn is_delegation_rejected(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::Unauthenticated
+        && status
+            .metadata()
+            .get(DELEGATION_REJECTED)
+            .is_some_and(|value| value.as_bytes() == b"true")
+}
+
 // The message implementation requires Debug. Keep the issued token out of it.
 impl std::fmt::Debug for MintWorkloadIdentityReply {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("MintWorkloadIdentityReply")
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for RefreshWorkloadDelegationReply {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RefreshWorkloadDelegationReply")
+            .field("expires_at_unix_s", &self.expires_at_unix_s)
+            .field("renewable", &self.renewable)
             .finish_non_exhaustive()
     }
 }

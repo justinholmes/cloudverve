@@ -42,6 +42,15 @@ pub(crate) fn load_roots(path: &Path) -> Result<RootCertStore> {
     Ok(roots)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Scope {
+    Node,
+    Compute { instance: Uuid, assignment: Uuid },
+}
+
+const USER_ID_OID: &[u64] = &[0, 9, 2342, 19200300, 100, 1, 1];
+const SERIAL_NUMBER_OID: &[u64] = &[2, 5, 4, 5];
+
 pub(crate) struct Identity {
     pub certified: Arc<CertifiedKey>,
     not_before: u64,
@@ -72,10 +81,22 @@ impl Identity {
         Ok(self)
     }
 
+    #[cfg(all(test, unix))]
     pub fn new(
         chain: Vec<CertificateDer<'static>>,
         key: &[u8],
         node_id: &str,
+        roots: &RootCertStore,
+        now: u64,
+    ) -> Result<Self> {
+        Self::new_scoped(chain, key, node_id, Scope::Node, roots, now)
+    }
+
+    pub fn new_scoped(
+        chain: Vec<CertificateDer<'static>>,
+        key: &[u8],
+        node_id: &str,
+        scope: Scope,
         roots: &RootCertStore,
         now: u64,
     ) -> Result<Self> {
@@ -122,6 +143,30 @@ impl Identity {
         {
             return Err(Error::InvalidIdentity);
         }
+        if let Scope::Compute {
+            instance,
+            assignment,
+        } = scope
+        {
+            let subject = certificate.subject();
+            let matches_id = |oid, id: Uuid| {
+                subject
+                    .iter_by_oid(oid)
+                    .map(|attr| attr.as_str().ok())
+                    .eq([Some(id.to_string().as_str())])
+            };
+            let user_id = OID_USERID;
+            let serial_number = OID_X509_SERIALNUMBER;
+            if !subject
+                .iter_organizational_unit()
+                .map(|attr| attr.as_str().ok())
+                .eq([Some("compute")])
+                || !matches_id(&user_id, instance)
+                || !matches_id(&serial_number, assignment)
+            {
+                return Err(Error::InvalidIdentity);
+            }
+        }
         let usage = certificate
             .key_usage()
             .map_err(|_| Error::InvalidIdentity)?
@@ -133,7 +178,7 @@ impl Identity {
         if !usage.value.digital_signature()
             || eku.value.any
             || !eku.value.client_auth
-            || !eku.value.server_auth
+            || eku.value.server_auth != matches!(scope, Scope::Node)
         {
             return Err(Error::InvalidIdentity);
         }
@@ -142,7 +187,13 @@ impl Identity {
         // Expiry is checked against the actual clock and is never extended.
         let time = UnixTime::since_unix_epoch(Duration::from_secs(now.max(not_before)));
         let end_entity = EndEntityCert::try_from(leaf).map_err(|_| Error::InvalidIdentity)?;
-        for usage in [KeyUsage::server_auth(), KeyUsage::client_auth()] {
+        for usage in [
+            Some(KeyUsage::client_auth()),
+            matches!(scope, Scope::Node).then(KeyUsage::server_auth),
+        ]
+        .into_iter()
+        .flatten()
+        {
             end_entity
                 .verify_for_usage(
                     ALL_VERIFICATION_ALGS,
@@ -201,13 +252,35 @@ fn parse_der_cert(der: &[u8]) -> Result<X509Certificate<'_>> {
     Ok(cert)
 }
 
+#[cfg(all(test, unix))]
 pub(crate) fn create_request(node_id: &str) -> Result<(String, Document)> {
+    create_scoped_request(node_id, Scope::Node)
+}
+
+pub(crate) fn create_scoped_request(node_id: &str, scope: Scope) -> Result<(String, Document)> {
     let key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING)
         .map_err(|_| Error::KeyGeneration)?;
     let der = key.to_pkcs8v1().map_err(|_| Error::KeyGeneration)?;
     let mut params = CertificateParams::new(vec![FABRIC_NAME.into(), node_id.into()])
         .map_err(|_| Error::KeyGeneration)?;
     params.distinguished_name.push(DnType::CommonName, node_id);
+    if let Scope::Compute {
+        instance,
+        assignment,
+    } = scope
+    {
+        params
+            .distinguished_name
+            .push(DnType::OrganizationalUnitName, "compute");
+        params.distinguished_name.push(
+            DnType::CustomDnType(USER_ID_OID.to_vec()),
+            instance.to_string(),
+        );
+        params.distinguished_name.push(
+            DnType::CustomDnType(SERIAL_NUMBER_OID.to_vec()),
+            assignment.to_string(),
+        );
+    }
     let csr = params
         .serialize_request(&CsrKey(key))
         .and_then(|request| request.pem())
