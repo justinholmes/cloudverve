@@ -973,6 +973,52 @@ async fn assumable_account_combination_escalation_rejected() {
 }
 
 #[tokio::test]
+async fn vm_delegation_ignores_disks_outside_its_project_and_zone() {
+    let repo = attachment_delegation_fixture(Some("iam.sa-user")).await;
+    let caller = identity(DELEGATOR, vec![]);
+    let mut local = repo.get_iam_policy(ATTACHMENT_DISK).await.unwrap();
+    local.bindings.clear();
+    repo.set_iam_policy(ATTACHMENT_DISK, local).await.unwrap();
+
+    repo.create_project("other-project").await.unwrap();
+    let mut other = repo.get_iam_policy("projects/other-project").await.unwrap();
+    other
+        .bindings
+        .push(binding("compute.disk-user", "sa:sample-project/worker"));
+    repo.set_iam_policy("projects/other-project", other)
+        .await
+        .unwrap();
+    let remote_disks = [
+        "projects/other-project/zones/east/disks/data",
+        "projects/sample-project/zones/west/disks/data",
+    ];
+    for (index, name) in remote_disks.into_iter().enumerate() {
+        create_disk_policy_fixture(&repo, name, uuid::Uuid::from_u128(index as u128 + 2)).await;
+        let mut disk = repo.get_iam_policy(name).await.unwrap();
+        disk.bindings
+            .push(binding("compute.disk-user", "sa:sample-project/worker"));
+        repo.set_iam_policy(name, disk).await.unwrap();
+    }
+
+    let proposed = proposed_vm_delegation(&repo).await;
+    let plan = repo
+        .plan_policy_write(&caller, ATTACHMENT_VM, proposed)
+        .await
+        .unwrap();
+    repo.commit(plan, super::iam_changed()).await.unwrap();
+    let vm = crate::ResourceName::parse(ATTACHMENT_VM).unwrap();
+    let recipient = claimed_account(&repo).await;
+    for name in remote_disks {
+        let disk = crate::ResourceName::parse(name).unwrap();
+        assert!(matches!(
+            repo.authorize_vm_attachments(&recipient, vm, false, &[disk], &[])
+                .await,
+            Err(IamError::PermissionDenied(_)),
+        ));
+    }
+}
+
+#[tokio::test]
 async fn non_assumable_recipient_subset_rule_ok() {
     let repo = attachment_delegation_fixture(None).await;
     let caller = identity(DELEGATOR, vec![]);
@@ -1403,6 +1449,35 @@ const SNAPSHOT_ACTIONS: &[&str] = &[
     "compute:disks.use-snapshot",
 ];
 
+#[tokio::test]
+async fn disk_policy_write_checks_project_authority_before_disk_existence() {
+    let repo = project_repo().await;
+    let caller = identity(DELEGATOR, vec![]);
+    create_disk_policy_fixture(&repo, DISK_NAME, uuid::Uuid::from_u128(1)).await;
+    let proposed = repo.get_iam_policy(DISK_NAME).await.unwrap();
+    let absent = "projects/sample-project/zones/east/disks/absent";
+    for name in [DISK_NAME, absent] {
+        assert!(matches!(
+            repo.plan_policy_write(&caller, name, proposed.clone())
+                .await,
+            Err(IamError::PermissionDenied(_)),
+        ));
+    }
+    let mut project = repo.get_iam_policy(RESOURCE).await.unwrap();
+    project
+        .bindings
+        .push(binding("iam.policy-admin", DELEGATOR));
+    repo.set_iam_policy(RESOURCE, project).await.unwrap();
+    assert!(repo
+        .plan_policy_write(&caller, DISK_NAME, proposed.clone())
+        .await
+        .is_ok());
+    assert!(matches!(
+        repo.plan_policy_write(&caller, absent, proposed).await,
+        Err(IamError::NotFound(_)),
+    ));
+}
+
 async fn create_disk_policy_fixture(
     repo: &IamRepo<MemStore>,
     name: &str,
@@ -1613,10 +1688,30 @@ async fn disk_policy_uid_survives_name_reuse_without_inheriting_bindings() {
 async fn clone_delegation_denies_escalation_with_either_grant_added_last() {
     const WORKER: &str = "sa:sample-project/worker";
     const GROUP: &str = "group:storage@example.internal";
-    for (target, existing, delegated) in [
-        (DISK_NAME, RESOURCE, "compute.admin"),
-        (RESOURCE, DISK_NAME, "project.editor"),
+    for (target, existing, delegated, complementary) in [
+        (DISK_NAME, RESOURCE, "compute.admin", "project.editor"),
+        (RESOURCE, DISK_NAME, "project.editor", "compute.disk-admin"),
     ] {
+        let repo = project_repo().await;
+        let caller = identity(DELEGATOR, vec!["storage@example.internal".into()]);
+        create_disk_policy_fixture(&repo, DISK_NAME, uuid::Uuid::from_u128(1)).await;
+        let mut project = repo.get_iam_policy(RESOURCE).await.unwrap();
+        project.bindings.push(binding("iam.policy-admin", GROUP));
+        repo.set_iam_policy(RESOURCE, project).await.unwrap();
+        let mut counterpart = repo.get_iam_policy(existing).await.unwrap();
+        counterpart.bindings.push(binding(complementary, GROUP));
+        repo.set_iam_policy(existing, counterpart).await.unwrap();
+        let mut group_proposal = repo.get_iam_policy(target).await.unwrap();
+        group_proposal.bindings.push(binding(delegated, GROUP));
+        assert!(
+            matches!(
+                repo.plan_policy_write(&caller, target, group_proposal)
+                    .await,
+                Err(IamError::PermissionDenied(_)),
+            ),
+            "{target}: {GROUP}"
+        );
+
         for member in [WORKER, "authenticated"] {
             let repo = account_repo().await;
             let caller = identity(DELEGATOR, vec!["storage@example.internal".into()]);
@@ -1628,14 +1723,7 @@ async fn clone_delegation_denies_escalation_with_either_grant_added_last() {
             current.bindings.push(binding(delegated, GROUP));
             let mut proposed = repo.set_iam_policy(target, current).await.unwrap();
             let mut counterpart = repo.get_iam_policy(existing).await.unwrap();
-            counterpart.bindings.push(binding(
-                if existing == RESOURCE {
-                    "project.editor"
-                } else {
-                    "compute.disk-admin"
-                },
-                WORKER,
-            ));
+            counterpart.bindings.push(binding(complementary, WORKER));
             repo.set_iam_policy(existing, counterpart).await.unwrap();
 
             let role = if target == DISK_NAME && member == "authenticated" {
@@ -1669,15 +1757,27 @@ async fn clone_delegation_denies_escalation_with_either_grant_added_last() {
 
             // Grant the caller the complementary authority at the required scope.
             let mut counterpart = repo.get_iam_policy(existing).await.unwrap();
-            counterpart.bindings.push(binding(
-                if existing == RESOURCE {
-                    "project.editor"
-                } else {
-                    "compute.disk-admin"
-                },
-                GROUP,
+            let previous_bindings = counterpart.bindings.clone();
+            counterpart.bindings.push(binding(complementary, GROUP));
+            let mut counterpart = repo.set_iam_policy(existing, counterpart).await.unwrap();
+            let stale = repo
+                .plan_policy_write(&caller, target, proposed.clone())
+                .await
+                .unwrap();
+            counterpart.bindings = previous_bindings;
+            let mut revoked = repo.set_iam_policy(existing, counterpart).await.unwrap();
+            assert!(matches!(
+                repo.commit(stale, super::iam_changed()).await,
+                Err(IamError::Aborted(_)),
             ));
-            repo.set_iam_policy(existing, counterpart).await.unwrap();
+            assert!(matches!(
+                repo.plan_policy_write(&caller, target, proposed.clone())
+                    .await,
+                Err(IamError::PermissionDenied(_)),
+            ));
+
+            revoked.bindings.push(binding(complementary, GROUP));
+            repo.set_iam_policy(existing, revoked).await.unwrap();
             let allowed = repo
                 .plan_policy_write(&caller, target, proposed)
                 .await

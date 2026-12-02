@@ -124,11 +124,8 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         ))
     }
 
-    pub(super) async fn disk_policy_targets(&self, project: Option<&str>) -> Result<Vec<String>> {
-        let prefix = match project {
-            Some(project) => format!("{DISK_RECORDS}projects/{project}/"),
-            None => DISK_RECORDS.into(),
-        };
+    pub(super) async fn disk_policy_targets(&self, project: &str) -> Result<Vec<String>> {
+        let prefix = format!("{DISK_RECORDS}projects/{project}/");
         let (entries, _) = self.store.range(prefix.as_bytes(), usize::MAX).await?;
         entries
             .into_iter()

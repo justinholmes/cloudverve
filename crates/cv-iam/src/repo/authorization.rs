@@ -198,10 +198,10 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         {
             return Err(invalid_argument("invalid VM attachment resource"));
         }
-        let vm_zone = vm.as_str().split('/').nth(3);
-        if disks.iter().any(|disk| {
-            disk.project() != vm.project() || disk.as_str().split('/').nth(3) != vm_zone
-        }) {
+        if disks
+            .iter()
+            .any(|disk| !same_disk_attachment_scope(vm, *disk))
+        {
             return Err(denied());
         }
         let privilege = if creating {
@@ -257,25 +257,25 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             ResourceKind::Secret => "secrets:secrets.set-policy",
             _ => return Err(invalid_argument("resource has no writable policy")),
         };
-        let policies = self.authorization_policies(target).await?;
-        self.live_principal_preconditions(principal).await?;
-        let ctx = AuthorizationContext::None;
-        let disk_project = (target.kind() == ResourceKind::Disk).then(|| {
+        let write_scope = if target.kind() == ResourceKind::Disk {
             target
                 .policy_ancestors()
                 .next()
                 .expect("disk has a project")
-        });
-        let allowed = if let Some(project) = disk_project {
-            self.authorization_policies(project)
-                .await?
-                .grants(principal, &[set], ctx)
         } else {
-            policies.grants(principal, &[set], ctx)
+            target
         };
-        if !allowed.contains(set) {
+        let write_policies = self.authorization_policies(write_scope).await?;
+        self.live_principal_preconditions(principal).await?;
+        let ctx = AuthorizationContext::None;
+        if !write_policies.grants(principal, &[set], ctx).contains(set) {
             return Err(denied());
         }
+        let policies = if write_scope == target {
+            write_policies
+        } else {
+            self.authorization_policies(target).await?
+        };
         let mut plan = self.plan_set_iam_policy(resource, proposed, epoch).await?;
         let old = policies
             .policies
@@ -367,14 +367,8 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
                 if current.iter().any(|&grant| !holds(&available, grant)) {
                     return Err(denied());
                 }
-                self.check_attachment_delegation(
-                    principal,
-                    recipient,
-                    target.kind(),
-                    &current,
-                    &grants,
-                )
-                .await?;
+                self.check_attachment_delegation(principal, recipient, target, &current, &grants)
+                    .await?;
             }
         }
         if changes_clone_authority {
@@ -524,7 +518,8 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         let names = if target.kind() == ResourceKind::Disk {
             vec![target.as_str().into()]
         } else {
-            self.disk_policy_targets(project.project()).await?
+            self.disk_policy_targets(project.project().expect("clone has a project"))
+                .await?
         };
         let mut fences = Vec::new();
         for name in &names {
@@ -556,21 +551,23 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         &self,
         caller: &Principal,
         recipient: &Principal,
-        target: ResourceKind,
+        target: ResourceName<'_>,
         current: &[(RoleGrant, Option<&ImportPair>)],
         additions: &[(RoleGrant, Option<&ImportPair>)],
     ) -> Result<()> {
-        let new_grants = additions
+        let mut new_grants = additions
             .iter()
             .copied()
             .filter(|&grant| !holds(current, grant));
         let adds_vm = new_grants
             .clone()
-            .any(|(grant, _)| vm_attachment_permission(grant.permission, target));
-        let adds_use = new_grants
-            .into_iter()
-            .any(|(grant, _)| attachment_use_permission(grant.permission));
-        if !adds_vm && !adds_use {
+            .any(|(grant, _)| vm_attachment_permission(grant.permission, target.kind()));
+        let adds_disk_use = new_grants
+            .clone()
+            .any(|(grant, _)| grant.permission == "compute:disks.use");
+        let adds_network_use =
+            new_grants.any(|(grant, _)| grant.permission == "compute:networks.use");
+        if !adds_vm && !adds_disk_use && !adds_network_use {
             return Ok(());
         }
 
@@ -586,6 +583,8 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             let name = std::str::from_utf8(name).map_err(|_| IamError::Internal)?;
             let resource = ResourceName::parse(name).map_err(|_| IamError::Internal)?;
             let kind = resource.kind();
+            let same_disk_scope = same_disk_attachment_scope(target, resource);
+            let adds_use = adds_network_use || adds_disk_use && same_disk_scope;
             if !(kind == ResourceKind::Project || adds_use && kind == ResourceKind::Vm) {
                 continue;
             }
@@ -596,7 +595,9 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
                 .into_iter()
                 .any(|grant| {
                     let permission = grant.0.permission;
-                    (adds_vm && attachment_use_permission(permission)
+                    (adds_vm
+                        && (permission == "compute:networks.use"
+                            || same_disk_scope && permission == "compute:disks.use")
                         || adds_use && vm_attachment_permission(permission, kind))
                         && !holds(&available, grant)
                 })
@@ -605,8 +606,12 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             }
         }
         if adds_vm {
-            for name in self.disk_policy_targets(None).await? {
+            let project = target.project().expect("VM grants have a project");
+            for name in self.disk_policy_targets(project).await? {
                 let disk = ResourceName::parse(&name).map_err(|_| IamError::Internal)?;
+                if !same_disk_attachment_scope(target, disk) {
+                    continue;
+                }
                 let policies = self.authorization_policies(disk).await?;
                 if policies.has_grant(recipient, "compute:disks.use", false)
                     && !policies.has_grant(caller, "compute:disks.use", true)
@@ -619,8 +624,15 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
     }
 }
 
-fn attachment_use_permission(permission: &str) -> bool {
-    matches!(permission, "compute:disks.use" | "compute:networks.use")
+fn same_disk_attachment_scope(left: ResourceName<'_>, right: ResourceName<'_>) -> bool {
+    fn zone(resource: ResourceName<'_>) -> Option<&str> {
+        resource.as_str().split('/').nth(3)
+    }
+
+    left.project() == right.project()
+        && (left.kind() == ResourceKind::Project
+            || right.kind() == ResourceKind::Project
+            || zone(left) == zone(right))
 }
 
 fn vm_attachment_permission(permission: &str, target: ResourceKind) -> bool {
