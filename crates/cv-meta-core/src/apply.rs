@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 
 use crate::{Compare, KeyValue, LeaseId, MetaError, Op, Revision, TxnResult, WatchEvent};
 
-pub(crate) const MAX_KEY_BYTES: usize = 4096;
-pub(crate) const MAX_VALUE_BYTES: usize = 1024 * 1024;
+pub const MAX_KEY_BYTES: usize = 4096;
+pub const MAX_VALUE_BYTES: usize = 1024 * 1024;
 
 /// A lease's original TTL and its current deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,7 +17,7 @@ pub struct Lease<Deadline> {
     pub deadline: Deadline,
 }
 
-pub(crate) trait ApplyStorage {
+pub trait ApplyStorage {
     type Deadline: Ord;
 
     fn get(&self, key: &[u8]) -> Result<Option<KeyValue>, MetaError>;
@@ -41,7 +41,7 @@ pub(crate) trait ApplyStorage {
     ) -> Result<(), MetaError>;
 }
 
-pub(crate) fn compact(storage: &mut impl ApplyStorage, floor: Revision) -> Result<(), MetaError> {
+pub fn compact(storage: &mut impl ApplyStorage, floor: Revision) -> Result<(), MetaError> {
     let floor = floor.min(storage.revision());
     if floor > storage.floor() {
         storage.compact_history(floor)?;
@@ -62,7 +62,7 @@ fn publish(
     Ok(revision)
 }
 
-pub(crate) fn txn(
+pub fn txn(
     storage: &mut impl ApplyStorage,
     compares: Vec<Compare>,
     success: Vec<Op>,
@@ -88,11 +88,7 @@ pub(crate) fn txn(
     })
 }
 
-pub(crate) fn validate_txn(
-    compares: &[Compare],
-    success: &[Op],
-    failure: &[Op],
-) -> Result<(), MetaError> {
+pub fn validate_txn(compares: &[Compare], success: &[Op], failure: &[Op]) -> Result<(), MetaError> {
     compares.iter().try_for_each(validate_compare)?;
     success.iter().chain(failure).try_for_each(validate_op)
 }
@@ -167,7 +163,7 @@ fn delete(
     }))
 }
 
-pub(crate) fn validate_ttl(ttl_s: u32) -> Result<(), MetaError> {
+pub fn validate_ttl(ttl_s: u32) -> Result<(), MetaError> {
     if !(1..=3600).contains(&ttl_s) {
         return Err(MetaError::InvalidArgument(
             "lease TTL must be within 1..=3600 seconds".into(),
@@ -176,7 +172,7 @@ pub(crate) fn validate_ttl(ttl_s: u32) -> Result<(), MetaError> {
     Ok(())
 }
 
-pub(crate) fn lease_grant<S: ApplyStorage>(
+pub fn lease_grant<S: ApplyStorage>(
     storage: &mut S,
     id: LeaseId,
     ttl_s: u32,
@@ -198,7 +194,7 @@ pub(crate) fn lease_grant<S: ApplyStorage>(
     Ok(id)
 }
 
-pub(crate) fn lease_keepalive<S: ApplyStorage>(
+pub fn lease_keepalive<S: ApplyStorage>(
     storage: &mut S,
     id: LeaseId,
     deadline: impl FnOnce(u32) -> S::Deadline,
@@ -210,7 +206,7 @@ pub(crate) fn lease_keepalive<S: ApplyStorage>(
     Ok(ttl_s)
 }
 
-pub(crate) fn lease_keepalive_if<S: ApplyStorage>(
+pub fn lease_keepalive_if<S: ApplyStorage>(
     storage: &mut S,
     id: LeaseId,
     compare: Compare,
@@ -225,7 +221,7 @@ pub(crate) fn lease_keepalive_if<S: ApplyStorage>(
 }
 
 #[cfg(feature = "raft")]
-pub(crate) fn lease_reset_deadlines<S: ApplyStorage>(
+pub fn lease_reset_deadlines<S: ApplyStorage>(
     storage: &mut S,
     ids: Vec<LeaseId>,
     deadline: S::Deadline,
@@ -244,14 +240,14 @@ where
     Ok(())
 }
 
-pub(crate) fn lease_revoke(storage: &mut impl ApplyStorage, id: LeaseId) -> Result<(), MetaError> {
+pub fn lease_revoke(storage: &mut impl ApplyStorage, id: LeaseId) -> Result<(), MetaError> {
     if !storage.delete_lease(id)? {
         return Err(MetaError::LeaseNotFound(id));
     }
     delete_leased_keys(storage, &BTreeSet::from([id]))
 }
 
-pub(crate) fn lease_expire<S: ApplyStorage>(
+pub fn lease_expire<S: ApplyStorage>(
     storage: &mut S,
     ids: BTreeSet<LeaseId>,
     as_of: S::Deadline,
@@ -285,14 +281,14 @@ fn delete_leased_keys(
     Ok(())
 }
 
-pub(crate) fn validate_prefix(prefix: &[u8]) -> Result<(), MetaError> {
+pub fn validate_prefix(prefix: &[u8]) -> Result<(), MetaError> {
     if prefix.len() > MAX_KEY_BYTES {
         return Err(MetaError::TooLarge);
     }
     Ok(())
 }
 
-pub(crate) fn validate_key(key: &[u8]) -> Result<(), MetaError> {
+pub fn validate_key(key: &[u8]) -> Result<(), MetaError> {
     if key.is_empty() {
         return Err(MetaError::InvalidArgument(
             "key must contain at least one byte".into(),
@@ -301,14 +297,14 @@ pub(crate) fn validate_key(key: &[u8]) -> Result<(), MetaError> {
     validate_prefix(key)
 }
 
-pub(crate) fn validate_value(value: &[u8]) -> Result<(), MetaError> {
+pub fn validate_value(value: &[u8]) -> Result<(), MetaError> {
     if value.len() > MAX_VALUE_BYTES {
         return Err(MetaError::TooLarge);
     }
     Ok(())
 }
 
-pub(crate) fn validate_compare(compare: &Compare) -> Result<(), MetaError> {
+pub fn validate_compare(compare: &Compare) -> Result<(), MetaError> {
     match compare {
         Compare::BeforeDeadline(_) => Ok(()),
         Compare::Exists(key) | Compare::Missing(key) | Compare::ModRevision(key, _) => {

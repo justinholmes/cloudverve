@@ -1,0 +1,21 @@
+[package]
+name = "cv-meta-core"
+version = "0.1.0"
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[features]
+raft = []
+test-support = ["raft"]
+
+[dependencies]
+async-trait = "0.1"
+futures = "0.3"
+postcard = { version = "1", features = ["use-std"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["sync"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }

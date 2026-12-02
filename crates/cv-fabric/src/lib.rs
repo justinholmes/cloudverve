@@ -16,6 +16,7 @@ use tonic::{transport::server::TlsConnectInfo, Request, Status};
 use x509_parser::{parse_x509_certificate, prelude::GeneralName};
 
 pub mod network;
+pub mod service;
 pub mod transport;
 
 #[allow(clippy::result_large_err)]

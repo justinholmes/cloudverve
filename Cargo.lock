@@ -587,21 +587,31 @@ dependencies = [
 name = "cv-fabric"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "cv-iam",
+ "cv-meta-core",
  "cv-tls",
+ "cv-token",
  "futures",
  "hyper-util",
  "prost",
  "prost-build",
  "protoc-bin-vendored",
  "rcgen",
+ "reqwest",
  "rustls",
  "serde",
+ "serde_json",
+ "time",
  "tokio",
  "tokio-rustls",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
  "tower",
+ "url",
  "x509-parser",
 ]
 
@@ -613,6 +623,7 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
  "cv-meta",
+ "cv-meta-core",
  "data-encoding",
  "postcard",
  "serde",
@@ -659,6 +670,7 @@ dependencies = [
  "async-trait",
  "cv-config",
  "cv-fabric",
+ "cv-meta-core",
  "cv-tls",
  "futures",
  "h2",
@@ -684,6 +696,18 @@ dependencies = [
  "tonic-prost-build",
  "tracing",
  "turmoil",
+]
+
+[[package]]
+name = "cv-meta-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "postcard",
+ "serde",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -2326,6 +2350,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",

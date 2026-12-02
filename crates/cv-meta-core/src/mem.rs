@@ -155,15 +155,17 @@ impl MemStore {
         self.with_state(|state, _| apply::compact(state, floor).expect("in-memory compaction"));
     }
 
-    #[cfg(all(test, feature = "raft"))]
-    pub(crate) fn reset_lease_deadlines(&self, ids: Vec<LeaseId>, deadline: Instant) {
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn reset_lease_deadlines(&self, ids: Vec<LeaseId>, deadline: Instant) {
         // Replay a committed reset before the next local expiry sweep.
         let mut state = self.state.lock().expect("metadata store poisoned");
         apply::lease_reset_deadlines(&mut *state, ids, deadline).unwrap();
     }
 
-    #[cfg(all(test, feature = "raft"))]
-    pub(crate) fn lease_state(&self) -> Vec<(LeaseId, u32, Instant)> {
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn lease_state(&self) -> Vec<(LeaseId, u32, Instant)> {
         self.with_state(|state, _| {
             state
                 .leases

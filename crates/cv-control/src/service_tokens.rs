@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     io,
     net::SocketAddr,
     path::PathBuf,
@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use crate::listener::{peer_leaf, server_tls, BoundListener, TlsFiles, TlsPeer};
 use axum::{
     extract::{rejection::FormRejection, ConnectInfo, Form, State},
     http::{
@@ -17,32 +18,25 @@ use axum::{
     routing::post,
     Json, Router,
 };
+use cv_fabric::{
+    service::{ServiceAuthError, ServiceCa, ServiceCredential, ServiceTrust, TokenExchange},
+    CredentialKind, PeerIdentity,
+};
 use cv_iam::{
-    resource::{valid_id, valid_uuid},
-    ComponentKind, IamError, IamRepo, InstanceIdentity, ServiceResource, SystemBootstrap,
-    SystemControlSeed, TrustIdentity,
+    ComponentKind, IamError, IamRepo, ServiceResource, SystemBootstrap, SystemControlSeed,
 };
 use cv_meta::MetaStore;
 use cv_registry::RegistryRepo;
 use cv_tls::ClientAuth;
-use cv_token::{
-    certificate_thumbprint, Claims, SigningKeyProvider, TokenType, SERVICE_TOKEN_LIFETIME_SECONDS,
-};
+use cv_token::{Claims, SigningKeyProvider, TokenType, SERVICE_TOKEN_LIFETIME_SECONDS};
 use rustls::{
-    pki_types::{CertificateDer, ServerName, UnixTime},
-    server::{danger::ClientCertVerifier, WebPkiClientVerifier},
+    pki_types::{CertificateDer, ServerName},
     ClientConfig, RootCertStore, ServerConfig,
 };
 use serde::{Deserialize, Serialize};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use url::Url;
 use uuid::Uuid;
-use x509_parser::{
-    oid_registry::{OID_USERID, OID_X509_SERIALNUMBER},
-    parse_x509_certificate,
-};
-
-use crate::listener::{peer_leaf, server_tls, BoundListener, TlsFiles, TlsPeer};
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -63,18 +57,13 @@ pub struct IssuingCaFile {
     pub cert: PathBuf,
 }
 
-struct IssuingCa {
-    identity: TrustIdentity,
-    verifier: Arc<dyn ClientCertVerifier>,
-}
-
 /// One issuer and its dedicated mTLS transport. Both issuance paths use the same
 /// configured trust, IAM repository, resource allowlist and signing key provider.
 pub struct ServiceTokens {
     endpoint: Url,
     listen: SocketAddr,
     tls: Arc<ServerConfig>,
-    authorities: Vec<IssuingCa>,
+    trust: ServiceTrust,
     bootstrap: SystemBootstrap,
     controls: Vec<SystemControlSeed>,
     repo: IamRepo<dyn MetaStore>,
@@ -98,45 +87,21 @@ impl ServiceTokens {
         let endpoint = Url::parse(&settings.endpoint).map_err(io::Error::other)?;
         cv_token::advertise_mtls(&mut serde_json::json!({}), &endpoint)
             .map_err(io::Error::other)?;
-        let mut roots = RootCertStore::empty();
         let mut authorities = Vec::new();
-        let mut public_keys = HashSet::new();
         for file in settings.issuing_cas {
-            let chain = cv_tls::load_cert_chain(&file.cert)?;
-            let [ca] = chain.as_slice() else {
+            let mut chain = cv_tls::load_cert_chain(&file.cert)?;
+            if chain.len() != 1 {
                 return Err(invalid_config(
                     "an issuing CA file must contain exactly one certificate",
                 ));
-            };
-            let (remaining, certificate) = parse_x509_certificate(ca.as_ref())
-                .map_err(|_| invalid_config("invalid issuing CA"))?;
-            if !remaining.is_empty()
-                || !certificate.is_ca()
-                || !valid_id(&file.region)
-                || !public_keys.insert(certificate.public_key().raw.to_vec())
-            {
-                return Err(invalid_config(
-                    "issuing CAs must have distinct keys and a valid region",
-                ));
             }
-            let mut root = RootCertStore::empty();
-            root.add(ca.clone()).map_err(io::Error::other)?;
-            roots.add(ca.clone()).map_err(io::Error::other)?;
-            let verifier = WebPkiClientVerifier::builder_with_provider(
-                Arc::new(root),
-                Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
-            )
-            .build()
-            .map_err(io::Error::other)?;
-            authorities.push(IssuingCa {
-                identity: TrustIdentity {
-                    region: file.region,
-                    component: file.component,
-                    issuer_sha256: certificate_thumbprint(ca.as_ref()),
-                },
-                verifier,
+            authorities.push(ServiceCa {
+                region: file.region,
+                component: file.component,
+                certificate: chain.remove(0),
             });
         }
+        let trust = ServiceTrust::new(authorities)?;
         if settings.controls.is_empty() {
             return Err(invalid_config(
                 "service identity requires the initial control instances",
@@ -157,12 +122,12 @@ impl ServiceTokens {
         Ok(Self {
             endpoint,
             listen: settings.listen,
-            tls: server_tls(&settings.tls, ClientAuth::Required(roots))?,
+            tls: server_tls(&settings.tls, ClientAuth::Required(trust.roots().clone()))?,
             bootstrap: SystemBootstrap {
                 issuer,
-                trust: authorities.iter().map(|ca| ca.identity.clone()).collect(),
+                trust: trust.identities().cloned().collect(),
             },
-            authorities,
+            trust,
             controls: settings.controls,
             repo: IamRepo::from_shared(store),
             registries,
@@ -199,6 +164,14 @@ impl ServiceTokens {
             .with_state(self)
     }
 
+    /// Use the local issuer with the same TLS identity as the destination channel.
+    pub fn in_process_exchange(self: Arc<Self>, roots: RootCertStore) -> impl TokenExchange {
+        InProcessExchange {
+            issuer: self,
+            roots,
+        }
+    }
+
     /// Exchange a registered instance credential without a network connection.
     /// The in-memory TLS handshake verifies possession of the current private key
     /// and supplies exactly the leaf that authenticated the TLS client.
@@ -231,7 +204,16 @@ impl ServiceTokens {
         client_id: &str,
         resource: ServiceResource,
     ) -> Result<ServiceToken, ExchangeError> {
-        let identity = self.identify(leaf).ok_or(ExchangeError::InvalidClient)?;
+        let peer = PeerIdentity::from_leaf(leaf).ok_or(ExchangeError::InvalidClient)?;
+        let identity = self
+            .trust
+            .identify(leaf, peer.kind())
+            .ok_or(ExchangeError::InvalidClient)?;
+        if peer.kind() == CredentialKind::Command
+            && identity.trust.component != ComponentKind::Control
+        {
+            return Err(ExchangeError::InvalidClient);
+        }
         let snapshot = self.repo.authorization_precondition().await?;
         let principal = self
             .repo
@@ -272,51 +254,41 @@ impl ServiceTokens {
             expires_in: SERVICE_TOKEN_LIFETIME_SECONDS,
         })
     }
+}
 
-    fn identify(&self, leaf: &CertificateDer<'_>) -> Option<InstanceIdentity> {
-        let node_id = cv_fabric::certificate_node_id(leaf)?;
-        let (_, cert) = parse_x509_certificate(leaf.as_ref()).ok()?;
-        let subject = cert.subject();
-        let one = |mut values: Box<dyn Iterator<Item = _> + '_>| {
-            let result = values.next()?;
-            values.next().is_none().then_some(result)
-        };
-        let component = match one(Box::new(subject.iter_organizational_unit()))?
-            .as_str()
-            .ok()?
-        {
-            "node-agent" => ComponentKind::NodeAgent,
-            "control" => ComponentKind::Control,
-            "registry" => ComponentKind::Registry,
-            "meta-client" => ComponentKind::MetaClient,
-            _ => return None,
-        };
-        let instance = one(Box::new(subject.iter_by_oid(&OID_USERID)))?
-            .as_str()
-            .ok()?;
-        let assignment = one(Box::new(subject.iter_by_oid(&OID_X509_SERIALNUMBER)))?
-            .as_str()
-            .ok()?;
-        if !valid_uuid(instance) || !valid_uuid(assignment) {
-            return None;
-        }
-        // Each CA is a distinct regional, component-specific anchor. Verifying with
-        // no intermediates pins the direct issuing CA instead of any subordinate.
-        let now = UnixTime::now();
-        let mut authorities = self
-            .authorities
-            .iter()
-            .filter(|ca| ca.verifier.verify_client_cert(leaf, &[], now).is_ok());
-        let ca = authorities.next()?;
-        if authorities.next().is_some() || ca.identity.component != component {
-            return None;
-        }
-        Some(InstanceIdentity {
-            trust: ca.identity.clone(),
-            node_id: node_id.into(),
-            instance_id: instance.into(),
-            assignment_id: assignment.into(),
-        })
+struct InProcessExchange {
+    issuer: Arc<ServiceTokens>,
+    roots: RootCertStore,
+}
+
+#[async_trait::async_trait]
+impl TokenExchange for InProcessExchange {
+    async fn exchange(
+        &self,
+        client_id: &str,
+        audience: ServiceResource,
+        credential: &ServiceCredential,
+    ) -> Result<String, ServiceAuthError> {
+        let host = self
+            .issuer
+            .endpoint
+            .host_str()
+            .ok_or(ServiceAuthError::Unavailable)?;
+        let name = ServerName::try_from(host.trim_matches(['[', ']']).to_owned())
+            .map_err(|_| ServiceAuthError::Unavailable)?;
+        self.issuer
+            .issue_in_process(
+                credential.tls(self.roots.clone()),
+                name,
+                client_id,
+                audience,
+            )
+            .await
+            .map(|token| token.access_token)
+            .map_err(|error| match error {
+                ExchangeError::Unavailable => ServiceAuthError::Unavailable,
+                _ => ServiceAuthError::InvalidCredentials,
+            })
     }
 }
 

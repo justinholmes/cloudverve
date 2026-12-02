@@ -13,6 +13,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 use super::*;
 use crate::listener::{serve_tls, TlsListener};
+use cv_iam::{InstanceIdentity, TrustIdentity};
+use cv_token::certificate_thumbprint;
 
 const ISSUER: &str = "https://control.example.internal";
 const SERVER: &str = "exchange.example.internal";
@@ -729,4 +731,33 @@ async fn reused_name_new_assignment_can_mint() {
         .local(client, "replacement", ServiceResource::NodeAgent)
         .await
         .is_ok());
+}
+
+#[tokio::test]
+async fn client_exchange_adapter_uses_the_supplied_tls_leaf() {
+    let fixture = Fixture::new().await;
+    let (_, leaf) = fixture.identity("adapter-client", INSTANCE, ASSIGNMENT, "control");
+    let path = fixture._dir.path().join("adapter-client.key");
+    let key = cv_tls::load_private_key(&path).unwrap();
+    let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).unwrap();
+    let credential =
+        ServiceCredential::new(rustls::sign::CertifiedKey::new(vec![leaf.clone()], signing))
+            .unwrap();
+    let exchange = fixture
+        .service
+        .clone()
+        .in_process_exchange(fixture.roots.clone());
+    let token = exchange
+        .exchange(CLIENT, ServiceResource::NodeAgent, &credential)
+        .await
+        .unwrap();
+    verify_certificate_bound(
+        &fixture.keys.verification_keys().unwrap(),
+        &token,
+        ISSUER,
+        ServiceResource::NodeAgent,
+        NODE,
+        leaf.as_ref(),
+    )
+    .unwrap();
 }
