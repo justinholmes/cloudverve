@@ -44,17 +44,18 @@ pub struct FabricEndpoint {
 
 impl FabricEndpoint {
     pub fn channel(&self, tls: &ClientTls) -> io::Result<Channel> {
-        self.connect(tls.for_node(&self.node_id).map_err(io::Error::other)?)
+        self.channel_with_tls(tls.for_node(&self.node_id).map_err(io::Error::other)?)
     }
 
     pub fn control_channel(&self, tls: &ClientTls, assignment: &str) -> io::Result<Channel> {
-        self.connect(
+        self.channel_with_tls(
             tls.for_control_instance(&self.node_id, assignment)
                 .map_err(io::Error::other)?,
         )
     }
 
-    fn connect(&self, tls: Arc<rustls::ClientConfig>) -> io::Result<Channel> {
+    /// Opens this endpoint with an additional server identity pin supplied by the caller.
+    pub fn channel_with_tls(&self, tls: Arc<rustls::ClientConfig>) -> io::Result<Channel> {
         let authority = parse_address(&self.address)?;
         let host = authority.host().trim_matches(['[', ']']).to_owned();
         let port = authority.port_u16().expect("validated port");

@@ -8,6 +8,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::{valid_name, StorageError};
 
@@ -79,6 +80,12 @@ pub struct DrbdPeer {
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct DrbdPeerSecret(pub String);
+
+impl Drop for DrbdPeerSecret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 impl std::fmt::Debug for DrbdPeerSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

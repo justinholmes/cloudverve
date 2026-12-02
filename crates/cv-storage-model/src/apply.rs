@@ -9,14 +9,17 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     process::Command,
+    time::Instant,
 };
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::{
     nvmet::{
-        valid_nqn, Geometry, HostNqn, Namespace, NamespaceBacking, NvmetConfig, Port, SecretRef,
-        Subsystem,
+        valid_dhchap_value, valid_nqn, Geometry, HostNqn, Namespace, NamespaceBacking, NvmetConfig,
+        Port, SecretRef, Subsystem,
     },
     state::{AclDigest, Lifecycle, State, SubsystemRecord},
     StorageError,
@@ -73,6 +76,42 @@ impl ApplyReport {
     }
 }
 
+/// A fenced deletion is bound even when the subsystem has no live directory.
+pub struct DeletionFence<'a> {
+    pub nqn: &'a str,
+    pub disk_uid: uuid::Uuid,
+    pub generation: u64,
+}
+
+/// Node commands address one export and preserve dormant siblings.
+pub struct NodeApply<'a> {
+    pub nqn: &'a str,
+    pub deletion: Option<DeletionFence<'a>>,
+    pub deadline: Instant,
+    /// Invoked under the nvmet ownership lock after fencing and credential
+    /// staging, but before any desired namespace is enabled or relinked.
+    pub prepare_namespace: &'a mut dyn FnMut(&Namespace) -> Result<(), StorageError>,
+}
+
+pub fn apply_node(
+    root: &Path,
+    state_dir: &Path,
+    desired: &NvmetConfig,
+    secrets: &dyn SecretSource,
+    node: NodeApply<'_>,
+) -> Result<ApplyReport, StorageError> {
+    let deadline = node.deadline;
+    apply_checked(
+        root,
+        state_dir,
+        desired,
+        secrets,
+        &|ns| verify_device(ns, Some(deadline)).map(|_| ()),
+        true,
+        Some(node),
+    )
+}
+
 /// Reconciles nvmet using ownership and fence records in a trusted local
 /// directory. One applier per node owns the nvmet tree. All of its invocations,
 /// including restarts, must use the same state directory and its advisory
@@ -95,7 +134,15 @@ pub fn apply(
     secrets: &dyn SecretSource,
 ) -> Result<ApplyReport, StorageError> {
     desired.validate()?;
-    apply_checked(root, state_dir, desired, secrets, verify_device, true)
+    apply_checked(
+        root,
+        state_dir,
+        desired,
+        secrets,
+        &|ns| verify_device(ns, None).map(|_| ()),
+        true,
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -106,7 +153,7 @@ pub(crate) fn apply_fixture(
     secrets: &dyn SecretSource,
 ) -> Result<ApplyReport, StorageError> {
     desired.validate_structure()?;
-    apply_checked(root, state_dir, desired, secrets, |_| Ok(()), false)
+    apply_checked(root, state_dir, desired, secrets, &|_| Ok(()), false, None)
 }
 
 #[cfg(test)]
@@ -118,7 +165,26 @@ pub(crate) fn apply_fixture_authenticated(
     probe_device: fn(&Namespace) -> Result<(), StorageError>,
 ) -> Result<ApplyReport, StorageError> {
     desired.validate()?;
-    apply_checked(root, state_dir, desired, secrets, probe_device, true)
+    apply_checked(root, state_dir, desired, secrets, &probe_device, true, None)
+}
+
+#[cfg(test)]
+pub(crate) fn apply_node_fixture(
+    root: &Path,
+    state_dir: &Path,
+    desired: &NvmetConfig,
+    secrets: &dyn SecretSource,
+    node: NodeApply<'_>,
+) -> Result<ApplyReport, StorageError> {
+    apply_checked(
+        root,
+        state_dir,
+        desired,
+        secrets,
+        &|_| Ok(()),
+        true,
+        Some(node),
+    )
 }
 
 fn apply_checked(
@@ -126,11 +192,17 @@ fn apply_checked(
     state_dir: &Path,
     desired: &NvmetConfig,
     secrets: &dyn SecretSource,
-    probe_device: fn(&Namespace) -> Result<(), StorageError>,
+    probe_device: &dyn Fn(&Namespace) -> Result<(), StorageError>,
     authenticated: bool,
+    mut node: Option<NodeApply<'_>>,
 ) -> Result<ApplyReport, StorageError> {
+    if node.is_some() {
+        desired.validate_node_exports()?;
+    }
     let mut applier = Applier::new(root)?;
-    let mut state = State::open(state_dir)?;
+    applier.deadline = node.as_ref().map(|node| node.deadline);
+    applier.checkpoint()?;
+    let mut state = State::open(state_dir, applier.deadline)?;
     let empty_acl = empty_acl_digest();
 
     let desired_subsystems: BTreeMap<_, _> = desired
@@ -138,6 +210,51 @@ fn apply_checked(
         .iter()
         .map(|sub| (sub.nqn.as_str(), sub))
         .collect();
+    let deletion = node.as_ref().and_then(|node| node.deletion.as_ref());
+    if let Some(deletion) = deletion {
+        if !valid_nqn(deletion.nqn)
+            || deletion.disk_uid.is_nil()
+            || desired_subsystems.contains_key(deletion.nqn)
+            || node.as_ref().is_none_or(|node| node.nqn != deletion.nqn)
+        {
+            return Err(StorageError::Invalid("invalid storage deletion fence"));
+        }
+        if state.subsystems.iter().any(|(nqn, record)| {
+            record
+                .disk_uid
+                .is_some_and(|uid| (nqn == deletion.nqn) != (uid == deletion.disk_uid))
+        }) {
+            return Err(StorageError::Invalid("disk namespace identity changed"));
+        }
+        if let Some(record) = state.subsystems.get(deletion.nqn) {
+            let minimum = record.pending_generation.unwrap_or(record.generation);
+            if deletion.generation < minimum {
+                return Err(StorageError::StaleGeneration(deletion.nqn.into()));
+            }
+            if deletion.generation == minimum && record.acl_digest != Some(empty_acl) {
+                return Err(StorageError::FencingGenerationReuse(deletion.nqn.into()));
+            }
+        }
+    }
+    if let Some(node) = &node {
+        if let Some(sub) = desired_subsystems
+            .get(node.nqn)
+            .filter(|sub| !sub.hosts.is_empty())
+        {
+            let record = state
+                .subsystems
+                .get(node.nqn)
+                .ok_or_else(|| StorageError::FenceRequired(node.nqn.into()))?;
+            let accepted = record.pending_generation.unwrap_or(record.generation);
+            let retry =
+                sub.fence_generation == accepted && record.acl_digest == Some(acl_digest(sub));
+            let from_fence =
+                record.pending_generation.is_none() && record.acl_digest == Some(empty_acl);
+            if !retry && !from_fence {
+                return Err(StorageError::FenceRequired(node.nqn.into()));
+            }
+        }
+    }
     let acl_digests: BTreeMap<_, _> = desired_subsystems
         .iter()
         .map(|(&nqn, subsystem)| (nqn, acl_digest(subsystem)))
@@ -164,6 +281,12 @@ fn apply_checked(
             if let Some(record) = state.subsystems.get_mut(&nqn) {
                 let meta = applier.subsystem_metadata(&nqn)?;
                 if record.lifecycle.owns(&meta) {
+                    if node.as_ref().is_some_and(|node| node.nqn != nqn)
+                        && !desired_subsystems.contains_key(nqn.as_str())
+                    {
+                        foreign.push(nqn);
+                        continue;
+                    }
                     if matches!(record.lifecycle, Lifecycle::Removing { .. })
                         || !desired_subsystems.contains_key(nqn.as_str())
                     {
@@ -182,7 +305,9 @@ fn apply_checked(
             }
             foreign.push(nqn.clone());
         }
-        if desired_subsystems.contains_key(nqn.as_str()) {
+        if desired_subsystems.contains_key(nqn.as_str())
+            || deletion.is_some_and(|delete| delete.nqn == nqn)
+        {
             return Err(StorageError::UnownedSubsystem(nqn));
         }
     }
@@ -228,18 +353,41 @@ fn apply_checked(
             }
         }
     }
-    applier.protect_hosts()?;
+    if let Some(deletion) = deletion {
+        let nqn = deletion.nqn;
+        if !owned.contains(nqn) {
+            applier.check_closed(nqn)?;
+            let record = state
+                .subsystems
+                .entry(nqn.into())
+                .or_insert_with(|| SubsystemRecord::creating(deletion.generation, empty_acl));
+            record.disk_uid = Some(deletion.disk_uid);
+            record.pending_generation = Some(deletion.generation);
+            record.acl_digest = Some(empty_acl);
+            retire(record, empty_acl);
+            records_changed = true;
+            applier.report.fences.push(AppliedFence {
+                nqn: nqn.into(),
+                generation: deletion.generation,
+            });
+        }
+    }
     for (nqn, record) in &mut state.subsystems {
         if !owned.contains(nqn)
             && !desired_subsystems.contains_key(nqn.as_str())
-            && !matches!(record.lifecycle, Lifecycle::Retired)
+            && !matches!(record.lifecycle, Lifecycle::Retired | Lifecycle::Dormant)
             && !foreign.contains(nqn)
         {
             applier.check_closed(nqn)?;
-            retire(record, empty_acl);
+            if node.is_some() && !matches!(record.lifecycle, Lifecycle::Removing { .. }) {
+                record.lifecycle = Lifecycle::Dormant;
+            } else {
+                retire(record, empty_acl);
+            }
             records_changed = true;
         }
     }
+    applier.protect_hosts()?;
     let foreign_hosts = applier.foreign_hosts(&foreign)?;
     let mut staged_hosts = BTreeMap::new();
     let reset_hosts = applier.hosts_to_reset(
@@ -257,7 +405,11 @@ fn apply_checked(
         let record = state.subsystems.get_mut(nqn).unwrap();
         let wanted = desired_subsystems.get(nqn.as_str()).copied();
         let minimum_generation = record.pending_generation.unwrap_or(record.generation);
-        let generation = wanted.map_or(minimum_generation, |sub| sub.fence_generation);
+        let deletion = deletion.filter(|delete| delete.nqn == nqn);
+        let generation = deletion.map_or_else(
+            || wanted.map_or(minimum_generation, |sub| sub.fence_generation),
+            |delete| delete.generation,
+        );
         let retiring = removing.contains(nqn);
         let mut revoked = applier.revoked_hosts(nqn, wanted.filter(|_| !retiring), &reset_hosts)?;
         let attr = Path::new("subsystems")
@@ -279,7 +431,10 @@ fn apply_checked(
             record.pending_generation = Some(generation);
             // Retirement invalidates the previous ACL. A newer request to
             // recreate the subsystem binds its own generation for recovery.
-            if let Some(digest) = acl_digests.get(nqn.as_str()) {
+            if let Some(deletion) = deletion {
+                record.disk_uid = Some(deletion.disk_uid);
+                record.acl_digest = Some(empty_acl);
+            } else if let Some(digest) = acl_digests.get(nqn.as_str()) {
                 record.acl_digest = Some(*digest);
             } else if record.acl_digest != Some(empty_acl) {
                 record.acl_digest = None;
@@ -297,6 +452,7 @@ fn apply_checked(
     if records_changed || !fences.is_empty() {
         // Record removal and fence intent before any ACL unlink. A removed
         // link can already be absent when the next run starts.
+        applier.checkpoint()?;
         state.save()?;
     }
     for link in revoked_links {
@@ -317,8 +473,9 @@ fn apply_checked(
                 .iter()
                 .flat_map(|nqn| &desired_subsystems[nqn.as_str()].hosts)
                 .collect();
-            (!hosts.is_empty() && !secrets.prepare_tls(reference, port, &hosts))
-                .then_some(id.as_str())
+            (!hosts.is_empty()
+                && (applier.checkpoint().is_err() || !secrets.prepare_tls(reference, port, &hosts)))
+            .then_some(id.as_str())
         })
         .collect();
     let ports = applier.plan_ports(
@@ -360,11 +517,36 @@ fn apply_checked(
                 }
             }
         }
+        applier.checkpoint()?;
         state.save()?;
-        applier.report.fences = fences;
+        applier.report.fences.extend(fences);
     }
+    applier.checkpoint()?;
     if !tls_unavailable.is_empty() {
         return Err(StorageError::Secret);
+    }
+    if let Some(node) = &mut node {
+        for name in &reset_hosts {
+            applier.rmdir(&Path::new("hosts").join(name))?;
+        }
+        applier.configure_hosts(
+            desired_hosts.clone(),
+            &foreign_hosts,
+            secrets,
+            authenticated,
+            std::mem::take(&mut staged_hosts),
+        )?;
+        if let Some(sub) = desired_subsystems
+            .get(node.nqn)
+            .filter(|sub| !sub.hosts.is_empty())
+        {
+            // The ownership lock still covers the durable fence, drained links
+            // and staged authentication. The mapper callback cannot run earlier.
+            for ns in sub.namespaces.iter().filter(|ns| ns.enabled) {
+                applier.checkpoint()?;
+                (node.prepare_namespace)(ns)?;
+            }
+        }
     }
     for subsystem in desired_subsystems
         .values()
@@ -385,17 +567,18 @@ fn apply_checked(
             }
         }
     }
-    for name in reset_hosts {
-        applier.rmdir(&Path::new("hosts").join(name))?;
+    if node.is_none() {
+        for name in reset_hosts {
+            applier.rmdir(&Path::new("hosts").join(name))?;
+        }
+        applier.configure_hosts(
+            desired_hosts,
+            &foreign_hosts,
+            secrets,
+            authenticated,
+            staged_hosts,
+        )?;
     }
-
-    applier.configure_hosts(
-        desired_hosts,
-        &foreign_hosts,
-        secrets,
-        authenticated,
-        staged_hosts,
-    )?;
     // All outgoing links are gone. Demote retained paths before promoting
     // any other existing ANA group.
     for (_, attr, value) in ports.ana_updates {
@@ -433,11 +616,21 @@ pub fn verify_fence(
     nqn: &str,
     generation: u64,
 ) -> Result<AppliedFence, StorageError> {
+    verify_fence_until(root, state_dir, nqn, generation, None)
+}
+
+pub fn verify_fence_until(
+    root: &Path,
+    state_dir: &Path,
+    nqn: &str,
+    generation: u64,
+    deadline: Option<Instant>,
+) -> Result<AppliedFence, StorageError> {
     if !valid_nqn(nqn) {
         return Err(StorageError::Invalid("invalid subsystem NQN"));
     }
     let applier = Applier::new(root)?;
-    let state = State::open(state_dir)?;
+    let state = State::open(state_dir, deadline)?;
     let record = state
         .subsystems
         .get(nqn)
@@ -453,9 +646,157 @@ pub fn verify_fence(
         }
     }
     applier.check_closed(nqn)?;
+    time_left(deadline)?;
     Ok(AppliedFence {
         nqn: nqn.into(),
         generation,
+    })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NamespaceEvidence {
+    pub disk_uid: uuid::Uuid,
+    pub nsid: u32,
+    pub geometry: Geometry,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExportEvidence {
+    pub allowed_hosts: Vec<String>,
+    pub namespace: NamespaceEvidence,
+}
+
+/// Verifies the durable generation and live access gate for a single export.
+pub fn verify_export(
+    root: &Path,
+    state_dir: &Path,
+    desired: &NvmetConfig,
+    nqn: &str,
+    secrets: &dyn SecretSource,
+) -> Result<ExportEvidence, StorageError> {
+    verify_export_until(root, state_dir, desired, nqn, secrets, None)
+}
+
+pub fn verify_export_until(
+    root: &Path,
+    state_dir: &Path,
+    desired: &NvmetConfig,
+    nqn: &str,
+    secrets: &dyn SecretSource,
+    deadline: Option<Instant>,
+) -> Result<ExportEvidence, StorageError> {
+    desired.validate()?;
+    let subsystem = desired
+        .subsystems
+        .iter()
+        .find(|sub| sub.nqn == nqn && !sub.hosts.is_empty())
+        .ok_or(StorageError::Invalid("authorized export is absent"))?;
+    let applier = Applier::new(root)?;
+    let state = State::open(state_dir, deadline)?;
+    let metadata = applier.subsystem_metadata(nqn)?;
+    let valid = state.subsystems.get(nqn).is_some_and(|record| {
+        matches!(record.lifecycle, Lifecycle::Owned { .. })
+            && record.lifecycle.owns(&metadata)
+            && record.pending_generation.is_none()
+            && record.generation == subsystem.fence_generation
+            && record.acl_digest == Some(acl_digest(subsystem))
+    });
+    let verified = || StorageError::Invalid("live nvmet export is unverified");
+    let dir = Path::new("subsystems").join(nqn);
+    if !valid || applier.read(&dir.join("attr_allow_any_host"))?.as_deref() != Some("0") {
+        return Err(verified());
+    }
+
+    let host_dir = dir.join("allowed_hosts");
+    let links = applier.links(&host_dir)?;
+    if links.len() != subsystem.hosts.len() {
+        return Err(verified());
+    }
+    for host in &subsystem.hosts {
+        if !links.iter().any(|(name, target)| {
+            name == &host.nqn
+                && applier.link_name(&host_dir, target, "hosts").as_deref() == Some(name)
+        }) {
+            return Err(verified());
+        }
+        for (attribute, secret) in host_keys(host, secrets, true)? {
+            let path = Path::new("hosts").join(&host.nqn).join(attribute);
+            if applier.read(&path)?.map(Zeroizing::new) != secret {
+                return Err(verified());
+            }
+        }
+    }
+
+    let namespace_dir = dir.join("namespaces");
+    if applier.directories(&namespace_dir)?.len() != subsystem.namespaces.len() {
+        return Err(verified());
+    }
+    let ns = subsystem
+        .namespaces
+        .first()
+        .filter(|ns| ns.enabled)
+        .ok_or_else(verified)?;
+    let geometry = verify_device(ns, deadline)?;
+    let path = namespace_dir.join(ns.nsid.to_string());
+    let disk_uid = applier
+        .read(&path.join("device_uuid"))?
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(verified)?;
+    if applier.read(&path.join("enable"))?.as_deref() != Some("1")
+        || disk_uid != ns.disk_uid
+        || applier.read(&path.join("device_path"))?.as_deref() != ns.device_path.to_str()
+        || applier.read(&path.join("ana_grpid"))?.as_deref() != Some(&ns.ana_group.to_string())
+    {
+        return Err(verified());
+    }
+    let mut actual_links: BTreeSet<_> = applier.port_links(nqn)?.into_iter().collect();
+    for port in desired
+        .ports
+        .iter()
+        .filter(|port| port.subsystems.iter().any(|name| name == nqn))
+    {
+        let path = Path::new("ports").join(port.id.to_string());
+        let dirs = path.join("subsystems");
+        if !actual_links.remove(&dirs.join(nqn))
+            || !applier.links(&dirs)?.iter().any(|(name, target)| {
+                name == nqn
+                    && applier.link_name(&dirs, target, "subsystems").as_deref() == Some(nqn)
+            })
+        {
+            return Err(verified());
+        }
+        for (attribute, expected) in port.address_attrs() {
+            if applier.read(&path.join(attribute))?.as_deref() != Some(&expected) {
+                return Err(verified());
+            }
+        }
+        if !applier
+            .port_security(&path)?
+            .matches(port.tls_psks.is_some())
+        {
+            return Err(verified());
+        }
+        for ns in &subsystem.namespaces {
+            let ana = path
+                .join("ana_groups")
+                .join(ns.ana_group.to_string())
+                .join("ana_state");
+            if applier.read(&ana)?.as_deref() != Some(port.ana_groups[&ns.ana_group].as_str()) {
+                return Err(verified());
+            }
+        }
+    }
+    if !actual_links.is_empty() {
+        return Err(verified());
+    }
+    time_left(deadline)?;
+    Ok(ExportEvidence {
+        allowed_hosts: links.into_keys().collect(),
+        namespace: NamespaceEvidence {
+            disk_uid,
+            nsid: ns.nsid,
+            geometry,
+        },
     })
 }
 
@@ -496,6 +837,7 @@ struct Applier<'a> {
     root: PathBuf,
     fs: &'a dyn ConfigFs,
     report: ApplyReport,
+    deadline: Option<Instant>,
 }
 
 impl Applier<'_> {
@@ -508,7 +850,12 @@ impl Applier<'_> {
             root,
             fs: &RealConfigFs,
             report: ApplyReport::default(),
+            deadline: None,
         })
+    }
+
+    fn checkpoint(&self) -> Result<(), StorageError> {
+        time_left(self.deadline).map(|_| ())
     }
 
     fn subsystem_metadata_if_present(
@@ -838,11 +1185,12 @@ impl Applier<'_> {
                 let Some(secret) = secret else { continue };
                 let attr = dir.join(name_attr);
                 if foreign_hosts.contains(name) {
-                    if self.read(&attr)?.as_deref() != Some(secret.as_str()) {
+                    if self.read(&attr)?.map(Zeroizing::new).as_ref() != Some(&secret) {
                         return Err(StorageError::Shared(attr));
                     }
                     continue;
                 }
+                self.checkpoint()?;
                 if io_at(
                     "restrict secret attribute",
                     &attr,
@@ -853,7 +1201,8 @@ impl Applier<'_> {
                         .push(ApplyOperation::ProtectAttr(attr.clone()));
                 }
                 self.set(&attr, &secret)?;
-                if authenticated && self.read(&attr)?.as_deref() != Some(secret.as_str()) {
+                if authenticated && self.read(&attr)?.map(Zeroizing::new).as_ref() != Some(&secret)
+                {
                     return Err(StorageError::Secret);
                 }
             }
@@ -862,6 +1211,7 @@ impl Applier<'_> {
     }
 
     fn protect_hosts(&mut self) -> Result<(), StorageError> {
+        self.checkpoint()?;
         let path = Path::new("hosts");
         let (created, changed) = io_at(
             "restrict hosts directory",
@@ -962,6 +1312,7 @@ impl Applier<'_> {
             record.disk_uid = Some(ns.disk_uid);
         }
         if !already_owned || identity_changed {
+            self.checkpoint()?;
             state.save()?;
         }
         if !already_owned {
@@ -970,6 +1321,7 @@ impl Applier<'_> {
             }
             let meta = self.subsystem_metadata(&subsystem.nqn)?;
             state.subsystems.get_mut(&subsystem.nqn).unwrap().lifecycle = Lifecycle::owned(&meta);
+            self.checkpoint()?;
             state.save()?;
         }
         self.set(&dir.join("attr_allow_any_host"), "0")?;
@@ -1016,6 +1368,7 @@ impl Applier<'_> {
             // Persist the verified geometry before enabling an offline namespace
             // so a retry can identify the live block format.
             state.subsystems.get_mut(&subsystem.nqn).unwrap().geometry = Some(ns.geometry);
+            self.checkpoint()?;
             state.save()?;
         }
         self.set(&enable, "1")
@@ -1064,6 +1417,7 @@ impl Applier<'_> {
     }
 
     fn mkdir(&mut self, path: &Path) -> Result<bool, StorageError> {
+        self.checkpoint()?;
         let created = io_at(
             "create directory",
             path,
@@ -1093,6 +1447,7 @@ impl Applier<'_> {
     }
 
     fn write(&mut self, path: &Path, value: &str) -> Result<(), StorageError> {
+        self.checkpoint()?;
         #[cfg(test)]
         io_at("write attribute", path, failpoints::check("write", path))?;
         io_at(
@@ -1116,6 +1471,7 @@ impl Applier<'_> {
             }
             return Err(StorageError::Shared(link.into()));
         }
+        self.checkpoint()?;
         io_at(
             "create link",
             link,
@@ -1129,6 +1485,7 @@ impl Applier<'_> {
     }
 
     fn unlink(&mut self, path: &Path) -> Result<(), StorageError> {
+        self.checkpoint()?;
         #[cfg(test)]
         io_at("remove link", path, failpoints::check("unlink", path))?;
         io_at("remove link", path, self.fs.unlink(&self.root.join(path)))?;
@@ -1139,6 +1496,7 @@ impl Applier<'_> {
     }
 
     fn rmdir(&mut self, path: &Path) -> Result<(), StorageError> {
+        self.checkpoint()?;
         io_at(
             "remove directory",
             path,
@@ -1151,7 +1509,7 @@ impl Applier<'_> {
     }
 }
 
-type HostKeys = [(&'static str, Option<String>); 2];
+type HostKeys = [(&'static str, Option<Zeroizing<String>>); 2];
 
 fn host_keys(
     host: &HostNqn,
@@ -1161,7 +1519,7 @@ fn host_keys(
     let resolve = |reference: Option<&SecretRef>| {
         reference
             .map(|reference| {
-                let value = secrets.resolve(reference).ok_or(StorageError::Secret)?;
+                let value = Zeroizing::new(secrets.resolve(reference).ok_or(StorageError::Secret)?);
                 if value.is_empty()
                     || value
                         .chars()
@@ -1180,24 +1538,6 @@ fn host_keys(
         return Err(StorageError::Secret);
     }
     Ok([("dhchap_key", initiator), ("dhchap_ctrl_key", controller)])
-}
-
-fn valid_dhchap_value(value: &str) -> bool {
-    let Some((hash, payload)) = value
-        .strip_prefix("DHHC-1:")
-        .and_then(|value| value.strip_suffix(':'))
-        .and_then(|value| value.split_once(':'))
-    else {
-        return false;
-    };
-    matches!(
-        (hash, payload.len()),
-        ("00", 48 | 72 | 92) | ("01", 48) | ("02", 72) | ("03", 92)
-    ) && payload
-        .trim_end_matches('=')
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"+/".contains(&byte))
-        && payload.len() - payload.trim_end_matches('=').len() <= 2
 }
 
 struct PortSecurity {
@@ -1219,7 +1559,7 @@ impl PortSecurity {
     }
 }
 
-fn verify_device(ns: &Namespace) -> Result<(), StorageError> {
+fn verify_device(ns: &Namespace, deadline: Option<Instant>) -> Result<Geometry, StorageError> {
     let path = &ns.device_path;
     let meta = io_at("inspect namespace block device", path, fs::metadata(path))?;
     if !meta.file_type().is_block_device() {
@@ -1240,10 +1580,18 @@ fn verify_device(ns: &Namespace) -> Result<(), StorageError> {
         ));
     }
     if ns.backing == NamespaceBacking::Passive {
+        let mut command = if let Some(budget) = time_left(deadline)? {
+            let mut command = Command::new("timeout");
+            let budget = format!("{}.{:09}", budget.as_secs(), budget.subsec_nanos());
+            command.args(["--signal=KILL", "--", &budget, "dmsetup"]);
+            command
+        } else {
+            Command::new("dmsetup")
+        };
         let result = io_at(
             "inspect passive mapping",
             path,
-            Command::new("dmsetup")
+            command
                 .args([
                     "table",
                     "-j",
@@ -1253,6 +1601,7 @@ fn verify_device(ns: &Namespace) -> Result<(), StorageError> {
                 ])
                 .output(),
         )?;
+        time_left(deadline)?;
         let expected = format!("0 {} error", ns.geometry.size_bytes / 512);
         if !result.status.success()
             || !std::str::from_utf8(&result.stdout).is_ok_and(|table| table.trim() == expected)
@@ -1262,7 +1611,22 @@ fn verify_device(ns: &Namespace) -> Result<(), StorageError> {
             ));
         }
     }
-    Ok(())
+    Ok(Geometry {
+        size_bytes: size.ok_or(StorageError::Invalid("invalid block size"))?,
+        logical_block_size: u32::try_from(block)
+            .map_err(|_| StorageError::Invalid("invalid logical block size"))?,
+    })
+}
+
+fn time_left(deadline: Option<Instant>) -> Result<Option<std::time::Duration>, StorageError> {
+    deadline
+        .map(|deadline| {
+            deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or(StorageError::Deadline)
+        })
+        .transpose()
 }
 
 fn read_block_value(path: &Path) -> Result<u64, StorageError> {

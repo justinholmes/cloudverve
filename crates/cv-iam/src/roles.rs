@@ -138,6 +138,7 @@ const DEFINITIONS: &[(&str, &[Scope], &[Rule])] = &[
             Grant("system:nodes.publish-inventory"),
             Grant("system:nodes.report-event"),
             Allow("system:commands.authorize", OwnNode),
+            Grant("system:storage-keys.release"),
         ],
     ),
     (
@@ -146,6 +147,8 @@ const DEFINITIONS: &[(&str, &[Scope], &[Rule])] = &[
         &[
             Grant("system:commands.ping"),
             Grant("system:commands.describe"),
+            Grant("system:commands.execute-storage"),
+            Grant("system:commands.validate-drbd"),
         ],
     ),
     (

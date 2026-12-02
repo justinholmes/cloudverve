@@ -7,15 +7,31 @@ publish.workspace = true
 
 [dependencies]
 async-trait = "0.1"
+aws-lc-sys = "0.47"
 cv-api = { path = "../cv-api", features = ["iam"] }
+cv-fabric = { path = "../cv-fabric" }
 cv-iam = { path = "../cv-iam" }
 cv-kms = { path = "../cv-kms" }
 cv-meta = { path = "../cv-meta", default-features = false }
 cv-node-inventory = { path = "../cv-node-inventory" }
 cv-registry = { path = "../cv-registry" }
+cv-storage-model = { path = "../cv-storage-model" }
+prost = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["time"] }
+tonic = "0.14"
+tonic-prost = "0.14"
 uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = "1"
+
+[build-dependencies]
+protoc-bin-vendored = "3"
+tonic-prost-build = "0.14"
 
 [dev-dependencies]
+cv-bao = { path = "../cv-bao" }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 tokio = { version = "1", features = ["macros", "rt", "sync"] }
+tokio-rustls = { version = "0.26", default-features = false }

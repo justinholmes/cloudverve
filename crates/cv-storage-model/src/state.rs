@@ -6,6 +6,9 @@ use std::{
     io::{self, BufWriter, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::{mpsc, Arc},
+    thread,
+    time::{Duration, Instant},
 };
 
 use uuid::Uuid;
@@ -23,6 +26,7 @@ pub(crate) type AclDigest = [u8; 32];
 pub(crate) enum Lifecycle {
     Creating,
     Retired,
+    Dormant,
     Owned { device: u64, inode: u64 },
     Removing { device: u64, inode: u64 },
 }
@@ -32,7 +36,7 @@ impl Lifecycle {
         dir.is_dir()
             && match self {
                 Self::Creating => true,
-                Self::Retired => false,
+                Self::Retired | Self::Dormant => false,
                 Self::Owned { device, inode } | Self::Removing { device, inode } => {
                     dir.dev() == device && dir.ino() == inode
                 }
@@ -82,22 +86,22 @@ impl SubsystemRecord {
 pub(crate) struct State {
     path: PathBuf,
     pub subsystems: BTreeMap<String, SubsystemRecord>,
-    _lock: File,
+    lock: Arc<File>,
+    deadline: Option<Instant>,
 }
 
 impl State {
-    pub fn open(dir: &Path) -> Result<Self, StorageError> {
-        let state_error = |source| StorageError::State {
-            path: dir.into(),
-            source,
-        };
+    pub fn open(dir: &Path, deadline: Option<Instant>) -> Result<Self, StorageError> {
+        let state_error = |source| state_error(dir, source);
         let open_lock = || {
-            create_dir_durable(dir, &mut sync_directory)?;
+            check_deadline(deadline)?;
+            create_dir_durable(dir, &mut |path| sync_directory_until(path, deadline, None))?;
             if fs::symlink_metadata(dir)?.mode() & 0o022 != 0 {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             let lock_path = dir.join(".lock");
             check_state_file(&lock_path)?;
+            check_deadline(deadline)?;
             OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -106,7 +110,7 @@ impl State {
                 .mode(0o600)
                 .open(lock_path)
         };
-        let lock = open_lock().map_err(state_error)?;
+        let lock = Arc::new(open_lock().map_err(state_error)?);
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Err(StorageError::Busy),
@@ -115,7 +119,10 @@ impl State {
         let load = || {
             // Sync visible entries left by interrupted mkdir or rename, up
             // through the root of the configured state's absolute path.
-            sync_directory_chain(&dir.canonicalize()?, &mut sync_directory)?;
+            sync_directory_chain(&dir.canonicalize()?, &mut |path| {
+                sync_directory_until(path, deadline, Some(&lock))
+            })?;
+            check_deadline(deadline)?;
             let path = dir.join("nvmet-state");
             check_state_file(&path)?;
             let subsystems = match fs::read_to_string(&path) {
@@ -123,23 +130,27 @@ impl State {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
                 Err(err) => return Err(err),
             };
+            check_deadline(deadline)?;
             Ok(Self {
                 path,
                 subsystems,
-                _lock: lock,
+                lock,
+                deadline,
             })
         };
         load().map_err(state_error)
     }
 
     pub fn save(&self) -> Result<(), StorageError> {
-        self.write_atomic().map_err(|source| StorageError::State {
-            path: self.path.clone(),
-            source,
-        })
+        self.write_atomic(File::sync_all)
+            .map_err(|source| state_error(&self.path, source))
     }
 
-    fn write_atomic(&self) -> io::Result<()> {
+    fn write_atomic(
+        &self,
+        sync: impl FnOnce(&File) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<()> {
+        check_deadline(self.deadline)?;
         #[cfg(test)]
         crate::apply::failpoints::check("persist", &self.path)?;
         let temp = self.path.with_extension("tmp");
@@ -149,6 +160,7 @@ impl State {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
+        check_deadline(self.deadline)?;
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -159,6 +171,7 @@ impl State {
         for (nqn, record) in &self.subsystems {
             let (status, device, inode) = match record.lifecycle {
                 Lifecycle::Retired => ("retired", "-".into(), "-".into()),
+                Lifecycle::Dormant => ("dormant", "-".into(), "-".into()),
                 Lifecycle::Creating => ("creating", "-".into(), "-".into()),
                 Lifecycle::Owned { device, inode } => {
                     ("owned", device.to_string(), inode.to_string())
@@ -200,11 +213,68 @@ impl State {
                     .map_or_else(|| "-".into(), |generation| generation.to_string())
             )?;
         }
+        check_deadline(self.deadline)?;
         file.flush()?;
-        file.get_ref().sync_all()?;
-        sync_parent(&temp)?;
+        sync_before_deadline(self.deadline, Some(&self.lock), move || {
+            sync(file.get_ref())
+        })?;
+        let parent = parent_dir(&self.path);
+        sync_directory_until(parent, self.deadline, Some(&self.lock))?;
+        check_deadline(self.deadline)?;
         fs::rename(&temp, &self.path)?;
-        sync_parent(&self.path)
+        sync_directory_until(parent, self.deadline, Some(&self.lock))
+    }
+}
+
+fn check_deadline(deadline: Option<Instant>) -> io::Result<()> {
+    deadline.map_or(Ok(()), |deadline| remaining(deadline).map(|_| ()))
+}
+
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or_else(|| io::ErrorKind::TimedOut.into())
+}
+
+fn sync_before_deadline(
+    deadline: Option<Instant>,
+    lock: Option<&Arc<File>>,
+    sync: impl FnOnce() -> io::Result<()> + Send + 'static,
+) -> io::Result<()> {
+    let Some(deadline) = deadline else {
+        return sync();
+    };
+    remaining(deadline)?;
+    let lock = lock.cloned();
+    let (send, receive) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("nvmet-state-sync".into())
+        .spawn(move || {
+            // If the sync outlives the caller, keep ownership until it settles.
+            // The worker can sync the staged file but cannot publish it.
+            let result = remaining(deadline).and_then(|_| sync());
+            drop(lock);
+            let _ = send.send(result);
+        })?;
+    let result = receive
+        .recv_timeout(remaining(deadline)?)
+        .map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut.into(),
+            mpsc::RecvTimeoutError::Disconnected => io::Error::other("state sync worker stopped"),
+        })?;
+    remaining(deadline)?;
+    result
+}
+
+fn state_error(path: &Path, source: io::Error) -> StorageError {
+    if source.kind() == io::ErrorKind::TimedOut {
+        StorageError::Deadline
+    } else {
+        StorageError::State {
+            path: path.into(),
+            source,
+        }
     }
 }
 
@@ -257,6 +327,7 @@ fn decode(contents: &str) -> io::Result<BTreeMap<String, SubsystemRecord>> {
             return Err(invalid());
         }
         let lifecycle = match status {
+            "dormant" if version == 4 && device == "-" && inode == "-" => Lifecycle::Dormant,
             "retired" if version == 4 && device == "-" && inode == "-" => Lifecycle::Retired,
             "creating" if device == "-" && inode == "-" => Lifecycle::Creating,
             "owned" | "removing" => {
@@ -378,13 +449,103 @@ fn sync_directory(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
 
-fn sync_parent(path: &Path) -> io::Result<()> {
-    sync_directory(parent_dir(path))
+fn sync_directory_until(
+    path: &Path,
+    deadline: Option<Instant>,
+    lock: Option<&Arc<File>>,
+) -> io::Result<()> {
+    let path = path.to_owned();
+    sync_before_deadline(deadline, lock, move || sync_directory(&path))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_sync_that_expires_the_deadline_cannot_publish_the_staged_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut state = State::open(dir.path(), Some(deadline)).unwrap();
+        state.save().unwrap();
+        let saved = fs::read(&state.path).unwrap();
+        state.subsystems.insert(
+            "nqn.2026-01.internal.example:disk-a".into(),
+            SubsystemRecord::creating(5, [0; 32]),
+        );
+        let (mark_synced, synced) = mpsc::channel();
+        let error = state
+            .write_atomic(move |file| {
+                file.sync_all()?;
+                mark_synced.send(()).unwrap();
+                thread::sleep(
+                    deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(5),
+                );
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(synced.try_recv().is_ok());
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(fs::read(&state.path).unwrap(), saved);
+        assert!(state
+            .subsystems
+            .values()
+            .any(|record| record.generation == 5));
+    }
+
+    #[test]
+    fn slow_state_sync_past_deadline_never_renames() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = State::open(dir.path(), None).unwrap();
+        state.save().unwrap();
+        let path = state.path.clone();
+        let saved = fs::read(&path).unwrap();
+        state.subsystems.insert(
+            "nqn.2026-01.internal.example:disk-a".into(),
+            SubsystemRecord::creating(5, [0; 32]),
+        );
+
+        let (sync_started, started) = mpsc::channel();
+        let (release_sync, release) = mpsc::channel();
+        let (caller_returned, returned) = mpsc::channel();
+        let caller = thread::spawn(move || {
+            state.deadline = Some(Instant::now() + Duration::from_millis(500));
+            let result = state
+                .write_atomic(move |file| {
+                    sync_started.send(()).unwrap();
+                    release.recv().map_err(io::Error::other)?;
+                    file.sync_all()
+                })
+                .map_err(|source| state_error(&state.path, source));
+            drop(state);
+            caller_returned.send(result).unwrap();
+        });
+
+        let wait = Duration::from_secs(5);
+        started.recv_timeout(wait).unwrap();
+        assert!(matches!(
+            returned.recv_timeout(wait).unwrap(),
+            Err(StorageError::Deadline)
+        ));
+        caller.join().unwrap();
+        assert!(matches!(
+            State::open(dir.path(), None),
+            Err(StorageError::Busy)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        assert!(path.with_extension("tmp").is_file());
+
+        release_sync.send(()).unwrap();
+        let deadline = Instant::now() + wait;
+        let _reopened = loop {
+            match State::open(dir.path(), Some(deadline)) {
+                Err(StorageError::Busy) => thread::sleep(Duration::from_millis(5)),
+                result => break result.unwrap(),
+            }
+        };
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        assert!(path.with_extension("tmp").is_file());
+    }
 
     #[test]
     fn nested_state_creation_syncs_every_new_parent() {

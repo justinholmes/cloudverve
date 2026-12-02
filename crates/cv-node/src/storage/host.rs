@@ -1,0 +1,894 @@
+//! Linux storage host implementation shared by local and fabric dispatch.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use cv_kms::WrappedDek;
+use cv_storage::{
+    fabric::{
+        remaining, AttachmentPath, CommandBinding, CryptVolume, MapRequest, MappedDisk,
+        StorageAction, StorageCommand, StorageObservation, TargetChange,
+    },
+    keys::{KeyClient, KeyPurpose, KeyRequest},
+    model::{DiskUid, IoLimits},
+};
+use cv_storage_model::{DrbdResource, DrbdRole};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tonic::Status;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use super::{
+    commands::StorageHost,
+    crypt::{block_number, Crypt},
+    drbd::Drbd,
+    load_json,
+    lvm::ThinVolumes,
+    nvme::{Initiator, Target},
+    persist_json, HostDeadline,
+};
+
+#[tonic::async_trait]
+pub trait NodeKeys: Send + Sync {
+    async fn release(
+        &self,
+        request: &KeyRequest,
+        deadline_unix_ms: u64,
+    ) -> Result<Zeroizing<[u8; 32]>, Status>;
+}
+
+#[tonic::async_trait]
+impl NodeKeys for KeyClient {
+    async fn release(
+        &self,
+        request: &KeyRequest,
+        deadline_unix_ms: u64,
+    ) -> Result<Zeroizing<[u8; 32]>, Status> {
+        self.release(request, remaining(deadline_unix_ms)?).await
+    }
+}
+
+/// Workload adapters supply the VM limiter, snapshot barrier/copy and peer
+/// exclusion mechanisms. They return an observation after inspecting their
+/// respective owned objects, including after a process restart.
+#[tonic::async_trait]
+pub trait Workloads: Send + Sync {
+    async fn observe(
+        &self,
+        command: &StorageCommand,
+        disk: Option<&MappedDisk>,
+        deadline: HostDeadline,
+    ) -> Result<Option<StorageObservation>, Status>;
+    async fn apply(
+        &self,
+        command: &StorageCommand,
+        disk: Option<&MappedDisk>,
+        deadline: HostDeadline,
+    ) -> Result<(), Status>;
+
+    /// Verify the applied limiter for this exact mapping before VM presentation.
+    async fn limits(&self, disk: &MappedDisk, deadline: HostDeadline) -> Result<IoLimits, Status>;
+}
+
+pub struct LinuxStorage {
+    inner: Arc<LinuxHost>,
+}
+
+struct LinuxHost {
+    kernel: Mutex<()>,
+    state_dir: PathBuf,
+    volumes: ThinVolumes,
+    drbd: Drbd,
+    target: Target,
+    initiator: Initiator,
+    crypt: Crypt,
+    keys: Arc<dyn NodeKeys>,
+    workloads: Arc<dyn Workloads>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Mapping {
+    request_digest: [u8; 32],
+    path: PathBuf,
+    luks_uuid: Uuid,
+    envelope: WrappedDek,
+    visible_bytes: u64,
+    host_nqn: Option<String>,
+    binding: CommandBinding,
+}
+
+impl LinuxStorage {
+    pub fn new(
+        state_dir: PathBuf,
+        volumes: ThinVolumes,
+        drbd: Drbd,
+        target: Target,
+        initiator: Initiator,
+        keys: Arc<dyn NodeKeys>,
+        workloads: Arc<dyn Workloads>,
+    ) -> Self {
+        let crypt = Crypt::new(state_dir.clone());
+        Self {
+            inner: Arc::new(LinuxHost {
+                kernel: Mutex::new(()),
+                state_dir,
+                volumes,
+                drbd,
+                target,
+                initiator,
+                crypt,
+                keys,
+                workloads,
+            }),
+        }
+    }
+}
+
+impl LinuxStorage {
+    async fn blocking<T: Send + 'static>(
+        &self,
+        deadline: HostDeadline,
+        action: impl FnOnce(&LinuxHost) -> Result<T, Status> + Send + 'static,
+    ) -> Result<T, Status> {
+        let host = self.inner.clone();
+        deadline
+            .run(async move {
+                tokio::task::spawn_blocking(move || {
+                    // A kernel syscall already in flight may outlive the RPC.
+                    // Reconciliation waits for it before admitting another mutation.
+                    let _kernel = host.kernel.lock().map_err(|_| uncertain())?;
+                    deadline.with_sync(|| action(&host))
+                })
+                .await
+                .map_err(|_| uncertain())?
+            })
+            .await
+    }
+}
+
+#[tonic::async_trait]
+impl StorageHost for LinuxStorage {
+    async fn validate_drbd(
+        &self,
+        candidate: &DrbdResource,
+        deadline: HostDeadline,
+    ) -> Result<(), Status> {
+        let candidate = candidate.clone();
+        self.blocking(deadline, move |host| host.drbd.validate(&candidate))
+            .await
+    }
+
+    async fn observe(
+        &self,
+        command: &StorageCommand,
+        deadline: HostDeadline,
+    ) -> Result<Option<StorageObservation>, Status> {
+        let purpose = match command.action {
+            StorageAction::Format { .. } => Some(KeyPurpose::Format),
+            StorageAction::Map(_) => Some(KeyPurpose::Attach),
+            _ => None,
+        };
+        let key = if let Some(purpose) = purpose {
+            Some(deadline.run(self.inner.key(command, purpose)).await?)
+        } else {
+            None
+        };
+        let owned = command.clone();
+        let result = self
+            .blocking(deadline, move |host| host.inspect(&owned, key.as_deref()))
+            .await?;
+        match result {
+            Observation::Node(observed) => Ok(observed),
+            Observation::Workload(disk) => {
+                deadline
+                    .run(
+                        self.inner
+                            .workloads
+                            .observe(command, disk.as_ref(), deadline),
+                    )
+                    .await
+            }
+        }
+    }
+
+    async fn apply(&self, command: &StorageCommand, deadline: HostDeadline) -> Result<(), Status> {
+        self.apply_with_observation(command, deadline)
+            .await
+            .map(|_| ())
+    }
+
+    async fn apply_with_observation(
+        &self,
+        command: &StorageCommand,
+        deadline: HostDeadline,
+    ) -> Result<Option<StorageObservation>, Status> {
+        let key = match command.action {
+            StorageAction::Format { .. } => Some(
+                deadline
+                    .run(self.inner.key(command, KeyPurpose::Format))
+                    .await?,
+            ),
+            StorageAction::Map(_) => Some(
+                deadline
+                    .run(self.inner.key(command, KeyPurpose::Attach))
+                    .await?,
+            ),
+            _ => None,
+        };
+        let owned = command.clone();
+        let (result, observed) = self
+            .blocking(deadline, move |host| {
+                let result = host.converge(&owned, key.as_deref())?;
+                let observed = if let StorageAction::Map(request) = &owned.action {
+                    // Convergence just verified the released key and persisted
+                    // this mapping. Recheck its live path without another unlock.
+                    host.mapped(&owned.binding, request, |_| Ok(()))?
+                        .map(StorageObservation::Mapped)
+                } else {
+                    None
+                };
+                Ok((result, observed))
+            })
+            .await?;
+        if let Convergence::Workload(disk) = result {
+            if let StorageAction::PresentVm { limits, .. } = command.action {
+                let disk = disk.as_ref().ok_or_else(uncertain)?;
+                if deadline
+                    .run(self.inner.workloads.limits(disk, deadline))
+                    .await?
+                    != limits
+                {
+                    return Err(Status::failed_precondition(
+                        "VM device limiter has not converged",
+                    ));
+                }
+            }
+            deadline
+                .run(self.inner.workloads.apply(command, disk.as_ref(), deadline))
+                .await?;
+        }
+        Ok(observed)
+    }
+}
+
+enum Observation {
+    Node(Option<StorageObservation>),
+    Workload(Option<MappedDisk>),
+}
+
+enum Convergence {
+    Node,
+    Workload(Option<MappedDisk>),
+}
+
+#[allow(clippy::result_large_err)]
+impl LinuxHost {
+    async fn key(
+        &self,
+        cmd: &StorageCommand,
+        purpose: KeyPurpose,
+    ) -> Result<Zeroizing<[u8; 32]>, Status> {
+        self.keys
+            .release(
+                &KeyRequest {
+                    operation: cmd.operation.clone(),
+                    step: cmd.step.clone(),
+                    binding: cmd.binding.clone(),
+                    purpose,
+                },
+                cmd.deadline_unix_ms,
+            )
+            .await
+    }
+
+    fn mapping_path(&self, uid: DiskUid) -> PathBuf {
+        self.state_dir.join(format!("mapping-{uid}.json"))
+    }
+
+    fn inspect(&self, cmd: &StorageCommand, key: Option<&[u8; 32]>) -> Result<Observation, Status> {
+        use StorageAction::*;
+        use StorageObservation as O;
+        let uid = cmd.binding.disk_uid;
+        let observed = match &cmd.action {
+            Inspect { volume_group } => {
+                Some(O::OwnedBacking(self.volumes.inspect(volume_group, uid)?))
+            }
+            PrepareBacking(spec) | ResizeBacking(spec) => self
+                .volumes
+                .prepared(spec, uid)?
+                .then_some(O::OwnedBacking(Some(spec.size_bytes))),
+            RemoveBacking(spec) => self
+                .volumes
+                .removed(spec, uid)?
+                .then_some(O::OwnedBacking(None)),
+            InitializeDrbd(resource) | AdjustDrbd(resource) => {
+                self.drbd.configured(resource, uid)?.map(O::Drbd)
+            }
+            Promote(resource) => {
+                if self.drbd.can_serve(resource, uid, true)? {
+                    self.drbd
+                        .inspect(resource, uid)?
+                        .filter(|status| status.primary && status.can_serve(resource))
+                        .map(O::Drbd)
+                } else {
+                    None
+                }
+            }
+            Demote(resource) => {
+                self.target.verify_inaccessible(uid)?;
+                self.drbd
+                    .inspect(resource, uid)?
+                    .filter(|status| !status.primary)
+                    .map(O::Drbd)
+            }
+            RemoveDrbd(resource) => self
+                .drbd
+                .inspect(resource, uid)?
+                .is_none()
+                .then_some(O::DrbdAbsent),
+            Fence(change) | Export(change) => {
+                let fence = matches!(cmd.action, Fence(_));
+                self.verify_target_source(change, uid, fence)?;
+                self.target.observed(change, &cmd.binding, fence)?
+            }
+            Format {
+                volume,
+                drbd_resource,
+            } => {
+                self.verify_format_device(uid, volume, drbd_resource.as_ref())?;
+                self.crypt
+                    .formatted(uid, volume, key.ok_or_else(uncertain)?)?
+                    .then_some(O::Formatted {
+                        luks_uuid: volume.luks_uuid,
+                    })
+            }
+            Map(request) => self
+                .mapped(&cmd.binding, request, |device| {
+                    Crypt::verify_released_key(
+                        device,
+                        request.luks_uuid,
+                        key.ok_or_else(uncertain)?,
+                    )
+                })?
+                .map(O::Mapped),
+            Resize(request) => self
+                .mapped(&cmd.binding, request, |_| Ok(()))?
+                .map(O::Mapped),
+            Unmap(request) => {
+                let disconnected = match &request.path {
+                    AttachmentPath::NvmeTcp(paths) => self.initiator.disconnected(paths, uid)?,
+                    AttachmentPath::DrbdDiskless(_) => true,
+                };
+                (disconnected && Crypt::absent(uid, request.luks_uuid)?).then_some(O::Unmapped)
+            }
+            Measure => {
+                let disk = self.existing_mapping(&cmd.binding)?.ok_or_else(uncertain)?;
+                Some(measure(&disk.device)?)
+            }
+            PresentVm { .. } | SetLimits(_) => {
+                return Ok(Observation::Workload(Some(
+                    self.existing_mapping(&cmd.binding)?.ok_or_else(uncertain)?,
+                )))
+            }
+            Capture { .. } | Copy { .. } | Exclude { .. } | Retire => {
+                return Ok(Observation::Workload(None))
+            }
+        };
+        Ok(Observation::Node(observed))
+    }
+
+    fn converge(
+        &self,
+        cmd: &StorageCommand,
+        key: Option<&[u8; 32]>,
+    ) -> Result<Convergence, Status> {
+        use StorageAction::*;
+        let uid = cmd.binding.disk_uid;
+        match &cmd.action {
+            Inspect { .. } | Measure => {}
+            PrepareBacking(spec) => self.volumes.prepare(spec, uid)?,
+            RemoveBacking(spec) => self.volumes.remove(spec, uid)?,
+            ResizeBacking(spec) => self.volumes.grow(spec, uid)?,
+            InitializeDrbd(resource) | AdjustDrbd(resource) => self.drbd.adjust(
+                resource,
+                uid,
+                &self.volumes,
+                matches!(cmd.action, InitializeDrbd(_)),
+            )?,
+            Promote(resource) => self.drbd.promote(resource, uid)?,
+            Demote(resource) => {
+                self.target.verify_inaccessible(uid)?;
+                self.drbd.demote(resource, uid)?;
+            }
+            RemoveDrbd(resource) => self.drbd.remove(resource, uid)?,
+            Fence(change) | Export(change) => {
+                let fence = matches!(cmd.action, Fence(_));
+                self.verify_target_source(change, uid, fence)?;
+                self.target.apply(change, &cmd.binding, fence, || {
+                    self.verify_target_source(change, uid, fence)
+                })?;
+            }
+            Format {
+                volume,
+                drbd_resource,
+            } => {
+                self.verify_format_device(uid, volume, drbd_resource.as_ref())?;
+                self.crypt.format(uid, volume, key.ok_or_else(uncertain)?)?;
+            }
+            Map(request) => {
+                self.check_mapping_change(&cmd.binding, request)?;
+                if let AttachmentPath::NvmeTcp(paths) = &request.path {
+                    if let Some(record) = load_json::<Mapping>(&self.mapping_path(uid))? {
+                        if record.binding.attachment_generation < cmd.binding.attachment_generation
+                            && record.host_nqn.as_deref() == Some(&paths.host_nqn)
+                        {
+                            return Err(Status::failed_precondition(
+                                "NVMe attachment reused its host identity",
+                            ));
+                        }
+                    }
+                }
+                let device = self
+                    .data_path(uid, &request.path, true)?
+                    .ok_or_else(uncertain)?;
+                let previous = load_json::<Mapping>(&self.mapping_path(uid))?;
+                let retained = previous.as_ref().is_some_and(|record| {
+                    record.binding == cmd.binding
+                        && record.luks_uuid == request.luks_uuid
+                        && record.visible_bytes == request.visible_bytes
+                });
+                let retained = retained
+                    && Crypt::inspect(uid, &device, request.luks_uuid)?
+                        .is_some_and(|(_, bytes)| bytes == request.visible_bytes);
+                let unlocked = || {
+                    Crypt::open(uid, &device, request.luks_uuid, key.ok_or_else(uncertain)?)?;
+                    Crypt::inspect(uid, &device, request.luks_uuid)?
+                        .filter(|(_, visible)| *visible == request.visible_bytes)
+                        .ok_or_else(|| {
+                            Status::failed_precondition("LUKS mapping size differs from request")
+                        })?;
+                    self.record_mapping(&cmd.binding, request, device)
+                };
+                if let Err(error) = unlocked() {
+                    if !retained {
+                        Crypt::close(uid, request.luks_uuid)?;
+                        if let AttachmentPath::NvmeTcp(paths) = &request.path {
+                            self.initiator.disconnect(paths, uid)?;
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+            Unmap(request) => {
+                self.check_mapping_change(&cmd.binding, request)?;
+                Crypt::close(uid, request.luks_uuid)?;
+                if let AttachmentPath::NvmeTcp(paths) = &request.path {
+                    self.initiator.disconnect(paths, uid)?;
+                }
+            }
+            Resize(request) => {
+                self.check_mapping_change(&cmd.binding, request)?;
+                let device = self
+                    .data_path(uid, &request.path, false)?
+                    .ok_or_else(uncertain)?;
+                Crypt::grow(uid, &device, request.luks_uuid, request.visible_bytes)?;
+                self.record_mapping(&cmd.binding, request, device)?;
+            }
+            PresentVm { .. } | SetLimits(_) => {
+                return Ok(Convergence::Workload(Some(
+                    self.existing_mapping(&cmd.binding)?.ok_or_else(uncertain)?,
+                )))
+            }
+            Capture { .. } | Copy { .. } | Exclude { .. } | Retire => {
+                return Ok(Convergence::Workload(None))
+            }
+        }
+        Ok(Convergence::Node)
+    }
+
+    fn existing_mapping(&self, binding: &CommandBinding) -> Result<Option<MappedDisk>, Status> {
+        let Some(mapping) = load_json::<Mapping>(&self.mapping_path(binding.disk_uid))? else {
+            return Ok(None);
+        };
+        if mapping.binding != *binding {
+            return Ok(None);
+        }
+        Ok(
+            Crypt::inspect(binding.disk_uid, &mapping.path, mapping.luks_uuid)?
+                .filter(|(_, visible)| *visible == mapping.visible_bytes)
+                .map(|(device, visible_bytes)| MappedDisk {
+                    device,
+                    visible_bytes,
+                    binding: binding.clone(),
+                }),
+        )
+    }
+
+    fn mapped(
+        &self,
+        binding: &CommandBinding,
+        request: &MapRequest,
+        verify: impl FnOnce(&Path) -> Result<(), Status>,
+    ) -> Result<Option<MappedDisk>, Status> {
+        let uid = binding.disk_uid;
+        let Some(mapping) = load_json::<Mapping>(&self.mapping_path(uid))? else {
+            return Ok(None);
+        };
+        if mapping.binding != *binding || mapping.request_digest != mapping_digest(request)? {
+            return Ok(None);
+        }
+        let Some(device) = self.data_path(uid, &request.path, false)? else {
+            return Ok(None);
+        };
+        let Some((mapped, visible_bytes)) = Crypt::inspect(uid, &device, request.luks_uuid)?
+            .filter(|(_, visible)| *visible == request.visible_bytes)
+        else {
+            return Ok(None);
+        };
+        verify(&device)?;
+        Ok(Some(MappedDisk {
+            device: mapped,
+            visible_bytes,
+            binding: binding.clone(),
+        }))
+    }
+
+    fn record_mapping(
+        &self,
+        binding: &CommandBinding,
+        request: &MapRequest,
+        path: PathBuf,
+    ) -> Result<(), Status> {
+        persist_json(
+            &self.mapping_path(binding.disk_uid),
+            &Mapping {
+                request_digest: mapping_digest(request)?,
+                path,
+                luks_uuid: request.luks_uuid,
+                envelope: request.envelope.clone(),
+                visible_bytes: request.visible_bytes,
+                host_nqn: match &request.path {
+                    AttachmentPath::NvmeTcp(paths) => Some(paths.host_nqn.clone()),
+                    AttachmentPath::DrbdDiskless(_) => None,
+                },
+                binding: binding.clone(),
+            },
+        )
+    }
+
+    fn check_mapping_change(
+        &self,
+        binding: &CommandBinding,
+        request: &MapRequest,
+    ) -> Result<(), Status> {
+        if let Some(record) = load_json::<Mapping>(&self.mapping_path(binding.disk_uid))? {
+            if record.luks_uuid != request.luks_uuid || record.envelope != request.envelope {
+                return Err(Status::failed_precondition(
+                    "storage mapping identity changed",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn data_path(
+        &self,
+        uid: DiskUid,
+        path: &AttachmentPath,
+        connect: bool,
+    ) -> Result<Option<PathBuf>, Status> {
+        match path {
+            AttachmentPath::NvmeTcp(paths) if connect => {
+                self.initiator.connect(paths, uid).map(Some)
+            }
+            AttachmentPath::NvmeTcp(paths) => self.initiator.inspect(paths, uid),
+            AttachmentPath::DrbdDiskless(resource) => {
+                if self.drbd.local(resource)?.role == DrbdRole::Consumer
+                    && self.drbd.can_serve(resource, uid, true)?
+                {
+                    self.target.verify_inaccessible(uid)?;
+                    self.drbd.device(resource, uid).map(Some)
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    fn verify_format_device(
+        &self,
+        uid: DiskUid,
+        volume: &CryptVolume,
+        drbd: Option<&DrbdResource>,
+    ) -> Result<(), Status> {
+        if let Some(drbd) = drbd {
+            if self.drbd.device(drbd, uid)? != volume.device
+                || !self.drbd.can_serve(drbd, uid, true)?
+            {
+                return Err(Status::failed_precondition(
+                    "format device is not the quorate DRBD primary",
+                ));
+            }
+            self.target.verify_inaccessible(uid)?;
+            Ok(())
+        } else {
+            self.target.verify_inaccessible(uid)?;
+            self.volumes.verify_device(&volume.device, uid)
+        }
+    }
+
+    fn verify_target_source(
+        &self,
+        change: &TargetChange,
+        uid: DiskUid,
+        fence: bool,
+    ) -> Result<(), Status> {
+        if fence {
+            return Ok(());
+        }
+        let Some(source) = change.serving_device.as_ref() else {
+            return Ok(());
+        };
+        if let Some(resource) = &change.drbd_resource {
+            if self.drbd.local(resource)?.role != DrbdRole::Diskful
+                || self.drbd.device(resource, uid)? != *source
+                || !self.drbd.can_serve(resource, uid, true)?
+            {
+                return Err(Status::failed_precondition(
+                    "NVMe export requires the quorate diskful primary",
+                ));
+            }
+        } else {
+            self.volumes.verify_device(source, uid)?;
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn mapping_digest(request: &MapRequest) -> Result<[u8; 32], Status> {
+    let encoded = Zeroizing::new(cv_storage::fabric::encode(request)?);
+    Ok(Sha256::digest(encoded.as_slice()).into())
+}
+
+#[allow(clippy::result_large_err)]
+fn measure(device: &Path) -> Result<StorageObservation, Status> {
+    let stat = Path::new("/sys/dev/block")
+        .join(block_number(device)?)
+        .join("stat");
+    let text = fs::read_to_string(stat).map_err(|_| uncertain())?;
+    let fields: Vec<_> = text
+        .split_ascii_whitespace()
+        .map(str::parse::<u64>)
+        .collect();
+    let field = |index| {
+        fields
+            .get(index)
+            .and_then(|value: &Result<u64, _>| value.as_ref().ok())
+            .copied()
+            .ok_or_else(uncertain)
+    };
+    Ok(StorageObservation::Measured {
+        read_ios: field(0)?,
+        read_bytes: field(2)?.checked_mul(512).ok_or_else(uncertain)?,
+        write_ios: field(4)?,
+        write_bytes: field(6)?.checked_mul(512).ok_or_else(uncertain)?,
+    })
+}
+
+fn uncertain() -> Status {
+    Status::failed_precondition("storage host state is unverified")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{net::SocketAddr, os::unix::fs::symlink, time::Duration};
+
+    use cv_storage::model::NodeBoot;
+    use cv_storage_model::{OnNoQuorum, Protocol, Quorum, SecretRef, SecretSource};
+    use tokio::time::Instant;
+
+    use super::*;
+    use crate::storage::{
+        drbd::{AssignedDrbdHost, StorageNetwork},
+        nvme::{subsystem_nqn, Credentials},
+    };
+
+    struct Fixture;
+
+    #[tonic::async_trait]
+    impl NodeKeys for Fixture {
+        async fn release(
+            &self,
+            request: &KeyRequest,
+            _: u64,
+        ) -> Result<Zeroizing<[u8; 32]>, Status> {
+            assert_eq!(request.purpose, KeyPurpose::Attach);
+            Err(Status::permission_denied("test key release denied"))
+        }
+    }
+
+    #[tonic::async_trait]
+    impl Workloads for Fixture {
+        async fn observe(
+            &self,
+            _: &StorageCommand,
+            _: Option<&MappedDisk>,
+            _: HostDeadline,
+        ) -> Result<Option<StorageObservation>, Status> {
+            unreachable!("fixture does not use workload observation")
+        }
+
+        async fn apply(
+            &self,
+            _: &StorageCommand,
+            _: Option<&MappedDisk>,
+            _: HostDeadline,
+        ) -> Result<(), Status> {
+            unreachable!("fixture does not apply workload changes")
+        }
+
+        async fn limits(&self, _: &MappedDisk, _: HostDeadline) -> Result<IoLimits, Status> {
+            unreachable!("fixture does not use workload limits")
+        }
+    }
+
+    impl StorageNetwork for Fixture {
+        fn verify_drbd(&self, _: SocketAddr, _: &[SocketAddr]) -> Result<(), Status> {
+            unreachable!("fixture does not invoke DRBD")
+        }
+
+        fn verify_nvmet(&self, _: SocketAddr) -> Result<(), Status> {
+            unreachable!("fixture does not apply NVMe changes")
+        }
+    }
+
+    impl SecretSource for Fixture {
+        fn resolve(&self, _: &SecretRef) -> Option<String> {
+            None
+        }
+    }
+
+    impl Credentials for Fixture {
+        fn tls_psk(
+            &self,
+            _: &SecretRef,
+            _: &cv_storage::fabric::NvmePaths,
+            _: &cv_storage::fabric::NvmeTarget,
+        ) -> Option<u32> {
+            None
+        }
+
+        fn mutually_authenticated(
+            &self,
+            _: &Path,
+            _: &cv_storage::fabric::NvmePaths,
+            _: &cv_storage::fabric::NvmeTarget,
+        ) -> bool {
+            false
+        }
+    }
+
+    fn host(dir: &Path) -> LinuxStorage {
+        let fixture = Arc::new(Fixture);
+        let hostname = fs::read_to_string("/proc/sys/kernel/hostname")
+            .unwrap()
+            .trim()
+            .into();
+        let drbd = Drbd::new(
+            dir.into(),
+            [(
+                hostname,
+                AssignedDrbdHost {
+                    storage_address: "192.0.2.10".parse().unwrap(),
+                    storage: true,
+                    diskless_compute: false,
+                },
+            )]
+            .into(),
+            fixture.clone(),
+        )
+        .unwrap();
+        LinuxStorage::new(
+            dir.into(),
+            ThinVolumes::new(Default::default()).unwrap(),
+            drbd,
+            Target::new(
+                dir.into(),
+                dir.into(),
+                Default::default(),
+                fixture.clone(),
+                fixture.clone(),
+            ),
+            Initiator::new(fixture.clone()),
+            fixture.clone(),
+            fixture,
+        )
+    }
+
+    fn resource() -> DrbdResource {
+        DrbdResource {
+            name: "fixture".into(),
+            port: 7789,
+            protocol: Protocol::C,
+            quorum: Quorum::Majority,
+            on_no_quorum: OnNoQuorum::IoError,
+            nodes: Vec::new(),
+            volumes: Vec::new(),
+            peers: Vec::new(),
+        }
+    }
+
+    fn command(action: StorageAction) -> StorageCommand {
+        StorageCommand {
+            operation: "operation".into(),
+            step: "step".into(),
+            effect_step_id: None,
+            node_effect_id: None,
+            binding: CommandBinding {
+                disk_uid: Uuid::new_v4(),
+                membership_revision: 1,
+                attachment_generation: 2,
+                primary_epoch: 3,
+                recipient: NodeBoot {
+                    node_id: "node-a".into(),
+                    boot_id: Uuid::new_v4(),
+                },
+            },
+            deadline_unix_ms: u64::MAX,
+            action,
+        }
+    }
+
+    fn deadline() -> HostDeadline {
+        let budget = Duration::from_secs(2);
+        HostDeadline::new(budget, Instant::now() + budget)
+    }
+
+    #[tokio::test]
+    async fn map_reconciliation_requires_key_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = command(StorageAction::Map(MapRequest {
+            luks_uuid: Uuid::new_v4(),
+            envelope: WrappedDek {
+                key_version: "fixture".into(),
+                ciphertext: "fixture".into(),
+            },
+            visible_bytes: 4096,
+            path: AttachmentPath::DrbdDiskless(resource()),
+        }));
+        let error = host(dir.path())
+            .observe(&cmd, deadline())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::PermissionDenied);
+        assert_eq!(error.message(), "test key release denied");
+    }
+
+    #[tokio::test]
+    async fn demote_reconciliation_checks_a_linked_nvme_export_before_certifying_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = command(StorageAction::Demote(resource()));
+        let nqn = subsystem_nqn(cmd.binding.disk_uid);
+        let links = dir.path().join("ports/1/subsystems");
+        fs::create_dir_all(&links).unwrap();
+        // A still-linked subsystem blocks demotion even before a namespace
+        // is found, including when the port link has an alias.
+        symlink(
+            Path::new("../../../subsystems").join(nqn),
+            links.join("alias"),
+        )
+        .unwrap();
+
+        let error = host(dir.path())
+            .observe(&cmd, deadline())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(error.message(), "NVMe transport or namespace is unverified");
+    }
+}

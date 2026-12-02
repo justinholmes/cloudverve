@@ -1,0 +1,610 @@
+//! Authorization, ordering, and durable execution of node storage commands.
+
+use std::{
+    collections::BTreeSet,
+    fs, io,
+    net::SocketAddr,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use cv_fabric::transport::MAX_MESSAGE_BYTES;
+use cv_storage::{
+    fabric::{
+        decode, encode, remaining, wire, AuthorizedCaller, CommandBinding, IntentAuthority,
+        ServiceAuthority, ServiceRequest, StorageAction, StorageCommand, StorageMethod,
+        StorageObservation, StorageReceipt, VerifiedCallerContext,
+    },
+    model::NodeBoot,
+};
+use cv_storage_model::DrbdResource;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
+use tonic::{Request, Response, Status};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::idempotency::{EffectState, Execution, Idempotency, Reconciliation, Scope};
+
+use super::{load_json, persist_json, HostDeadline};
+
+#[tonic::async_trait]
+pub trait StorageHost: Send + Sync {
+    async fn validate_drbd(
+        &self,
+        candidate: &DrbdResource,
+        deadline: HostDeadline,
+    ) -> Result<(), Status>;
+
+    /// Positively inspect kernel and local durable state. An absent postcondition
+    /// permits retry only for an operation that reconciles partial mutations.
+    async fn observe(
+        &self,
+        command: &StorageCommand,
+        deadline: HostDeadline,
+    ) -> Result<Option<StorageObservation>, Status>;
+
+    /// Converge the owned objects from the inspected state. The command journal
+    /// and the local access gate have already been persisted.
+    async fn apply(&self, command: &StorageCommand, deadline: HostDeadline) -> Result<(), Status>;
+
+    /// When convergence itself verifies a postcondition, it may return that
+    /// observation without replaying the credential checks in the same attempt.
+    async fn apply_with_observation(
+        &self,
+        command: &StorageCommand,
+        deadline: HostDeadline,
+    ) -> Result<Option<StorageObservation>, Status> {
+        self.apply(command, deadline).await?;
+        Ok(None)
+    }
+}
+
+#[derive(Clone)]
+pub struct StorageAgent {
+    inner: Arc<Agent>,
+}
+
+struct Agent {
+    local: NodeBoot,
+    state_dir: PathBuf,
+    host: Arc<dyn StorageHost>,
+    intent: Arc<dyn IntentAuthority>,
+    services: Arc<dyn ServiceAuthority>,
+    journal: Idempotency<StorageReceipt>,
+    access: Mutex<()>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DiskGate {
+    accepted: CommandBinding,
+    retired: bool,
+    #[serde(default)]
+    fence_pending: bool,
+    #[serde(default)]
+    active_hosts: BTreeSet<String>,
+    #[serde(default)]
+    active_generation: u64,
+    #[serde(default)]
+    retired_hosts: BTreeSet<String>,
+    #[serde(default)]
+    excluded_boots: BTreeSet<Uuid>,
+    #[serde(default)]
+    excluded_endpoints: BTreeSet<SocketAddr>,
+}
+
+#[allow(clippy::result_large_err)]
+impl DiskGate {
+    fn check(&self, command: &StorageCommand) -> Result<(), Status> {
+        let new = &command.binding;
+        let old = &self.accepted;
+        let stale = || Status::failed_precondition("stale storage command binding");
+        if new.disk_uid != old.disk_uid
+            || new.recipient.node_id != old.recipient.node_id
+            || new.membership_revision < old.membership_revision
+            || new.attachment_generation < old.attachment_generation
+            || new.primary_epoch < old.primary_epoch
+            || self.retired && !matches!(command.action, StorageAction::Retire)
+        {
+            return Err(stale());
+        }
+        if self.fence_pending
+            && matches!(
+                command.action,
+                StorageAction::Promote(_)
+                    | StorageAction::Export(_)
+                    | StorageAction::Format { .. }
+                    | StorageAction::Map(_)
+                    | StorageAction::PresentVm { .. }
+            )
+        {
+            return Err(Status::failed_precondition(
+                "storage fence is still pending",
+            ));
+        }
+        let drbd = match &command.action {
+            StorageAction::InitializeDrbd(resource)
+            | StorageAction::AdjustDrbd(resource)
+            | StorageAction::Promote(resource)
+            | StorageAction::Demote(resource) => Some(resource),
+            StorageAction::Export(change) => change.drbd_resource.as_ref(),
+            StorageAction::Format { drbd_resource, .. } => drbd_resource.as_ref(),
+            StorageAction::Map(request) => match &request.path {
+                cv_storage::fabric::AttachmentPath::DrbdDiskless(resource) => Some(resource),
+                _ => None,
+            },
+            _ => None,
+        };
+        // An exclusion and subsequent membership change are authorized against
+        // the full peer identities by committed intent. Host selectors alone
+        // cannot identify a returning peer's boot.
+        if drbd.is_some_and(|resource| {
+            self.excluded_boots.contains(&new.recipient.boot_id)
+                || resource
+                    .nodes
+                    .iter()
+                    .any(|node| self.excluded_endpoints.contains(&node.address))
+        }) {
+            return Err(stale());
+        }
+        if let StorageAction::Export(change) = &command.action {
+            let hosts = change
+                .config
+                .subsystems
+                .iter()
+                .filter(|subsystem| subsystem.nqn == change.subsystem_nqn)
+                .flat_map(|subsystem| &subsystem.hosts);
+            if hosts
+                .into_iter()
+                .any(|host| self.retired_hosts.contains(&host.nqn))
+            {
+                return Err(stale());
+            }
+        }
+        Ok(())
+    }
+
+    fn accept(&mut self, command: &StorageCommand) {
+        self.fence_pending |= matches!(command.action, StorageAction::Fence(_));
+        match &command.action {
+            StorageAction::Fence(_)
+                if command.binding.attachment_generation > self.active_generation =>
+            {
+                self.retired_hosts.append(&mut self.active_hosts);
+            }
+            StorageAction::Export(change) => {
+                self.active_generation = command.binding.attachment_generation;
+                self.active_hosts.extend(
+                    change
+                        .config
+                        .subsystems
+                        .iter()
+                        .filter(|subsystem| subsystem.nqn == change.subsystem_nqn)
+                        .flat_map(|subsystem| subsystem.hosts.iter().map(|host| host.nqn.clone())),
+                );
+            }
+            StorageAction::Exclude { peer, endpoint } => {
+                self.excluded_boots.insert(peer.boot_id);
+                self.excluded_endpoints.insert(*endpoint);
+            }
+            _ => {}
+        }
+        self.accepted = command.binding.clone();
+    }
+}
+
+impl StorageAgent {
+    pub fn open(
+        local: NodeBoot,
+        state_dir: &Path,
+        journal_capacity: usize,
+        intent: Arc<dyn IntentAuthority>,
+        host: Arc<dyn StorageHost>,
+        services: Arc<dyn ServiceAuthority>,
+    ) -> io::Result<Self> {
+        if local.boot_id.is_nil() || !cv_fabric::valid_node_id(&local.node_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid node boot identity",
+            ));
+        }
+        let state_dir = state_dir.canonicalize()?;
+        if fs::metadata(&state_dir)?.mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "storage state requires an owner-only directory",
+            ));
+        }
+        let journal =
+            Idempotency::open_reconciling(&state_dir.join("commands.json"), journal_capacity)?;
+        Ok(Self {
+            inner: Arc::new(Agent {
+                local,
+                state_dir,
+                host,
+                intent,
+                services,
+                journal,
+                access: Mutex::new(()),
+            }),
+        })
+    }
+
+    pub fn from_host(
+        node_id: String,
+        state_dir: &Path,
+        journal_capacity: usize,
+        intent: Arc<dyn IntentAuthority>,
+        host: Arc<dyn StorageHost>,
+        services: Arc<dyn ServiceAuthority>,
+    ) -> io::Result<Self> {
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+        let boot_id = Uuid::parse_str(boot.trim()).map_err(io::Error::other)?;
+        Self::open(
+            NodeBoot { node_id, boot_id },
+            state_dir,
+            journal_capacity,
+            intent,
+            host,
+            services,
+        )
+    }
+
+    pub fn into_rpc(self) -> wire::node_storage_server::NodeStorageServer<StorageRpc> {
+        wire::node_storage_server::NodeStorageServer::new(StorageRpc { agent: self })
+            .max_decoding_message_size(MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_MESSAGE_BYTES)
+    }
+
+    pub async fn execute(
+        &self,
+        caller: Arc<VerifiedCallerContext>,
+        command: StorageCommand,
+    ) -> Result<StorageReceipt, Status> {
+        let deadline = HostDeadline::new(remaining(command.deadline_unix_ms)?, caller.deadline());
+        let agent = self.inner.clone();
+        // The access lock and journal operation outlive a cancelled client call.
+        tokio::spawn(async move { agent.execute(caller, command, deadline).await })
+            .await
+            .map_err(|_| Status::unavailable("storage command outcome is uncertain"))?
+    }
+}
+
+impl Agent {
+    async fn authorize(
+        &self,
+        caller: &VerifiedCallerContext,
+        command: &StorageCommand,
+        deadline: HostDeadline,
+    ) -> Result<AuthorizedCaller, Status> {
+        deadline.check()?;
+        if command.binding.recipient != self.local || command.binding.disk_uid.is_nil() {
+            return Err(Status::permission_denied(
+                "incorrect storage recipient or disk",
+            ));
+        }
+        let caller = deadline
+            .run(caller.authorize(
+                self.services.as_ref(),
+                &self.local,
+                ServiceRequest::Execute(command),
+            ))
+            .await?;
+        deadline.run(self.intent.validate(command)).await?;
+        Ok(caller)
+    }
+
+    async fn execute(
+        self: Arc<Self>,
+        caller: Arc<VerifiedCallerContext>,
+        command: StorageCommand,
+        deadline: HostDeadline,
+    ) -> Result<StorageReceipt, Status> {
+        let _access = deadline.run(async { Ok(self.access.lock().await) }).await?;
+        let verified = self.authorize(&caller, &command, deadline).await?;
+        if !valid_step_id(&command.operation)
+            || !valid_step_id(&command.step)
+            || !valid_step_id(command.effect_step_id())
+            || !valid_step_id(command.node_effect_id())
+        {
+            return Err(Status::invalid_argument(
+                "invalid storage operation or step ID",
+            ));
+        }
+        let path = self.gate_path(&command);
+        if let Some(gate) = load_json::<DiskGate>(&path)? {
+            gate.check(&command)?;
+        }
+
+        let scope = Scope {
+            // The committed node effect is shared across authorized controller
+            // failover. IAM is checked by the endpoint on every attempt.
+            caller: "storage-authority".into(),
+            target: self.local.node_id.clone(),
+            method: StorageMethod::Execute.path().into(),
+        };
+        let key = format!(
+            "{:x}",
+            Sha256::digest(encode(&(
+                command.binding.disk_uid,
+                &command.operation,
+                command.effect_step_id(),
+                command.action.name(),
+                command.node_effect_id(),
+            ))?)
+        );
+        let effect = effect_arguments(&command.action);
+        let arguments = Zeroizing::new(encode(&(
+            command.binding.disk_uid,
+            command.binding.membership_revision,
+            command.binding.attachment_generation,
+            &effect,
+        ))?);
+        let command = Arc::new(command);
+        let pending_command = command.clone();
+        let pending_agent = self.clone();
+        let pending_caller = caller.clone();
+        let pending_verified = verified.clone();
+        let run_command = command.clone();
+        let run_agent = self.clone();
+        let run_caller = caller.clone();
+        let run_verified = verified.clone();
+
+        let recorded = self
+            .journal
+            .execute_effect(
+                scope,
+                &key,
+                &arguments,
+                move |previous| async move {
+                    pending_agent
+                        .recheck(
+                            &pending_caller,
+                            &pending_command,
+                            &pending_verified,
+                            deadline,
+                        )
+                        .await?;
+                    if let Some(observed) =
+                        pending_agent.observe(&pending_command, deadline).await?
+                    {
+                        if let EffectState::Completed(recorded) = previous {
+                            if recorded.binding == observed.binding
+                                && recorded.step == observed.step
+                                && matches!(
+                                    pending_command.action,
+                                    StorageAction::Inspect { .. } | StorageAction::Measure
+                                )
+                            {
+                                return Ok(Reconciliation::Completed(Ok(recorded)));
+                            }
+                        }
+                        pending_agent.accept(&pending_command, deadline, true)?;
+                        return Ok(Reconciliation::Completed(Ok(observed)));
+                    }
+                    if let EffectState::Completed(recorded) = previous {
+                        let boot_reissue = recorded.binding.recipient.boot_id
+                            != pending_command.binding.recipient.boot_id
+                            && recorded.step != pending_command.step;
+                        if !boot_reissue && !matches!(pending_command.action, StorageAction::Map(_))
+                        {
+                            return Err(Status::failed_precondition(
+                                "completed storage postcondition is absent",
+                            ));
+                        }
+                    }
+                    Ok(Reconciliation::NotApplied)
+                },
+                move || async move {
+                    match run_agent
+                        .apply(&run_command, &run_caller, &run_verified, deadline)
+                        .await
+                    {
+                        Ok(receipt) => Execution::Completed(Ok(receipt)),
+                        Err(error) => Execution::Uncertain(error),
+                    }
+                },
+            )
+            .await?;
+        self.recheck(&caller, &command, &verified, deadline).await?;
+        if !recorded.matches(&command) {
+            return Err(Status::data_loss(
+                "storage journal receipt does not match command",
+            ));
+        }
+        Ok(recorded)
+    }
+
+    fn gate_path(&self, command: &StorageCommand) -> PathBuf {
+        self.state_dir
+            .join(format!("gate-{}.json", command.binding.disk_uid))
+    }
+
+    async fn recheck(
+        &self,
+        caller: &VerifiedCallerContext,
+        command: &StorageCommand,
+        verified: &AuthorizedCaller,
+        deadline: HostDeadline,
+    ) -> Result<(), Status> {
+        if self.authorize(caller, command, deadline).await? != *verified {
+            return Err(Status::permission_denied("storage caller scope changed"));
+        }
+        Ok(())
+    }
+
+    async fn observe(
+        &self,
+        command: &StorageCommand,
+        deadline: HostDeadline,
+    ) -> Result<Option<StorageReceipt>, Status> {
+        let Some(observation) = deadline.run(self.host.observe(command, deadline)).await? else {
+            return Ok(None);
+        };
+        Self::receipt(command, observation).map(Some)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn receipt(
+        command: &StorageCommand,
+        observation: StorageObservation,
+    ) -> Result<StorageReceipt, Status> {
+        if !observation.matches(command) {
+            return Err(Status::failed_precondition(
+                "storage observation differs from command",
+            ));
+        }
+        Ok(StorageReceipt {
+            operation: command.operation.clone(),
+            step: command.step.clone(),
+            binding: command.binding.clone(),
+            observation,
+        })
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn accept(
+        &self,
+        command: &StorageCommand,
+        deadline: HostDeadline,
+        complete: bool,
+    ) -> Result<(), Status> {
+        let path = self.gate_path(command);
+        let mut gate = load_json::<DiskGate>(&path)?.unwrap_or_else(|| DiskGate {
+            accepted: command.binding.clone(),
+            retired: false,
+            fence_pending: false,
+            active_hosts: BTreeSet::new(),
+            retired_hosts: BTreeSet::new(),
+            excluded_boots: BTreeSet::new(),
+            active_generation: 0,
+            excluded_endpoints: BTreeSet::new(),
+        });
+        gate.check(command)?;
+        gate.accept(command);
+        if complete {
+            match command.action {
+                StorageAction::Retire => gate.retired = true,
+                StorageAction::Fence(_) => gate.fence_pending = false,
+                _ => {}
+            }
+        }
+        deadline.check()?;
+        deadline.with_sync(|| persist_json(&path, &gate))
+    }
+
+    async fn apply(
+        &self,
+        command: &StorageCommand,
+        caller: &VerifiedCallerContext,
+        verified: &AuthorizedCaller,
+        deadline: HostDeadline,
+    ) -> Result<StorageReceipt, Status> {
+        self.recheck(caller, command, verified, deadline).await?;
+        self.accept(command, deadline, false)?;
+        self.recheck(caller, command, verified, deadline).await?;
+        let receipt = if let Some(observation) = deadline
+            .run(self.host.apply_with_observation(command, deadline))
+            .await?
+        {
+            Self::receipt(command, observation)?
+        } else {
+            self.observe(command, deadline)
+                .await?
+                .ok_or_else(|| Status::failed_precondition("storage postcondition is absent"))?
+        };
+        if matches!(
+            command.action,
+            StorageAction::Retire | StorageAction::Fence(_)
+        ) {
+            self.accept(command, deadline, true)?;
+        }
+        Ok(receipt)
+    }
+}
+
+fn effect_arguments(action: &StorageAction) -> StorageAction {
+    let mut effect = action.clone();
+    if let StorageAction::Export(change) | StorageAction::Fence(change) = &mut effect {
+        // The full-node apply snapshot includes unchanged siblings and can
+        // differ after reboot. Bind only the selected disk's target effect.
+        let nqn = &change.subsystem_nqn;
+        change.config.subsystems.retain(|sub| &sub.nqn == nqn);
+        let groups: BTreeSet<_> = change
+            .config
+            .subsystems
+            .iter()
+            .flat_map(|sub| sub.namespaces.iter().map(|ns| ns.ana_group))
+            .collect();
+        change
+            .config
+            .ports
+            .retain(|port| port.subsystems.contains(nqn));
+        for port in &mut change.config.ports {
+            port.subsystems.retain(|sub| sub == nqn);
+            port.ana_groups.retain(|id, _| groups.contains(id));
+        }
+    }
+    effect
+}
+
+fn valid_step_id(id: &str) -> bool {
+    (1..=63).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+pub struct StorageRpc {
+    agent: StorageAgent,
+}
+
+#[tonic::async_trait]
+impl wire::node_storage_server::NodeStorage for StorageRpc {
+    async fn execute(
+        &self,
+        request: Request<wire::ExecuteRequest>,
+    ) -> Result<Response<wire::ExecuteReply>, Status> {
+        let command: StorageCommand = decode(&request.get_ref().command)?;
+        remaining(command.deadline_unix_ms)?;
+        let caller =
+            VerifiedCallerContext::from_request(&request, &self.agent.inner.local.node_id)?;
+        let receipt = self.agent.execute(Arc::new(caller), command).await?;
+        Ok(Response::new(wire::ExecuteReply {
+            receipt: encode(&receipt)?,
+        }))
+    }
+
+    async fn validate_drbd(
+        &self,
+        request: Request<wire::ValidateDrbdRequest>,
+    ) -> Result<Response<wire::ValidateDrbdReply>, Status> {
+        let data = request.get_ref();
+        let recipient: NodeBoot = decode(&data.recipient)?;
+        let local = &self.agent.inner.local;
+        let caller = VerifiedCallerContext::from_request(&request, &local.node_id)?;
+        if recipient != *local {
+            return Err(Status::permission_denied(
+                "incorrect storage recipient boot",
+            ));
+        }
+        let deadline = HostDeadline::new(remaining(data.deadline_unix_ms)?, caller.deadline());
+        let _access = deadline
+            .run(async { Ok(self.agent.inner.access.lock().await) })
+            .await?;
+        let candidate = decode(&data.candidate)?;
+        deadline
+            .run(caller.authorize(
+                self.agent.inner.services.as_ref(),
+                local,
+                ServiceRequest::ValidateDrbd(&candidate),
+            ))
+            .await?;
+        deadline
+            .run(self.agent.inner.host.validate_drbd(&candidate, deadline))
+            .await?;
+        Ok(Response::new(wire::ValidateDrbdReply {}))
+    }
+}

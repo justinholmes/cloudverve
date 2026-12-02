@@ -208,14 +208,29 @@ impl ClientTls {
         if assignment.is_empty() {
             return Err(Error::General("missing control assignment".into()));
         }
-        self.for_identity(node, CredentialKind::Node, Some(assignment))
+        self.for_node_assignment(node, "control", assignment)
+    }
+
+    /// Pins the service and operator assignment carried in the verified server leaf.
+    /// The roots supplied to this client belong to the recipient's region.
+    pub fn for_node_assignment(
+        &self,
+        expected: &str,
+        component: &str,
+        assignment: &str,
+    ) -> Result<Arc<ClientConfig>, Error> {
+        self.for_identity(
+            expected,
+            CredentialKind::Node,
+            Some((component.to_owned(), assignment.to_owned())),
+        )
     }
 
     fn for_identity(
         &self,
         expected: &str,
         kind: CredentialKind,
-        control_assignment: Option<&str>,
+        assignment: Option<(String, String)>,
     ) -> Result<Arc<ClientConfig>, Error> {
         if !valid_node_id(expected) {
             return Err(Error::General("invalid expected fabric node ID".into()));
@@ -229,7 +244,7 @@ impl ClientTls {
                 algorithms,
                 expected: expected.into(),
                 kind,
-                control_assignment: control_assignment.map(str::to_owned),
+                assignment,
             }));
         Ok(Arc::new(config))
     }
@@ -241,7 +256,7 @@ struct ServerIdentityVerifier {
     algorithms: WebPkiSupportedAlgorithms,
     expected: String,
     kind: CredentialKind,
-    control_assignment: Option<String>,
+    assignment: Option<(String, String)>,
 }
 
 impl ServerCertVerifier for ServerIdentityVerifier {
@@ -262,9 +277,11 @@ impl ServerCertVerifier for ServerIdentityVerifier {
         )?;
         if certificate_identity(leaf) != Some((self.expected.as_str(), self.kind))
             || self
-                .control_assignment
-                .as_deref()
-                .is_some_and(|assignment| !control_instance(leaf, assignment))
+                .assignment
+                .as_ref()
+                .is_some_and(|(component, assignment)| {
+                    !matches_assignment(leaf, component, assignment)
+                })
         {
             return Err(CertificateError::ApplicationVerificationFailure.into());
         }
@@ -294,7 +311,7 @@ impl ServerCertVerifier for ServerIdentityVerifier {
     }
 }
 
-fn control_instance(leaf: &CertificateDer<'_>, expected: &str) -> bool {
+fn matches_assignment(leaf: &CertificateDer<'_>, component: &str, assignment: &str) -> bool {
     let Ok((_, certificate)) = parse_x509_certificate(leaf.as_ref()) else {
         return false;
     };
@@ -302,11 +319,11 @@ fn control_instance(leaf: &CertificateDer<'_>, expected: &str) -> bool {
     subject
         .iter_organizational_unit()
         .map(|attr| attr.as_str().ok())
-        .eq([Some("control")])
+        .eq([Some(component)])
         && subject
             .iter_by_oid(&OID_X509_SERIALNUMBER)
             .map(|attr| attr.as_str().ok())
-            .eq([Some(expected)])
+            .eq([Some(assignment)])
 }
 
 #[cfg(test)]

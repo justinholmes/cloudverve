@@ -264,9 +264,9 @@ pub fn collect_with_probes(
         memory,
         block_devices,
         network_interfaces,
+        storage: component_probe.storage(roles, root.path(), &kernel_version)?,
         kernel_version,
         components,
-        storage: None,
     };
     inventory.validate_size()?;
     Ok(inventory)
