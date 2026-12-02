@@ -134,7 +134,7 @@ pub(crate) const fn default_max_rpc_message_bytes() -> usize {
 }
 
 pub(crate) const fn default_max_command_bytes() -> usize {
-    2 * 1024 * 1024
+    crate::DEFAULT_MAX_COMMAND_BYTES
 }
 
 pub(crate) const fn default_max_snapshot_bytes() -> u64 {
@@ -435,6 +435,10 @@ impl RaftStore {
 
 #[async_trait]
 impl MetaStore for RaftStore {
+    fn max_command_bytes(&self) -> usize {
+        self.node.max_command_bytes
+    }
+
     async fn get(&self, key: &[u8]) -> Result<Option<KeyValue>, MetaError> {
         validate_key(key)?;
         self.read_barrier().await?;

@@ -18,6 +18,8 @@ use crate::model::{
 };
 
 const NODES: &str = "nodes/";
+// Covers transaction tags, lengths, vector counts, revision and lease IDs.
+const REGISTRATION_COMMAND_MARGIN: usize = 256;
 pub const DEFAULT_LEASE_TTL_S: u32 = 15;
 
 #[derive(Debug, thiserror::Error)]
@@ -46,6 +48,10 @@ pub enum RegistryError {
     GenerationExhausted,
     #[error("registration request ID was reused with different arguments")]
     RegistrationConflict,
+    #[error(
+        "registration requires a budget of {bytes} bytes, exceeding the {limit}-byte command limit"
+    )]
+    RegistrationTooLarge { bytes: usize, limit: usize },
     #[error("registration lease expired")]
     LeaseExpired,
     #[error("system clock is before the Unix epoch")]
@@ -136,8 +142,8 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
     }
 
     /// Registers a session or takes over the observed generation with a fresh lease.
-    /// A retry of the current registration returns its original generation even
-    /// after expiry. Recovery after expiry uses a new ID and the current generation.
+    /// A retry returns its original generation after expiry or later takeovers.
+    /// Recovery after expiry uses a new ID and the current generation.
     pub async fn register(
         &self,
         assignment: &NodeAssignment,
@@ -145,43 +151,68 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
     ) -> Result<u64, RegistryError> {
         let keys = self.assignment_keys(assignment)?;
         let inventory = request.inventory.to_json()?;
-        let inventory_digest = Sha256::digest(&inventory).into();
+        let result_key = keys.registration_result(request.request_id);
+        let mut fingerprint = Sha256::new();
+        fingerprint.update(serde_json::to_vec(&(
+            request.expected_generation,
+            &request.agent,
+        ))?);
+        fingerprint.update(Sha256::digest(&inventory));
+        let fingerprint = fingerprint.finalize().into();
         loop {
             let (mut node, compare) = self.load_node(&keys).await?;
-            if let Some(session) = &node.registration {
-                if session.request_id == request.request_id {
-                    if request.expected_generation.checked_add(1) == Some(session.agent.generation)
-                        && session.agent.fields == request.agent
-                        && session.inventory_digest == inventory_digest
-                    {
-                        return Ok(session.agent.generation);
-                    }
-                    return Err(RegistryError::RegistrationConflict);
+            if let Some(entry) = self.store.get(&result_key).await? {
+                let result: RegistrationResult = serde_json::from_slice(&entry.value)?;
+                if result.fingerprint == fingerprint {
+                    return Ok(result.generation);
                 }
+                return Err(RegistryError::RegistrationConflict);
             }
             let current = node.registration.as_ref().map_or(0, |r| r.agent.generation);
             if request.expected_generation != current {
+                // Retirement can remove the results after the node read above.
+                if self.store.get(&keys.retired).await?.is_some() {
+                    return Err(RegistryError::Retired);
+                }
                 return Err(RegistryError::StaleGeneration { current });
             }
             let generation = current
                 .checked_add(1)
                 .ok_or(RegistryError::GenerationExhausted)?;
             let registered_at_unix_s = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-            let lease = self.store.lease_grant(self.lease_ttl_s).await?;
             node.registration = Some(StoredRegistration {
                 agent: AgentRegistration {
                     fields: request.agent.clone(),
                     generation,
                     registered_at_unix_s,
                 },
-                lease,
-                request_id: request.request_id,
-                inventory_digest,
+                // Reserve the longest JSON representation before granting a lease.
+                lease: LeaseId::MAX,
             });
+            let result_value = serde_json::to_vec(&RegistrationResult {
+                fingerprint,
+                generation,
+            })?;
+            let bytes = keys.registration_command_bytes(
+                serde_json::to_vec(&node)?.len(),
+                inventory.len(),
+                result_key.len(),
+                result_value.len(),
+            );
+            let limit = self.store.max_command_bytes();
+            if bytes > limit {
+                return Err(RegistryError::RegistrationTooLarge { bytes, limit });
+            }
+
+            let lease = self.store.lease_grant(self.lease_ttl_s).await?;
+            node.registration
+                .as_mut()
+                .expect("registration prepared")
+                .lease = lease;
             let result = self
                 .store
                 .txn(
-                    vec![compare],
+                    vec![compare, Compare::Missing(result_key.clone())],
                     vec![
                         keys.put_node(&node)?,
                         Op::Put {
@@ -190,6 +221,11 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
                             lease: Some(lease),
                         },
                         keys.put_inventory(inventory.clone(), lease),
+                        Op::Put {
+                            key: result_key.clone(),
+                            value: result_value,
+                            lease: None,
+                        },
                     ],
                     vec![],
                 )
@@ -258,8 +294,8 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
             .await
     }
 
-    /// Commits retirement, the PKI deny-list writes and removal of all node keys
-    /// at the same revision. Repeating a committed deletion succeeds.
+    /// Commits retirement, the PKI deny-list writes and removal of node keys and
+    /// registration results at the same revision. Repeating deletion succeeds.
     pub async fn delete(
         &self,
         node_id: &str,
@@ -286,6 +322,9 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
                 },
                 Op::DeletePrefix {
                     prefix: keys.children.clone(),
+                },
+                Op::DeletePrefix {
+                    prefix: keys.registration_results.clone(),
                 },
             ]);
             if self.store.txn(vec![compare], ops, vec![]).await?.succeeded {
@@ -440,8 +479,12 @@ impl StoredNode {
 struct StoredRegistration {
     agent: AgentRegistration,
     lease: LeaseId,
-    request_id: Uuid,
-    inventory_digest: [u8; 32],
+}
+
+#[derive(Deserialize, Serialize)]
+struct RegistrationResult {
+    fingerprint: [u8; 32],
+    generation: u64,
 }
 
 struct NodeKeys {
@@ -450,6 +493,7 @@ struct NodeKeys {
     alive: Vec<u8>,
     inventory: Vec<u8>,
     retired: Vec<u8>,
+    registration_results: Vec<u8>,
 }
 
 impl NodeKeys {
@@ -461,8 +505,38 @@ impl NodeKeys {
             alive: format!("{node}/alive").into_bytes(),
             inventory: format!("{node}/inventory").into_bytes(),
             retired: format!("nodes-retired/{node_id}").into_bytes(),
+            registration_results: format!("node-registrations/{node_id}/").into_bytes(),
             node: node.into_bytes(),
         })
+    }
+
+    fn registration_result(&self, request_id: Uuid) -> Vec<u8> {
+        let mut key = self.registration_results.clone();
+        key.extend_from_slice(
+            request_id
+                .hyphenated()
+                .encode_lower(&mut Uuid::encode_buffer())
+                .as_bytes(),
+        );
+        key
+    }
+
+    fn registration_command_bytes(
+        &self,
+        node_value: usize,
+        inventory_value: usize,
+        result_key: usize,
+        result_value: usize,
+    ) -> usize {
+        // The transaction compares both the node and result keys before writing them.
+        2 * (self.node.len() + result_key)
+            + self.alive.len()
+            + self.inventory.len()
+            + node_value
+            + size_of::<u64>()
+            + inventory_value
+            + result_value
+            + REGISTRATION_COMMAND_MARGIN
     }
 
     fn put_node(&self, node: &StoredNode) -> Result<Op, RegistryError> {

@@ -5,6 +5,7 @@ mod common;
 use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path, sync::Arc, time::Duration};
 
 use cv_meta::{MetaConfig, MetaStore, RaftStore, TlsPaths, WatchEvent};
+use cv_node_inventory::MAX_INVENTORY_BYTES;
 use cv_registry::{RegistryError, RegistryRepo, Role};
 use futures::StreamExt;
 use rcgen::{
@@ -55,8 +56,8 @@ fn config(root: &Path) -> MetaConfig {
     .unwrap()
 }
 
-async fn start(root: &Path) -> Arc<RaftStore> {
-    let store = RaftStore::start(config(root)).await.unwrap();
+async fn start(config: MetaConfig) -> Arc<RaftStore> {
+    let store = RaftStore::start(config).await.unwrap();
     store.initialize().await.unwrap();
     // Wait for a linearizable read before starting the test leases.
     store.get(NODE_KEY).await.unwrap();
@@ -66,7 +67,7 @@ async fn start(root: &Path) -> Arc<RaftStore> {
 #[tokio::test]
 async fn raft_replacement_races_stale_publication_and_renewal() {
     let root = tempfile::tempdir().unwrap();
-    let store = start(root.path()).await;
+    let store = start(config(root.path())).await;
     let repo = RegistryRepo::new(store.clone(), REGION).unwrap();
     let node = assignment();
     repo.admit(&node, operator()).await.unwrap();
@@ -118,7 +119,7 @@ async fn raft_replacement_races_stale_publication_and_renewal() {
 #[tokio::test]
 async fn raft_expiry_removes_both_keys_after_inventory_republish() {
     let root = tempfile::tempdir().unwrap();
-    let store = start(root.path()).await;
+    let store = start(config(root.path())).await;
     let repo = RegistryRepo::new(store.clone(), REGION)
         .unwrap()
         .with_lease_ttl(3)
@@ -170,7 +171,7 @@ async fn raft_expiry_removes_both_keys_after_inventory_republish() {
 #[tokio::test]
 async fn raft_takeover_at_expiry_has_consistent_liveness() {
     let root = tempfile::tempdir().unwrap();
-    let store = start(root.path()).await;
+    let store = start(config(root.path())).await;
     let repo = RegistryRepo::new(store.clone(), REGION)
         .unwrap()
         .with_lease_ttl(3)
@@ -213,6 +214,38 @@ async fn raft_takeover_at_expiry_has_consistent_liveness() {
     }
     assert!(repo.get(NODE).await.unwrap().unwrap().alive);
     drop(watch);
+    drop(repo);
+    Arc::into_inner(store).unwrap().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn raft_registration_uses_the_configured_command_budget() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(root.path());
+    let limit = MAX_INVENTORY_BYTES + 4096 + 64;
+    config.max_command_bytes = limit;
+    let store = start(config).await;
+    let repo = RegistryRepo::new(store.clone(), REGION).unwrap();
+    let node = assignment();
+    let mut fields = operator();
+    fields.labels.insert("long".into(), "x".repeat(4096));
+    repo.admit(&node, fields).await.unwrap();
+    let before = store.range(b"", usize::MAX).await.unwrap();
+    let mut initial = request(0, 1);
+    initial.inventory.kernel_version.clear();
+    let overhead = initial.inventory.serialized_size().unwrap();
+    initial.inventory.kernel_version = "x".repeat(MAX_INVENTORY_BYTES - overhead);
+    assert!(matches!(
+        repo.register(&node, &initial).await,
+        Err(RegistryError::RegistrationTooLarge { bytes, limit: configured })
+            if bytes > limit && configured == limit
+    ));
+    assert_eq!(store.range(b"", usize::MAX).await.unwrap(), before);
+    initial
+        .inventory
+        .kernel_version
+        .truncate(MAX_INVENTORY_BYTES - overhead - 1024);
+    assert_eq!(repo.register(&node, &initial).await.unwrap(), 1);
     drop(repo);
     Arc::into_inner(store).unwrap().shutdown().await.unwrap();
 }

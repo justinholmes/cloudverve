@@ -26,9 +26,17 @@ pub use types::{
     WatchStream,
 };
 
+const DEFAULT_MAX_COMMAND_BYTES: usize = 2 * 1024 * 1024;
+
 /// A strongly consistent metadata store.
 #[async_trait]
 pub trait MetaStore: Send + Sync {
+    /// Encoded command budget for callers to preflight multi-key writes.
+    /// The in-memory store uses the standard Raft budget for preflight.
+    fn max_command_bytes(&self) -> usize {
+        DEFAULT_MAX_COMMAND_BYTES
+    }
+
     /// Gets the current entry for an exact key.
     async fn get(&self, key: &[u8]) -> Result<Option<KeyValue>, MetaError>;
 

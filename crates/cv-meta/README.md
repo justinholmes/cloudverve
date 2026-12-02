@@ -2,6 +2,13 @@
 
 Revisioned metadata storage with transactions, leases, and prefix watches.
 
+## Membership and registry access
+
+Only control-plane processes are MetaStore members. The M4.1 peer allowlist
+enforces that membership, including for the `Forward` RPC. Members can submit
+registry transactions over MetaStore. Node agents use the authenticated registry
+fabric service and have no direct access to MetaStore keys, forwarding, or leases.
+
 ## Deterministic Raft simulation
 
 The simulator requires the `sim` feature and the Tokio cfg. Keep the compiler
