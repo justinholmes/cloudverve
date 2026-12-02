@@ -125,6 +125,8 @@ pub(super) fn stamp_deadline(
             let lease = state.lease(*id)?.ok_or(MetaError::LeaseNotFound(*id))?;
             (lease.ttl_s, deadline)
         }
+        // Apply adds the TTL after checking the comparison against committed state.
+        Command::LeaseKeepaliveIf { renewed_at_ms, .. } => (0, renewed_at_ms),
         _ => return Ok(()),
     };
     let anchor = clock

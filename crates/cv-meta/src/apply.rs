@@ -200,6 +200,19 @@ pub(crate) fn lease_keepalive<S: ApplyStorage>(
     Ok(ttl_s)
 }
 
+pub(crate) fn lease_keepalive_if<S: ApplyStorage>(
+    storage: &mut S,
+    id: LeaseId,
+    compare: Compare,
+    deadline: impl FnOnce(u32) -> S::Deadline,
+) -> Result<Option<u32>, MetaError> {
+    validate_compare(&compare)?;
+    if !matches(storage, compare)? {
+        return Ok(None);
+    }
+    lease_keepalive(storage, id, deadline).map(Some)
+}
+
 #[cfg(feature = "raft")]
 pub(crate) fn lease_reset_deadlines<S: ApplyStorage>(
     storage: &mut S,
@@ -284,7 +297,7 @@ pub(crate) fn validate_value(value: &[u8]) -> Result<(), MetaError> {
     Ok(())
 }
 
-fn validate_compare(compare: &Compare) -> Result<(), MetaError> {
+pub(crate) fn validate_compare(compare: &Compare) -> Result<(), MetaError> {
     match compare {
         Compare::Exists(key) | Compare::Missing(key) | Compare::ModRevision(key, _) => {
             validate_key(key)

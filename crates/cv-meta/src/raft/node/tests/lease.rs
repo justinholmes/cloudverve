@@ -2,7 +2,7 @@ use tokio::time::{interval, timeout};
 
 use crate::{
     raft::{lease, Command, CommandResponse, Lease, RedbStateMachine},
-    LeaseId, MetaError, MetaStore, WatchEvent,
+    Compare, LeaseId, MetaError, MetaStore, WatchEvent,
 };
 
 use super::{
@@ -132,6 +132,63 @@ async fn forward_stamps_grant_and_keepalive_deadlines() {
             crate::raft::decode(&response.data).unwrap();
         assert_eq!(result.unwrap().unwrap(), expected);
         assert!((earliest_deadline..u64::MAX).contains(&applied_lease(&state, id).deadline));
+    }
+    super::finish_server(stop, server).await;
+}
+
+#[tokio::test]
+async fn forward_stamps_conditional_keepalive_and_checks_the_comparison() {
+    let (_root, config, raft, state, _network) = rpc_fixture().await;
+    let (io, stop, server) = super::serve_duplex(&config, &raft, &state);
+    let mut client = super::connect_duplex(io, &config).await;
+    bootstrap(&raft, &config).await;
+    commit(
+        &raft,
+        Command::LeaseGrant {
+            id: 1,
+            ttl_s: 60,
+            deadline: 0,
+        },
+    )
+    .await;
+    let key = b"generation".to_vec();
+    commit(
+        &raft,
+        Command::Put {
+            key: key.clone(),
+            value: vec![1],
+            lease: None,
+        },
+    )
+    .await;
+    let earliest_deadline = lease::lease_deadline(60);
+    for (expected_generation, expected) in [(2, None), (1, Some(60))] {
+        let payload = super::encode(&Command::LeaseKeepaliveIf {
+            id: 1,
+            compare: Compare::Value(key.clone(), vec![expected_generation]),
+            renewed_at_ms: u64::MAX,
+        })
+        .unwrap();
+        let response = timeout(
+            WAIT,
+            client.forward(super::targeted(payload, config.node_id)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .into_inner();
+        let result: crate::raft::network::WriteAttempt =
+            crate::raft::decode(&response.data).unwrap();
+        assert_eq!(
+            result.unwrap().unwrap(),
+            CommandResponse::ConditionalLeaseKeptAlive(expected)
+        );
+        let deadline = applied_lease(&state, 1).deadline;
+        if expected.is_some() {
+            assert!((earliest_deadline..u64::MAX).contains(&deadline));
+        } else {
+            assert_eq!(deadline, 0);
+        }
     }
     super::finish_server(stop, server).await;
 }

@@ -26,9 +26,17 @@ pub use types::{
     WatchStream,
 };
 
+const DEFAULT_MAX_COMMAND_BYTES: usize = 2 * 1024 * 1024;
+
 /// A strongly consistent metadata store.
 #[async_trait]
 pub trait MetaStore: Send + Sync {
+    /// Encoded command budget for callers to preflight multi-key writes.
+    /// The in-memory store uses the standard Raft budget for preflight.
+    fn max_command_bytes(&self) -> usize {
+        DEFAULT_MAX_COMMAND_BYTES
+    }
+
     /// Gets the current entry for an exact key.
     async fn get(&self, key: &[u8]) -> Result<Option<KeyValue>, MetaError>;
 
@@ -87,6 +95,14 @@ pub trait MetaStore: Send + Sync {
 
     /// Renews a lease using its original TTL and returns that TTL in seconds.
     async fn lease_keepalive(&self, id: LeaseId) -> Result<u32, MetaError>;
+
+    /// Renews a lease atomically with a metadata precondition, returning its TTL in seconds.
+    /// A failed comparison leaves the deadline unchanged and returns `None`.
+    async fn lease_keepalive_if(
+        &self,
+        id: LeaseId,
+        compare: Compare,
+    ) -> Result<Option<u32>, MetaError>;
 
     /// Revokes a lease and atomically deletes its attached keys, advancing the revision only if keys were deleted.
     async fn lease_revoke(&self, id: LeaseId) -> Result<(), MetaError>;

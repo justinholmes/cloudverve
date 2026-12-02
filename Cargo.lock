@@ -665,6 +665,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "cv-registry"
+version = "0.1.0"
+dependencies = [
+ "cv-iam",
+ "cv-meta",
+ "cv-node-inventory",
+ "futures",
+ "rcgen",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "cv-storage-model"
 version = "0.1.0"
 dependencies = [

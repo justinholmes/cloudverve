@@ -268,6 +268,48 @@ async fn stale_keepalive_does_not_shorten_lease() {
 }
 
 #[tokio::test]
+async fn conditional_keepalive_uses_committed_generation_and_original_ttl() {
+    let dir = TempDir::new().unwrap();
+    let (_, mut state) = open(dir.path()).unwrap();
+    let generation = b"generation";
+    let renew = |index, renewed_at_ms| {
+        entry(
+            index,
+            Command::LeaseKeepaliveIf {
+                id: 1,
+                compare: Compare::Value(generation.to_vec(), vec![1]),
+                renewed_at_ms,
+            },
+        )
+    };
+    apply(
+        &mut state,
+        [
+            entry(
+                1,
+                Command::LeaseGrant {
+                    id: 1,
+                    ttl_s: 3,
+                    deadline: 3_000,
+                },
+            ),
+            entry(2, put(generation, &[1], None)),
+            renew(3, 1_000),
+            entry(4, put(generation, &[2], None)),
+            renew(5, 2_000),
+        ],
+    )
+    .await;
+    assert_eq!(
+        state.leases().unwrap()[&1],
+        Lease {
+            ttl_s: 3,
+            deadline: 4_000
+        }
+    );
+}
+
+#[tokio::test]
 async fn inherited_expiry_after_reset_is_noop() {
     let dir = TempDir::new().unwrap();
     let (_, mut state) = open(dir.path()).unwrap();

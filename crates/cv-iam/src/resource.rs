@@ -46,7 +46,7 @@ fn permission_templates(permission: &str) -> &'static [ResourceKind] {
         return &[];
     };
     match resource {
-        "org:policies" => &[Org],
+        "org:nodes" | "org:policies" => &[Org],
         "projects:projects" | "iam:policies" | "iam:roles" | "compute:firewalls"
         | "compute:networks" | "compute:zones" => &[Project],
         "iam:service-accounts" => &[ServiceAccount],

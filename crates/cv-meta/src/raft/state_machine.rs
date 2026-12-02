@@ -667,6 +667,14 @@ impl ApplyTables<'_> {
             Command::LeaseKeepalive { id, deadline } => {
                 apply::lease_keepalive(self, id, |_| deadline).map(CommandResponse::LeaseKeptAlive)
             }
+            Command::LeaseKeepaliveIf {
+                id,
+                compare,
+                renewed_at_ms,
+            } => apply::lease_keepalive_if(self, id, compare, |ttl_s| {
+                renewed_at_ms.saturating_add(u64::from(ttl_s) * 1_000)
+            })
+            .map(CommandResponse::ConditionalLeaseKeptAlive),
             Command::LeaseRevoke { id } => {
                 apply::lease_revoke(self, id).map(|()| CommandResponse::Done)
             }

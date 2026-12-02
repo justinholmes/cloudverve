@@ -524,6 +524,18 @@ impl MetaStore for MemStore {
         })
     }
 
+    async fn lease_keepalive_if(
+        &self,
+        id: LeaseId,
+        compare: Compare,
+    ) -> Result<Option<u32>, MetaError> {
+        self.with_state(|state, now| {
+            apply::lease_keepalive_if(state, id, compare, |ttl_s| {
+                now + Duration::from_secs(ttl_s.into())
+            })
+        })
+    }
+
     async fn lease_revoke(&self, id: LeaseId) -> Result<(), MetaError> {
         self.with_state(|state, _| apply::lease_revoke(state, id))
     }
@@ -1233,6 +1245,46 @@ mod tests {
             .await
             .unwrap();
         assert!(!txn.succeeded);
+    }
+
+    #[tokio::test]
+    async fn conditional_keepalive_does_not_extend_a_lease_on_comparison_failure() {
+        let clock = ManualClock::new();
+        let store = MemStore::with_clock(clock.clone());
+        let lease = store.lease_grant(5).await.unwrap();
+        let key = b"generation".to_vec();
+        store.put(key.clone(), vec![1], None).await.unwrap();
+        store
+            .put(b"alive".to_vec(), vec![], Some(lease))
+            .await
+            .unwrap();
+
+        clock.advance(Duration::from_secs(1));
+        let current = Compare::Value(key.clone(), vec![1]);
+        assert_eq!(
+            store
+                .lease_keepalive_if(lease, current.clone())
+                .await
+                .unwrap(),
+            Some(5)
+        );
+        store.put(key, vec![2], None).await.unwrap();
+
+        clock.advance(Duration::from_secs(4));
+        assert!(store.get(b"alive").await.unwrap().is_some());
+        assert_eq!(
+            store
+                .lease_keepalive_if(lease, current.clone())
+                .await
+                .unwrap(),
+            None
+        );
+        clock.advance(Duration::from_secs(1));
+        assert!(store.get(b"alive").await.unwrap().is_none());
+        assert_eq!(
+            store.lease_keepalive_if(lease, current).await.unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

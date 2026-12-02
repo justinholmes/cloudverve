@@ -107,6 +107,22 @@ const DEFINITIONS: &[(&str, &[Scope], &[Rule])] = &[
         ],
     ),
     (
+        "org.node-viewer",
+        &[Scope::Org],
+        &[Grant("org:nodes.get"), Grant("org:nodes.list")],
+    ),
+    (
+        "org.node-admin",
+        &[Scope::Org],
+        &[
+            Grant("org:nodes.get"),
+            Grant("org:nodes.list"),
+            Grant("org:nodes.cordon"),
+            Grant("org:nodes.drain"),
+            Grant("org:nodes.delete"),
+        ],
+    ),
+    (
         "project.owner",
         &[Scope::Project],
         &[

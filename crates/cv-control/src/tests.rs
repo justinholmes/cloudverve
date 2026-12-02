@@ -2593,6 +2593,14 @@ impl MetaStore for KeyWriteRaceStore {
         self.inner.lease_keepalive(id).await
     }
 
+    async fn lease_keepalive_if(
+        &self,
+        id: cv_meta::LeaseId,
+        compare: cv_meta::Compare,
+    ) -> Result<Option<u32>, cv_meta::MetaError> {
+        self.inner.lease_keepalive_if(id, compare).await
+    }
+
     async fn lease_revoke(&self, id: cv_meta::LeaseId) -> Result<(), cv_meta::MetaError> {
         self.inner.lease_revoke(id).await
     }

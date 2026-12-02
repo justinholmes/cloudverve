@@ -336,6 +336,14 @@ impl MetaStore for ObservedStore {
     async fn lease_keepalive(&self, id: LeaseId) -> Result<u32, MetaError> {
         self.inner.lease_keepalive(id).await
     }
+    async fn lease_keepalive_if(
+        &self,
+        id: LeaseId,
+        compare: Compare,
+    ) -> Result<Option<u32>, MetaError> {
+        self.inner.lease_keepalive_if(id, compare).await
+    }
+
     async fn lease_revoke(&self, id: LeaseId) -> Result<(), MetaError> {
         self.inner.lease_revoke(id).await
     }
