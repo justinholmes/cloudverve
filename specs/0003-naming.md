@@ -60,7 +60,7 @@ Individual principals and groups are written `{kind}:{id}`. Bindings also suppor
 
 ## Permissions
 
-A permission is written `{service}:{resource}.{verb}`. Services are `org`, `projects`, `iam`, `compute`, `storage`, `kms`, `secrets` and `operations`. Resources are plural nouns in kebab case. Verbs are `get`, `list`, `create`, `update`, `delete`, or an explicit action such as `encrypt` or `tunnel`.
+A permission is written `{service}:{resource}.{verb}`. Services are `org`, `projects`, `iam`, `compute`, `storage`, `kms`, `secrets`, `operations` and `system`. Resources are plural nouns in kebab case. Verbs are `get`, `list`, `create`, `update`, `delete`, or an explicit action such as `encrypt` or `tunnel`.
 
 Examples:
 - `projects:projects.create`
@@ -72,6 +72,8 @@ Examples:
 The role table defines the registered permission sets that `cv-iam` implements. Every permission in the table must be registered in `cv-iam` under its canonical spelling.
 
 The node permission registry contains `org:nodes.get`, `org:nodes.list`, `org:nodes.cordon`, `org:nodes.drain` and `org:nodes.delete`. Evaluate every node operator request at `org` using the permission for that action. [Node registry](0004-node-agent-and-fabric.md#registry)
+
+The M4 system permission registry contains `system:nodes.{register,renew,publish-inventory,report-event}`, `system:commands.{authorize,ping,describe}` and `system:registries.{write,manage-leases}`. Register these permissions in `cv-iam` and update its role fixture to match the exact grants and scopes below. Evaluate each system permission at `projects/cv-system` using direct grants there or inherited grants from `org`. Limit `system:commands.authorize` to commands targeting the node of the authenticated agent. Limit registry writes and leases to the regional registry's records. [Internal RPC authorization](0007-service-identity.md#internal-rpc-authorization)
 
 The tenant networking permission registry contains `compute:networks.{create,delete,get,list,update,use}` and `compute:firewalls.{create,delete,get,list,update}`. M5 adds canonical `Network` and `Firewall` resource kinds to `cv-iam`. Evaluate create and list at the project, and get, update, delete and network use at the named resource using inherited project grants. [Tenant networking IAM](0005-tenant-networking.md#iam)
 
@@ -85,6 +87,8 @@ Bind `org.admin`, `org.project-creator`, `org.node-viewer` and `org.node-admin` 
 
 Store the initiating principal's stable identity on the creation operation `org/operations/{uuid}`. The creator can poll that operation using `operations:operations.get` from `org.project-creator`. Create the project and write the initial project policy binding that principal as the first `project.owner` in one transaction. Idempotent retries reuse the original operation and preserve the initial owner. A service-account creator is identified by its account UID.
 
+Reserve `cv-system` atomically during bootstrap before ordinary project creation is enabled. Reject ordinary creation of `cv-system` in the project creation transaction before writing any first-owner binding. Stop an upgrade before enabling service identity if a tenant reservation or tombstone exists for that ID. [System project bootstrap](0007-service-identity.md#bootstrap-and-failover)
+
 Project and resource grants apply at the bound resource and below it where the permission applies. Check ordinary collection requests at the collection's parent, using grants from its ancestors where applicable. Authorize project listing exclusively at each candidate project, where `project.viewer` grants `projects:projects.list`. Return only projects for which the caller holds that permission. Reject a binding whose role is invalid at the target scope.
 
 Each row specifies the complete permission set. Braces expand to one permission per verb, so `projects:projects.{get,list}` means `projects:projects.get` and `projects:projects.list`. A role referenced in the permission column contributes exactly its listed grants, including their conditions. The binding scope always comes from the row being granted. Implement these sets as explicit grants in `cv-iam` so additions to the permission registry do not implicitly expand any role.
@@ -95,6 +99,9 @@ Each row specifies the complete permission set. Braces expand to one permission 
 | `org.project-creator` | `org` | `projects:projects.create`, `operations:operations.get` (the caller's own project-creation operations) |
 | `org.node-viewer` | `org` | `org:nodes.{get,list}` |
 | `org.node-admin` | `org` | `org:nodes.{get,list,cordon,drain,delete}` |
+| `system.node-agent` | `projects/cv-system`, `org` | `system:nodes.{register,renew,publish-inventory,report-event}`, `system:commands.authorize` (commands targeting the authenticated agent's own node) |
+| `system.control` | `projects/cv-system`, `org` | `system:commands.{ping,describe}` |
+| `system.registry` | `projects/cv-system`, `org` | `system:registries.{write,manage-leases}` |
 | `project.owner` | Project | `project.editor`, `projects:projects.{delete,update}`, `iam.policy-admin`, `iam.sa-admin`, `iam.sa-policy-admin`, `iam.sa-user`, `iam.sa-key-admin`, `iam.sa-token-creator`, `compute.admin`, `compute.tunnel-user`, `storage.admin`, `kms.admin`, `kms.key-user`, `kms.signer`, `kms.public-key-reader`, `secrets.admin`, `secrets.policy-admin` |
 | `project.editor` | Project | `project.viewer`, `compute:disks.{create,delete,update,use}`, `compute:firewalls.{create,delete,update}`, `compute:networks.{create,delete,update,use}`, `compute:vms.{create,delete,update}`, `storage:buckets.{create,delete,update}`, `storage.object-writer`, `storage:objects.{delete,update}`, `kms:key-rings.create`, `kms:keys.{create,update}`, `secrets:secrets.{create,delete,update}` |
 | `project.viewer` | Project | `projects:projects.{get,list}`, `iam:policies.get`, `iam:roles.{get,list}`, `iam:service-accounts.{get,list}`, `iam:service-account-keys.{get,list}`, `compute.viewer`, `storage:buckets.{get,list}`, `storage.object-reader`, `kms.viewer`, `secrets.viewer`, `operations:operations.get` (project operations) |
@@ -141,9 +148,11 @@ Delegating a networking role requires `iam:policies.set` at the project and auth
 
 A disk policy write requires `iam:policies.set` at the disk's project. Reject any disk or project policy change that lets the caller combine source `compute:disks.use-snapshot` and destination `compute:disks.create` beyond the caller's effective authority, directly or through groups, selectors or assumable accounts. Evaluate both sides with the policy revisions used to condition the write.
 
-Only `org.admin` may delegate `org.admin`. Appointing or removing an organization admin requires `org:policies.set` at `org`, which `org.admin` holds; this is the only check for root policy writes, and the `iam:service-accounts.set-policy` delegation rule above applies to project and service-account policies, not to the root policy. Promoting a service account into any root binding atomically revokes all of its existing keys and increments its credential epoch, so every key and token issued before promotion stops working; new keys for it can then be created only with root permissions. When the appointee is a service account, the root policy write also binds that account as root-bound, so later key, impersonation and lifecycle operations on it require root permissions. Enforce the last-usable-admin invariant atomically with each root policy write. The resulting policy must leave at least one live principal able to authenticate and exercise `org.admin`.
+Only `org.admin` may delegate `org.admin`. Authorize root policy writes with `org:policies.set` at `org`, including appointment and removal of organization admins. Apply the `iam:service-accounts.set-policy` delegation rule above to project and service-account policies. Promoting a service account into any root binding atomically revokes all of its existing keys and increments its credential epoch, so every key and token issued before promotion stops working. Require root permissions for subsequent key issuance. When the appointee is a service account, the root policy write also binds that account as root-bound, so later key, impersonation and lifecycle operations on it require root permissions. Enforce the last-usable-admin invariant atomically with each root policy write. The resulting policy must leave at least one live principal able to authenticate and exercise `org.admin`.
 
 The same invariant applies to every operation that can remove a usable organization admin: disabling or deleting a service account, disabling, deleting or revoking its keys, and changing a root-bound account's policy. These operations on a root-bound account require the matching permission at `org` (`iam:service-accounts.{disable,delete,set-policy}` or `iam:service-account-keys.{delete,disable}` for key revocation), held by `org.admin`; project-scoped roles such as `iam.sa-admin` can't perform them. Each such operation checks the invariant atomically in its own transaction and fails with `FAILED_PRECONDITION` if it would leave no usable organization admin.
+
+Authorize management of system registrations, accounts and bindings with an explicit `org.admin` check at `org`. Grant system roles only to explicit live `sa:cv-system/{name}#{uid}` members. Reject tenant policy references to system principals. Reject system-account keys and impersonation. Apply the root-binding promotion and last-usable-admin rules to system management operations. [System registrations](0007-service-identity.md#system-project-and-client-registrations)
 
 ### Resource-specific authorization
 
@@ -187,6 +196,8 @@ The access token `sub` claim identifies a live individual principal using its ca
 - CI checks the exact registered permission sets, each predefined role's valid binding scopes, the editor exclusions and rejection of legacy spellings.
 - Authorization tests cover per-project listing, atomic first-owner creation and creator-only polling under `org.project-creator`, both VM attachment checks and policy delegation through direct, project-wide and composite bindings. Test organization admin appointment, removal and preservation of the last usable admin. Exercise writer multipart ownership including part listing, object-admin listing and abort within scope, read-only version access and import-job and target-key pairing.
 - Check node permissions at `org` for both node roles, reject their bindings at project and descendant scopes, and deny every node operator action to a caller whose only grant is `project.owner`.
+- Check the exact system permission sets and the `cv-iam` role fixture, direct grants at `projects/cv-system` and inheritance from `org`. Reject system role bindings at other scopes or to anything except an explicit live UID-bound system account.
+- Verify `system:commands.authorize` for the authenticated agent's own node and deny lookups for other nodes, including nodes with the same ID in another region.
 - Check exact networking role grants and scope, inherited access to canonical targets and same-project attachment even with grants in both projects. Test that the network-admin operation grant permits polling only the caller's own firewall mutations in the bound project, including denial after service-account deletion and recreation.
 - Verify that neither networking role alone permits policy writes, VM attachment, tunnel access or token minting. Deny delegation without project policy-write authority and coverage of every delegated grant. Test denial when a caller delegates `compute:networks.use` to an assumable account whose existing VM update authority in that project exceeds the caller's.
 - Check expanded grants against the role table. Verify that `project.viewer` and `project.editor` can read and list snapshots and are denied snapshot mutations and `compute:disks.use-snapshot`. Deny every snapshot action to `compute.vm-admin` alone. Check disk create and list only at project scope and snapshot actions only at the parent disk. Reject disk role bindings at a VM or snapshot.
@@ -208,3 +219,7 @@ The access token `sub` claim identifies a live individual principal using its ca
 2026-12-02 — Registered M6 disk snapshot names and permissions, disk roles and disk enum values.
 
 2026-12-02 — Specified disk policy UID binding, clone delegation and verb-specific authorization targets for M6.
+
+2026-12-02 — Reserved `cv-system` at bootstrap and registered M4 system permissions, roles and binding rules for service identity.
+
+2026-12-02 — Granted `system:commands.authorize` to `system.node-agent` for command decisions targeting the authenticated agent's own node.
