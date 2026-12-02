@@ -7,9 +7,12 @@ mod jwt;
 mod keys;
 mod oidc;
 
-pub use jwt::{mint, verify, Audience, Claims, Expectations, TokenType};
+pub use jwt::{
+    certificate_thumbprint, mint, verify, verify_certificate_bound, Audience,
+    CertificateConfirmation, Claims, Expectations, TokenType, SERVICE_TOKEN_LIFETIME_SECONDS,
+};
 pub use keys::{FileKeyProvider, SigningKey, SigningKeyProvider, VerificationKey};
-pub use oidc::{discovery_document, jwks, oauth_authorization_server_metadata};
+pub use oidc::{advertise_mtls, discovery_document, jwks, oauth_authorization_server_metadata};
 
 pub type Result<T> = std::result::Result<T, Error>;
 

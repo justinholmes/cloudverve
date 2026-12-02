@@ -11,7 +11,7 @@ pub const ALIVE_KEY: &[u8] = b"nodes/node-a/alive";
 pub const INVENTORY_KEY: &[u8] = b"nodes/node-a/inventory";
 
 pub fn assignment() -> NodeAssignment {
-    NodeAssignment::new(REGION, NODE).unwrap()
+    NodeAssignment::new(REGION, NODE, Uuid::from_u128(100)).unwrap()
 }
 
 pub fn operator() -> OperatorFields {

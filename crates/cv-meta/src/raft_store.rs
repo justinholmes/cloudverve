@@ -3,6 +3,7 @@ use std::{
     future::Future,
     net::SocketAddr,
     path::PathBuf,
+    sync::Arc,
 };
 
 use async_trait::async_trait;
@@ -232,7 +233,8 @@ mod peer_ids {
 /// rejection. API-level idempotency IDs are planned for milestone M2.
 /// Peer RPCs authenticate the Raft sender and recipient over mutual TLS.
 pub struct RaftStore {
-    pub(crate) node: Node,
+    pub(crate) node: Arc<Node>,
+    leader_only: bool,
     node_id: u64,
 }
 
@@ -276,8 +278,32 @@ impl RaftStore {
     pub(crate) fn from_node(node: Node) -> Self {
         Self {
             node_id: *node.raft.node_id(),
-            node,
+            node: Arc::new(node),
+            leader_only: false,
         }
+    }
+
+    /// Creates an authoritative view that uses the local leader and replication quorum only.
+    /// Authoritative reads and writes fail closed on a follower without client RPCs.
+    pub fn leader_local(&self) -> impl MetaStore + 'static {
+        Self {
+            node: self.node.clone(),
+            node_id: self.node_id,
+            leader_only: true,
+        }
+    }
+
+    /// Reports the local election observation. Authoritative operations still
+    /// obtain a fresh quorum barrier or require a committed write.
+    pub fn is_local_leader(&self) -> bool {
+        self.node.raft.metrics().borrow_watched().current_leader == Some(self.node_id)
+    }
+
+    /// Reads the committed, locally applied state without a quorum freshness check.
+    /// Use this for startup readiness, never for authentication or authorization.
+    pub fn applied_entry(&self, key: &[u8]) -> Result<Option<KeyValue>, MetaError> {
+        validate_key(key)?;
+        self.node.state.get(key)
     }
 
     /// Returns the address bound by the gRPC listener.
@@ -285,9 +311,12 @@ impl RaftStore {
         self.node.address
     }
 
-    /// Stops the Raft node and releases its storage before returning.
+    /// Stops the Raft node and releases its storage. Drop local views first.
     pub async fn shutdown(self) -> Result<(), MetaError> {
-        self.node.shutdown().await
+        Arc::try_unwrap(self.node)
+            .map_err(|_| unavailable("local Raft views are still active"))?
+            .shutdown()
+            .await
     }
 
     pub(crate) async fn propose(&self, command: Command) -> CommandResult {
@@ -298,6 +327,18 @@ impl RaftStore {
     async fn propose_until(&self, command: Command, until: Instant) -> CommandResult {
         command.validate_client()?;
         command.check_size(self.max_command_bytes())?;
+        if self.leader_only {
+            return node::write(
+                &self.node.raft,
+                &self.node.state,
+                &self.node.protocol,
+                &self.node.lease_clock,
+                command,
+                until,
+            )
+            .await
+            .map_err(WriteFailure::into_meta_error)?;
+        }
         let command = &command;
         self.route_to_leader(until, "write", |id, peer| async move {
             if id == self.node_id {
@@ -411,6 +452,12 @@ impl RaftStore {
 
     async fn read_barrier_until(&self, until: Instant) -> Result<(), MetaError> {
         let node = &self.node;
+        if self.leader_only {
+            node::read_index(&node.raft, until.saturating_duration_since(Instant::now()))
+                .await
+                .map_err(WriteFailure::into_meta_error)?;
+            return Ok(());
+        }
         let mut metrics = node.raft.metrics();
         let mut last_error = unavailable("waiting for the read barrier");
         let result = timeout_at(until, async {

@@ -4,7 +4,10 @@ use std::{error::Error, io, sync::Arc, time::Duration};
 
 use cv_meta::{ManualClock, MemStore, MetaStore, Op, WatchBatch, WatchEvent, WatchStream};
 use cv_node_inventory::MAX_INVENTORY_BYTES;
-use cv_registry::{DrainState, NodeAssignment, PkiRevocation, RegistryError, RegistryRepo, Role};
+use cv_registry::{
+    AssignmentRevocations, DrainState, NodeAssignment, PkiRevocation, RegistryError, RegistryRepo,
+    Role,
+};
 use futures::{FutureExt, StreamExt};
 
 use common::*;
@@ -29,7 +32,8 @@ async fn registration_retries_preserve_operator_fields_and_current_inventory() {
         Err(RegistryError::NotAdmitted)
     ));
     repo.admit(&node, operator()).await.unwrap();
-    let similar_id = NodeAssignment::new(REGION, "node-a-extra").unwrap();
+    let similar_id =
+        NodeAssignment::new(REGION, "node-a-extra", uuid::Uuid::from_u128(200)).unwrap();
     repo.admit(&similar_id, operator()).await.unwrap();
     assert!(!repo.get(NODE).await.unwrap().unwrap().alive);
     assert_eq!(repo.register(&node, &initial).await.unwrap(), 1);
@@ -139,7 +143,7 @@ async fn retry_after_takeover_returns_original_result() {
     assert_eq!(status.record.agent.unwrap().generation, 2);
     assert_eq!(status.inventory, Some(takeover.inventory));
 
-    let other = NodeAssignment::new(REGION, "node-a-extra").unwrap();
+    let other = NodeAssignment::new(REGION, "node-a-extra", uuid::Uuid::from_u128(200)).unwrap();
     repo.admit(&other, operator()).await.unwrap();
     assert_eq!(repo.register(&other, &request(0, 2)).await.unwrap(), 1);
 }
@@ -307,26 +311,6 @@ async fn registration_rejects_a_valid_snapshot_that_exceeds_the_command_budget()
     );
 }
 
-struct DenyList;
-
-impl PkiRevocation for DenyList {
-    fn revocation_ops(
-        &self,
-        assignment: &NodeAssignment,
-    ) -> Result<Vec<Op>, Box<dyn Error + Send + Sync>> {
-        Ok(vec![Op::Put {
-            key: format!(
-                "pki-denied/{}/{}",
-                assignment.region(),
-                assignment.node_id()
-            )
-            .into_bytes(),
-            value: vec![],
-            lease: None,
-        }])
-    }
-}
-
 struct UnavailablePki;
 
 impl PkiRevocation for UnavailablePki {
@@ -344,13 +328,16 @@ async fn deletion_retires_assignment_and_commits_credential_fence_atomically() {
     let initial = request(0, 1);
     repo.register(&node, &initial).await.unwrap();
     let before = store.range(b"", usize::MAX).await.unwrap();
+    let unavailable = RegistryRepo::new(store.clone(), REGION)
+        .unwrap()
+        .with_pki_revocation(Arc::new(UnavailablePki));
     assert!(matches!(
-        repo.delete(NODE, &UnavailablePki).await,
+        unavailable.delete(NODE, node.assignment_id()).await,
         Err(RegistryError::PkiRevocation(_))
     ));
     assert_eq!(store.range(b"", usize::MAX).await.unwrap(), before);
     let mut watch = store.watch(b"", before.1 + 1).await.unwrap();
-    repo.delete(NODE, &DenyList).await.unwrap();
+    repo.delete(NODE, node.assignment_id()).await.unwrap();
     let batch = committed_batch(&mut watch);
     assert_eq!(batch.events.len(), 6);
     for key in [NODE_KEY, ALIVE_KEY, INVENTORY_KEY] {
@@ -366,15 +353,31 @@ async fn deletion_retires_assignment_and_commits_credential_fence_atomically() {
         if key.starts_with(b"node-registrations/node-a/") && *mod_revision == batch.revision
     )));
     let fence = store
-        .get(b"pki-denied/region-a/node-a")
+        .get(format!("pki/node-revocations/{REGION}/{}", node.assignment_id()).as_bytes())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(fence.mod_revision, batch.revision);
     assert_eq!(fence.lease, None);
+    assert!(AssignmentRevocations::is_revoked(store.as_ref(), &node)
+        .await
+        .unwrap());
     assert!(repo.get(NODE).await.unwrap().is_none());
     assert!(repo.list().await.unwrap().is_empty());
-    assert!(repo.is_retired(&node).await.unwrap());
+    let retired = store
+        .get(format!("node-assignments-retired/{REGION}/{}", node.assignment_id()).as_bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retired.mod_revision, batch.revision);
+    assert_eq!(
+        serde_json::from_slice::<NodeAssignment>(&retired.value).unwrap(),
+        node
+    );
+    assert!(repo
+        .is_assignment_retired(node.assignment_id())
+        .await
+        .unwrap());
     assert!(matches!(
         repo.admit(&node, operator()).await,
         Err(RegistryError::Retired)
@@ -391,7 +394,10 @@ async fn deletion_retires_assignment_and_commits_credential_fence_atomically() {
         repo.publish_inventory(&node, 1, &initial.inventory).await,
         Err(RegistryError::Retired)
     ));
-    repo.delete(NODE, &UnavailablePki).await.unwrap();
+    unavailable
+        .delete(NODE, node.assignment_id())
+        .await
+        .unwrap();
     assert_eq!(
         store.range(b"", usize::MAX).await.unwrap().1,
         batch.revision
@@ -409,14 +415,14 @@ async fn registration_requires_a_canonical_assignment_in_the_registry_region() {
         "node-",
     ] {
         assert!(matches!(
-            NodeAssignment::new(REGION, bad),
+            NodeAssignment::new(REGION, bad, uuid::Uuid::from_u128(100)),
             Err(RegistryError::InvalidNodeId)
         ));
     }
     let repo = RegistryRepo::new(Arc::new(MemStore::new()), REGION).unwrap();
     let node = assignment();
     repo.admit(&node, operator()).await.unwrap();
-    let other_region = NodeAssignment::new("region-b", NODE).unwrap();
+    let other_region = NodeAssignment::new("region-b", NODE, uuid::Uuid::from_u128(100)).unwrap();
     assert!(matches!(
         repo.register(&other_region, &request(0, 1)).await,
         Err(RegistryError::WrongRegion)
@@ -429,4 +435,37 @@ async fn registration_requires_a_canonical_assignment_in_the_registry_region() {
         .record
         .agent
         .is_none());
+}
+
+#[tokio::test]
+async fn signed_assignment_retirement_fences_only_the_retired_uuid() {
+    let store = Arc::new(MemStore::new());
+    let repo = RegistryRepo::new(store.clone(), REGION).unwrap();
+    let old_id = uuid::Uuid::from_u128(1);
+    let new_id = uuid::Uuid::from_u128(2);
+    let old = NodeAssignment::new(REGION, NODE, old_id).unwrap();
+    let new = NodeAssignment::new(REGION, NODE, new_id).unwrap();
+    let initial = request(0, 1);
+    repo.admit(&old, operator()).await.unwrap();
+    assert_eq!(repo.register(&old, &initial).await.unwrap(), 1);
+    repo.delete(NODE, old_id).await.unwrap();
+    assert!(repo.is_assignment_retired(old_id).await.unwrap());
+    let other_region = RegistryRepo::new(store, "region-b").unwrap();
+    assert!(!other_region.is_assignment_retired(old_id).await.unwrap());
+    assert!(!repo.is_assignment_retired(new_id).await.unwrap());
+    repo.admit(&new, operator()).await.unwrap();
+    assert_eq!(repo.register(&new, &initial).await.unwrap(), 1);
+    assert!(matches!(
+        repo.register(&old, &initial).await,
+        Err(RegistryError::Retired)
+    ));
+    assert!(matches!(
+        repo.renew(&old, 1).await,
+        Err(RegistryError::Retired)
+    ));
+    assert!(matches!(
+        repo.publish_inventory(&old, 1, &initial.inventory).await,
+        Err(RegistryError::Retired)
+    ));
+    assert_eq!(repo.renew(&new, 1).await.unwrap(), 15);
 }

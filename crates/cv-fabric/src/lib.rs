@@ -124,6 +124,14 @@ pub fn valid_node_id(id: &str) -> bool {
         && id.bytes().any(|byte| !byte.is_ascii_digit())
 }
 
+/// Parses the canonical node DNS SAN from a fabric leaf. The caller verifies its TLS provenance.
+pub fn certificate_node_id<'a>(leaf: &'a CertificateDer<'_>) -> Option<&'a str> {
+    match certificate_identity(leaf)? {
+        (node_id, CredentialKind::Node) => Some(node_id),
+        _ => None,
+    }
+}
+
 fn certificate_identity<'a>(leaf: &'a CertificateDer<'_>) -> Option<(&'a str, CredentialKind)> {
     let (remaining, cert) = parse_x509_certificate(leaf.as_ref()).ok()?;
     if !remaining.is_empty() || cert.is_ca() {

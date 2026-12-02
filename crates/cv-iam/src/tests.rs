@@ -232,7 +232,7 @@ fn identifier_format_ci() {
         let (service, name) = role.name.split_once('.').unwrap();
         assert!(matches!(
             service,
-            "org" | "project" | "iam" | "compute" | "storage" | "kms" | "secrets"
+            "org" | "project" | "iam" | "compute" | "storage" | "kms" | "secrets" | "system"
         ));
         assert!(kebab(name), "{}", role.name);
     }
@@ -241,7 +241,15 @@ fn identifier_format_ci() {
         let (resource, verb) = name.split_once('.').unwrap();
         assert!(matches!(
             service,
-            "org" | "projects" | "iam" | "compute" | "storage" | "kms" | "secrets" | "operations"
+            "org"
+                | "projects"
+                | "iam"
+                | "compute"
+                | "storage"
+                | "kms"
+                | "secrets"
+                | "operations"
+                | "system"
         ));
         assert!(
             kebab(resource) && resource.ends_with('s') && kebab(verb),
@@ -290,6 +298,12 @@ fn predefined_roles_match_spec_table() {
                 value if value.starts_with("(the caller's own") => Condition::OwnCreation,
                 value if value.starts_with("(project operations)") => Condition::ProjectOperation,
                 value if value.starts_with("(only uploads") => Condition::OwnUpload,
+                value
+                    if value
+                        .starts_with("(commands targeting the authenticated agent's own node)") =>
+                {
+                    Condition::OwnNode
+                }
                 value if value.starts_with("(bound job)") => Condition::ImportJob,
                 value if value.starts_with("(bound target key)") => Condition::ImportKey,
                 _ => Condition::Any,
@@ -319,6 +333,7 @@ fn predefined_roles_match_spec_table() {
             .map(|name| match name.trim_matches('`') {
                 "org" => Org,
                 "Project" => Project,
+                "projects/cv-system" => SystemProject,
                 "service account" => ServiceAccount,
                 "VM" => Vm,
                 "disk" => Disk,

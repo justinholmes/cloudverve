@@ -32,6 +32,27 @@ pub fn oauth_authorization_server_metadata(issuer: &Url) -> Result<Value> {
     }))
 }
 
+/// Advertise the dedicated mTLS endpoint alongside the tenant token endpoint.
+pub fn advertise_mtls(metadata: &mut Value, alias: &Url) -> Result<()> {
+    if alias.scheme() != "https"
+        || alias.path() != "/v1/token"
+        || alias.query().is_some()
+        || alias.fragment().is_some()
+        || !alias.username().is_empty()
+        || alias.password().is_some()
+    {
+        return Err(Error::InvalidIssuer);
+    }
+    metadata["token_endpoint_auth_methods_supported"] = json!([
+        "client_secret_post",
+        "client_secret_basic",
+        "tls_client_auth"
+    ]);
+    metadata["tls_client_certificate_bound_access_tokens"] = json!(true);
+    metadata["mtls_endpoint_aliases"] = json!({"token_endpoint": alias.as_str()});
+    Ok(())
+}
+
 fn endpoint(issuer: &Url, resource: &str) -> Result<Url> {
     let path_prefix = issuer.path().trim_end_matches('/');
     if issuer.scheme() != "https"

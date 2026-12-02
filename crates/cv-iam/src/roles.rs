@@ -1,11 +1,12 @@
 use std::{collections::BTreeMap, sync::LazyLock};
 
-use crate::ResourceKind;
+use crate::{ResourceKind, ResourceName, SYSTEM_PROJECT_RESOURCE};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scope {
     Org,
     Project,
+    SystemProject,
     ServiceAccount,
     Vm,
     Disk,
@@ -17,9 +18,12 @@ pub enum Scope {
 }
 
 impl Scope {
-    pub(crate) fn matches(self, kind: ResourceKind, has_pair: bool) -> bool {
+    pub(crate) fn matches(self, scope: ResourceName<'_>, has_pair: bool) -> bool {
+        if self == Self::SystemProject {
+            return !has_pair && scope.as_str() == SYSTEM_PROJECT_RESOURCE;
+        }
         matches!(
-            (self, kind, has_pair),
+            (self, scope.kind(), has_pair),
             (Self::ImportPair, ResourceKind::Project, true)
                 | (Self::Org, ResourceKind::Org, false)
                 | (Self::Project, ResourceKind::Project, false)
@@ -42,6 +46,7 @@ pub(crate) enum Condition {
     ProjectOperation,
     OwnFirewallOperation,
     OwnUpload,
+    OwnNode,
     ImportJob,
     ImportKey,
 }
@@ -121,6 +126,33 @@ const DEFINITIONS: &[(&str, &[Scope], &[Rule])] = &[
             Grant("org:nodes.cordon"),
             Grant("org:nodes.drain"),
             Grant("org:nodes.delete"),
+        ],
+    ),
+    (
+        "system.node-agent",
+        &[Scope::SystemProject, Scope::Org],
+        &[
+            Grant("system:nodes.register"),
+            Grant("system:nodes.renew"),
+            Grant("system:nodes.publish-inventory"),
+            Grant("system:nodes.report-event"),
+            Allow("system:commands.authorize", OwnNode),
+        ],
+    ),
+    (
+        "system.control",
+        &[Scope::SystemProject, Scope::Org],
+        &[
+            Grant("system:commands.ping"),
+            Grant("system:commands.describe"),
+        ],
+    ),
+    (
+        "system.registry",
+        &[Scope::SystemProject, Scope::Org],
+        &[
+            Grant("system:registries.write"),
+            Grant("system:registries.manage-leases"),
         ],
     ),
     (

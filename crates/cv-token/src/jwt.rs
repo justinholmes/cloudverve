@@ -1,6 +1,9 @@
 use aws_lc_rs::signature::{UnparsedPublicKey, ED25519};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use cv_iam::{resource::valid_uuid, Member};
+use cv_iam::{
+    resource::{valid_id, valid_uuid},
+    Member, Principal, Provenance, ServiceResource,
+};
 use serde::{
     de::{self, DeserializeOwned, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer, Serialize,
@@ -16,6 +19,7 @@ use crate::{Error, Result, SigningKeyProvider, VerificationKey};
 const MAX_TOKEN_SIZE: usize = 8 * 1024;
 const DEFAULT_LIFETIME_SECONDS: i64 = 15 * 60;
 const MAX_LIFETIME_SECONDS: i64 = 60 * 60;
+pub const SERVICE_TOKEN_LIFETIME_SECONDS: u32 = 600;
 const SIGNING_ALGORITHM: &str = "EdDSA";
 
 /// The intended recipients of a JWT, encoded as a string or an array of strings.
@@ -42,6 +46,21 @@ impl Audience {
     }
 }
 
+/// RFC 8705 certificate confirmation.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CertificateConfirmation {
+    #[serde(rename = "x5t#S256")]
+    pub thumbprint: String,
+}
+
+pub fn certificate_thumbprint(leaf_der: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA256,
+        leaf_der,
+    ))
+}
+
 /// Claims for a cloudverve JWT with Unix timestamps in seconds.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Claims {
@@ -54,6 +73,10 @@ pub struct Claims {
     /// Upstream issuer authenticated by a federation flow and attested by this token's signer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cv_federated_issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cnf: Option<CertificateConfirmation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cv_node: Option<String>,
     pub aud: Audience,
     pub iat: i64,
     pub nbf: i64,
@@ -75,12 +98,45 @@ impl Claims {
             cv_uid: None,
             cv_epoch: None,
             cv_federated_issuer: None,
+            cnf: None,
+            cv_node: None,
             aud: Audience::Single(audience.into()),
             iat: now,
             nbf: now,
             exp: now + DEFAULT_LIFETIME_SECONDS,
             jti: Uuid::new_v4().to_string(),
         }
+    }
+
+    /// Build access claims for an authenticated system client and its TLS leaf.
+    pub fn certificate_bound(
+        issuer: &str,
+        principal: &Principal,
+        resource: ServiceResource,
+        node_id: &str,
+        leaf_der: &[u8],
+    ) -> Result<Self> {
+        let Member::ServiceAccount {
+            account,
+            uid: Some(uid),
+        } = principal.member()
+        else {
+            return Err(Error::InvalidClaims);
+        };
+        if !principal.member().is_system_account() || *principal.provenance() != Provenance::Native
+        {
+            return Err(Error::InvalidClaims);
+        }
+        let mut claims = Self::new(issuer, format!("sa:{account}"), resource.audience());
+        claims.cv_uid = Some(uid.clone());
+        claims.cv_epoch = Some(principal.credential_epoch());
+        claims.cv_node = Some(node_id.into());
+        claims.cnf = Some(CertificateConfirmation {
+            thumbprint: certificate_thumbprint(leaf_der),
+        });
+        claims.exp = claims.iat + i64::from(SERVICE_TOKEN_LIFETIME_SECONDS);
+        claims.validate(TokenType::Access)?;
+        Ok(claims)
     }
 
     /// The authenticated individual identified by an access token.
@@ -117,6 +173,38 @@ impl Claims {
             || self.jti.is_empty()
             || self.exp <= self.iat.max(self.nbf)
             || self.exp.saturating_sub(self.iat) > MAX_LIFETIME_SECONDS
+        {
+            return Err(Error::InvalidClaims);
+        }
+        let system = self
+            .access_member()
+            .is_some_and(|member| member.is_system_account());
+        if system || self.cnf.is_some() || self.cv_node.is_some() {
+            if !(system
+                && token_type == TokenType::Access
+                && matches!(&self.aud, Audience::Single(aud) if ServiceResource::is_internal_audience(aud))
+                && self.cv_federated_issuer.is_none()
+                && self.exp.saturating_sub(self.iat) <= i64::from(SERVICE_TOKEN_LIFETIME_SECONDS)
+                && self.cv_node.as_ref().is_some_and(|node| {
+                    valid_id(node)
+                        && node != "cloudverve-fabric"
+                        && !node.bytes().all(|byte| byte.is_ascii_digit())
+                })
+                && self.cnf.as_ref().is_some_and(|cnf| {
+                    URL_SAFE_NO_PAD
+                        .decode(&cnf.thumbprint)
+                        .is_ok_and(|digest| digest.len() == 32)
+                }))
+            {
+                return Err(Error::InvalidClaims);
+            }
+        } else if token_type == TokenType::Access
+            && match &self.aud {
+                Audience::Single(aud) => ServiceResource::is_internal_audience(aud),
+                Audience::Multiple(auds) => auds
+                    .iter()
+                    .any(|aud| ServiceResource::is_internal_audience(aud)),
+            }
         {
             return Err(Error::InvalidClaims);
         }
@@ -214,9 +302,14 @@ pub fn verify(
         .verify(input.as_bytes(), &decode_segment(signature)?)
         .map_err(|_| Error::InvalidSignature)?;
 
-    let claims: Claims =
+    let payload: Value =
         decode_object(&decode_segment(payload)?).map_err(|_| Error::InvalidClaims)?;
+    let has_federated_issuer = payload.get("cv_federated_issuer").is_some();
+    let claims: Claims = serde_json::from_value(payload).map_err(|_| Error::InvalidClaims)?;
     claims.validate(expected.token_type)?;
+    if has_federated_issuer && claims.cnf.is_some() {
+        return Err(Error::InvalidClaims);
+    }
     if claims.iss != expected.issuer {
         return Err(Error::IssuerMismatch);
     }
@@ -231,6 +324,36 @@ pub fn verify(
     }
     if now + leeway < i128::from(claims.iat.max(claims.nbf)) {
         return Err(Error::NotYetValid);
+    }
+    Ok(claims)
+}
+
+/// Verify a service access token against the exact resource and authenticated leaf.
+pub fn verify_certificate_bound(
+    keys: &[VerificationKey],
+    token: &str,
+    issuer: &str,
+    resource: ServiceResource,
+    node_id: &str,
+    leaf_der: &[u8],
+) -> Result<Claims> {
+    let claims = verify(
+        keys,
+        token,
+        &Expectations {
+            issuer,
+            audience: resource.audience(),
+            token_type: TokenType::Access,
+            leeway: Duration::from_secs(60),
+        },
+    )?;
+    if claims.cv_node.as_deref() != Some(node_id)
+        || claims
+            .cnf
+            .as_ref()
+            .is_none_or(|cnf| cnf.thumbprint != certificate_thumbprint(leaf_der))
+    {
+        return Err(Error::InvalidClaims);
     }
     Ok(claims)
 }
@@ -647,6 +770,72 @@ mod tests {
             let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&invalid_claims).unwrap());
             let invalid = sign_segments(&provider.0, header, &payload);
             assert!(verify(&keys, &invalid, &expected).is_err(), "{case}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod service_claim_tests {
+    use super::*;
+
+    #[test]
+    fn service_claims_require_a_single_internal_audience_and_bounded_lifetime() {
+        let uid = "446e656b-31df-4eb8-9ccf-f33ea3f51d85";
+        let principal = Principal::new(
+            Member::ServiceAccount {
+                account: "cv-system/controller".into(),
+                uid: Some(uid.into()),
+            },
+            vec![],
+            Provenance::Native,
+        )
+        .unwrap()
+        .with_credential_epoch(4);
+        let claims = Claims::certificate_bound(
+            "https://issuer.example.internal",
+            &principal,
+            ServiceResource::NodeAgent,
+            "control-one",
+            b"abc",
+        )
+        .unwrap();
+        let wire = serde_json::to_value(&claims).unwrap();
+        assert_eq!(wire["aud"], "cv:node-agent");
+        assert_eq!(wire["cv_node"], "control-one");
+        assert_eq!(wire["cv_uid"], uid);
+        assert_eq!(wire["cv_epoch"], 4);
+        assert_eq!(
+            wire["cnf"]["x5t#S256"],
+            "ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0"
+        );
+        assert!(wire.get("cv_federated_issuer").is_none());
+        for invalid in [
+            Claims {
+                aud: Audience::Multiple(vec!["cv:node-agent".into()]),
+                ..claims.clone()
+            },
+            Claims {
+                aud: Audience::Multiple(vec!["cv:node-agent".into(), "cv:meta".into()]),
+                ..claims.clone()
+            },
+            Claims {
+                aud: Audience::Single("tenant-api".into()),
+                ..claims.clone()
+            },
+            Claims {
+                exp: claims.iat + 601,
+                ..claims.clone()
+            },
+            Claims {
+                cnf: None,
+                ..claims.clone()
+            },
+            Claims {
+                cv_federated_issuer: Some("https://upstream.example.internal".into()),
+                ..claims
+            },
+        ] {
+            assert!(invalid.validate(TokenType::Access).is_err());
         }
     }
 }

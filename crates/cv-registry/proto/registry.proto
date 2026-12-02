@@ -40,5 +40,6 @@ message Event {
 message CommandCheck {
   string caller_node_id = 1;
   uint64 target_generation = 2;
+  optional string caller_assignment_id = 3;
 }
 message CommandTarget { repeated string roles = 1; }

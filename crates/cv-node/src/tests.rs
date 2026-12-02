@@ -79,8 +79,22 @@ impl Ca {
     }
 
     fn credential(&self, node: &str, kind: cv_fabric::CredentialKind) -> Arc<SingleCertAndKey> {
+        self.credential_for_assignment(node, kind, None)
+    }
+
+    fn credential_for_assignment(
+        &self,
+        node: &str,
+        kind: cv_fabric::CredentialKind,
+        assignment_id: Option<Uuid>,
+    ) -> Arc<SingleCertAndKey> {
         let mut params = CertificateParams::new(vec![node.into(), kind.san().into()]).unwrap();
         params.distinguished_name.push(DnType::CommonName, node);
+        if let Some(id) = assignment_id {
+            params
+                .distinguished_name
+                .push(DnType::CustomDnType(vec![2, 5, 4, 5]), id.to_string());
+        }
         params.extended_key_usages = vec![
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
@@ -255,7 +269,7 @@ impl RunningAgent {
 }
 
 fn assignment(node: &str) -> NodeAssignment {
-    NodeAssignment::new(REGION, node).unwrap()
+    NodeAssignment::legacy(REGION, node).unwrap()
 }
 
 fn inventory_bytes() -> Vec<u8> {
@@ -328,7 +342,7 @@ async fn registry_binds_sender_recipient_and_retirement_to_the_tls_peer() {
         .unwrap();
     fixture
         .repo
-        .delete(NODE, &AssignmentRevocations)
+        .delete(NODE, assignment(NODE).assignment_id())
         .await
         .unwrap();
     assert!(
@@ -601,14 +615,40 @@ async fn command_authority_and_role_are_checked_on_an_open_stream() {
         Code::PermissionDenied
     );
 
+    let mut operator = fixture.repo.record(CONTROL).await.unwrap().operator;
+    operator.roles = vec![Role::Control];
     fixture
         .repo
-        .set_roles(CONTROL, vec![Role::Control])
+        .delete(CONTROL, assignment(CONTROL).assignment_id())
         .await
         .unwrap();
+    let replacement = Uuid::new_v4();
     fixture
         .repo
-        .delete(NODE, &AssignmentRevocations)
+        .admit(
+            &NodeAssignment::new(REGION, CONTROL, replacement).unwrap(),
+            operator,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        client.ping(ping()).await.unwrap_err().code(),
+        Code::PermissionDenied
+    );
+    let tls = ClientTls::new(
+        fixture.ca.roots(),
+        command_ca.credential_for_assignment(
+            CONTROL,
+            cv_fabric::CredentialKind::Command,
+            Some(replacement),
+        ),
+        vec![b"h2".to_vec()],
+    );
+    let mut client = NodeClient::new(fabric.channel(tls, NODE));
+    client.ping(ping()).await.unwrap();
+    fixture
+        .repo
+        .delete(NODE, assignment(NODE).assignment_id())
         .await
         .unwrap();
     assert_eq!(

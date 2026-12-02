@@ -20,14 +20,21 @@ mod credentials;
 mod epoch;
 use epoch::IamEpoch;
 mod resources;
+mod system;
 pub use credentials::{AccessKeyMetadata, PreparedAccessKey};
 pub use epoch::IamEpochRetries;
 pub use resources::{
     disk_record_key, BucketNamespace, BucketOwnership, UploadAction, UploadRecord,
 };
+pub use system::{
+    system_bootstrap_applied, ComponentKind, InstanceIdentity, InstanceRegistration, InstanceSpec,
+    ServiceResource, SystemBootstrap, SystemControlSeed, TrustIdentity,
+};
 #[cfg(test)]
 mod tests;
 
+pub const SYSTEM_PROJECT: &str = "cv-system";
+pub const SYSTEM_PROJECT_RESOURCE: &str = "projects/cv-system";
 pub const ORGANIZATION_ROOT: &str = "org";
 pub const ORGANIZATION_ADMIN: &str = "org.admin";
 pub const PROJECT_CREATOR: &str = "org.project-creator";
@@ -254,6 +261,9 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         epoch: IamEpoch,
     ) -> Result<IamMutation<Project>> {
         check_project_id(id)?;
+        if id == SYSTEM_PROJECT {
+            return Err(project_reserved(id));
+        }
         let key = project_key(id);
         let project = Project {
             id: id.into(),
@@ -270,8 +280,9 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
                 }],
                 etag: String::new(),
             };
-            policy.validate().map_err(invalid_argument)?;
-            ops.push(put(policy_key(&format!("projects/{id}")), &policy)?);
+            let target = ResourceName::parse(&project.name).map_err(invalid_argument)?;
+            policy.validate_at(target).map_err(invalid_argument)?;
+            ops.push(put(policy_key(&project.name), &policy)?);
         }
         epoch.fence_mutation(IamMutation {
             compares: vec![Compare::Missing(key), Compare::Missing(tombstone_key(id))],
@@ -284,7 +295,8 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
     pub async fn project_id_reserved(&self, id: &str) -> Result<bool> {
         check_project_id(id)?;
         // Check the live marker first so a concurrent deletion is observed by either read.
-        Ok(self.store.get(&project_key(id)).await?.is_some()
+        Ok(id == SYSTEM_PROJECT
+            || self.store.get(&project_key(id)).await?.is_some()
             || self.store.get(&tombstone_key(id)).await?.is_some())
     }
 
@@ -332,6 +344,11 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
 
     pub async fn plan_delete_project(&self, id: &str) -> Result<IamMutation<()>> {
         check_project_id(id)?;
+        if id == SYSTEM_PROJECT {
+            return Err(IamError::FailedPrecondition(
+                "system project is reserved".into(),
+            ));
+        }
         let epoch = self.iam_epoch().await?;
         let key = project_key(id);
         self.protect_root_admins(|member| {
@@ -414,7 +431,9 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         policy: &Policy,
         removes: impl Fn(&Member) -> bool,
     ) -> Result<()> {
-        for member in organization_admins(policy).filter(|member| !removes(member)) {
+        for member in organization_admins(policy)
+            .filter(|member| !member.is_system_account() && !removes(member))
+        {
             let Member::ServiceAccount {
                 account: id,
                 uid: Some(uid),
@@ -493,22 +512,20 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         };
         let mut accounts = self.policy_accounts(&policy).await?;
 
-        for member in policy
-            .bindings
-            .iter_mut()
-            .flat_map(|binding| &mut binding.members)
-        {
-            if let Member::ServiceAccount {
-                account: account_id,
-                uid,
-            } = member
-            {
-                let account = accounts[account_id.as_str()]
-                    .as_ref()
-                    .map(|record| &record.account)
-                    .filter(|account| uid.as_ref().is_none_or(|uid| *uid == account.uid))
-                    .ok_or_else(|| invalid_argument("invalid member"))?;
-                *uid = Some(account.uid.clone());
+        for binding in &mut policy.bindings {
+            let system_role = binding.role.starts_with("system.");
+            for member in &mut binding.members {
+                if let Member::ServiceAccount { account: id, uid } = member {
+                    let account = accounts[id.as_str()]
+                        .as_ref()
+                        .map(|record| &record.account)
+                        .filter(|account| {
+                            uid.as_ref().is_none_or(|uid| *uid == account.uid)
+                                && (!system_role || !account.disabled)
+                        })
+                        .ok_or_else(|| invalid_argument("invalid member"))?;
+                    *uid = Some(account.uid.clone());
+                }
             }
         }
         for pair in policy

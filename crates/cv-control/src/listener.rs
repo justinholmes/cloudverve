@@ -1,8 +1,12 @@
 use std::{future::Future, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
-use axum::{serve::Listener, Router};
+use axum::{
+    extract::connect_info::Connected,
+    serve::{IncomingStream, Listener},
+    Router,
+};
 use cv_tls::{load_cert_resolver, server_config, ClientAuth};
-use rustls::ServerConfig;
+use rustls::{pki_types::CertificateDer, ServerConfig};
 use serde::{Deserialize, Serialize};
 use tokio::{net::TcpListener, task::JoinSet, time::timeout};
 use tokio_rustls::{server::TlsStream, TlsAcceptor};
@@ -62,6 +66,16 @@ impl BoundListener {
         }
     }
 
+    pub(crate) async fn bind_mtls(
+        address: SocketAddr,
+        config: Arc<ServerConfig>,
+    ) -> io::Result<Self> {
+        Ok(Self::Tls(TlsListener::new(
+            TcpListener::bind(address).await?,
+            config,
+        )))
+    }
+
     pub async fn serve(
         self,
         app: Router,
@@ -69,7 +83,7 @@ impl BoundListener {
     ) -> io::Result<()> {
         match self {
             Self::Tcp(listener) => serve(listener, app, shutdown).await,
-            Self::Tls(listener) => serve(listener, app, shutdown).await,
+            Self::Tls(listener) => serve_tls(listener, app, shutdown).await,
             #[cfg(unix)]
             Self::Unix(listener) => serve(listener, app, shutdown).await,
         }
@@ -88,9 +102,48 @@ where
         .await
 }
 
+#[derive(Clone)]
+pub(crate) struct TlsPeer(pub(crate) Option<CertificateDer<'static>>);
+
+impl<L: Listener> Connected<IncomingStream<'_, TlsListener<L>>> for TlsPeer
+where
+    L::Addr: Send + 'static,
+{
+    fn connect_info(stream: IncomingStream<'_, TlsListener<L>>) -> Self {
+        Self(peer_leaf(stream.io().get_ref().1))
+    }
+}
+
+pub(crate) fn peer_leaf(connection: &rustls::ServerConnection) -> Option<CertificateDer<'static>> {
+    connection.peer_certificates()?.first().cloned()
+}
+
+pub(crate) async fn serve_tls<L, F>(
+    listener: TlsListener<L>,
+    app: Router,
+    shutdown: F,
+) -> io::Result<()>
+where
+    L: Listener,
+    L::Addr: std::fmt::Debug + Send + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
+    tracing::info!(address = ?listener.local_addr()?, "Control API listening");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<TlsPeer>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+}
+
 fn tls_config(files: &TlsFiles) -> io::Result<Arc<ServerConfig>> {
+    server_tls(files, ClientAuth::None)
+}
+
+pub(crate) fn server_tls(files: &TlsFiles, auth: ClientAuth) -> io::Result<Arc<ServerConfig>> {
     let resolver = load_cert_resolver(&files.cert, &files.key)?;
-    let mut config = server_config(resolver, ClientAuth::None).map_err(io::Error::other)?;
+    let mut config = server_config(resolver, auth).map_err(io::Error::other)?;
     Arc::make_mut(&mut config).alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(config)
 }
@@ -104,7 +157,7 @@ pub struct TlsListener<L: Listener = TcpListener> {
 }
 
 impl<L: Listener> TlsListener<L> {
-    fn new(inner: L, config: Arc<ServerConfig>) -> Self {
+    pub(crate) fn new(inner: L, config: Arc<ServerConfig>) -> Self {
         Self {
             inner,
             acceptor: TlsAcceptor::from(config),

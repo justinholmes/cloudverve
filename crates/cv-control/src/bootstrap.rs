@@ -3,10 +3,13 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::Path,
+    sync::Arc,
+    time::Duration,
 };
 
-use cv_iam::{IamEpochRetries, IamError, IamMutation, IamRepo};
-use cv_meta::{Compare, LeaseId, MetaError, MetaStore, Op, Revision};
+use cv_control::service_tokens::ServiceTokens;
+use cv_iam::{system_bootstrap_applied, IamEpochRetries, IamError, IamMutation, IamRepo};
+use cv_meta::{Compare, LeaseId, MetaError, MetaStore, Op, RaftStore, Revision};
 
 use crate::{ADMIN_ACCOUNT, ADMIN_PROJECT};
 
@@ -16,6 +19,36 @@ const LOCK_TTL_SECS: u32 = 120;
 pub enum Destination<'a> {
     File(&'a Path),
     Writer(&'a mut dyn Write),
+}
+
+pub async fn init_system(
+    store: Arc<dyn MetaStore>,
+    raft: Option<&RaftStore>,
+    service: Option<&ServiceTokens>,
+) -> Result<(), IamError> {
+    let repo = IamRepo::from_shared(store);
+    let bootstrap = service.map(ServiceTokens::bootstrap_settings);
+    loop {
+        if let Some(raft) = raft {
+            if system_bootstrap_applied(bootstrap, |key| raft.applied_entry(key))? {
+                return Ok(());
+            }
+            if !raft.is_local_leader() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        }
+        let result = match service {
+            Some(service) => service.bootstrap().await,
+            None => repo.reserve_system_project().await,
+        };
+        match result {
+            Err(IamError::Aborted(_) | IamError::Unavailable) if raft.is_some() => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            result => return result,
+        }
+    }
 }
 
 pub async fn init_admin(

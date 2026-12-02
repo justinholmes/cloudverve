@@ -1,8 +1,8 @@
 mod auth;
 mod bootstrap;
 mod config;
-mod listener;
 mod nodes;
+mod system_management;
 mod tokens;
 
 #[cfg(test)]
@@ -22,16 +22,20 @@ use cv_api::{
     iam_routes::{self, ProjectCreates},
     ApiError, ApiState, Sweeper,
 };
+use cv_control::{
+    listener::BoundListener,
+    service_tokens::{ServiceIdentitySettings, ServiceTokens},
+};
 use cv_iam::IamRepo;
 use cv_meta::{MemStore, MetaStore, RaftStore};
+use cv_registry::RegistryRepo;
 use cv_secrets::Secrets;
 use cv_token::FileKeyProvider;
 use tokio::time::{interval, timeout, MissedTickBehavior};
 
 use auth::IamAuth;
-use bootstrap::{init_admin, Destination};
+use bootstrap::{init_admin, init_system, Destination};
 use config::{Config, KmsBackend, SecretsSettings};
-use listener::BoundListener;
 use nodes::{FabricRegistry, RegionalRegistry};
 use tokens::Tokens;
 
@@ -66,55 +70,126 @@ async fn main() -> Result<(), Box<dyn Error>> {
     tracing_subscriber::fmt().with_writer(io::stderr).init();
     let args = Args::parse();
     let config = Config::load(args.config.as_deref())?;
-    let tokens = Arc::new(Tokens::new(
+    let service_region = config
+        .service_identity
+        .as_ref()
+        .map(|settings| settings.registry_region.clone());
+    if let (Some(registry), Some(region)) = (&config.registry, &service_region) {
+        if registry.region != *region {
+            return Err("registry.region and service_identity.registry_region must match".into());
+        }
+    }
+    let mut tokens = Tokens::new(
         config.issuer,
         config.audience,
         config.token_ttl_secs,
         Arc::new(FileKeyProvider::open(&config.signing_key_dir)?),
-    )?);
+    )?;
     let kms = config.kms.map(|kms| kms.connect()).transpose()?;
-    let listener = BoundListener::bind(config.listen, config.tls).await?;
-    if let Some(raft) = config.meta {
-        let raft = Arc::new(RaftStore::start(raft).await?);
-        let result = serve(
-            listener,
-            raft.clone(),
-            tokens,
-            kms,
-            config.secrets,
-            config.registry,
-            &args,
-        )
-        .await;
-        if let Some(raft) = Arc::into_inner(raft) {
-            let shutdown = raft.shutdown().await;
-            result?;
-            shutdown?;
-        } else {
-            result?;
+    let http = BoundListener::bind(config.listen, config.tls).await?;
+    let raft = match config.meta {
+        Some(config) => Some(Arc::new(RaftStore::start(config).await?)),
+        None => None,
+    };
+    let (store, local): (Arc<dyn MetaStore>, Arc<dyn MetaStore>) = match &raft {
+        Some(raft) => (raft.clone(), Arc::new(raft.leader_local())),
+        None => {
+            let memory = Arc::new(MemStore::new());
+            (memory.clone(), memory)
         }
-    } else {
+    };
+    let result = async {
+        let service =
+            prepare_service(config.service_identity, &mut tokens, local, raft.as_deref()).await?;
+        let fabric = match config.registry {
+            Some(settings) => Some(FabricRegistry::bind(settings, store.clone()).await?),
+            None => None,
+        };
+        let registry = match (&fabric, service_region) {
+            (Some(fabric), _) => Some(fabric.repo.clone()),
+            (None, Some(region)) => Some(Arc::new(RegistryRepo::new(store.clone(), region)?)),
+            (None, None) => None,
+        };
         serve(
-            listener,
-            Arc::new(MemStore::new()),
-            tokens,
+            Endpoints {
+                http,
+                fabric,
+                service,
+            },
+            store,
+            Arc::new(tokens),
             kms,
             config.secrets,
-            config.registry,
+            registry,
             &args,
         )
-        .await?;
+        .await
+    }
+    .await;
+    if let Some(raft) = raft.and_then(Arc::into_inner) {
+        let shutdown = raft.shutdown().await;
+        result?;
+        shutdown?;
+    } else {
+        result?;
     }
     Ok(())
 }
 
-async fn serve(
+struct Endpoints {
+    http: BoundListener,
+    fabric: Option<FabricRegistry>,
+    service: Option<ServiceEndpoint>,
+}
+
+struct ServiceEndpoint {
+    tokens: Arc<ServiceTokens>,
     listener: BoundListener,
+}
+
+async fn prepare_service(
+    settings: Option<ServiceIdentitySettings>,
+    tokens: &mut Tokens,
+    local: Arc<dyn MetaStore>,
+    raft: Option<&RaftStore>,
+) -> Result<Option<ServiceEndpoint>, Box<dyn Error>> {
+    let service = settings
+        .map(|settings| {
+            let regional_stores = [(settings.registry_region.clone(), local.clone())].into();
+            ServiceTokens::new(
+                settings,
+                tokens.issuer.clone(),
+                tokens.signing_keys(),
+                local.clone(),
+                regional_stores,
+            )
+        })
+        .transpose()?;
+    init_system(local, raft, service.as_ref()).await?;
+    if let Some(service) = service {
+        tokens.advertise_mtls(service.endpoint())?;
+        let listener = service.bind().await?;
+        return Ok(Some(ServiceEndpoint {
+            tokens: Arc::new(service),
+            listener,
+        }));
+    }
+    Ok(None)
+}
+
+async fn shutdown() {
+    if let Err(error) = tokio::signal::ctrl_c().await {
+        tracing::error!(%error, "Could not listen for shutdown");
+    }
+}
+
+async fn serve(
+    endpoints: Endpoints,
     store: Arc<dyn MetaStore>,
     tokens: Arc<Tokens>,
     kms: Option<KmsBackend>,
     secrets: Option<SecretsSettings>,
-    registry: Option<nodes::Settings>,
+    registry: Option<RegionalRegistry>,
     args: &Args,
 ) -> Result<(), Box<dyn Error>> {
     let repo = Arc::new(IamRepo::from_shared(store.clone()));
@@ -148,28 +223,32 @@ async fn serve(
         )
         .await?;
     }
-    let fabric = match registry {
-        Some(settings) => Some(FabricRegistry::bind(settings, store.clone()).await?),
-        None => None,
-    };
-    let regional = fabric.as_ref().map(|fabric| fabric.repo.clone());
-    let kms_worker = kms
-        .clone()
-        .map(|worker| tokio::spawn(async move { worker.run_worker().await }));
+    let Endpoints {
+        http,
+        fabric,
+        service,
+    } = endpoints;
     let app = app(
         store.clone(),
         repo.clone(),
         tokens,
-        kms,
+        kms.clone(),
         secrets.clone(),
-        regional,
+        registry,
+        service.is_some(),
     );
+    let kms_worker = kms.map(|worker| tokio::spawn(async move { worker.run_worker().await }));
     let maintenance = tokio::spawn(run_maintenance(store, repo, secrets));
-    let http = listener.serve(app, async {
-        if let Err(error) = tokio::signal::ctrl_c().await {
-            tracing::error!(%error, "Could not listen for shutdown");
+    let http = async {
+        match service {
+            Some(service) => tokio::try_join!(
+                http.serve(app, shutdown()),
+                service.listener.serve(service.tokens.router(), shutdown()),
+            )
+            .map(|_| ()),
+            None => http.serve(app, shutdown()).await,
         }
-    });
+    };
     let result: Result<(), Box<dyn Error>> = if let Some(fabric) = fabric {
         tokio::select! {
             result = http => result.map_err(Into::into),
@@ -195,14 +274,23 @@ fn app(
     kms: Option<cv_kms::Kms>,
     secrets: Option<Secrets>,
     registry: Option<RegionalRegistry>,
+    system_management: bool,
 ) -> Router {
     let auth = Arc::new(IamAuth {
         repo: repo.clone(),
         tokens,
     });
     let mut routes = cv_api::router(ApiState::new(store.clone(), auth.clone(), auth.clone()))
-        .merge(iam_routes::router(store, repo, auth.clone(), auth.clone()))
+        .merge(iam_routes::router(
+            store.clone(),
+            repo,
+            auth.clone(),
+            auth.clone(),
+        ))
         .merge(tokens::router(auth.clone()));
+    if system_management {
+        routes = routes.merge(system_management::router(auth.clone()));
+    }
     if let Some(kms) = kms {
         routes = routes.merge(cv_kms::routes::router(kms, auth.clone()));
     }

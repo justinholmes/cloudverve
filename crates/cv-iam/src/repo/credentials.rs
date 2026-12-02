@@ -175,6 +175,11 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         epoch: IamEpoch,
     ) -> Result<IamMutation<(String, String)>> {
         let account_id = canonical_account_id(account_id)?;
+        if account_id.starts_with("cv-system/") {
+            return Err(IamError::PermissionDenied(
+                "system account keys are forbidden".into(),
+            ));
+        }
         let (mut account, revision) = self
             .find_account(account_id)
             .await?
@@ -336,7 +341,13 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         .await?;
 
         let entry = entry
-            .filter(|_| matches && candidate.is_some() && valid_id && !record.disabled)
+            .filter(|_| {
+                matches
+                    && candidate.is_some()
+                    && valid_id
+                    && !record.disabled
+                    && !record.account_id.starts_with("cv-system/")
+            })
             .ok_or(IamError::Unauthenticated)?;
         let (account, _) = self
             .find_account(&record.account_id)
@@ -655,7 +666,7 @@ pub(super) fn access_key(id: &str) -> Vec<u8> {
     format!("/iam/access-keys/{id}").into_bytes()
 }
 
-fn valid_key_id(id: &str) -> bool {
+pub(super) fn valid_key_id(id: &str) -> bool {
     id.strip_prefix("cvk").is_some_and(|encoded| {
         encoded.len() == 20
             && encoded
