@@ -7,6 +7,7 @@
 | 0003 | [Resource, identity and permission naming](0003-naming.md) | Accepted | [M2](0001-v1-architecture.md#15-delivery-milestones) |
 | 0004 | [Node agent and fabric](0004-node-agent-and-fabric.md) | Draft | M4 |
 | 0005 | [Tenant networking](0005-tenant-networking.md) | Accepted | [M5](0001-v1-architecture.md#15-delivery-milestones) |
+| 0006 | [Block storage](0006-block-storage.md) | Accepted | M6 |
 
 ## Lifecycle
 

@@ -23,6 +23,7 @@ Match resource names against the complete templates below. Interpret `org`, `ope
 | Service-account key | `projects/{project}/service-accounts/{name}/keys/{key-id}` |
 | Virtual machine | `projects/{project}/zones/{zone}/vms/{vm}` |
 | Disk | `projects/{project}/zones/{zone}/disks/{disk}` |
+| Disk snapshot | `projects/{project}/zones/{zone}/disks/{disk}/snapshots/{snapshot}` |
 | Network | `projects/{project}/networks/{network}` |
 | Firewall rule | `projects/{project}/firewalls/{firewall}` |
 | Bucket | `projects/{project}/buckets/{bucket}` |
@@ -74,6 +75,8 @@ The node permission registry contains `org:nodes.get`, `org:nodes.list`, `org:no
 
 The tenant networking permission registry contains `compute:networks.{create,delete,get,list,update,use}` and `compute:firewalls.{create,delete,get,list,update}`. M5 adds canonical `Network` and `Firewall` resource kinds to `cv-iam`. Evaluate create and list at the project, and get, update, delete and network use at the named resource using inherited project grants. [Tenant networking IAM](0005-tenant-networking.md#iam)
 
+The disk permission registry contains `compute:disks.{create,delete,get,list,update,use,create-snapshot,delete-snapshot,get-snapshot,list-snapshots,use-snapshot}`. Evaluate disk creation and listing only at the project, disk instance actions at the named disk, and snapshot actions only at the parent disk. A clone checks `compute:disks.use-snapshot` at the source snapshot's parent disk and `compute:disks.create` at the destination project. M6 adds the disk snapshot template to `cv-iam::ResourceName`, registers these permissions with their verb-specific targets and updates the `cv-iam` role fixture to match the table below. [Block storage IAM](0006-block-storage.md#iam)
+
 ## Roles
 
 A role is written `{service}.{name}`, with the name in kebab case. Permission service `projects` uses role prefix `project`. v1 offers only the predefined roles below.
@@ -101,9 +104,12 @@ Each row specifies the complete permission set. Braces expand to one permission 
 | `iam.sa-user` | Project, service account | `iam:service-accounts.act-as` |
 | `iam.sa-key-admin` | Project, service account | `iam:service-account-keys.{create,delete,disable,enable,get,list}` |
 | `iam.sa-token-creator` | Project, service account | `iam:service-accounts.{mint-access-token,mint-id-token,sign-blob,sign-jwt}` |
-| `compute.admin` | Project, VM, disk | `compute.vm-admin`, `compute:firewalls.{create,delete,get,list,update}`, `compute:networks.{create,delete,update}`, `compute:vms.set-policy` |
+| `compute.admin` | Project, VM, disk | `compute.vm-admin`, `compute.disk-admin`, `compute:firewalls.{create,delete,get,list,update}`, `compute:networks.{create,delete,update}`, `compute:vms.set-policy` |
 | `compute.vm-admin` | Project, VM | `compute:disks.{create,delete,get,list,update,use}`, `compute:networks.{get,list,use}`, `compute:vms.{create,delete,get,get-policy,list,reset,serial,start,stop,update}`, `compute:zones.{get,list}` |
-| `compute.viewer` | Project, VM, disk | `compute:disks.{get,list}`, `compute:firewalls.{get,list}`, `compute:networks.{get,list}`, `compute:vms.{get,list}`, `compute:zones.{get,list}` |
+| `compute.viewer` | Project, VM, disk | `compute.disk-viewer`, `compute:firewalls.{get,list}`, `compute:networks.{get,list}`, `compute:vms.{get,list}`, `compute:zones.{get,list}` |
+| `compute.disk-admin` | Project, disk | `compute.disk-viewer`, `compute.disk-user`, `compute:disks.{create,delete,update,create-snapshot,delete-snapshot,use-snapshot}` |
+| `compute.disk-viewer` | Project, disk | `compute:disks.{get,list,get-snapshot,list-snapshots}` |
+| `compute.disk-user` | Project, disk | `compute:disks.use` |
 | `compute.tunnel-user` | Project, VM | `compute:vms.tunnel` |
 | `compute.network-admin` | Project | `compute:networks.{create,delete,get,list,update,use}`, `compute:firewalls.{create,delete,get,list,update}`, `operations:operations.get` (the caller's own firewall mutation operations in the bound project) |
 | `compute.network-viewer` | Project | `compute:networks.{get,list}`, `compute:firewalls.{get,list}` |
@@ -133,6 +139,8 @@ Require permission to set the policy being changed. Granting authority to impers
 
 Delegating a networking role requires `iam:policies.set` at the project and authority covering each delegated grant, including its scope and conditions. Account for grants reachable through assumable accounts when checking whether delegation expands the caller's authority.
 
+A disk policy write requires `iam:policies.set` at the disk's project. Reject any disk or project policy change that lets the caller combine source `compute:disks.use-snapshot` and destination `compute:disks.create` beyond the caller's effective authority, directly or through groups, selectors or assumable accounts. Evaluate both sides with the policy revisions used to condition the write.
+
 Only `org.admin` may delegate `org.admin`. Appointing or removing an organization admin requires `org:policies.set` at `org`, which `org.admin` holds; this is the only check for root policy writes, and the `iam:service-accounts.set-policy` delegation rule above applies to project and service-account policies, not to the root policy. Promoting a service account into any root binding atomically revokes all of its existing keys and increments its credential epoch, so every key and token issued before promotion stops working; new keys for it can then be created only with root permissions. When the appointee is a service account, the root policy write also binds that account as root-bound, so later key, impersonation and lifecycle operations on it require root permissions. Enforce the last-usable-admin invariant atomically with each root policy write. The resulting policy must leave at least one live principal able to authenticate and exercise `org.admin`.
 
 The same invariant applies to every operation that can remove a usable organization admin: disabling or deleting a service account, disabling, deleting or revoking its keys, and changing a root-bound account's policy. These operations on a root-bound account require the matching permission at `org` (`iam:service-accounts.{disable,delete,set-policy}` or `iam:service-account-keys.{delete,disable}` for key revocation), held by `org.admin`; project-scoped roles such as `iam.sa-admin` can't perform them. Each such operation checks the invariant atomically in its own transaction and fails with `FAILED_PRECONDITION` if it would leave no usable organization admin.
@@ -141,6 +149,7 @@ The same invariant applies to every operation that can remove a usable organizat
 
 - Disk or network attachment requires `compute:vms.create` at the parent project for a new VM or `compute:vms.update` at the existing VM, plus `compute:disks.use` or `compute:networks.use` on each stored resource. For network attachment, require the VM and network to belong to the same project even when the caller has grants in both, and compare the IAM epoch and resource ownership revisions in the allocation transaction. `project.editor` and `compute.vm-admin` grant both use permissions within their binding scopes.
 - For the conditional operation grant in `compute.network-admin`, persist the operation kind, canonical firewall target and stable submitter identity. Authorize polling under that grant only for a firewall mutation in the bound project submitted by the caller. Use the account UID as part of the stable identity for service accounts.
+- In M6, key disk policies in `cv-iam` by the live disk UID. Create an empty policy atomically with the disk, retire it atomically with deletion and condition policy writes on that UID. Resolve the UID from the committed disk record for authorization and policy access. [Block storage IAM](0006-block-storage.md#iam)
 - Starting a multipart upload checks `storage:multipart-uploads.create` at the bucket and `storage:objects.create` on the destination. Store the initiating principal's stable identity, bucket and object key with the upload ID. The writer grants to upload a part, list parts, complete or abort apply only when the caller, bucket, object key and upload ID match the record. Completion also checks `storage:objects.create` on the destination. `storage.object-admin` may list and abort any upload within its grant scope. `storage.admin` can manage any upload within its grant scope. `storage.object-reader` can get and list object versions. Version deletion requires `storage:object-versions.delete`.
 - Store a `kms.importer` binding in the project policy with one preselected import job and one existing target key in the same project and region. The binding authorizes creation of that exact job before it exists. Record the target key on job creation and require the same job and target pair on import. Permissions from different bindings cannot be combined to authorize a different pair. [Bring your own key](0002-keys-on-openbao.md#bring-your-own-key)
 
@@ -161,6 +170,10 @@ API enum values are kebab case.
 | Firewall direction | `ingress`, `egress` |
 | Firewall action | `allow`, `deny` |
 | Firewall protocol | `any`, `tcp`, `udp`, `icmp` |
+| Disk type | `local`, `zonal` |
+| Disk replica layout | `single`, `two-diskful`, `three-diskful` |
+| Disk performance class | `standard`, `performance` |
+| Disk attachment method | `nvme-tcp`, `drbd-diskless` |
 
 The gRPC `status` field uses protocol-defined uppercase names such as `INVALID_ARGUMENT`, `PERMISSION_DENIED` and `RESOURCE_EXHAUSTED`, with the matching HTTP code. Error reasons use kebab case, such as `insufficient-capacity`.
 
@@ -176,6 +189,8 @@ The access token `sub` claim identifies a live individual principal using its ca
 - Check node permissions at `org` for both node roles, reject their bindings at project and descendant scopes, and deny every node operator action to a caller whose only grant is `project.owner`.
 - Check exact networking role grants and scope, inherited access to canonical targets and same-project attachment even with grants in both projects. Test that the network-admin operation grant permits polling only the caller's own firewall mutations in the bound project, including denial after service-account deletion and recreation.
 - Verify that neither networking role alone permits policy writes, VM attachment, tunnel access or token minting. Deny delegation without project policy-write authority and coverage of every delegated grant. Test denial when a caller delegates `compute:networks.use` to an assumable account whose existing VM update authority in that project exceeds the caller's.
+- Check expanded grants against the role table. Verify that `project.viewer` and `project.editor` can read and list snapshots and are denied snapshot mutations and `compute:disks.use-snapshot`. Deny every snapshot action to `compute.vm-admin` alone. Check disk create and list only at project scope and snapshot actions only at the parent disk. Reject disk role bindings at a VM or snapshot.
+- Test that an old binding and a delayed policy write confer no access after disk deletion and recreation. Test clone delegation with either permission granted last, including through groups, selectors, assumable accounts and composite roles.
 - Identifier-format tests cover complete resource templates, ID limits, version and alias resolution, enum values and the protocol spelling of `status`.
 
 ## Revisions
@@ -189,3 +204,7 @@ The access token `sub` claim identifies a live individual principal using its ca
 2026-12-02 — Registered M5 network and firewall names, made the existing networking permissions explicit, and added project-scoped networking roles and firewall enum values.
 
 2026-12-02 — Specified M5 network attachment authorization and delegation checks and scoped firewall operation polling to the network administrator's own submissions.
+
+2026-12-02 — Registered M6 disk snapshot names and permissions, disk roles and disk enum values.
+
+2026-12-02 — Specified disk policy UID binding, clone delegation and verb-specific authorization targets for M6.
