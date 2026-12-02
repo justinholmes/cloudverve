@@ -1,0 +1,44 @@
+syntax = "proto3";
+
+package cloudverve.registry.v1;
+
+service Registry {
+  rpc Observe (ObserveRequest) returns (Observation);
+  rpc Register (RegisterRequest) returns (Registration);
+  rpc Renew (Session) returns (Observation);
+  rpc PublishInventory (InventoryReport) returns (Empty);
+  rpc ReportEvent (Event) returns (Empty);
+  rpc CheckCommand (CommandCheck) returns (CommandTarget);
+}
+
+message Empty {}
+message ObserveRequest {}
+message Observation {
+  uint64 generation = 1;
+  string region = 2;
+  string zone = 3;
+  repeated string roles = 4;
+  uint32 lease_ttl_seconds = 5;
+}
+message RegisterRequest {
+  uint64 expected_generation = 1;
+  string request_id = 2;
+  string fabric_address = 3;
+  string version = 4;
+  bytes inventory_json = 5;
+}
+message Registration { uint64 generation = 1; }
+message Session { uint64 generation = 1; }
+message InventoryReport {
+  uint64 generation = 1;
+  bytes inventory_json = 2;
+}
+message Event {
+  uint64 generation = 1;
+  string message = 2;
+}
+message CommandCheck {
+  string caller_node_id = 1;
+  uint64 target_generation = 2;
+}
+message CommandTarget { repeated string roles = 1; }

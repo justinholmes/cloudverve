@@ -20,6 +20,10 @@ node_id = 1
 listen = "127.0.0.1:0"
 data_dir = "meta"
 peer_identities = ["node-a"]
+cluster_token = "meta-config-test"
+
+[meta.initial_members]
+1 = "node-a"
 
 [meta.peers.1]
 addr = "node.test:443"
@@ -33,6 +37,8 @@ key = "node.key"
     fs::write(&config, valid).unwrap();
     let settings: Settings = cv_config::load(Some(&config), "CV_META_CONFIG_TEST_").unwrap();
     let meta = settings.meta.unwrap();
+    assert_eq!(meta.cluster_token, "meta-config-test");
+    assert_eq!(meta.initial_members, BTreeMap::from([(1, "node-a".into())]));
     assert_eq!(
         meta.peers,
         BTreeMap::from([(

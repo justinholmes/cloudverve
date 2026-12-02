@@ -1339,6 +1339,8 @@ async fn appointment_txn_size_bounded_with_10k_accounts() {
         "node_id": 1,
         "listen": "127.0.0.1:0",
         "data_dir": "unused",
+        "initial_members": {"1": "node-1"},
+        "cluster_token": "iam-appointment-test",
         "peers": {},
         "peer_identities": ["node-1"],
         "tls": {"ca": "ca.pem", "cert": "cert.pem", "key": "key.pem"},

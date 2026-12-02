@@ -6,13 +6,18 @@ license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
+cv-fabric = { path = "../cv-fabric" }
 cv-iam = { path = "../cv-iam" }
 cv-meta = { path = "../cv-meta", default-features = false }
 cv-node-inventory = { path = "../cv-node-inventory" }
+prost = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
+tonic = "0.14"
+tonic-prost = "0.14"
+tracing = "0.1"
 uuid = { version = "1", default-features = false, features = ["serde"] }
 
 [dev-dependencies]
@@ -21,3 +26,7 @@ futures = "0.3"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "time"] }
+
+[build-dependencies]
+protoc-bin-vendored = "3"
+tonic-prost-build = "0.14"

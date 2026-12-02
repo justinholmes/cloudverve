@@ -10,10 +10,11 @@ use std::{
     time::Duration,
 };
 
-use cv_fabric::ClientTls;
+use cv_fabric::{ClientTls, CredentialKind};
 use futures::{stream, StreamExt};
 use hyper_util::rt::TokioIo;
 use openraft::{
+    entry::RaftEntry,
     errors::{ForwardToLeader, RPCError, ReplicationClosed, StreamingError, Unreachable},
     network::{RPCOption, RaftNetworkFactory, RaftNetworkV2},
     raft::{
@@ -38,6 +39,8 @@ use tokio::{
 use tokio_rustls::{client::TlsStream, TlsConnector};
 use tonic::{
     codegen::Service,
+    metadata::MetadataValue,
+    service::{interceptor::InterceptedService, Interceptor},
     transport::{Channel, Endpoint, Uri},
     ConnectError, Request, Status,
 };
@@ -45,6 +48,7 @@ use tonic::{
 use crate::MetaError;
 
 use super::{
+    cluster_identity::ClusterDigest,
     decode,
     rpc::{
         meta_rpc_client::MetaRpcClient, snapshot_frame::Frame, snapshot_reply::Reply, Payload,
@@ -66,7 +70,31 @@ pub(crate) fn check_command_size(command: &Command, limit: usize) -> Result<(), 
     Ok(())
 }
 
-type Client = MetaRpcClient<Channel>;
+pub(super) type Client = MetaRpcClient<InterceptedService<Channel, ClusterHeader>>;
+
+#[derive(Clone)]
+pub(super) struct ClusterHeader(ClusterDigest);
+
+pub(super) const CLUSTER_DIGEST: &str = "raft-cluster-digest-bin";
+
+impl Interceptor for ClusterHeader {
+    fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
+        request
+            .metadata_mut()
+            .insert_bin(CLUSTER_DIGEST, MetadataValue::from_bytes(&self.0));
+        Ok(request)
+    }
+}
+
+pub(super) fn matches_cluster<T>(request: &Request<T>, digest: &ClusterDigest) -> bool {
+    let values = request.metadata().get_all_bin(CLUSTER_DIGEST);
+    let mut values = values.iter();
+    values
+        .next()
+        .and_then(|value| value.to_bytes().ok())
+        .is_some_and(|value| value.as_ref() == digest)
+        && values.next().is_none()
+}
 pub(crate) type WriteAttempt<T = CommandResponse> = Result<Result<T, MetaError>, WriteFailure>;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -127,9 +155,12 @@ pub(super) type ReadIndexResult = Result<LogIdOf<TypeConfig>, MetaError>;
 #[derive(Clone)]
 pub(crate) struct Network {
     tls: ClientTls,
+    cluster_digest: ClusterDigest,
     sender: u64,
     runtime: Handle,
     channels: Arc<Mutex<HashMap<(String, String), Channel>>>,
+    #[cfg(test)]
+    test_channels: Arc<Mutex<HashMap<String, Channel>>>,
     timeout: Duration,
     connect_timeout: Duration,
     max_message_bytes: usize,
@@ -177,15 +208,19 @@ impl Network {
         timeout: Duration,
         connect_timeout: Duration,
         max_message_bytes: usize,
+        cluster_digest: ClusterDigest,
     ) -> Self {
         Self {
             tls,
+            cluster_digest,
             sender,
             runtime: Handle::current(),
             timeout,
             connect_timeout,
             max_message_bytes,
             channels: Arc::default(),
+            #[cfg(test)]
+            test_channels: Arc::default(),
             snapshots: Weak::new(),
             oversized_snapshots: Arc::default(),
         }
@@ -210,15 +245,36 @@ impl Network {
     }
 
     fn client(&self, member: &MemberNode) -> Result<Client, MetaError> {
+        #[cfg(test)]
+        if let Some(channel) = self.test_channels.lock().unwrap().get(&member.node_id) {
+            return Ok(rpc_client(
+                channel.clone(),
+                self.max_message_bytes,
+                self.cluster_digest,
+            ));
+        }
         let address = PeerAddress::parse(&member.addr)?;
         let key = (address.authority.to_owned(), member.node_id.clone());
         let mut channels = self.channels.lock().expect("peer channel cache poisoned");
         if let Some(channel) = channels.get(&key) {
-            return Ok(rpc_client(channel.clone(), self.max_message_bytes));
+            return Ok(rpc_client(
+                channel.clone(),
+                self.max_message_bytes,
+                self.cluster_digest,
+            ));
         }
         let channel = self.dial(&address, &member.node_id)?;
         channels.insert(key, channel.clone());
-        Ok(rpc_client(channel, self.max_message_bytes))
+        Ok(rpc_client(
+            channel,
+            self.max_message_bytes,
+            self.cluster_digest,
+        ))
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_channel(&self, node_id: String, channel: Channel) {
+        self.test_channels.lock().unwrap().insert(node_id, channel);
     }
 
     fn dial(&self, address: &PeerAddress<'_>, expected: &str) -> Result<Channel, MetaError> {
@@ -235,7 +291,11 @@ impl Network {
             .origin(origin)
             .timeout(self.timeout)
             .connect_with_connector_lazy(Connector {
-                tls: TlsConnector::from(self.tls.for_node(expected).map_err(unavailable)?),
+                tls: TlsConnector::from(
+                    self.tls
+                        .for_peer(expected, CredentialKind::MetaPeer)
+                        .map_err(unavailable)?,
+                ),
                 timeout: self.connect_timeout,
                 host: address.host.to_owned(),
                 port: address.port,
@@ -252,7 +312,7 @@ impl Network {
         // Verify a fresh connection before publishing it under the new address.
         let address = PeerAddress::parse(&member.addr)?;
         let channel = self.dial(&address, &member.node_id)?;
-        let mut client = rpc_client(channel.clone(), self.max_message_bytes);
+        let mut client = rpc_client(channel.clone(), self.max_message_bytes, self.cluster_digest);
         let budget = until.saturating_duration_since(Instant::now());
         match timeout_at(
             until,
@@ -401,8 +461,12 @@ fn forward_transport_error(status: Status) -> WriteFailure {
     WriteFailure::unknown(status)
 }
 
-pub(super) fn rpc_client(channel: Channel, max_message_bytes: usize) -> Client {
-    MetaRpcClient::new(channel)
+pub(super) fn rpc_client(
+    channel: Channel,
+    max_message_bytes: usize,
+    cluster_digest: ClusterDigest,
+) -> Client {
+    MetaRpcClient::with_interceptor(channel, ClusterHeader(cluster_digest))
         .max_decoding_message_size(max_message_bytes)
         .max_encoding_message_size(max_message_bytes)
 }
@@ -613,6 +677,12 @@ impl Peer {
         timeout(source.budget, async {
             let snapshot = source.snapshot(committed).await.map_err(rpc_error)?;
             let snapshot_last = snapshot.meta.last_log_id;
+            let leader_identity = snapshot
+                .meta
+                .last_membership
+                .membership()
+                .get_node(&sender)
+                .map(|node| node.node_id.clone());
             let reply = match send_snapshot(
                 self.client()?,
                 sender,
@@ -626,7 +696,13 @@ impl Peer {
                 Ok(reply) => reply,
                 Err(SnapshotSendError::TooLarge) => {
                     return self
-                        .start_log_replay(&source.log, vote, prev, committed)
+                        .start_log_replay(
+                            &source.log,
+                            vote,
+                            prev,
+                            committed,
+                            leader_identity.as_deref(),
+                        )
                         .await;
                 }
                 Err(SnapshotSendError::Rpc(error)) => return Err(error),
@@ -660,6 +736,7 @@ impl Peer {
         vote: VoteOf<TypeConfig>,
         prev: LogIdOf<TypeConfig>,
         committed: LogIdOf<TypeConfig>,
+        leader_identity: Option<&str>,
     ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
         // Snapshot-required is emitted only for an empty receiver. The durable log is
         // contiguous, so entry zero must still exist to replay the prefix.
@@ -672,6 +749,18 @@ impl Peer {
         else {
             return Err(self.record_snapshot_size_error());
         };
+        let first_membership = first.get_membership();
+        let binding = first_membership
+            .as_ref()
+            .and_then(|membership| membership.get_node(&self.sender));
+        if binding.is_none() || binding.map(|node| node.node_id.as_str()) != leader_identity {
+            tracing::debug!(
+                leader = self.sender,
+                learner = self.id,
+                "Retained Raft genesis does not bind the current leader"
+            );
+            return Err(self.record_snapshot_size_error());
+        }
         let first_id = first.log_id;
         let append = AppendEntriesRequest {
             vote,
@@ -1165,10 +1254,14 @@ mod tests {
         let channel = Endpoint::from_static("http://peer.invalid").connect_with_connector_lazy(
             FailedConnector(|| io::ErrorKind::ConnectionRefused.into()),
         );
-        let error = rpc_client(channel, crate::raft_store::default_max_rpc_message_bytes())
-            .forward(Payload::default())
-            .await
-            .unwrap_err();
+        let error = rpc_client(
+            channel,
+            crate::raft_store::default_max_rpc_message_bytes(),
+            [0; 32],
+        )
+        .forward(Payload::default())
+        .await
+        .unwrap_err();
         assert!(matches!(
             forward_transport_error(error),
             WriteFailure::NotSent(_)
@@ -1187,10 +1280,14 @@ mod tests {
                 )
             }),
         );
-        let error = rpc_client(channel, crate::raft_store::default_max_rpc_message_bytes())
-            .probe(ProbeRequest {})
-            .await
-            .unwrap_err();
+        let error = rpc_client(
+            channel,
+            crate::raft_store::default_max_rpc_message_bytes(),
+            [0; 32],
+        )
+        .probe(ProbeRequest {})
+        .await
+        .unwrap_err();
         assert!(is_server_identity_error(&error));
     }
 

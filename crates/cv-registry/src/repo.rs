@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::model::{
     validate_node_id, AgentRegistration, DrainState, NodeAssignment, NodeRecord, NodeStatus,
-    OperatorFields, RegistrationRequest,
+    OperatorFields, RegistrationRequest, Role,
 };
 
 const NODES: &str = "nodes/";
@@ -54,6 +54,8 @@ pub enum RegistryError {
     RegistrationTooLarge { bytes: usize, limit: usize },
     #[error("registration lease expired")]
     LeaseExpired,
+    #[error("registry authorization or node record changed")]
+    AuthorizationChanged,
     #[error("system clock is before the Unix epoch")]
     Clock(#[from] std::time::SystemTimeError),
     #[error("invalid inventory: {0}")]
@@ -75,6 +77,40 @@ pub trait PkiRevocation: Send + Sync {
         &self,
         assignment: &NodeAssignment,
     ) -> Result<Vec<Op>, Box<dyn Error + Send + Sync>>;
+}
+
+/// Durable deny-list for the regional assignment, shared by its credentials.
+pub struct AssignmentRevocations;
+
+impl PkiRevocation for AssignmentRevocations {
+    fn revocation_ops(
+        &self,
+        assignment: &NodeAssignment,
+    ) -> Result<Vec<Op>, Box<dyn Error + Send + Sync>> {
+        Ok(vec![Op::Put {
+            key: revocation_key(assignment),
+            value: vec![],
+            lease: None,
+        }])
+    }
+}
+
+fn revocation_key(assignment: &NodeAssignment) -> Vec<u8> {
+    format!(
+        "pki/node-revocations/{}/{}",
+        assignment.region(),
+        assignment.node_id()
+    )
+    .into_bytes()
+}
+
+impl AssignmentRevocations {
+    pub async fn is_revoked<S: MetaStore + ?Sized>(
+        store: &S,
+        assignment: &NodeAssignment,
+    ) -> Result<bool, MetaError> {
+        Ok(store.get(&revocation_key(assignment)).await?.is_some())
+    }
 }
 
 /// Internal repository for one region. The calling service authorizes operator
@@ -284,14 +320,113 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
         }
     }
 
-    pub async fn cordon(&self, node_id: &str) -> Result<(), RegistryError> {
-        self.update_operator(node_id, |operator| operator.schedulable = false)
+    pub fn lease_ttl_s(&self) -> u32 {
+        self.lease_ttl_s
+    }
+
+    pub fn region(&self) -> &str {
+        &self.region
+    }
+
+    pub async fn record(&self, node_id: &str) -> Result<NodeRecord, RegistryError> {
+        let (node, _) = self.load_node(&NodeKeys::new(node_id)?).await?;
+        Ok(node.into_record())
+    }
+
+    /// A diagnostic command requires the current control assignment and the
+    /// target's live registration. Check both in one committed view.
+    pub(crate) async fn command_roles(
+        &self,
+        caller: &str,
+        target: &NodeAssignment,
+        target_generation: u64,
+    ) -> Result<Option<Vec<Role>>, RegistryError> {
+        let (caller, caller_compare) = self.load_node(&NodeKeys::new(caller)?).await?;
+        if !caller.operator.roles.contains(&Role::Control) {
+            return Ok(None);
+        }
+        let keys = self.assignment_keys(target)?;
+        let (target, target_compare) = self.load_node(&keys).await?;
+        if target
+            .registration
+            .as_ref()
+            .map(|registration| registration.agent.generation)
+            != Some(target_generation)
+        {
+            return Ok(None);
+        }
+        let result = self
+            .store
+            .txn(
+                vec![
+                    Compare::Missing(revocation_key(&caller.assignment)),
+                    Compare::Missing(revocation_key(&target.assignment)),
+                    caller_compare,
+                    target_compare,
+                    Compare::Value(keys.alive, target_generation.to_be_bytes().to_vec()),
+                ],
+                vec![],
+                vec![],
+            )
+            .await?;
+        Ok(result.succeeded.then_some(target.operator.roles))
+    }
+
+    pub(crate) async fn is_live_session(
+        &self,
+        assignment: &NodeAssignment,
+        generation: u64,
+    ) -> Result<bool, RegistryError> {
+        let keys = self.assignment_keys(assignment)?;
+        let (_, compare) = self.load_session(&keys, generation).await?;
+        Ok(self
+            .store
+            .txn(
+                vec![
+                    compare,
+                    Compare::Value(keys.alive, generation.to_be_bytes().to_vec()),
+                ],
+                vec![],
+                vec![],
+            )
+            .await?
+            .succeeded)
+    }
+
+    /// Updates roles from trusted operator configuration.
+    pub async fn set_roles(&self, node_id: &str, roles: Vec<Role>) -> Result<(), RegistryError> {
+        self.update_operator(node_id, &[], |operator| operator.roles.clone_from(&roles))
             .await
     }
 
+    pub async fn cordon(&self, node_id: &str) -> Result<(), RegistryError> {
+        self.cordon_fenced(node_id, &[]).await
+    }
+
+    pub async fn cordon_fenced(
+        &self,
+        node_id: &str,
+        authorization: &[Compare],
+    ) -> Result<(), RegistryError> {
+        self.update_operator(node_id, authorization, |operator| {
+            operator.schedulable = false
+        })
+        .await
+    }
+
     pub async fn drain(&self, node_id: &str) -> Result<(), RegistryError> {
-        self.update_operator(node_id, |operator| operator.drain = DrainState::Requested)
-            .await
+        self.drain_fenced(node_id, &[]).await
+    }
+
+    pub async fn drain_fenced(
+        &self,
+        node_id: &str,
+        authorization: &[Compare],
+    ) -> Result<(), RegistryError> {
+        self.update_operator(node_id, authorization, |operator| {
+            operator.drain = DrainState::Requested
+        })
+        .await
     }
 
     /// Commits retirement, the PKI deny-list writes and removal of node keys and
@@ -300,6 +435,15 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
         &self,
         node_id: &str,
         pki: &dyn PkiRevocation,
+    ) -> Result<(), RegistryError> {
+        self.delete_fenced(node_id, pki, &[]).await
+    }
+
+    pub async fn delete_fenced(
+        &self,
+        node_id: &str,
+        pki: &dyn PkiRevocation,
+        authorization: &[Compare],
     ) -> Result<(), RegistryError> {
         let keys = NodeKeys::new(node_id)?;
         loop {
@@ -327,10 +471,25 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
                     prefix: keys.registration_results.clone(),
                 },
             ]);
-            if self.store.txn(vec![compare], ops, vec![]).await?.succeeded {
+            if self
+                .store
+                .txn(with_authorization(compare, authorization), ops, vec![])
+                .await?
+                .succeeded
+            {
                 return Ok(());
             }
+            if !authorization.is_empty() {
+                return Err(RegistryError::AuthorizationChanged);
+            }
         }
+    }
+
+    pub(crate) async fn credential_revoked(
+        &self,
+        assignment: &NodeAssignment,
+    ) -> Result<bool, RegistryError> {
+        Ok(AssignmentRevocations::is_revoked(self.store.as_ref(), assignment).await?)
     }
 
     /// Checks the durable assignment fence for credential verification.
@@ -421,6 +580,7 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
     async fn update_operator(
         &self,
         node_id: &str,
+        authorization: &[Compare],
         update: impl Fn(&mut OperatorFields),
     ) -> Result<(), RegistryError> {
         let keys = NodeKeys::new(node_id)?;
@@ -429,13 +589,26 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
             update(&mut node.operator);
             let result = self
                 .store
-                .txn(vec![compare], vec![keys.put_node(&node)?], vec![])
+                .txn(
+                    with_authorization(compare, authorization),
+                    vec![keys.put_node(&node)?],
+                    vec![],
+                )
                 .await?;
             if result.succeeded {
                 return Ok(());
             }
+            if !authorization.is_empty() {
+                return Err(RegistryError::AuthorizationChanged);
+            }
         }
     }
+}
+
+fn with_authorization(compare: Compare, authorization: &[Compare]) -> Vec<Compare> {
+    let mut compares = authorization.to_vec();
+    compares.push(compare);
+    compares
 }
 
 #[derive(Deserialize, Serialize)]
@@ -446,6 +619,14 @@ struct StoredNode {
 }
 
 impl StoredNode {
+    fn into_record(self) -> NodeRecord {
+        NodeRecord {
+            assignment: self.assignment,
+            operator: self.operator,
+            agent: self.registration.map(|registration| registration.agent),
+        }
+    }
+
     fn into_status(
         self,
         alive: Option<&KeyValue>,

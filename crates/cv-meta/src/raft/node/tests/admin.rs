@@ -121,7 +121,7 @@ async fn address_with_userinfo_rejected() {
 }
 
 async fn send_admin(
-    client: &mut MetaRpcClient<Channel>,
+    client: &mut Client,
     id: u64,
     request: &AdminRequest,
 ) -> WriteAttempt<AdminResponse> {
@@ -133,33 +133,10 @@ async fn send_admin(
 }
 
 async fn new_nodes(voters: u64, count: u64) -> (TempDir, Vec<(MetaConfig, TcpListener)>) {
-    let root = tempfile::tempdir().unwrap();
-    let certs = Certificates::new(root.path(), "membership-ca");
-    let mut listeners = Vec::new();
-    let mut peers = BTreeMap::new();
-    for node_id in 1..=count {
-        let listener = TcpListener::bind((LOOPBACK, 0)).await.unwrap();
-        if node_id <= voters {
-            peers.insert(node_id, member(node_id, listener.local_addr().unwrap()));
-        }
-        listeners.push(listener);
+    let (root, mut nodes) = cluster_configs(voters, count).await;
+    for (cfg, _) in &mut nodes {
+        cfg.promotion_max_lag = 0;
     }
-    let nodes = (1..=count)
-        .zip(listeners)
-        .map(|(id, listener)| {
-            let mut cfg = config(
-                root.path(),
-                &certs,
-                id,
-                listener.local_addr().unwrap(),
-                peers.clone(),
-            );
-            cfg.promotion_max_lag = 0;
-            cfg.peer_identities = (1..=count).map(|id| format!("node-{id}")).collect();
-            cfg.admin_identities = peers.values().map(|peer| peer.node_id.clone()).collect();
-            (cfg, listener)
-        })
-        .collect();
     (root, nodes)
 }
 
@@ -197,7 +174,6 @@ async fn concurrent_membership_changes_serialized() {
         nodes.push(start(cfg).await);
     }
     let leader = &nodes[0];
-    leader.initialize().await.unwrap();
     for learner in &nodes[1..] {
         leader
             .add_learner(
@@ -258,7 +234,6 @@ async fn update_address_requires_identity_match() {
         nodes.push(start(cfg).await);
     }
     let mut cluster = Cluster { nodes, _root: root };
-    cluster.nodes[0].initialize().await.unwrap();
     let leader = cluster.leader().await;
     let moved = (leader + 1) % cluster.nodes.len();
     let target = id(&cluster.nodes[moved]);
@@ -322,7 +297,6 @@ async fn add_learner_catch_up_then_promote_to_voter() {
         nodes.push(start(cfg).await);
     }
     let cluster = Cluster { nodes, _root: root };
-    cluster.nodes[0].initialize().await.unwrap();
     let leader = cluster.leader().await;
     let follower = &cluster.nodes[(leader + 1) % cluster.nodes.len()];
     let leader = &cluster.nodes[leader];
@@ -434,7 +408,6 @@ async fn restart_during_membership_change_recovers() {
         nodes.push(start((cfg, listener)).await);
     }
     let leader = &nodes[0];
-    leader.initialize().await.unwrap();
     for learner in &nodes[1..] {
         leader
             .add_learner(
@@ -543,7 +516,6 @@ async fn promote_lagging_learner_rejected() {
     let (_root, mut configs) = new_nodes(1, 2).await;
     let learner = start(configs.pop().unwrap()).await;
     let leader = start(configs.pop().unwrap()).await;
-    leader.initialize().await.unwrap();
     leader
         .add_learner(2, learner.local_addr().to_string(), "node-2")
         .await
@@ -636,9 +608,16 @@ async fn member_without_admin_identity_cannot_mutate_membership() {
     let certs = Certificates::new(root.path(), "cluster-ca");
     let cfg = local_config(root.path(), &certs, 1);
     assert!(cfg.admin_identities.is_empty());
-    let member_cert = certs.node(root.path(), "node-2");
+    let member_cert = certs.meta_peer(root.path(), "node-2");
     let (_, client_tls) = tls::configs(&cfg.tls).unwrap();
-    let network = Network::new(client_tls, 1, WAIT, WAIT, cfg.max_rpc_message_bytes);
+    let network = Network::new(
+        client_tls,
+        1,
+        WAIT,
+        WAIT,
+        cfg.max_rpc_message_bytes,
+        test_cluster(&cfg).digest,
+    );
     let (raft, state) = raft_without_listener(&cfg.data_dir, 1, network).await;
     bootstrap(&raft, &cfg).await;
     raft.change_membership(
@@ -708,7 +687,6 @@ async fn configured_admin_identity_can_add_learner() {
         nodes.push(start(cfg).await);
     }
     let cluster = Cluster { nodes, _root: root };
-    cluster.nodes[0].initialize().await.unwrap();
     let leader = cluster.leader().await;
     let operator = &cluster.nodes[1 - leader];
     let addr = learner.local_addr().to_string();
@@ -735,15 +713,7 @@ async fn configured_admin_identity_can_add_learner() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn forwarded_admin_from_unlisted_relay_rejected() {
-    let (root, configs) = new_nodes(2, 2).await;
-    let mut nodes = Vec::new();
-    for (mut cfg, listener) in configs {
-        cfg.admin_identities.clear();
-        cfg.rpc_timeout_ms = 5_000;
-        nodes.push(start((cfg, listener)).await);
-    }
-    let cluster = Cluster { nodes, _root: root };
-    cluster.nodes[0].initialize().await.unwrap();
+    let cluster = Cluster::start_with(2, |cfg| cfg.admin_identities.clear()).await;
     let leader = cluster.leader().await;
     let relay = &cluster.nodes[1 - leader];
     let before = relay.status().await.unwrap();
@@ -757,12 +727,13 @@ async fn forwarded_admin_from_unlisted_relay_rejected() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn new_learner_catches_up_from_leader() {
+    use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
+
     let (_root, mut configs) = new_nodes(1, 2).await;
     let (mut learner_cfg, listener) = configs.pop().unwrap();
     learner_cfg.peers.clear();
     let learner = start((learner_cfg, listener)).await;
     let leader = start(configs.pop().unwrap()).await;
-    leader.initialize().await.unwrap();
     for index in 0..8 {
         leader.put(vec![index], vec![index], None).await.unwrap();
     }
@@ -773,6 +744,38 @@ async fn new_learner_catches_up_from_leader() {
         .borrow_watched()
         .purged
         .is_none());
+
+    // Exercise the heartbeat-first ordering before the membership RPC starts
+    // OpenRaft's replication and heartbeat workers.
+    let learner_member = member(2, learner.local_addr());
+    let node = leader.node();
+    let mut network = node.network.clone();
+    network
+        .probe(2, &learner_member, Instant::now() + WAIT)
+        .await
+        .unwrap();
+    let (vote, committed) = node
+        .raft
+        .with_raft_state(|state| (*state.vote_ref(), state.local_committed().copied().unwrap()))
+        .await
+        .unwrap();
+    let mut peer = network.new_client(2, &learner_member).await;
+    let heartbeat = peer
+        .append_entries(
+            AppendEntriesRequest {
+                vote,
+                prev_log_id: None,
+                entries: vec![],
+                leader_commit: Some(committed),
+            },
+            RPCOption::new(WAIT),
+        )
+        .await;
+    assert!(
+        !learner.node().raft.is_initialized().await.unwrap(),
+        "heartbeat initialized the learner before it had a sender binding: {heartbeat:?}",
+    );
+    assert!(heartbeat.is_err());
 
     leader
         .add_learner(2, learner.local_addr().to_string(), "node-2")

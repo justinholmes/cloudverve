@@ -17,7 +17,7 @@ use x509_parser::{certificate::X509Certificate, parse_x509_certificate, prelude:
 
 use crate::{Error, IssuedCertificate, Jitter, Result};
 
-pub(crate) const FABRIC_NAME: &str = "cloudverve-fabric";
+use cv_fabric::FABRIC_NAME;
 pub(crate) const CERTIFICATE_TTL_HOURS: u64 = 72;
 const BACKDATING_ALLOWANCE: u64 = 5 * 60;
 const MAX_LIFETIME: u64 = CERTIFICATE_TTL_HOURS * 60 * 60 + BACKDATING_ALLOWANCE;

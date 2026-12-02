@@ -42,10 +42,7 @@ impl NodeAssignment {
 }
 
 pub(crate) fn validate_node_id(node_id: &str) -> Result<(), RegistryError> {
-    if !valid_id(node_id)
-        || node_id == "cloudverve-fabric"
-        || node_id.bytes().all(|byte| byte.is_ascii_digit())
-    {
+    if !cv_fabric::valid_node_id(node_id) {
         return Err(RegistryError::InvalidNodeId);
     }
     Ok(())
@@ -80,7 +77,7 @@ pub struct AgentRegistration {
     pub registered_at_unix_s: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct NodeRecord {
     pub assignment: NodeAssignment,
     pub operator: OperatorFields,
@@ -97,7 +94,7 @@ pub struct RegistrationRequest {
     pub inventory: Inventory,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct NodeStatus {
     pub record: NodeRecord,
     pub alive: bool,

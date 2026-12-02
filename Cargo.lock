@@ -557,9 +557,11 @@ dependencies = [
  "cv-api",
  "cv-bao",
  "cv-config",
+ "cv-fabric",
  "cv-iam",
  "cv-kms",
  "cv-meta",
+ "cv-registry",
  "cv-secrets",
  "cv-tls",
  "cv-token",
@@ -572,6 +574,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "tonic",
  "tower",
  "tracing",
  "tracing-subscriber",
@@ -584,11 +587,19 @@ name = "cv-fabric"
 version = "0.1.0"
 dependencies = [
  "cv-tls",
+ "futures",
+ "hyper-util",
+ "prost",
+ "protoc-bin-vendored",
  "rcgen",
  "rustls",
+ "serde",
  "tokio",
  "tokio-rustls",
  "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tower",
  "x509-parser",
 ]
 
@@ -660,6 +671,7 @@ dependencies = [
  "redb",
  "rustls",
  "serde",
+ "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
@@ -670,6 +682,38 @@ dependencies = [
  "tonic-prost-build",
  "tracing",
  "turmoil",
+]
+
+[[package]]
+name = "cv-node"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "cv-config",
+ "cv-fabric",
+ "cv-iam",
+ "cv-meta",
+ "cv-node-inventory",
+ "cv-node-pki",
+ "cv-registry",
+ "cv-tls",
+ "futures",
+ "hyper-util",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tonic",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -690,6 +734,7 @@ dependencies = [
  "arc-swap",
  "aws-lc-rs",
  "cv-bao",
+ "cv-fabric",
  "cv-tls",
  "rcgen",
  "rustix",
@@ -710,10 +755,13 @@ dependencies = [
 name = "cv-registry"
 version = "0.1.0"
 dependencies = [
+ "cv-fabric",
  "cv-iam",
  "cv-meta",
  "cv-node-inventory",
  "futures",
+ "prost",
+ "protoc-bin-vendored",
  "rcgen",
  "serde",
  "serde_json",
@@ -721,6 +769,10 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "tracing",
  "uuid",
 ]
 

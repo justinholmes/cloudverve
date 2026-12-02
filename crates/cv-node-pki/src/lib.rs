@@ -14,6 +14,7 @@ use std::{
 
 use arc_swap::ArcSwap;
 use cv_bao::{pki::IssuedCertificate, AuthMethod, BaoClient, BaoConfig};
+use cv_fabric::CredentialKind;
 use rustls::{
     client::ResolvesClientCert,
     pki_types::DnsName,
@@ -25,7 +26,7 @@ use secrecy::SecretString;
 use tokio::{task::JoinHandle, time::sleep};
 use url::Url;
 
-use certificate::{Identity, CERTIFICATE_TTL_HOURS, FABRIC_NAME};
+use certificate::{Identity, CERTIFICATE_TTL_HOURS};
 
 /// The node PKI role used by the fabric deployment.
 pub const FABRIC_NODE_ROLE: &str = "fabric-node";
@@ -67,7 +68,7 @@ pub struct AppRoleConfig {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("node ID must be a DNS name distinct from the fabric name")]
+    #[error("node ID must be a DNS name distinct from the reserved fabric service names")]
     InvalidNodeId,
     #[error("node identity needs bootstrap with a fresh response-wrapped AppRole secret_id")]
     NeedsBootstrap,
@@ -147,7 +148,14 @@ impl NodeIdentity {
         jitter: Jitter,
     ) -> Result<Self> {
         DnsName::try_from(cfg.node_id.as_str()).map_err(|_| Error::InvalidNodeId)?;
-        if cfg.node_id.eq_ignore_ascii_case(FABRIC_NAME) {
+        if [
+            CredentialKind::Node,
+            CredentialKind::MetaPeer,
+            CredentialKind::Command,
+        ]
+        .into_iter()
+        .any(|kind| cfg.node_id.eq_ignore_ascii_case(kind.san()))
+        {
             return Err(Error::InvalidNodeId);
         }
         let path = cfg.cache_path.clone();

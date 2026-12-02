@@ -52,7 +52,14 @@ impl Fixture {
         let tokens =
             Arc::new(Tokens::new(ISSUER.into(), AUDIENCE.into(), ttl, key.clone()).unwrap());
         let repo = Arc::new(IamRepo::from_shared(store.clone()));
-        let app = app(store.clone(), repo.clone(), tokens.clone(), None, None);
+        let app = app(
+            store.clone(),
+            repo.clone(),
+            tokens.clone(),
+            None,
+            None,
+            None,
+        );
         Self {
             store,
             repo,
@@ -72,6 +79,7 @@ impl Fixture {
             self.store.clone(),
             repo.clone(),
             self.tokens.clone(),
+            None,
             None,
             None,
         );
@@ -2792,7 +2800,14 @@ async fn control_mounts_kms_routes_with_shared_iam() {
     let fixture = Fixture::memory();
     let token = fixture.admin_token().await;
     let kms = test_kms(&fixture);
-    let router = app(fixture.store, fixture.repo, fixture.tokens, Some(kms), None);
+    let router = app(
+        fixture.store,
+        fixture.repo,
+        fixture.tokens,
+        Some(kms),
+        None,
+        None,
+    );
     let path = format!("/v1/projects/{ADMIN_PROJECT}/regions/east/kms/key-rings");
     let response = router
         .clone()
@@ -2849,6 +2864,7 @@ async fn secrets_routes_are_mounted_with_configured_backend() {
         fixture.tokens.clone(),
         Some(kms),
         Some(secrets.connect(fixture.store.clone(), envelope).unwrap()),
+        None,
     );
     let path = format!("/v1/projects/{ADMIN_PROJECT}/secrets");
     assert_eq!(
@@ -2870,5 +2886,137 @@ async fn secrets_routes_are_mounted_with_configured_backend() {
     assert_eq!(
         json_body(response).await["name"],
         format!("projects/{ADMIN_PROJECT}/secrets/fixture")
+    );
+}
+
+#[tokio::test]
+async fn node_routes_require_the_action_permission_at_org() {
+    use cv_registry::{DrainState, NodeAssignment, OperatorFields, RegistryRepo, Role};
+
+    let mut fixture = Fixture::memory();
+    fixture.bootstrap().await;
+    let project_owner = fixture
+        .account_token("node-project-owner", Some("project.owner"))
+        .await;
+    let mut org = fixture.repo.get_iam_policy("org").await.unwrap();
+    for (account, role) in [
+        ("node-viewer", "org.node-viewer"),
+        ("node-admin", "org.node-admin"),
+    ] {
+        let account = fixture
+            .repo
+            .create_service_account(ADMIN_PROJECT, account)
+            .await
+            .unwrap();
+        org.bindings.push(Binding {
+            role: role.into(),
+            members: vec![Member::ServiceAccount {
+                account: account.id(),
+                uid: None,
+            }],
+            import_pair: None,
+        });
+    }
+    fixture.repo.set_iam_policy("org", org).await.unwrap();
+    let (key, secret) = fixture
+        .repo
+        .create_access_key(&format!("{ADMIN_PROJECT}/node-viewer"))
+        .await
+        .unwrap();
+    let viewer = fixture.exchange(&key, &secret).await;
+    let (key, secret) = fixture
+        .repo
+        .create_access_key(&format!("{ADMIN_PROJECT}/node-admin"))
+        .await
+        .unwrap();
+    let admin = fixture.exchange(&key, &secret).await;
+    let registry = Arc::new(RegistryRepo::new(fixture.store.clone(), "region-a").unwrap());
+    let assignment = NodeAssignment::new("region-a", "node-a").unwrap();
+    registry
+        .admit(
+            &assignment,
+            OperatorFields {
+                zone: "zone-a".into(),
+                roles: vec![Role::Compute],
+                labels: Default::default(),
+                schedulable: true,
+                drain: DrainState::None,
+            },
+        )
+        .await
+        .unwrap();
+    fixture.app = app(
+        fixture.store.clone(),
+        fixture.repo.clone(),
+        fixture.tokens.clone(),
+        None,
+        None,
+        Some(registry.clone()),
+    );
+
+    let operations = [
+        ("GET", "/v1/org/nodes"),
+        ("GET", "/v1/org/nodes/node-a"),
+        ("POST", "/v1/org/nodes/node-a:cordon"),
+        ("POST", "/v1/org/nodes/node-a:drain"),
+        ("DELETE", "/v1/org/nodes/node-a"),
+    ];
+    for (index, (method, path)) in operations.into_iter().enumerate() {
+        for (caller, wanted) in [
+            (&project_owner, StatusCode::FORBIDDEN),
+            (
+                &viewer,
+                if index < 2 {
+                    StatusCode::OK
+                } else {
+                    StatusCode::FORBIDDEN
+                },
+            ),
+            (
+                &admin,
+                if index < 2 {
+                    StatusCode::OK
+                } else {
+                    StatusCode::NO_CONTENT
+                },
+            ),
+        ] {
+            let response = fixture
+                .app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header(AUTHORIZATION, format!("Bearer {caller}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), wanted, "{method} {path}");
+        }
+        if index == 2 {
+            assert!(
+                !registry
+                    .record("node-a")
+                    .await
+                    .unwrap()
+                    .operator
+                    .schedulable
+            );
+        }
+        if index == 3 {
+            assert_eq!(
+                registry.record("node-a").await.unwrap().operator.drain,
+                DrainState::Requested
+            );
+        }
+    }
+    assert!(registry.is_retired(&assignment).await.unwrap());
+    assert!(
+        cv_registry::AssignmentRevocations::is_revoked(fixture.store.as_ref(), &assignment)
+            .await
+            .unwrap()
     );
 }

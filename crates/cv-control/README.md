@@ -55,9 +55,15 @@ mode = "raft"
 node_id = 1
 listen = "192.0.2.10:7443"
 data_dir = "/var/lib/cloudverve/meta"
+cluster_token = "region-a-meta"
+peer_identities = ["meta-a"]
 
-[meta.raft.peers]
-1 = "meta.example.internal:7443"
+[meta.raft.initial_members]
+1 = "meta-a"
+
+[meta.raft.peers.1]
+addr = "meta.example.internal:7443"
+node_id = "meta-a"
 
 [meta.raft.tls]
 ca = "/etc/cloudverve/raft/ca.pem"
@@ -65,8 +71,11 @@ cert = "/etc/cloudverve/raft/node.pem"
 key = "/etc/cloudverve/raft/node.key"
 ```
 
-Initialize a new voter set once by passing `--init-raft` to one configured
-node. Subsequent starts use the persisted Raft membership. For example,
+Configure all MetaStore nodes with the same `cluster_token` and `initial_members`.
+Set the same initial voter addresses and identities in `peers` on every
+initial voter. Each initializes its local Raft log on first startup, and a
+majority can elect a leader and commit the initial membership. Subsequent
+starts use the persisted Raft membership. For example,
 `CV_CONTROL__META__RAFT__DATA_DIR` overrides the metadata directory.
 
 ## Bootstrap and token exchange

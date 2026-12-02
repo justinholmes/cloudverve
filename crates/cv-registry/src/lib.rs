@@ -6,9 +6,12 @@
 
 pub mod model;
 pub mod repo;
+pub mod service;
 
 pub use model::{
     AgentFields, AgentRegistration, DrainState, NodeAssignment, NodeRecord, NodeStatus,
     OperatorFields, RegistrationRequest, Role,
 };
-pub use repo::{PkiRevocation, RegistryError, RegistryRepo, DEFAULT_LEASE_TTL_S};
+pub use repo::{
+    AssignmentRevocations, PkiRevocation, RegistryError, RegistryRepo, DEFAULT_LEASE_TTL_S,
+};

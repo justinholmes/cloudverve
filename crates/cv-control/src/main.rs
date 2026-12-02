@@ -2,6 +2,7 @@ mod auth;
 mod bootstrap;
 mod config;
 mod listener;
+mod nodes;
 mod tokens;
 
 #[cfg(test)]
@@ -31,6 +32,7 @@ use auth::IamAuth;
 use bootstrap::{init_admin, Destination};
 use config::{Config, KmsBackend, SecretsSettings};
 use listener::BoundListener;
+use nodes::{FabricRegistry, RegionalRegistry};
 use tokens::Tokens;
 
 const ADMIN_PROJECT: &str = "first-project";
@@ -42,9 +44,6 @@ struct Args {
     /// Read settings from this TOML file before applying CV_CONTROL__ overrides.
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Initialize the configured Raft voters for a new cluster.
-    #[arg(long)]
-    init_raft: bool,
     /// Create the bootstrap project, owner account and first access key.
     #[arg(long, requires = "bootstrap_output")]
     init_admin: bool,
@@ -67,9 +66,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     tracing_subscriber::fmt().with_writer(io::stderr).init();
     let args = Args::parse();
     let config = Config::load(args.config.as_deref())?;
-    if args.init_raft && config.meta.is_none() {
-        return Err("--init-raft requires meta.mode = raft".into());
-    }
     let tokens = Arc::new(Tokens::new(
         config.issuer,
         config.audience,
@@ -80,12 +76,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let listener = BoundListener::bind(config.listen, config.tls).await?;
     if let Some(raft) = config.meta {
         let raft = Arc::new(RaftStore::start(raft).await?);
-        let result = async {
-            if args.init_raft {
-                raft.initialize().await?;
-            }
-            serve(listener, raft.clone(), tokens, kms, config.secrets, &args).await
-        }
+        let result = serve(
+            listener,
+            raft.clone(),
+            tokens,
+            kms,
+            config.secrets,
+            config.registry,
+            &args,
+        )
         .await;
         if let Some(raft) = Arc::into_inner(raft) {
             let shutdown = raft.shutdown().await;
@@ -101,6 +100,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             tokens,
             kms,
             config.secrets,
+            config.registry,
             &args,
         )
         .await?;
@@ -114,6 +114,7 @@ async fn serve(
     tokens: Arc<Tokens>,
     kms: Option<KmsBackend>,
     secrets: Option<SecretsSettings>,
+    registry: Option<nodes::Settings>,
     args: &Args,
 ) -> Result<(), Box<dyn Error>> {
     let repo = Arc::new(IamRepo::from_shared(store.clone()));
@@ -147,18 +148,36 @@ async fn serve(
         )
         .await?;
     }
+    let fabric = match registry {
+        Some(settings) => Some(FabricRegistry::bind(settings, store.clone()).await?),
+        None => None,
+    };
+    let regional = fabric.as_ref().map(|fabric| fabric.repo.clone());
     let kms_worker = kms
         .clone()
         .map(|worker| tokio::spawn(async move { worker.run_worker().await }));
-    let app = app(store.clone(), repo.clone(), tokens, kms, secrets.clone());
+    let app = app(
+        store.clone(),
+        repo.clone(),
+        tokens,
+        kms,
+        secrets.clone(),
+        regional,
+    );
     let maintenance = tokio::spawn(run_maintenance(store, repo, secrets));
-    let result = listener
-        .serve(app, async {
-            if let Err(error) = tokio::signal::ctrl_c().await {
-                tracing::error!(%error, "Could not listen for shutdown");
-            }
-        })
-        .await;
+    let http = listener.serve(app, async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::error!(%error, "Could not listen for shutdown");
+        }
+    });
+    let result: Result<(), Box<dyn Error>> = if let Some(fabric) = fabric {
+        tokio::select! {
+            result = http => result.map_err(Into::into),
+            result = fabric.serve() => result.map_err(Into::into),
+        }
+    } else {
+        http.await.map_err(Into::into)
+    };
     if let Some(worker) = kms_worker {
         worker.abort();
         let _ = worker.await;
@@ -175,6 +194,7 @@ fn app(
     tokens: Arc<Tokens>,
     kms: Option<cv_kms::Kms>,
     secrets: Option<Secrets>,
+    registry: Option<RegionalRegistry>,
 ) -> Router {
     let auth = Arc::new(IamAuth {
         repo: repo.clone(),
@@ -185,6 +205,9 @@ fn app(
         .merge(tokens::router(auth.clone()));
     if let Some(kms) = kms {
         routes = routes.merge(cv_kms::routes::router(kms, auth.clone()));
+    }
+    if let Some(registry) = registry {
+        routes = routes.merge(nodes::router(registry, auth.clone(), auth.clone()));
     }
     if let Some(secrets) = secrets {
         routes = routes.merge(cv_secrets::router(secrets, auth));

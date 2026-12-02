@@ -1,0 +1,19 @@
+syntax = "proto3";
+
+package cloudverve.node.v1;
+
+service Node {
+  rpc Ping (PingRequest) returns (PingReply);
+  rpc Describe (DescribeRequest) returns (DescribeReply);
+  rpc PingStream (stream PingRequest) returns (stream PingReply);
+}
+
+message PingRequest {}
+message PingReply {}
+message DescribeRequest {}
+message DescribeReply {
+  string node_id = 1;
+  string version = 2;
+  repeated string roles = 3;
+  uint64 uptime_seconds = 4;
+}

@@ -4,8 +4,12 @@ Revisioned metadata storage with transactions, leases, and prefix watches.
 
 ## Membership and registry access
 
-Only control-plane processes are MetaStore members. The `Forward` RPC requires a
-Raft membership binding to the caller's certificate. Members can submit registry
+Only control-plane processes are MetaStore members. Use the distinct OpenBao PKI
+role `meta-peer` to issue each member's `meta.tls.cert`. The leaf must have the node
+ID as its CN and exactly the DNS SANs `cloudverve-meta` and the node ID. Keep
+`meta.tls.key` readable only by the control-plane service user and scope the
+issuance and renewal credentials to that service. Every MetaStore RPC checks the
+peer credential kind. The `Forward` RPC also requires a Raft membership binding. Members can submit registry
 transactions over MetaStore, including conditional lease renewal to fence stale
 registration generations. Node agents use the authenticated registry fabric service
 and have no direct access to MetaStore keys, forwarding, or leases.
@@ -29,20 +33,42 @@ Adding a learner or changing an endpoint requires the expected certificate node 
 successful probe of the receiver's Raft ID before the binding can commit.
 
 Set the required, non-empty `meta.peer_identities` allowlist on every MetaStore node.
-It controls certificate admission for Raft RPCs. Known committed and appended
-Raft member bindings must also agree with the sender's certificate. An allowlisted
-sender with no known binding can replicate to a new learner. Add planned learners
-to the allowlist before joining them. After removing a voter from Raft membership,
-remove its certificate node ID from `peer_identities` on every node and restart the
-services with the updated configuration to revoke its Raft authority.
+Use the same `cluster_token` and `initial_members` Raft-ID-to-certificate-ID map
+on every node, including later learners. Choose a distinct token per cluster.
+On first startup, each node persists the map and cluster digest before it
+serves RPCs. Starts with a changed map or token fail against that data directory.
+An existing Raft data directory must already contain the persisted cluster identity.
+Configure every initial voter with identical `peers` addresses and identities
+matching the persisted map. On first startup each initial voter writes the
+genesis membership locally before participating in an election. Any majority
+of the initial voters can elect a leader and commit that membership. Restarts
+use the durable Raft history.
+
+Peer RPCs carry the cluster digest. Before the first membership is committed,
+receivers can authenticate original voters from the durable identity map.
+Once a membership commits, a Raft sender must match all known committed and
+appended bindings for its claimed Raft ID, and at least one binding must exist.
+A receiver with neither a stored vote nor a log can accept an allowlisted peer
+for catch-up if the peer has no conflicting binding. Election votes require
+a binding. Later learners get their bindings from the Raft log. Add planned
+learners to the allowlist before joining them.
+
+When retiring a node, remove it from Raft membership if present and remove its
+certificate node ID from `peer_identities` on every MetaStore node. Restart the
+services with the updated configuration. Registry retirement alone leaves these
+operator-controlled bindings in place. Issuer-side retirement enforcement,
+command-CA key isolation, and assignment seeding are part of M4.5 (#70). Workload
+survival across agent restart is verified in M7, when managed workloads exist.
 
 When an empty receiver cannot match the leader's append prefix and the leader has
 committed logs, the receiver asks for a snapshot. The leader replicates a snapshot
 to that receiver before proceeding with log replication.
 
-If a snapshot exceeds the receiver's `max_snapshot_bytes`, the leader replays the
-retained log when it can. If the needed entries have been purged,
-`ClusterStatus.replication_errors` reports the affected node and its snapshot size limit.
+If a snapshot exceeds the receiver's `max_snapshot_bytes`, the leader replays
+from the retained genesis only when it binds the current leader's certificate
+identity. Replaying from a later membership entry would skip earlier state.
+When no safe replay is possible, `ClusterStatus.replication_errors` reports that
+the learner requires a snapshot larger than its configured limit.
 
 ## Deterministic Raft simulation
 

@@ -9,6 +9,7 @@ publish.workspace = true
 arc-swap = "1"
 aws-lc-rs = "1"
 cv-bao = { path = "../cv-bao" }
+cv-fabric = { path = "../cv-fabric" }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
