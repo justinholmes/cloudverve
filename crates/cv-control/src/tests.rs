@@ -52,7 +52,7 @@ impl Fixture {
         let tokens =
             Arc::new(Tokens::new(ISSUER.into(), AUDIENCE.into(), ttl, key.clone()).unwrap());
         let repo = Arc::new(IamRepo::from_shared(store.clone()));
-        let app = app(store.clone(), repo.clone(), tokens.clone(), None);
+        let app = app(store.clone(), repo.clone(), tokens.clone(), None, None);
         Self {
             store,
             repo,
@@ -68,7 +68,13 @@ impl Fixture {
 
     fn restart(&self) -> Self {
         let repo = Arc::new(IamRepo::from_shared(self.store.clone()));
-        let app = app(self.store.clone(), repo.clone(), self.tokens.clone(), None);
+        let app = app(
+            self.store.clone(),
+            repo.clone(),
+            self.tokens.clone(),
+            None,
+            None,
+        );
         Self {
             store: self.store.clone(),
             repo,
@@ -250,6 +256,7 @@ async fn bootstrap_admin_then_create_project() {
     maintenance_pass(
         &Sweeper::new(fixture.store.clone()),
         &ProjectCreates::new(fixture.store.clone(), fixture.repo.clone()),
+        None,
     )
     .await
     .unwrap();
@@ -312,6 +319,7 @@ async fn bootstrap_admin_then_create_project() {
     maintenance_pass(
         &Sweeper::new(fixture.store.clone()),
         &ProjectCreates::new(fixture.store.clone(), fixture.repo.clone()),
+        None,
     )
     .await
     .unwrap();
@@ -603,7 +611,7 @@ async fn operation_worker_resumes_after_restart() {
     drop(first);
     let sweeper = Sweeper::new(restarted.store.clone());
     let projects = ProjectCreates::new(restarted.store.clone(), restarted.repo.clone());
-    maintenance_pass(&sweeper, &projects).await.unwrap();
+    maintenance_pass(&sweeper, &projects, None).await.unwrap();
     assert_eq!(restarted.get_operation(&pending, &admin).await, pending);
     assert!(restarted.repo.get_project("project-restart").await.is_err());
 
@@ -617,6 +625,7 @@ async fn operation_worker_resumes_after_restart() {
     let worker = tokio::spawn(run_maintenance(
         restarted.store.clone(),
         restarted.repo.clone(),
+        None,
     ));
     let completed = timeout(Duration::from_secs(5), async {
         loop {
@@ -640,7 +649,7 @@ async fn operation_worker_resumes_after_restart() {
         .unwrap();
     clock.advance(Duration::from_secs(31));
     store.tick();
-    maintenance_pass(&sweeper, &projects).await.unwrap();
+    maintenance_pass(&sweeper, &projects, None).await.unwrap();
     assert_eq!(
         restarted
             .store
@@ -1212,6 +1221,7 @@ async fn project_listing_authorizes_each_candidate() {
     maintenance_pass(
         &Sweeper::new(fixture.store.clone()),
         &ProjectCreates::new(fixture.store.clone(), fixture.repo.clone()),
+        None,
     )
     .await
     .unwrap();
@@ -2460,6 +2470,7 @@ async fn invalid_initial_owner_fails_project_creation_without_creating_a_project
         maintenance_pass(
             &Sweeper::new(fixture.store.clone()),
             &ProjectCreates::new(fixture.store.clone(), fixture.repo.clone()),
+            None,
         )
         .await
         .unwrap();
@@ -2674,7 +2685,7 @@ async fn control_mounts_kms_routes_with_shared_iam() {
     let transit =
         Arc::new(cv_kms::BaoTransit::new(client.clone(), client, "transit".into()).unwrap());
     let kms = cv_kms::Kms::new(fixture.store.clone(), fixture.repo.clone(), transit);
-    let router = app(fixture.store, fixture.repo, fixture.tokens, Some(kms));
+    let router = app(fixture.store, fixture.repo, fixture.tokens, Some(kms), None);
     let path = format!("/v1/projects/{ADMIN_PROJECT}/regions/east/kms/key-rings");
     let response = router
         .clone()
@@ -2698,4 +2709,57 @@ async fn control_mounts_kms_routes_with_shared_iam() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn secrets_routes_are_mounted_with_configured_backend() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let mut fixture = Fixture::memory();
+    let token = fixture.admin_token().await;
+    let dir = tempfile::tempdir().unwrap();
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_path = dir.path().join("cert.pem");
+    let key_path = dir.path().join("key.pem");
+    fs::write(&cert_path, cert.pem()).unwrap();
+    fs::write(&key_path, signing_key.serialize_pem()).unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let secrets: SecretsSettings = serde_json::from_value(json!({
+        "address": "https://localhost",
+        "ca": cert_path,
+        "cert": cert_path,
+        "key": key_path,
+        "kv_mount": "secrets"
+    }))
+    .unwrap();
+    fixture.app = app(
+        fixture.store.clone(),
+        fixture.repo.clone(),
+        fixture.tokens.clone(),
+        None,
+        Some(secrets.connect(fixture.store.clone()).unwrap()),
+    );
+    let path = format!("/v1/projects/{ADMIN_PROJECT}/secrets");
+    assert_eq!(
+        fixture
+            .request(Method::GET, &path, None, None)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let response = fixture
+        .request(
+            Method::POST,
+            &path,
+            Some(&token),
+            Some(json!({"secret_id": "fixture", "secret": {}})),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        json_body(response).await["name"],
+        format!("projects/{ADMIN_PROJECT}/secrets/fixture")
+    );
 }

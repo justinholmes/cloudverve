@@ -288,6 +288,22 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         Ok(serde_json::from_slice(&entry.value)?)
     }
 
+    /// Fences a child-resource operation against project deletion.
+    pub async fn project_existence_precondition(&self, id: &str) -> Result<Compare> {
+        check_project_id(id)?;
+        Ok(Compare::Exists(self.require_project(id).await?.key))
+    }
+
+    /// Removes the named secret's policy in the same transaction as its metadata.
+    pub fn remove_secret_policy(resource: ResourceName<'_>) -> Result<Op> {
+        if resource.kind() != ResourceKind::Secret {
+            return Err(invalid_argument("expected a secret resource name"));
+        }
+        Ok(Op::Delete {
+            key: policy_key(resource.as_str()),
+        })
+    }
+
     pub async fn list_projects(&self) -> Result<Vec<Project>> {
         let (entries, _) = self.store.range(b"/iam/projects/", usize::MAX).await?;
         entries

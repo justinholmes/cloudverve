@@ -267,3 +267,54 @@ policy write access. A `kms.admin` grant on the enclosing key ring or project
 authorizes delegation of a pair in that scope. `project.owner` supplies both
 authorities. Creating and using the job still requires a matching importer
 binding.
+
+## Secrets
+
+Configure an OpenBao KV v2 mount and a service certificate to enable the
+authenticated Secrets routes. The client logs in on demand using the
+configured cert auth mount. Set the KV mount's automatic version deletion
+interval to zero and grant the service identity create, read, and update access to
+`data/cloudverve/secrets/*` plus update access to
+`destroy/cloudverve/secrets/*` within that mount. Preserve KV metadata for
+destroyed paths so an in-flight write cannot recreate a destroyed payload.
+[OpenBao KV v2 documentation](https://openbao.org/docs/secrets/kv/kv-v2/)
+
+```toml
+[secrets]
+address = "https://openbao.example.internal"
+ca = "/etc/cloudverve/secrets/ca.pem"
+cert = "/etc/cloudverve/secrets/client.pem"
+key = "/etc/cloudverve/secrets/client.key"
+auth_mount = "cert"
+kv_mount = "secret-kv"
+timeout_secs = 3
+```
+
+| Request | Body or behavior |
+| --- | --- |
+| `GET /v1/projects/{project}/secrets` | Lists metadata in the project. |
+| `POST /v1/projects/{project}/secrets` | Accepts `secret_id` and a `secret` settings object. |
+| `GET`, `PATCH`, or `DELETE /v1/projects/{project}/secrets/{secret}` | Reads, updates, or deletes secret metadata. Delete destroys the payloads. PATCH accepts the settings fields directly. |
+| `POST /v1/projects/{project}/secrets/{secret}:get-policy` or `:set-policy` | Reads the policy or replaces it using a `policy` object with its current etag. |
+| `GET` or `POST /v1/projects/{project}/secrets/{secret}/versions` | Lists version metadata or adds a version with `{"data":"<base64>"}`. The decoded payload limit is 64 KiB. |
+| `GET /v1/projects/{project}/secrets/{secret}/versions/{version}` | Returns metadata with the canonical numeric version name. |
+| `POST /v1/projects/{project}/secrets/{secret}/versions/{version}:access` | Returns the canonical name and `payload.data`. Requires an explicit `secrets.accessor` grant. |
+| `POST /v1/projects/{project}/secrets/{secret}/versions/{version}:enable`, `:disable`, or `:destroy` | Changes version state. Destroy permanently removes the payload and requires a JSON `request_id` UUID when the selector is an alias. |
+
+The settings object accepts `labels`, `annotations`, `expire_time` as RFC 3339
+or `ttl` in seconds, and `version_aliases` as a map from user alias to decimal
+version ID string. The reserved alias `latest` selects the newest enabled
+version. To retry an alias-based destroy, send the same selector and
+`{"request_id":"<uuid>"}` body. The request ID binds to the version selected
+by the first committed attempt, including when OpenBao returns HTTP 503.
+`replication` accepts a `type` of `automatic` or `user-managed`.
+For `user-managed`, supply `locations`. These settings record placement
+intent for M13. Per-secret `cmek` configuration returns `FAILED_PRECONDITION`
+until M3.4.
+
+Set `rotation` to an object with `next_rotation_time` as RFC 3339 and
+`rotation_period` in seconds, or set it to null to clear the schedule.
+The default sink emits only a tracing event. A future sink can deliver the
+event to a consumer that adds a new version. After downtime, the scheduler
+emits one overdue event and advances to the next future interval. A retried
+event carries the same secret name and scheduled time.

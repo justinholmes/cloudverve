@@ -23,12 +23,13 @@ use cv_api::{
 };
 use cv_iam::IamRepo;
 use cv_meta::{MemStore, MetaStore, RaftStore};
+use cv_secrets::Secrets;
 use cv_token::FileKeyProvider;
 use tokio::time::{interval, timeout, MissedTickBehavior};
 
 use auth::IamAuth;
 use bootstrap::{init_admin, Destination};
-use config::{Config, KmsBackend};
+use config::{Config, KmsBackend, SecretsSettings};
 use listener::BoundListener;
 use tokens::Tokens;
 
@@ -83,7 +84,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             if args.init_raft {
                 raft.initialize().await?;
             }
-            serve(listener, raft.clone(), tokens, kms, &args).await
+            serve(listener, raft.clone(), tokens, kms, config.secrets, &args).await
         }
         .await;
         if let Some(raft) = Arc::into_inner(raft) {
@@ -94,7 +95,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
             result?;
         }
     } else {
-        serve(listener, Arc::new(MemStore::new()), tokens, kms, &args).await?;
+        serve(
+            listener,
+            Arc::new(MemStore::new()),
+            tokens,
+            kms,
+            config.secrets,
+            &args,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -104,9 +113,13 @@ async fn serve(
     store: Arc<dyn MetaStore>,
     tokens: Arc<Tokens>,
     kms: Option<KmsBackend>,
+    secrets: Option<SecretsSettings>,
     args: &Args,
 ) -> Result<(), Box<dyn Error>> {
     let repo = Arc::new(IamRepo::from_shared(store.clone()));
+    let secrets = secrets
+        .map(|settings| settings.connect(store.clone()))
+        .transpose()?;
     if args.init_admin {
         let mut stdout = io::stdout();
         let destination = match &args.secret_file {
@@ -132,8 +145,8 @@ async fn serve(
     let kms_worker = kms
         .clone()
         .map(|worker| tokio::spawn(async move { worker.run_worker().await }));
-    let app = app(store.clone(), repo.clone(), tokens, kms);
-    let maintenance = tokio::spawn(run_maintenance(store, repo));
+    let app = app(store.clone(), repo.clone(), tokens, kms, secrets.clone());
+    let maintenance = tokio::spawn(run_maintenance(store, repo, secrets));
     let result = listener
         .serve(app, async {
             if let Err(error) = tokio::signal::ctrl_c().await {
@@ -156,29 +169,36 @@ fn app(
     repo: Arc<IamRepo<dyn MetaStore>>,
     tokens: Arc<Tokens>,
     kms: Option<cv_kms::Kms>,
+    secrets: Option<Secrets>,
 ) -> Router {
     let auth = Arc::new(IamAuth {
         repo: repo.clone(),
         tokens,
     });
-    let app = cv_api::router(ApiState::new(store.clone(), auth.clone(), auth.clone()))
+    let mut routes = cv_api::router(ApiState::new(store.clone(), auth.clone(), auth.clone()))
         .merge(iam_routes::router(store, repo, auth.clone(), auth.clone()))
         .merge(tokens::router(auth.clone()));
     if let Some(kms) = kms {
-        app.merge(cv_kms::routes::router(kms, auth))
-    } else {
-        app
+        routes = routes.merge(cv_kms::routes::router(kms, auth.clone()));
     }
+    if let Some(secrets) = secrets {
+        routes = routes.merge(cv_secrets::router(secrets, auth));
+    }
+    routes
 }
 
-async fn run_maintenance(store: Arc<dyn MetaStore>, repo: Arc<IamRepo<dyn MetaStore>>) {
+async fn run_maintenance(
+    store: Arc<dyn MetaStore>,
+    repo: Arc<IamRepo<dyn MetaStore>>,
+    secrets: Option<Secrets>,
+) {
     let sweeper = Sweeper::new(store.clone());
     let projects = ProjectCreates::new(store, repo);
     let mut ticks = interval(Duration::from_secs(1));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         ticks.tick().await;
-        if let Err(error) = maintenance_pass(&sweeper, &projects).await {
+        if let Err(error) = maintenance_pass(&sweeper, &projects, secrets.as_ref()).await {
             tracing::warn!(%error, "Control maintenance will retry");
         }
     }
@@ -187,16 +207,24 @@ async fn run_maintenance(store: Arc<dyn MetaStore>, repo: Arc<IamRepo<dyn MetaSt
 async fn maintenance_pass(
     sweeper: &Sweeper<dyn MetaStore>,
     projects: &ProjectCreates,
+    secrets: Option<&Secrets>,
 ) -> Result<(), ApiError> {
     let Some(lease) = sweeper.try_acquire().await? else {
         return Ok(());
     };
-    let work = timeout(Duration::from_secs(10), async {
-        let (completed, swept) = tokio::join!(
+    let pass_budget = Duration::from_secs(10);
+    let work = timeout(pass_budget, async {
+        let (completed, swept, secrets_work) = tokio::join!(
             projects.finish_pending(&lease, 16),
-            lease.sweep_once(SystemTime::now(), 128)
+            lease.sweep_once(SystemTime::now(), 128),
+            async {
+                if let Some(secrets) = secrets {
+                    secrets.maintain(lease.fence(), pass_budget).await?;
+                }
+                Ok(())
+            }
         );
-        completed.and(swept.map(|_| ()))
+        completed.and(swept.map(|_| ())).and(secrets_work)
     })
     .await;
     let released = lease.release().await;

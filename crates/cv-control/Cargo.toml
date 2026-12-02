@@ -16,6 +16,7 @@ cv-config = { path = "../cv-config" }
 cv-iam = { path = "../cv-iam" }
 cv-kms = { path = "../cv-kms" }
 cv-meta = { path = "../cv-meta" }
+cv-secrets = { path = "../cv-secrets" }
 cv-tls = { path = "../cv-tls" }
 cv-token = { path = "../cv-token" }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }

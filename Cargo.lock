@@ -558,6 +558,7 @@ dependencies = [
  "cv-iam",
  "cv-kms",
  "cv-meta",
+ "cv-secrets",
  "cv-tls",
  "cv-token",
  "rcgen",
@@ -707,6 +708,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "cv-secrets"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "cv-api",
+ "cv-bao",
+ "cv-iam",
+ "cv-meta",
+ "cv-tls",
+ "rcgen",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "cv-storage-model"
 version = "0.1.0"
 dependencies = [
@@ -770,6 +798,9 @@ name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "derive_more"

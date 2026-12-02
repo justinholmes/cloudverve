@@ -10,6 +10,7 @@ use cv_kms::{BaoTransit, Transit};
 use cv_meta::MetaConfig;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use url::Url;
 
 use crate::listener::{Listen, TlsFiles};
 
@@ -38,6 +39,56 @@ struct Metadata {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct SecretsSettings {
+    address: String,
+    ca: PathBuf,
+    cert: PathBuf,
+    key: PathBuf,
+    auth_mount: Option<String>,
+    kv_mount: String,
+    #[serde(default = "secrets_timeout")]
+    timeout_secs: u64,
+}
+
+fn secrets_timeout() -> u64 {
+    3
+}
+
+impl SecretsSettings {
+    pub fn connect(
+        self,
+        store: Arc<dyn cv_meta::MetaStore>,
+    ) -> Result<cv_secrets::Secrets, ConfigError> {
+        let address = Url::parse(&self.address)
+            .map_err(|_| ConfigError::Invalid("secrets.address must be an HTTPS API address"))?;
+        if self.timeout_secs == 0 {
+            return Err(ConfigError::Invalid(
+                "secrets.timeout_secs must be positive",
+            ));
+        }
+        let config = BaoConfig {
+            addr: address,
+            ca_pem: self.ca,
+            timeout: Duration::from_secs(self.timeout_secs),
+            auth: AuthMethod::Cert {
+                cert: self.cert,
+                key: self.key,
+            },
+            max_response_bytes: None,
+        };
+        let client =
+            BaoClient::new_with_auth_mount(config, self.auth_mount.as_deref().unwrap_or("cert"))?;
+        Ok(cv_secrets::Secrets::new(
+            store,
+            client,
+            self.kv_mount,
+            Arc::new(cv_secrets::TracingRotationSink),
+        )?)
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Settings {
     profile: Profile,
     meta: Metadata,
@@ -48,6 +99,7 @@ pub struct Settings {
     audience: Option<String>,
     signing_key_dir: Option<PathBuf>,
     token_ttl_secs: u32,
+    secrets: Option<SecretsSettings>,
 }
 
 impl Default for Settings {
@@ -62,6 +114,7 @@ impl Default for Settings {
             audience: None,
             signing_key_dir: None,
             token_ttl_secs: 900,
+            secrets: None,
         }
     }
 }
@@ -75,12 +128,15 @@ pub struct Config {
     pub audience: String,
     pub signing_key_dir: PathBuf,
     pub token_ttl_secs: u32,
+    pub secrets: Option<SecretsSettings>,
 }
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error(transparent)]
     Load(#[from] cv_config::ConfigError),
+    #[error(transparent)]
+    OpenBao(#[from] cv_bao::BaoError),
     #[error("{0}")]
     Invalid(&'static str),
 }
@@ -147,6 +203,7 @@ impl TryFrom<Settings> for Config {
             audience,
             signing_key_dir,
             token_ttl_secs: settings.token_ttl_secs,
+            secrets: settings.secrets,
         })
     }
 }
