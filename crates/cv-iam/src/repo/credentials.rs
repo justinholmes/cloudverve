@@ -19,8 +19,8 @@ use crate::{
 
 use super::{
     account_changed, account_key, account_mutation, canonical_account_id, invalid_argument,
-    is_account, new_account, organization_admins, policy_key, put, AccountRecord, IamError,
-    IamMutation, IamRepo, Result, ServiceAccount,
+    is_account, new_account, organization_admins, policy_key, put, AccountRecord, IamEpoch,
+    IamEpochRetries, IamError, IamMutation, IamRepo, Result, ServiceAccount,
 };
 
 const MAX_KEYS: usize = 10;
@@ -126,57 +126,70 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
     ///
     /// Uses a Tokio blocking task for password hashing.
     pub async fn create_access_key(&self, account_id: &str) -> Result<(String, String)> {
-        self.issue_access_key(account_id, None).await
-    }
-
-    async fn issue_access_key(
-        &self,
-        account_id: &str,
-        expected_uid: Option<&str>,
-    ) -> Result<(String, String)> {
-        let account_id = canonical_account_id(account_id)?;
-        let mut epoch = self.iam_epoch().await?;
-        let (mut account, mut revision) = self.require_account(account_id).await?;
-        let uid = account.account.uid.clone();
-        if expected_uid.is_some_and(|uid| !account.account.is_enabled_identity(uid)) {
-            return Err(account_changed());
-        }
-        let key = NewAccessKey::prepare(&account).await?;
+        let account = self.get_service_account(account_id).await?;
+        let key = PreparedAccessKey::generate().await?;
+        let mut retries = IamEpochRetries::default();
         loop {
-            let plan = epoch.fence_mutation(key.plan(&mut account, revision)?)?;
+            let epoch = self.iam_epoch().await?;
+            let plan = self
+                .plan_key_at_epoch(account_id, &account.uid, &key, epoch)
+                .await?;
             match self.commit(plan, account_changed()).await {
-                Ok(_) => return Ok((key.id, key.secret)),
-                Err(error @ IamError::Aborted(_)) => {
-                    epoch = self.iam_epoch().await?;
-                    (account, revision) = self.require_account(account_id).await?;
-                    if account.account.uid != uid
-                        || (expected_uid.is_some() && account.account.disabled)
-                        || self.store.get(&access_key(&key.id)).await?.is_some()
-                    {
-                        return Err(error);
-                    }
-                }
+                Ok((credentials, _)) => return Ok(credentials),
+                Err(IamError::Aborted(_))
+                    if self
+                        .retry_epoch_conflict(&epoch.compare(), &mut retries)
+                        .await? => {}
                 Err(error) => return Err(error),
             }
         }
     }
 
-    /// Prepare a key creation for an atomic commit. Keep the plaintext out of any
-    /// durable replay result. It is returned to the caller that creates the key.
+    /// Prepare a key creation for an atomic commit.
     pub async fn plan_create_access_key(
         &self,
         account_id: &str,
     ) -> Result<IamMutation<(String, String)>> {
-        let epoch = self.iam_epoch().await?;
+        let account = self.get_service_account(account_id).await?;
+        let key = PreparedAccessKey::generate().await?;
+        self.plan_prepared_access_key(account_id, &account.uid, &key)
+            .await
+    }
+
+    /// Bind an already hashed key to the same account incarnation under a fresh epoch.
+    pub async fn plan_prepared_access_key(
+        &self,
+        account_id: &str,
+        uid: &str,
+        key: &PreparedAccessKey,
+    ) -> Result<IamMutation<(String, String)>> {
+        self.plan_key_at_epoch(account_id, uid, key, self.iam_epoch().await?)
+            .await
+    }
+
+    async fn plan_key_at_epoch(
+        &self,
+        account_id: &str,
+        uid: &str,
+        key: &PreparedAccessKey,
+        epoch: IamEpoch,
+    ) -> Result<IamMutation<(String, String)>> {
         let account_id = canonical_account_id(account_id)?;
-        let (mut account, revision) = self.require_account(account_id).await?;
-        let key = NewAccessKey::prepare(&account).await?;
-        let IamMutation { compares, ops, .. } = key.plan(&mut account, revision)?;
-        epoch.fence_mutation(IamMutation {
-            compares,
-            ops,
-            result: (key.id, key.secret),
-        })
+        let (mut account, revision) = self
+            .find_account(account_id)
+            .await?
+            .filter(|(account, _)| account.account.uid == uid)
+            .ok_or_else(account_changed)?;
+        let plan = key.plan(&mut account, revision)?;
+        epoch.fence_mutation(plan)
+    }
+
+    /// Generate a bootstrap credential, rejecting repeat initialization before hashing.
+    pub async fn prepare_bootstrap_key(&self, force_new_key: bool) -> Result<PreparedAccessKey> {
+        if !force_new_key && self.store.get(BOOTSTRAP_KEY).await?.is_some() {
+            return Err(administrator_initialized());
+        }
+        PreparedAccessKey::generate().await
     }
 
     /// Plan the bootstrap project, account, root policy, and first key, or rotate
@@ -188,23 +201,36 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         force_new_key: bool,
         keep_existing_keys: bool,
     ) -> Result<IamMutation<(String, String)>> {
+        let key = self.prepare_bootstrap_key(force_new_key).await?;
+        self.plan_prepared_bootstrap_owner(project, name, force_new_key, keep_existing_keys, &key)
+            .await
+    }
+
+    /// Plan bootstrap or rotation using credential material generated before the epoch read.
+    pub async fn plan_prepared_bootstrap_owner(
+        &self,
+        project: &str,
+        name: &str,
+        force_new_key: bool,
+        keep_existing_keys: bool,
+        key: &PreparedAccessKey,
+    ) -> Result<IamMutation<(String, String)>> {
+        let epoch = self.iam_epoch().await?;
         if let Some(marker) = self.store.get(BOOTSTRAP_KEY).await? {
             if !force_new_key {
-                return Err(IamError::AlreadyExists(
-                    "administrator already initialized".into(),
-                ));
+                return Err(administrator_initialized());
             }
             let owner: ServiceAccount = serde_json::from_slice(&marker.value)?;
             return self
-                .plan_bootstrap_rotation(owner, keep_existing_keys)
+                .plan_bootstrap_rotation(owner, keep_existing_keys, key, epoch)
                 .await;
         }
 
         let mut account = new_account(project, name)?;
         account.root_bound = true;
         let member = account_member(&account.account);
-        let project_plan = self.plan_create_project(project, Some(&member)).await?;
-        let NewAccessKey { id, secret, write } = NewAccessKey::prepare(&account).await?;
+        let project_plan = self.plan_project_at_epoch(project, Some(&member), epoch)?;
+        let id = &key.credentials.0;
         account.key_ids.push(id.clone());
         let account_key = account_key(&account.account.id());
         let root = policy_key(ORGANIZATION_ROOT);
@@ -213,19 +239,19 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             Compare::Missing(BOOTSTRAP_KEY.to_vec()),
             Compare::Missing(root.clone()),
             Compare::Missing(account_key.clone()),
-            Compare::Missing(access_key(&id)),
+            Compare::Missing(access_key(id)),
         ]);
         let mut ops = project_plan.ops;
         ops.extend([
             put(BOOTSTRAP_KEY.to_vec(), &account.account)?,
             put(root, &bootstrap_root_policy(member))?,
             put(account_key, &account)?,
-            write,
+            key.write(&account)?,
         ]);
         Ok(IamMutation {
             compares,
             ops,
-            result: (id, secret),
+            result: key.credentials.clone(),
         })
     }
 
@@ -233,16 +259,15 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         &self,
         owner: ServiceAccount,
         keep_existing_keys: bool,
+        key: &PreparedAccessKey,
+        epoch: IamEpoch,
     ) -> Result<IamMutation<(String, String)>> {
-        let epoch = self.iam_epoch().await?;
-        let owner_id = owner.id();
-        let (mut account, revision) = self.require_account(&owner_id).await?;
+        let (mut account, revision) = self.require_account(&owner.id()).await?;
         if !account.account.is_enabled_identity(&owner.uid) {
             return Err(inactive_bootstrap_admin());
         }
-        let member = account_member(&owner);
         let root = self.read_policy(ORGANIZATION_ROOT).await?;
-        if !has_binding(&root, ORGANIZATION_ADMIN, &member) {
+        if !has_binding(&root, ORGANIZATION_ADMIN, &account_member(&owner)) {
             return Err(inactive_bootstrap_admin());
         }
         let mut ops = Vec::new();
@@ -250,14 +275,10 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         if !keep_existing_keys {
             ops.extend(account.revoke_all_keys());
         }
-        let key = NewAccessKey::prepare(&account).await?;
-        let plan = key.plan(&mut account, revision)?;
-        ops.extend(plan.ops);
-        epoch.fence_mutation(IamMutation {
-            compares: plan.compares,
-            ops,
-            result: (key.id, key.secret),
-        })
+        let mut plan = key.plan(&mut account, revision)?;
+        ops.append(&mut plan.ops);
+        plan.ops = ops;
+        epoch.fence_mutation(plan)
     }
 
     /// Resolve an ambiguous bootstrap commit using the exact key record from the plan.
@@ -561,42 +582,62 @@ fn inactive_bootstrap_admin() -> IamError {
     IamError::FailedPrecondition("bootstrap administrator is no longer active".into())
 }
 
-struct NewAccessKey {
-    id: String,
-    secret: String,
-    write: Op,
+fn administrator_initialized() -> IamError {
+    IamError::AlreadyExists("administrator already initialized".into())
 }
 
-impl NewAccessKey {
-    async fn prepare(account: &AccountRecord) -> Result<Self> {
-        check_key_limit(account)?;
+/// One-time credential material that can be reused to plan a retried IAM mutation.
+pub struct PreparedAccessKey {
+    credentials: (String, String),
+    secret_hash: String,
+}
+
+impl PreparedAccessKey {
+    /// Generate the secret and hash it without consulting IAM state.
+    pub async fn generate() -> Result<Self> {
         let encoded = BASE32_NOPAD.encode(&random_bytes::<13>()?);
         let id = format!("cvk{}", encoded[..20].to_ascii_lowercase());
         let secret = URL_SAFE_NO_PAD.encode(random_bytes::<30>()?);
         let salt =
             SaltString::encode_b64(&random_bytes::<16>()?).map_err(|_| IamError::Internal)?;
         let secret_hash = hash_secret(secret.clone(), salt).await?;
+        Ok(Self {
+            credentials: (id, secret),
+            secret_hash,
+        })
+    }
+
+    /// The generated key ID and the one-time secret.
+    pub fn credentials(&self) -> &(String, String) {
+        &self.credentials
+    }
+
+    fn write(&self, account: &AccountRecord) -> Result<Op> {
         let record = AccessKeyRecord {
             account_id: account.account.id(),
             uid: account.account.uid.clone(),
-            secret_hash,
+            secret_hash: self.secret_hash.clone(),
             disabled: false,
         };
-        let write = put(access_key(&id), &record)?;
-        Ok(Self { id, secret, write })
+        put(access_key(&self.credentials.0), &record)
     }
 
-    fn plan(&self, account: &mut AccountRecord, revision: Revision) -> Result<IamMutation<()>> {
+    fn plan(
+        &self,
+        account: &mut AccountRecord,
+        revision: Revision,
+    ) -> Result<IamMutation<(String, String)>> {
         check_key_limit(account)?;
-        account.key_ids.push(self.id.clone());
+        let id = &self.credentials.0;
+        account.key_ids.push(id.clone());
         let owner_key = account_key(&account.account.id());
         let mut plan = account_mutation(
             owner_key.clone(),
             revision,
-            vec![put(owner_key, account)?, self.write.clone()],
-            (),
+            vec![put(owner_key, account)?, self.write(account)?],
+            self.credentials.clone(),
         );
-        plan.compares.push(Compare::Missing(access_key(&self.id)));
+        plan.compares.push(Compare::Missing(access_key(id)));
         Ok(plan)
     }
 }

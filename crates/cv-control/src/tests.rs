@@ -2480,3 +2480,176 @@ async fn invalid_initial_owner_fails_project_creation_without_creating_a_project
             .is_none());
     }
 }
+
+struct KeyWriteRaceStore {
+    inner: Arc<MemStore>,
+    race: std::sync::Mutex<Option<KeyWriteRace>>,
+}
+
+struct KeyWriteRace {
+    writes_remaining: usize,
+    attempted_keys: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl KeyWriteRaceStore {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(MemStore::new()),
+            race: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn race_key_writes(&self, count: usize) {
+        *self.race.lock().unwrap() = Some(KeyWriteRace {
+            writes_remaining: count,
+            attempted_keys: vec![],
+        });
+    }
+
+    fn assert_same_key_on_every_attempt(&self, attempts: usize) {
+        let race = self.race.lock().unwrap();
+        let keys = &race.as_ref().unwrap().attempted_keys;
+        assert_eq!(keys.len(), attempts);
+        assert!(keys.iter().all(|key| *key == keys[0]));
+    }
+}
+
+#[async_trait::async_trait]
+impl MetaStore for KeyWriteRaceStore {
+    async fn get(&self, key: &[u8]) -> Result<Option<cv_meta::KeyValue>, cv_meta::MetaError> {
+        self.inner.get(key).await
+    }
+
+    async fn range(
+        &self,
+        prefix: &[u8],
+        limit: usize,
+    ) -> Result<(Vec<cv_meta::KeyValue>, cv_meta::Revision), cv_meta::MetaError> {
+        self.inner.range(prefix, limit).await
+    }
+
+    async fn put(
+        &self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+        lease: Option<cv_meta::LeaseId>,
+    ) -> Result<cv_meta::Revision, cv_meta::MetaError> {
+        self.inner.put(key, value, lease).await
+    }
+
+    async fn delete(&self, key: Vec<u8>) -> Result<cv_meta::Revision, cv_meta::MetaError> {
+        self.inner.delete(key).await
+    }
+
+    async fn txn(
+        &self,
+        compares: Vec<cv_meta::Compare>,
+        success: Vec<cv_meta::Op>,
+        failure: Vec<cv_meta::Op>,
+    ) -> Result<cv_meta::TxnResult, cv_meta::MetaError> {
+        let interfere = {
+            let mut race = self.race.lock().unwrap();
+            let key = success.iter().find_map(|op| match op {
+                cv_meta::Op::Put { key, value, .. } if key.starts_with(b"/iam/access-keys/") => {
+                    Some((key, value))
+                }
+                _ => None,
+            });
+            if let (Some(race), Some((key, value))) = (&mut *race, key) {
+                race.attempted_keys.push((key.clone(), value.clone()));
+                if race.writes_remaining > 0 {
+                    race.writes_remaining -= 1;
+                    Some(race.writes_remaining)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(index) = interfere {
+            // Commit a real policy change after the credential plan reads its
+            // epoch and before its transaction is checked.
+            let resource = format!("projects/{ADMIN_PROJECT}/buckets/unrelated");
+            let repo = IamRepo::from_shared(self.inner.clone());
+            let mut policy = repo.get_iam_policy(&resource).await.unwrap();
+            policy.bindings.push(Binding {
+                role: "storage.object-reader".into(),
+                members: vec![format!("user:reader-{index}@example.internal")
+                    .parse()
+                    .unwrap()],
+                import_pair: None,
+            });
+            repo.set_iam_policy(&resource, policy).await.unwrap();
+        }
+        self.inner.txn(compares, success, failure).await
+    }
+
+    async fn lease_grant(&self, ttl_s: u32) -> Result<cv_meta::LeaseId, cv_meta::MetaError> {
+        self.inner.lease_grant(ttl_s).await
+    }
+
+    async fn lease_keepalive(&self, id: cv_meta::LeaseId) -> Result<u32, cv_meta::MetaError> {
+        self.inner.lease_keepalive(id).await
+    }
+
+    async fn lease_revoke(&self, id: cv_meta::LeaseId) -> Result<(), cv_meta::MetaError> {
+        self.inner.lease_revoke(id).await
+    }
+
+    async fn watch(
+        &self,
+        prefix: &[u8],
+        from: cv_meta::Revision,
+    ) -> Result<cv_meta::WatchStream, cv_meta::MetaError> {
+        self.inner.watch(prefix, from).await
+    }
+}
+
+#[tokio::test]
+async fn key_issuance_completes_under_concurrent_unrelated_iam_writes() {
+    let store = Arc::new(KeyWriteRaceStore::new());
+    let fixture = Fixture::new(store.clone(), 900);
+    let admin = fixture.admin_token().await;
+    fixture
+        .repo
+        .create_service_account(ADMIN_PROJECT, "key-target")
+        .await
+        .unwrap();
+    store.race_key_writes(5);
+
+    let (id, secret) = fixture.issue_key(&admin, "key-target").await;
+    store.assert_same_key_on_every_attempt(6);
+    let issued = fixture.repo.verify_access_key(&id, &secret).await.unwrap();
+    assert!(issued
+        .member()
+        .to_string()
+        .starts_with(&format!("sa:{ADMIN_PROJECT}/key-target#")));
+}
+
+#[tokio::test]
+async fn bootstrap_rotation_reuses_one_credential_under_iam_writes() {
+    let store = Arc::new(KeyWriteRaceStore::new());
+    let fixture = Fixture::new(store.clone(), 900);
+    let (old_id, old_secret) = fixture.bootstrap().await;
+    store.race_key_writes(5);
+
+    let mut output = Vec::new();
+    init_admin(
+        store.as_ref(),
+        &fixture.repo,
+        true,
+        false,
+        Destination::Writer(&mut output),
+    )
+    .await
+    .unwrap();
+    store.assert_same_key_on_every_attempt(6);
+    assert_eq!(output.iter().filter(|&&byte| byte == b'\n').count(), 1);
+    let (id, secret) = read_credential(output);
+    assert!(fixture.repo.verify_access_key(&id, &secret).await.is_ok());
+    assert!(matches!(
+        fixture.repo.verify_access_key(&old_id, &old_secret).await,
+        Err(cv_iam::IamError::Unauthenticated)
+    ));
+}

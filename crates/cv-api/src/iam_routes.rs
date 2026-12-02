@@ -18,8 +18,8 @@ use axum::{
 };
 use cv_iam::resource::{valid_id, valid_project_id};
 use cv_iam::{
-    permission_registry, AccessKeyMetadata, IamError, IamMutation, IamRepo, Policy, Project,
-    ResourceName, ServiceAccount, ORGANIZATION_ROOT,
+    permission_registry, AccessKeyMetadata, IamEpochRetries, IamError, IamMutation, IamRepo,
+    Policy, PreparedAccessKey, Project, ResourceName, ServiceAccount, ORGANIZATION_ROOT,
 };
 use cv_meta::{Compare, MetaStore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -929,31 +929,84 @@ async fn create_key(
     let (project, name) = path(account)?;
     let target = AccountTarget::new(&project, &name)?;
     let resource = target.name();
-    let authorization = state.authorize_write(&principal, resource, RPC).await?;
+    // Preflight authorization limits who can use the hash workers. Its epoch
+    // is discarded so unrelated changes during hashing cannot stale the write.
+    state.authorize(&principal, resource, RPC).await?;
     let mutation = Mutation::new(
         &principal,
         RPC,
         resource,
         body(input)?.request_id,
         Value::Null,
-    )?
-    .with_authorization(authorization);
-    let mut candidate = None;
-    let (key_id, _) = state
-        .idempotency
-        .execute_with_revision(&mutation.scope, &mutation.request, changed(), || async {
-            let mut plan = state.repo.plan_create_access_key(&target.account).await?;
-            plan.fence_authorization(&mutation.authorization)?;
-            let (id, secret) = plan.result;
-            candidate = Some((id.clone(), secret));
-            Ok(MutationPlan {
-                compares: plan.compares,
-                ops: plan.ops,
-                result: id,
+    )?;
+    let mut prepared = None;
+    let mut retries = IamEpochRetries::default();
+    let mut retrying = false;
+    let (key_id, secret) = loop {
+        let mut attempt = None;
+        let mut planned_key = false;
+        let result = state
+            .idempotency
+            .execute_with_revision(&mutation.scope, &mutation.request, changed(), || async {
+                let (uid, key) = if let Some(prepared) = &prepared {
+                    prepared
+                } else {
+                    let account = state.repo.get_service_account(&target.account).await?;
+                    let key = PreparedAccessKey::generate().await?;
+                    prepared.insert((account.uid, key))
+                };
+                let epoch = state.repo.authorization_precondition().await?;
+                attempt = Some(epoch.clone());
+                let authorization = match state
+                    .policies
+                    .authorize_mutation(&principal, resource, RPC)
+                    .await
+                {
+                    Err(ApiError::PermissionDenied(_) | ApiError::Unauthenticated(_))
+                        if retrying =>
+                    {
+                        return Err(changed());
+                    }
+                    result => result?,
+                };
+                let mut plan = state
+                    .repo
+                    .plan_prepared_access_key(&target.account, uid, key)
+                    .await?;
+                plan.fence_authorization(&[epoch])?;
+                plan.fence_authorization(&authorization)?;
+                planned_key = true;
+                Ok(MutationPlan {
+                    compares: plan.compares,
+                    ops: plan.ops,
+                    result: plan.result.0,
+                })
             })
-        })
-        .await?;
-    let secret = candidate.and_then(|(id, secret)| (id == key_id).then_some(secret));
+            .await;
+        match result {
+            Ok((key_id, _)) => {
+                let secret = prepared.as_ref().and_then(|(_, key)| {
+                    let (id, secret) = key.credentials();
+                    (planned_key && *id == key_id).then(|| secret.clone())
+                });
+                break (key_id, secret);
+            }
+            Err(error @ ApiError::Aborted(_)) => {
+                let Some(epoch) = attempt else {
+                    return Err(error);
+                };
+                if !state
+                    .repo
+                    .retry_epoch_conflict(&epoch, &mut retries)
+                    .await?
+                {
+                    return Err(error);
+                }
+                retrying = true;
+            }
+            Err(error) => return Err(error),
+        }
+    };
     Ok((
         StatusCode::CREATED,
         [(CACHE_CONTROL, "no-store")],

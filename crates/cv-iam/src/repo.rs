@@ -20,7 +20,8 @@ mod credentials;
 mod epoch;
 use epoch::IamEpoch;
 mod resources;
-pub use credentials::AccessKeyMetadata;
+pub use credentials::{AccessKeyMetadata, PreparedAccessKey};
+pub use epoch::IamEpochRetries;
 pub use resources::{BucketNamespace, BucketOwnership, UploadAction, UploadRecord};
 #[cfg(test)]
 mod tests;
@@ -237,8 +238,16 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         id: &str,
         owner: Option<&Member>,
     ) -> Result<IamMutation<Project>> {
+        self.plan_project_at_epoch(id, owner, self.iam_epoch().await?)
+    }
+
+    fn plan_project_at_epoch(
+        &self,
+        id: &str,
+        owner: Option<&Member>,
+        epoch: IamEpoch,
+    ) -> Result<IamMutation<Project>> {
         check_project_id(id)?;
-        let epoch = self.iam_epoch().await?;
         let key = project_key(id);
         let project = Project {
             id: id.into(),

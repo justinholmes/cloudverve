@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use super::*;
 
 const KEY: &[u8] = b"/iam/epoch";
@@ -6,6 +8,10 @@ const KEY: &[u8] = b"/iam/epoch";
 /// change those decisions advance this value in the same transaction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct IamEpoch(Option<u64>);
+
+/// Retry budget shared by the credential issuance paths.
+#[derive(Default)]
+pub struct IamEpochRetries(u32);
 
 impl<S: MetaStore + ?Sized> IamRepo<S> {
     pub(super) async fn iam_epoch(&self) -> Result<IamEpoch> {
@@ -28,6 +34,27 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
     /// Capture the IAM state before a separately supplied policy check.
     pub async fn authorization_precondition(&self) -> Result<Compare> {
         Ok(self.iam_epoch().await?.compare())
+    }
+
+    /// Retry only when IAM state moved after the failed attempt's snapshot.
+    pub async fn retry_epoch_conflict(
+        &self,
+        snapshot: &Compare,
+        retries: &mut IamEpochRetries,
+    ) -> Result<bool> {
+        const MAX_RETRIES: u32 = 5;
+        if retries.0 >= MAX_RETRIES || self.authorization_precondition().await? == *snapshot {
+            return Ok(false);
+        }
+        let base_ms = 2_u64 << retries.0;
+        retries.0 += 1;
+        let mut byte = [0];
+        aws_lc_rs::rand::fill(&mut byte).map_err(|_| IamError::Internal)?;
+        tokio::time::sleep(Duration::from_millis(
+            base_ms + u64::from(byte[0]) % base_ms,
+        ))
+        .await;
+        Ok(true)
     }
 
     pub(super) async fn check_iam_epoch(&self, epoch: IamEpoch) -> Result<()> {
