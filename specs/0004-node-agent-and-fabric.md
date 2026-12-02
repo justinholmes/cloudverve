@@ -1,0 +1,76 @@
+# 0004 · Node agent and fabric
+
+- **Status** — Draft
+- **Milestone** — M4
+
+Every cloudverve host runs one node agent, `cv-node`. It registers the host with the control plane, publishes the host's inventory and liveness, and serves the control plane's requests for that host over the fabric: the mutually authenticated RPC network between cloudverve components. This spec defines node identity, registration, inventory, liveness, the fabric and agent restarts. Workload-specific agent functions (VMs, disks, networking, load balancing) are defined by their own milestones and plug into this agent.
+
+## Node identity
+
+- The operator assigns each host a region and node ID before issuance. The ID is unique within the region and immutable for the life of the assignment. It follows the 0003 rule for 1–63-byte IDs and the `cv-node-pki` rules, which reject `cloudverve-fabric` and all-numeric DNS labels. [Identifier rules](0003-naming.md#resource-names)
+- Bootstrap and renewal credentials may obtain certificates only for that assignment. The leaf has the node ID as its CN and exactly two DNS SANs, `cloudverve-fabric` and the node ID. Each regional fabric uses trust roots scoped to that region. Synchronize host wall clocks for certificate validation. [Node PKI](0002-keys-on-openbao.md#node-pki)
+- Mutually authenticate every fabric connection. The server derives the sender's node ID from the verified client leaf and checks any claimed sender against it. Check the request's target against the receiving node. The client verifies the expected server node ID even when dialing an IP address.
+- Bind numeric Raft member IDs to certificate node IDs through operator-controlled membership. Authorize each MetaStore RPC before dispatch, including `AppendEntries`, `Vote`, `PreVote`, `InstallSnapshot`, `Forward`, `ReadIndex`, `Admin` and `Probe`.
+
+## Bootstrap
+
+Unseal OpenBao, issue node identities, then initialize the configured MetaStore voters using the operator's membership configuration. Once MetaStore is available, the registry service seeds the operator-assigned control records from deployment configuration before accepting agent registrations. [0001 §11](0001-v1-architecture.md#11-decisions) · [0002 Node PKI](0002-keys-on-openbao.md#node-pki)
+
+Configure each agent with trust roots and an ordered list of control addresses and expected node IDs. Retry across that list with bounded backoff.
+
+## Registry
+
+The registry lives in the region's MetaStore. Only the control-plane registry service writes `nodes/{node}` and its children, including through forwarded requests.
+
+| Record | Key | Content |
+| --- | --- | --- |
+| Node | `nodes/{node}` | unleased record with node ID, region, zone, roles, fabric address, agent version, labels, `schedulable` (true/false), `drain` state, registration time and registration generation |
+| Liveness | `nodes/{node}/alive` | attached to the lease for the current registration generation |
+| Inventory | `nodes/{node}/inventory` | latest inventory snapshot under the same lease |
+
+- **Ownership.** Operators own admission, region, zone, roles, labels, cordon and drain. The registry service admits nodes from operator assignments. Roles are `control`, `compute`, `storage` and `lb`, in any combination. An admitted agent may report only its own address, version, inventory and liveness through authenticated registry RPCs. Ordinary agents have no raw MetaStore write, forwarding or lease authority.
+- **Registration.** Registration is idempotent and preserves operator fields. The registry service verifies the existing admission for the authenticated assignment and accepts a renewed leaf for that assignment. The first registration establishes an agent session, whose generation identifies subsequent inventory and renewal requests. Retrying the same registration returns its generation without starting another session.
+- **Liveness.** Lease TTL is an integer in 1–3600 seconds, default 15 s [design]. The agent uses a monotonic timer to request renewal before expiry, every 5 s [design] by default. Configure the renewal interval shorter than the TTL. The registry service manages the MetaStore lease. It checks the current generation and renews only the lease for that generation. Each inventory write checks the same generation atomically and explicitly supplies the current lease because `put(..., None)` clears the lease attachment. Use committed MetaStore lease state for liveness. Leader changes or loss of quorum can delay expiry. On committed expiry, both leased keys disappear at one revision, the node becomes unreachable and the unleased node record persists.
+- **Operator authorization.** Check the corresponding `org:nodes.{get,list,cordon,drain,delete}` permission at `org` for every operator registry RPC. Register the permissions in `cv-iam` and use explicit grants matching 0003. `org.node-viewer` grants get and list. `org.node-admin` grants all five actions. Both roles are bindable only at `org`. [Permission registry and role grants](0003-naming.md#permissions)
+- **Cordon and drain.** Cordon sets `schedulable = false` to stop new placements. Setting `drain` requests workload evacuation. M4 records and exposes the drain state. The milestones that own each workload kind execute the drain.
+- **Deletion.** Delete the node record and leased keys, and durably retire its assignment so outstanding bootstrap, renewal and fabric credentials are fenced. Reject later use of credentials for that assignment, including RPCs on existing connections.
+
+## Inventory
+
+The agent publishes an inventory snapshot at registration, whenever it changes and every 30 s [design] otherwise. Each serialized inventory value is limited to 1 MiB. Reject oversized inventory atomically and preserve the previous snapshot. The snapshot contains the following fields.
+
+- CPU: model, sockets, cores, threads, NUMA nodes, and the CPU feature flags used for migration compatibility;
+- memory: total and allocatable bytes;
+- block devices: path, size, rotational or not, model, and whether the device is reserved for cloudverve;
+- network interfaces: name, MAC, MTU, link speed and addresses;
+- kernel version, and the presence and versions of required components (Cloud Hypervisor, DRBD, nvmet, nftables) for the node's roles.
+
+Inventory values come from the host's own interfaces (`/proc`, `/sys`, component version commands). Report missing components required by the node's roles. Placement requires current liveness, inventory attached to the current lease, operator approval for scheduling and readiness for the requested role.
+
+## Fabric
+
+- The fabric is gRPC over TLS from `cv-tls` (TLS 1.3, hybrid post-quantum key exchange, session resumption disabled, mutual authentication with the node CA).
+- **Agent → control plane.** Register, request lease renewal, publish inventory and report events. Event reports cannot modify registry fields.
+- **Control plane → agent.** Later milestones define commands for the host's roles. M4 defines the service, authentication, timeouts, a `Ping` call and a `Describe` call (node ID, version, roles, uptime).
+- On every control-plane call to an agent, verify the caller's current operator-assigned `control` role, the authenticated credential's authority to issue the method and the target's eligibility to execute it. Deny the call if authorization cannot be established. Role removal applies to calls on already-open connections. Protect command private keys and their issuance and renewal credentials from other services on co-located hosts. Credentials issued to other services on the same node carry no command authority.
+- Requests carry a deadline. Mutating commands carry an idempotency key scoped to the authenticated caller, target and method. Record the key and arguments before executing. Reject key reuse with different arguments, coalesce identical requests in progress and return the recorded result for completed requests. Reconcile uncertain outcomes across agent restarts before repeating a side effect.
+- Limit each RPC message to 4 MiB.
+
+## Agent restarts and upgrades
+
+- The agent holds no workload state that only exists in its memory. Workload processes (Cloud Hypervisor VMs, DRBD resources, the nvmet configuration, nftables rules) run independently of the agent process and survive agent restarts.
+- On start, the agent re-derives its view from the host and MetaStore and re-attaches to running workloads; it never restarts a workload because the agent restarted.
+- On restart, the registry grants a fresh lease and, conditional on the observed registration generation, atomically advances the generation and replaces `alive` and `inventory` under the fresh lease. Fence the previous generation so stale publishers and renewals cannot affect the current registration. A restart preserves continuous liveness only if the replacement commits before the old keys expire.
+- Agents are upgraded one node at a time. [Rolling upgrades](0001-v1-architecture.md#11-decisions)
+
+## Verification
+
+- Verify valid A→B traffic and deny wrong-sender and wrong-recipient requests across RPC families, including each MetaStore method. Check server identity when dialing by IP and deny MetaStore methods that the authenticated caller lacks permission to use.
+- Deny issuance and renewal for identities outside the credential's assignment and accept a renewed leaf for the same assignment. Verify that deletion fences outstanding credentials. Deny self-promotion and direct registry writes by agents, and preserve operator fields on registration retries.
+- Verify command denial on an open connection after removal of the `control` role. Deny calls from co-located services without command authority and calls with an unauthorized method or ineligible target.
+- Bootstrap the first control node from the configured membership and operator assignments. Exercise failover across configured control endpoints.
+- Check the exact `org.node-viewer` and `org.node-admin` grants at `org`. Deny project bindings of either role and verify that `project.owner` alone cannot perform any of the five operator actions.
+- Race a restart against lease expiry and a stale publisher. Verify that a running workload survives, the stale generation is fenced and continuous liveness depends on the replacement committing before expiry. Verify that the leased keys reappear when the agent registers after expiry.
+- After a second inventory write, let the current lease expire and verify that both leased keys disappear at one revision, the node record survives and placement excludes the node. Verify that placement also excludes a cordoned node and a node unready for the requested role.
+- Parse inventory from a real Linux host and from fixture `/proc` and `/sys` trees. Verify atomic rejection of oversized inventory and enforcement of the RPC size limit.
+- Retry a mutating command with identical and different arguments. Restart after an uncertain outcome and verify reconciliation before any side effect is repeated.

@@ -68,22 +68,26 @@ Examples:
 
 The role table defines the registered permission sets that `cv-iam` implements. Every permission in the table must be registered in `cv-iam` under its canonical spelling.
 
+The node permission registry contains `org:nodes.get`, `org:nodes.list`, `org:nodes.cordon`, `org:nodes.drain` and `org:nodes.delete`. Evaluate every node operator request at `org` using the permission for that action. [Node registry](0004-node-agent-and-fabric.md#registry)
+
 ## Roles
 
 A role is written `{service}.{name}`, with the name in kebab case. Permission service `projects` uses role prefix `project`. v1 offers only the predefined roles below.
 
-Bind `org.admin` and `org.project-creator` at `org`. Evaluate project creation there. Project and descendant-resource bindings cannot grant organization-level authority. `org.admin` can administer the organization policy, read organization operations, delete any project and administer service-account keys across projects. At project scope, `project.owner` can delete only the bound project.
+Bind `org.admin`, `org.project-creator`, `org.node-viewer` and `org.node-admin` only at `org`. Evaluate project creation there. Project and descendant-resource bindings cannot grant organization-level authority. `org.admin` can administer the organization policy, read organization operations, delete any project and administer service-account keys across projects. At project scope, `project.owner` can delete only the bound project.
 
 Store the initiating principal's stable identity on the creation operation `org/operations/{uuid}`. The creator can poll that operation using `operations:operations.get` from `org.project-creator`. Create the project and write the initial project policy binding that principal as the first `project.owner` in one transaction. Idempotent retries reuse the original operation and preserve the initial owner. A service-account creator is identified by its account UID.
 
 Project and resource grants apply at the bound resource and below it where the permission applies. Check ordinary collection requests at the collection's parent, using grants from its ancestors where applicable. Authorize project listing exclusively at each candidate project, where `project.viewer` grants `projects:projects.list`. Return only projects for which the caller holds that permission. Reject a binding whose role is invalid at the target scope.
 
-Each row specifies the complete permission set. Braces expand to one permission per verb, so `projects:projects.{get,list}` means `projects:projects.get` and `projects:projects.list`. A role referenced in the permission column contributes exactly its listed grants, including their conditions. The binding scope always comes from the row being granted.
+Each row specifies the complete permission set. Braces expand to one permission per verb, so `projects:projects.{get,list}` means `projects:projects.get` and `projects:projects.list`. A role referenced in the permission column contributes exactly its listed grants, including their conditions. The binding scope always comes from the row being granted. Implement these sets as explicit grants in `cv-iam` so additions to the permission registry do not implicitly expand any role.
 
 | Role | Valid binding scopes | Exact permission set |
 | --- | --- | --- |
 | `org.admin` | `org` | `org:policies.{get,set}`, `projects:projects.{create,delete}`, `iam:service-accounts.{disable,enable,delete,set-policy}` and `iam:service-account-keys.{create,delete,disable,enable,get,list}` on every service account in the organization (required for root-bound accounts), `operations:operations.get` (organization operations) |
 | `org.project-creator` | `org` | `projects:projects.create`, `operations:operations.get` (the caller's own project-creation operations) |
+| `org.node-viewer` | `org` | `org:nodes.{get,list}` |
+| `org.node-admin` | `org` | `org:nodes.{get,list,cordon,drain,delete}` |
 | `project.owner` | Project | `project.editor`, `projects:projects.{delete,update}`, `iam.policy-admin`, `iam.sa-admin`, `iam.sa-policy-admin`, `iam.sa-user`, `iam.sa-key-admin`, `iam.sa-token-creator`, `compute.admin`, `compute.tunnel-user`, `storage.admin`, `kms.admin`, `kms.key-user`, `kms.signer`, `kms.public-key-reader`, `secrets.admin`, `secrets.policy-admin` |
 | `project.editor` | Project | `project.viewer`, `compute:disks.{create,delete,update,use}`, `compute:firewalls.{create,delete,update}`, `compute:networks.{create,delete,update,use}`, `compute:vms.{create,delete,update}`, `storage:buckets.{create,delete,update}`, `storage.object-writer`, `storage:objects.{delete,update}`, `kms:key-rings.create`, `kms:keys.{create,update}`, `secrets:secrets.{create,delete,update}` |
 | `project.viewer` | Project | `projects:projects.{get,list}`, `iam:policies.get`, `iam:roles.{get,list}`, `iam:service-accounts.{get,list}`, `iam:service-account-keys.{get,list}`, `compute.viewer`, `storage:buckets.{get,list}`, `storage.object-reader`, `kms.viewer`, `secrets.viewer`, `operations:operations.get` (project operations) |
@@ -157,6 +161,7 @@ The access token `sub` claim identifies a live individual principal using its ca
 - `cv-iam` tests parse and render every principal kind and binding selector, reject non-ASCII input and malformed forms, and verify service-account UID binding and token checks.
 - CI checks the exact registered permission sets, each predefined role's valid binding scopes, the editor exclusions and rejection of legacy spellings.
 - Authorization tests cover per-project listing, atomic first-owner creation and creator-only polling under `org.project-creator`, both VM attachment checks and policy delegation through direct, project-wide and composite bindings. Test organization admin appointment, removal and preservation of the last usable admin. Exercise writer multipart ownership including part listing, object-admin listing and abort within scope, read-only version access and import-job and target-key pairing.
+- Check node permissions at `org` for both node roles, reject their bindings at project and descendant scopes, and deny every node operator action to a caller whose only grant is `project.owner`.
 - Identifier-format tests cover complete resource templates, ID limits, version and alias resolution, enum values and the protocol spelling of `status`.
 
 ## Revisions
@@ -164,3 +169,5 @@ The access token `sub` claim identifies a live individual principal using its ca
 2026-12-02 — Accepted after review with explicit role grants and scopes, canonical resource and principal validation, and storage and key naming rules.
 
 2026-12-02 — Clarified project bootstrap, delegation and resource-scoped authorization after re-review.
+
+2026-12-02 — Registered node operator permissions and the organization-scoped `org.node-viewer` and `org.node-admin` roles.
