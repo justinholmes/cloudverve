@@ -4,7 +4,7 @@ use std::{
     ops::Bound::{Included, Unbounded},
     sync::{Arc, Mutex, PoisonError},
     task::Poll,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -24,11 +24,20 @@ use crate::{
 pub trait Clock: Send + Sync {
     /// Returns the current monotonic instant.
     fn now(&self) -> Instant;
+
+    /// Wall-clock time used for absolute transaction deadlines.
+    fn wall_time(&self) -> SystemTime {
+        SystemTime::now()
+    }
 }
 
 impl<C: Clock + ?Sized> Clock for Arc<C> {
     fn now(&self) -> Instant {
         (**self).now()
+    }
+
+    fn wall_time(&self) -> SystemTime {
+        (**self).wall_time()
     }
 }
 
@@ -45,20 +54,27 @@ impl Clock for SystemClock {
 /// A test clock whose instant advances only on request and is shared by clones.
 #[derive(Debug, Clone)]
 pub struct ManualClock {
-    now: Arc<Mutex<Instant>>,
+    now: Arc<Mutex<(Instant, SystemTime)>>,
 }
 
 impl ManualClock {
     /// Starts a manual clock at the current system instant.
     pub fn new() -> Self {
+        Self::at(SystemTime::now())
+    }
+
+    /// Starts at the supplied wall time and current monotonic instant.
+    pub fn at(wall_time: SystemTime) -> Self {
         Self {
-            now: Arc::new(Mutex::new(Instant::now())),
+            now: Arc::new(Mutex::new((Instant::now(), wall_time))),
         }
     }
 
     /// Moves the clock forward by the supplied duration.
     pub fn advance(&self, duration: Duration) {
-        *self.now.lock().expect("manual clock poisoned") += duration;
+        let mut now = self.now.lock().expect("manual clock poisoned");
+        now.0 += duration;
+        now.1 += duration;
     }
 }
 
@@ -70,7 +86,11 @@ impl Default for ManualClock {
 
 impl Clock for ManualClock {
     fn now(&self) -> Instant {
-        *self.now.lock().expect("manual clock poisoned")
+        self.now.lock().expect("manual clock poisoned").0
+    }
+
+    fn wall_time(&self) -> SystemTime {
+        self.now.lock().expect("manual clock poisoned").1
     }
 }
 
@@ -504,7 +524,10 @@ impl MetaStore for MemStore {
         success: Vec<Op>,
         failure: Vec<Op>,
     ) -> Result<TxnResult, MetaError> {
-        self.with_state(|state, _| apply::txn(state, compares, success, failure))
+        self.with_state(|state, _| {
+            let as_of_ms = crate::epoch_millis(self.clock.wall_time());
+            apply::txn(state, compares, success, failure, as_of_ms)
+        })
     }
 
     async fn lease_grant(&self, ttl_s: u32) -> Result<LeaseId, MetaError> {
@@ -530,7 +553,8 @@ impl MetaStore for MemStore {
         compare: Compare,
     ) -> Result<Option<u32>, MetaError> {
         self.with_state(|state, now| {
-            apply::lease_keepalive_if(state, id, compare, |ttl_s| {
+            let as_of_ms = crate::epoch_millis(self.clock.wall_time());
+            apply::lease_keepalive_if(state, id, compare, as_of_ms, |ttl_s| {
                 now + Duration::from_secs(ttl_s.into())
             })
         })

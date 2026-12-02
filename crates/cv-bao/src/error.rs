@@ -1,6 +1,7 @@
 use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use zeroize::Zeroizing;
 
 pub type Result<T> = std::result::Result<T, BaoError>;
 
@@ -41,6 +42,8 @@ pub enum BaoError {
     Decode,
     #[error("OpenBao rejected a transit batch item")]
     BatchItem,
+    #[error("OpenBao rejected the wrapped key material")]
+    ImportRejected,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -48,6 +51,7 @@ pub(crate) enum StatusHandling {
     Standard,
     KvWrite,
     TransitBatch,
+    TransitImport,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -93,11 +97,86 @@ impl Rejection {
             {
                 BaoError::CasConflict
             }
+            StatusCode::BAD_REQUEST | StatusCode::INTERNAL_SERVER_ERROR
+                if handling == StatusHandling::TransitImport
+                    && body.as_ref().is_some_and(|body| {
+                        body.errors.iter().any(|error| is_import_rejection(error))
+                    }) =>
+            {
+                BaoError::ImportRejected
+            }
             _ => BaoError::Http(status),
         };
         Self {
             error,
             token_denied,
         }
+    }
+}
+
+// Match the endpoint's input rejections without storing or printing any response text.
+fn is_import_rejection(error: &RawValue) -> bool {
+    let Ok(message) = serde_json::from_str::<String>(error.get()) else {
+        return false;
+    };
+    let mut message = Zeroizing::new(message);
+    message.make_ascii_lowercase();
+    [
+        "provided ciphertext is too short",
+        "illegal base64 data",
+        "failed to unwrap",
+        "crypto/rsa: decryption error",
+        "cipher: message authentication failed",
+        "invalid key size",
+        "error parsing",
+    ]
+    .iter()
+    .any(|fragment| message.contains(fragment))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_recognized_transit_import_failures_become_input_errors() {
+        let status = StatusCode::INTERNAL_SERVER_ERROR;
+        for input in [
+            br#"{"errors":["1 error occurred:\n\t* provided ciphertext is too short\n\n"]}"#
+                .as_slice(),
+            br#"{"errors":["1 error occurred:\n\t* illegal base64 data at input byte 0\n\n"]}"#,
+            br#"{"errors":["crypto/rsa: decryption error"]}"#,
+            br#"{"errors":["invalid key size 16 bytes for key type aes256-gcm96"]}"#,
+            br#"{"errors":["failed to UNWRAP wrapped material"]}"#,
+            br#"{"errors":["cipher: MESSAGE AUTHENTICATION FAILED"]}"#,
+            br#"{"errors":["Error Parsing key data"]}"#,
+        ] {
+            let error =
+                Rejection::from_response(status, input, StatusHandling::TransitImport).error;
+            assert_eq!(error, BaoError::ImportRejected);
+            assert_eq!(
+                error.to_string(),
+                "OpenBao rejected the wrapped key material"
+            );
+            for handling in [
+                StatusHandling::Standard,
+                StatusHandling::KvWrite,
+                StatusHandling::TransitBatch,
+            ] {
+                assert_eq!(
+                    Rejection::from_response(status, input, handling).error,
+                    BaoError::Http(status)
+                );
+            }
+        }
+        assert_eq!(
+            Rejection::from_response(
+                status,
+                br#"{"errors":["storage unavailable"]}"#,
+                StatusHandling::TransitImport
+            )
+            .error,
+            BaoError::Http(status)
+        );
     }
 }

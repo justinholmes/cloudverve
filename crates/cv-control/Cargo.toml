@@ -11,8 +11,10 @@ axum = { version = "0.8", features = ["http2"] }
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 cv-api = { path = "../cv-api", features = ["iam"] }
+cv-bao = { path = "../cv-bao" }
 cv-config = { path = "../cv-config" }
 cv-iam = { path = "../cv-iam" }
+cv-kms = { path = "../cv-kms" }
 cv-meta = { path = "../cv-meta" }
 cv-tls = { path = "../cv-tls" }
 cv-token = { path = "../cv-token" }
@@ -30,6 +32,7 @@ url = "2"
 rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
+cv-bao = { path = "../cv-bao", features = ["test-support"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tempfile = "3"
 aws-lc-rs = "1"

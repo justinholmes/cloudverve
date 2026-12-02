@@ -39,6 +39,8 @@ pub enum Compare {
     ModRevision(Vec<u8>, Revision),
     /// The key is present with the given value.
     Value(Vec<u8>, Vec<u8>),
+    /// The authoritative operation time is strictly before this Unix millisecond.
+    BeforeDeadline(u64),
 }
 
 /// A mutation in a transaction branch.
@@ -72,6 +74,8 @@ pub enum Op {
 pub struct TxnResult {
     /// Whether all comparisons passed and the success branch was selected.
     pub succeeded: bool,
+    /// At least one transaction deadline had elapsed at the authoritative time.
+    pub deadline_elapsed: bool,
     /// The revision after the transaction, which stays unchanged for a branch with no writes.
     pub revision: Revision,
 }

@@ -50,12 +50,20 @@ pub enum Command {
         compare: Compare,
         renewed_at_ms: u64,
     },
+    /// A transaction with the leader's sampled wall time, applied identically on every replica.
+    TimedTxn {
+        compares: Vec<Compare>,
+        success: Vec<Op>,
+        failure: Vec<Op>,
+        as_of_ms: u64,
+    },
 }
 
 impl Command {
     pub(crate) fn validate_client(&self) -> Result<(), MetaError> {
         match self {
             Self::Txn { .. }
+            | Self::TimedTxn { .. }
             | Self::Put { .. }
             | Self::Delete { .. }
             | Self::LeaseGrant { .. }
@@ -73,6 +81,7 @@ impl fmt::Display for Command {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Txn { .. } => "Txn",
+            Self::TimedTxn { .. } => "TimedTxn",
             Self::Put { .. } => "Put",
             Self::Delete { .. } => "Delete",
             Self::LeaseGrant { .. } => "LeaseGrant",

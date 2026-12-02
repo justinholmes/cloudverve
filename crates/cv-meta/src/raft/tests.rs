@@ -272,16 +272,17 @@ async fn conditional_keepalive_uses_committed_generation_and_original_ttl() {
     let dir = TempDir::new().unwrap();
     let (_, mut state) = open(dir.path()).unwrap();
     let generation = b"generation";
-    let renew = |index, renewed_at_ms| {
+    let renew = |index, compare, renewed_at_ms| {
         entry(
             index,
             Command::LeaseKeepaliveIf {
                 id: 1,
-                compare: Compare::Value(generation.to_vec(), vec![1]),
+                compare,
                 renewed_at_ms,
             },
         )
     };
+    let current = Compare::Value(generation.to_vec(), vec![1]);
     apply(
         &mut state,
         [
@@ -294,9 +295,19 @@ async fn conditional_keepalive_uses_committed_generation_and_original_ttl() {
                 },
             ),
             entry(2, put(generation, &[1], None)),
-            renew(3, 1_000),
+            renew(3, current.clone(), 1_000),
             entry(4, put(generation, &[2], None)),
-            renew(5, 2_000),
+            renew(5, current, 1_500),
+        ],
+    )
+    .await;
+    assert_eq!(state.leases().unwrap()[&1].deadline, 4_000);
+
+    apply(
+        &mut state,
+        [
+            renew(6, Compare::BeforeDeadline(2_000), 1_999),
+            renew(7, Compare::BeforeDeadline(2_000), 2_000),
         ],
     )
     .await;
@@ -304,7 +315,7 @@ async fn conditional_keepalive_uses_committed_generation_and_original_ttl() {
         state.leases().unwrap()[&1],
         Lease {
             ttl_s: 3,
-            deadline: 4_000
+            deadline: 4_999
         }
     );
 }
@@ -859,4 +870,27 @@ async fn persistent_watch_bounds_live_backlog_and_drains_replay() {
         Some(Err(MetaError::Unavailable(_)))
     ));
     assert_eq!(unrelated.next().await.unwrap().unwrap().revision, 18);
+}
+
+#[tokio::test]
+async fn timed_txn_applies_the_leader_stamp_with_an_exclusive_deadline() {
+    let dir = TempDir::new().unwrap();
+    let (_, mut state) = open(dir.path()).unwrap();
+    let timed = |as_of_ms: u64| Command::TimedTxn {
+        compares: vec![Compare::BeforeDeadline(10)],
+        success: vec![Op::Put {
+            key: b"restore".to_vec(),
+            value: as_of_ms.to_string().into_bytes(),
+            lease: None,
+        }],
+        failure: vec![Op::Put {
+            key: b"expired".to_vec(),
+            value: vec![],
+            lease: None,
+        }],
+        as_of_ms,
+    };
+    apply(&mut state, [entry(1, timed(9_u64)), entry(2, timed(10))]).await;
+    assert_eq!(state.get(b"restore").unwrap().unwrap().value, b"9");
+    assert!(state.get(b"expired").unwrap().is_some());
 }

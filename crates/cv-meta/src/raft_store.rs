@@ -493,14 +493,25 @@ impl MetaStore for RaftStore {
         failure: Vec<Op>,
     ) -> Result<TxnResult, MetaError> {
         crate::apply::validate_txn(&compares, &success, &failure)?;
-        match self
-            .propose(Command::Txn {
+        let command = if compares
+            .iter()
+            .any(|compare| matches!(compare, Compare::BeforeDeadline(_)))
+        {
+            Command::TimedTxn {
                 compares,
                 success,
                 failure,
-            })
-            .await?
-        {
+                // Reserve the largest encoded timestamp. The leader overwrites this value.
+                as_of_ms: u64::MAX,
+            }
+        } else {
+            Command::Txn {
+                compares,
+                success,
+                failure,
+            }
+        };
+        match self.propose(command).await? {
             CommandResponse::Txn(result) => Ok(result),
             response => Err(unexpected(response)),
         }

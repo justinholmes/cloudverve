@@ -411,7 +411,7 @@ pub(crate) async fn write(
     let leader = wait_for_applied_leader(raft, until).await?;
 
     write_as_leader(raft, protocol, leader, until, || {
-        lease::stamp_deadline(state, lease_clock, leader, &mut command)?;
+        lease::stamp_time(state, lease_clock, leader, &mut command)?;
         Ok(command)
     })
     .await

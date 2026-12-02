@@ -158,3 +158,112 @@ receives the same 403 for existing and missing resources. When the caller has
 the required permission through an existing parent policy, a lookup for a
 missing child returns 404. A caller can replay its own successful deletion
 after the deleted resource and its policy become inaccessible.
+
+## Key management
+
+Configure the optional `kms` section to enable the KMS routes and the
+lease-protected lifecycle worker. Configure two OpenBao certificate-auth
+identities on a dedicated Transit mount for KMS backing keys.
+
+```toml
+[kms]
+addr = "https://openbao.example.internal:8200"
+ca_pem = "/etc/cloudverve/kms/ca.pem"
+auth_mount = "cert"
+transit_mount = "kms-transit"
+clock_skew_allowance = 60
+
+[kms.kms_crypto]
+cert = "/etc/cloudverve/kms/crypto-chain.pem"
+key = "/etc/cloudverve/kms/crypto-key.pem"
+
+[kms.kms_lifecycle]
+cert = "/etc/cloudverve/kms/lifecycle-chain.pem"
+key = "/etc/cloudverve/kms/lifecycle-key.pem"
+```
+
+Bind the `kms_crypto` certificate role to this policy. The `update` grant on
+encrypt permits use of existing keys.
+
+```hcl
+path "kms-transit/encrypt/cv-kms-*" { capabilities = ["update"] }
+path "kms-transit/decrypt/cv-kms-*" { capabilities = ["update"] }
+path "kms-transit/sign/cv-kms-*"    { capabilities = ["update"] }
+path "kms-transit/hmac/cv-kms-*"    { capabilities = ["update"] }
+path "kms-transit/verify/cv-kms-*"  { capabilities = ["update"] }
+path "auth/token/renew-self"       { capabilities = ["update"] }
+```
+
+Bind the `kms_lifecycle` certificate role to this policy. Key reads return
+public metadata, including public keys. The worker uses deletion only for
+abandoned provisioning records. It uses trim for destroyed versions.
+
+```hcl
+path "kms-transit/keys/+"        { capabilities = ["create", "update", "read", "delete"] }
+path "kms-transit/keys/+/import" { capabilities = ["create", "update"] }
+path "kms-transit/keys/+/rotate" { capabilities = ["update"] }
+path "kms-transit/keys/+/trim"   { capabilities = ["update"] }
+path "kms-transit/wrapping_key"  { capabilities = ["read"] }
+path "auth/token/renew-self"    { capabilities = ["update"] }
+
+path "kms-transit/keys/+/config" {
+  capabilities = ["update"]
+  allowed_parameters = {
+    "min_decryption_version" = []
+    "min_encryption_version" = []
+    "deletion_allowed"       = [true]
+  }
+}
+```
+
+Use a dedicated mount because the lifecycle policy uses `+` to match a
+single key name on each route. Both policies omit export, backup, system
+administration, and token creation. See [spec 0002](../../specs/0002-keys-on-openbao.md#openbao-policies).
+
+All KMS requests require a bearer token. The base path is
+`/v1/projects/{project}/regions/{region}/kms`.
+
+| Relative path | Methods and request fields |
+| --- | --- |
+| `/key-rings` | GET lists rings. POST accepts `key-ring-id` and optional `labels`. |
+| `/key-rings/{ring}` | GET reads a ring. POST to `:get-policy` or `:set-policy` reads or replaces its IAM policy. |
+| `/key-rings/{ring}/keys` | GET lists keys. POST accepts `key-id`, `purpose`, `algorithm`, and optional `labels`, `protection`, `destroy-schedule-days` and `rotation-interval`. |
+| `/key-rings/{ring}/keys/{key}` | GET reads a key. PATCH updates `labels` or `rotation-interval`. POST to `:update-primary-version` with a canonical `version` name. POST to `:get-policy` or `:set-policy` for IAM. |
+| `/key-rings/{ring}/keys/{key}/versions` | GET lists versions. POST creates a version. |
+| `/key-rings/{ring}/keys/{key}/versions/{version}` | GET reads a version. PATCH sets `state` to `enabled` or `disabled`. POST to `:destroy` or `:restore`. |
+| `/import-jobs` | POST creates a job using `import-job-id` and canonical `target-key`. GET on `/import-jobs/{job}` reads its public wrapping key. |
+
+A policy replacement takes `request_id` and `policy`, including the current
+etag. Rotation intervals are in seconds. Set `rotation-interval` to null to
+clear the schedule. The timestamps `rotate-at` and `restore-until` are Unix
+seconds. The destruction window defaults to 30 days and accepts 1–120 days
+at key creation.
+
+While the destruction record is pending, GET and LIST derive `destroyed` only
+when the replica's clock is strictly past `restore-until` plus
+`kms.clock_skew_allowance`. The allowance defaults to 60 seconds and should
+cover the maximum expected clock skew between control-plane replicas.
+Restores use the exclusive `restore-until` deadline evaluated in the metadata
+transaction using the Raft leader's clock. After that deadline, a version may
+still read as `destroy-scheduled`, and restore returns `FAILED_PRECONDITION`
+with the message `restore deadline passed`.
+
+POST to `:encrypt` or `:decrypt` on a symmetric key with `plaintext` or
+`ciphertext` and optional `additional-authenticated-data`. Use standard base64
+for plaintext and AAD. Pass the returned ciphertext as an opaque string.
+POST to `:decrypt` on an explicit asymmetric decryption version with a base64
+RSA-OAEP SHA-256 `ciphertext`. POST to `:sign`, `:generate-mac`, or
+`:verify-mac` on an explicit version with base64 `message`. Verification
+also takes the opaque `mac` returned by generation. GET
+`:get-public-key` on an asymmetric version for local verification or
+asymmetric encryption. For BYOK, POST to `:import` on the bound key with
+canonical `import-job`, `purpose`, `algorithm`, and base64 `wrapped-key`
+in the OpenBao RSA-OAEP SHA-256 and AES-KWP format.
+
+
+Add a `kms.importer` binding to the project policy with an `import_pair`
+containing the canonical `job` and `key` names. The caller needs project
+policy write access. A `kms.admin` grant on the enclosing key ring or project
+authorizes delegation of a pair in that scope. `project.owner` supplies both
+authorities. Creating and using the job still requires a matching importer
+binding.
