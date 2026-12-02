@@ -8,13 +8,24 @@ use cv_token::{Claims, Expectations, TokenType};
 
 use crate::tokens::Tokens;
 
+/// Control-plane token verification and IAM authorization.
+///
+/// Group bindings are inert in v1. Verified requests carry no groups until
+/// the M8 console and identity-provider integration supplies trusted membership.
 pub struct IamAuth {
     pub repo: Arc<IamRepo<dyn MetaStore>>,
     pub tokens: Arc<Tokens>,
 }
 
 fn claims_principal(claims: Claims) -> Option<Principal> {
-    Principal::new(claims.access_member()?, vec![], Provenance::Native)
+    let member = claims.access_member()?;
+    // Only the configured issuer's verified token can attest upstream provenance.
+    let provenance = claims
+        .cv_federated_issuer
+        .map_or(Provenance::Native, |issuer| Provenance::Federated {
+            issuer,
+        });
+    Principal::new(member, vec![], provenance)
         .ok()
         .map(|principal| principal.with_credential_epoch(claims.cv_epoch.unwrap_or_default()))
 }
@@ -39,7 +50,8 @@ impl TokenVerifier for IamAuth {
             member: live.member().to_string(),
             credential_epoch: live.credential_epoch(),
             provenance: live.provenance().clone(),
-            groups: live.groups().to_vec(),
+            // V1 has no group provider. Group bindings are inert until M8 console/IdP integration.
+            groups: vec![],
         })
     }
 }

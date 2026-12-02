@@ -103,7 +103,6 @@ struct AccessKeyRecord {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct AccessKeyMetadata {
     pub name: String,
     pub key_id: String,
@@ -418,9 +417,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
     async fn protect_key_removal(&self, owner: &AccountRecord) -> Result<Vec<Compare>> {
         let mut root = self.policy_snapshot(ORGANIZATION_ROOT).await?;
         let owns_removed_key = |member: &Member| is_account(member, &owner.account);
-        if organization_admins(&root.policy)
-            .any(|member| *member == Member::Authenticated || owns_removed_key(member))
-        {
+        if organization_admins(&root.policy).any(owns_removed_key) {
             if let Some(key) = self.active_access_key_precondition(owner).await? {
                 root.compares.push(key);
             } else {

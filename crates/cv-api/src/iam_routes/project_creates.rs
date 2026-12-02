@@ -3,7 +3,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use cv_iam::{IamRepo, Member};
+use cv_iam::{IamError, IamRepo, Member};
 use cv_meta::{Compare, KeyValue, MetaStore, Op};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -212,15 +212,25 @@ impl ProjectCreates {
             key: entry.key.clone(),
         }];
         if !operation.is_done() {
-            let update = if self.repo.project_id_reserved(&pending.project).await? {
-                OperationUpdate::Failed(ApiError::AlreadyExists("Project ID is reserved".into()))
-            } else {
-                let project = self
-                    .repo
-                    .plan_create_project(&pending.project, Some(&pending.owner))?;
-                compares.extend(project.compares);
-                ops.extend(project.ops);
-                OperationUpdate::Succeeded(json!(project.result))
+            let update = match self.repo.project_owner_preconditions(&pending.owner).await {
+                Err(error @ IamError::FailedPrecondition(_)) => {
+                    OperationUpdate::Failed(error.into())
+                }
+                Err(error) => return Err(error.into()),
+                Ok(_) if self.repo.project_id_reserved(&pending.project).await? => {
+                    OperationUpdate::Failed(ApiError::AlreadyExists(
+                        "Project ID is reserved".into(),
+                    ))
+                }
+                Ok(owner_fences) => {
+                    let project = self
+                        .repo
+                        .plan_create_project(&pending.project, Some(&pending.owner))?;
+                    compares.extend(owner_fences);
+                    compares.extend(project.compares);
+                    ops.extend(project.ops);
+                    OperationUpdate::Succeeded(json!(project.result))
+                }
             };
             let terminal = self
                 .operations

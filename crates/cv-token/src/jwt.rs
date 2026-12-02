@@ -51,6 +51,9 @@ pub struct Claims {
     pub cv_uid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cv_epoch: Option<u64>,
+    /// Upstream issuer authenticated by a federation flow and attested by this token's signer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cv_federated_issuer: Option<String>,
     pub aud: Audience,
     pub iat: i64,
     pub nbf: i64,
@@ -71,6 +74,7 @@ impl Claims {
             sub: subject.into(),
             cv_uid: None,
             cv_epoch: None,
+            cv_federated_issuer: None,
             aud: Audience::Single(audience.into()),
             iat: now,
             nbf: now,
@@ -104,6 +108,10 @@ impl Claims {
     fn validate(&self, token_type: TokenType) -> Result<()> {
         if self.iss.is_empty()
             || self.sub.is_empty()
+            || self
+                .cv_federated_issuer
+                .as_ref()
+                .is_some_and(String::is_empty)
             || token_type == TokenType::Access && self.access_member().is_none()
             || !self.aud.is_valid()
             || self.jti.is_empty()

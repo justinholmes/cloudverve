@@ -262,27 +262,27 @@ impl Mutation {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 struct CreateProject {
     request_id: Uuid,
     project_id: String,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 struct CreateAccount {
     request_id: Uuid,
     account_id: String,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 struct RequestId {
     request_id: Uuid,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 struct SetPolicy {
     request_id: Uuid,
     policy: Policy,
@@ -295,7 +295,7 @@ struct TestPermissions {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 struct UpdateAccount {
     request_id: Uuid,
     disabled: bool,
@@ -314,7 +314,7 @@ fn body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
 fn request_id(query: Result<Query<RequestId>, QueryRejection>) -> Result<Uuid, ApiError> {
     query
         .map(|Query(query)| query.request_id)
-        .map_err(|_| ApiError::InvalidArgument("A UUID requestId is required".into()))
+        .map_err(|_| ApiError::InvalidArgument("A UUID request_id is required".into()))
 }
 
 fn changed() -> ApiError {
@@ -374,7 +374,7 @@ async fn create_project(
         RPC,
         ORGANIZATION_ROOT,
         input.request_id,
-        json!({"projectId": input.project_id}),
+        json!({"project_id": input.project_id}),
     )?;
     let operation = state
         .creates
@@ -708,7 +708,7 @@ async fn list_accounts(
         )
         .await?;
     Ok(Json(
-        json!({"serviceAccounts": state.repo.list_service_accounts(&project).await?}),
+        json!({"service_accounts": state.repo.list_service_accounts(&project).await?}),
     ))
 }
 
@@ -910,7 +910,6 @@ async fn revoke_key(
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct AccessKey {
     name: String,
     key_id: String,

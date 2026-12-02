@@ -149,13 +149,13 @@ impl Fixture {
                 Method::POST,
                 &path,
                 Some(bearer),
-                Some(json!({"requestId": Uuid::new_v4()})),
+                Some(json!({"request_id": Uuid::new_v4()})),
             )
             .await;
         assert_eq!(response.status(), StatusCode::CREATED);
         let body = json_body(response).await;
         (
-            body["keyId"].as_str().unwrap().into(),
+            body["key_id"].as_str().unwrap().into(),
             body["secret"].as_str().unwrap().into(),
         )
     }
@@ -198,7 +198,7 @@ impl Fixture {
             "/v1/projects",
             Some(admin),
             Some(json!({
-                "projectId": project, "requestId": request_id,
+                "project_id": project, "request_id": request_id,
             })),
         )
         .await
@@ -298,7 +298,7 @@ async fn bootstrap_admin_then_create_project() {
             .status(),
         StatusCode::OK
     );
-    let delete = format!("{path}?requestId={}", Uuid::new_v4());
+    let delete = format!("{path}?request_id={}", Uuid::new_v4());
     for _ in 0..2 {
         assert_eq!(
             fixture
@@ -414,7 +414,7 @@ async fn viewer_cannot_set_policy() {
             &format!("{root}:set-policy"),
             Some(&viewer),
             Some(json!({
-                "requestId": Uuid::new_v4(), "policy": json_body(policy).await,
+                "request_id": Uuid::new_v4(), "policy": json_body(policy).await,
             })),
         )
         .await;
@@ -521,7 +521,7 @@ async fn disabled_service_account_token_rejected() {
             &account_path,
             Some(&admin),
             Some(json!({
-                "requestId": request_id, "disabled": true,
+                "request_id": request_id, "disabled": true,
             })),
         )
         .await;
@@ -813,7 +813,7 @@ async fn policy_replay_preserves_original_etag_and_stale_write_conflicts() {
         .await;
     let policy = json_body(initial).await;
     let setter = format!("{target}:set-policy");
-    let body = json!({"policy": policy, "requestId": Uuid::new_v4()});
+    let body = json!({"policy": policy, "request_id": Uuid::new_v4()});
     let (left, right) = tokio::join!(
         fixture.request(Method::POST, &setter, Some(&admin), Some(body.clone())),
         fixture.request(Method::POST, &setter, Some(&admin), Some(body.clone())),
@@ -829,7 +829,7 @@ async fn policy_replay_preserves_original_etag_and_stale_write_conflicts() {
             &setter,
             Some(&admin),
             Some(json!({
-                "policy": policy, "requestId": Uuid::new_v4(),
+                "policy": policy, "request_id": Uuid::new_v4(),
             })),
         )
         .await;
@@ -840,7 +840,7 @@ async fn policy_replay_preserves_original_etag_and_stale_write_conflicts() {
             &setter,
             Some(&admin),
             Some(json!({
-                "policy": updated, "requestId": Uuid::new_v4(),
+                "policy": updated, "request_id": Uuid::new_v4(),
             })),
         )
         .await;
@@ -863,7 +863,7 @@ async fn service_account_crud_and_key_replay() {
             &collection,
             Some(&admin),
             Some(json!({
-                "accountId": "agent", "requestId": Uuid::new_v4(),
+                "account_id": "agent", "request_id": Uuid::new_v4(),
             })),
         )
         .await;
@@ -882,7 +882,7 @@ async fn service_account_crud_and_key_replay() {
         .request(Method::GET, &collection, Some(&admin), None)
         .await;
     assert_eq!(
-        json_body(list).await["serviceAccounts"]
+        json_body(list).await["service_accounts"]
             .as_array()
             .unwrap()
             .len(),
@@ -890,7 +890,7 @@ async fn service_account_crud_and_key_replay() {
     );
 
     let path = format!("{endpoint}/keys");
-    let input = json!({"requestId": Uuid::new_v4()});
+    let input = json!({"request_id": Uuid::new_v4()});
     let (first, second) = tokio::join!(
         fixture.request(Method::POST, &path, Some(&admin), Some(input.clone())),
         fixture.request(Method::POST, &path, Some(&admin), Some(input)),
@@ -898,13 +898,13 @@ async fn service_account_crud_and_key_replay() {
     assert_eq!(first.status(), StatusCode::CREATED);
     assert_eq!(second.status(), StatusCode::CREATED);
     let (first, second) = (json_body(first).await, json_body(second).await);
-    assert_eq!(first["keyId"], second["keyId"]);
+    assert_eq!(first["key_id"], second["key_id"]);
     let secrets: Vec<_> = [first["secret"].as_str(), second["secret"].as_str()]
         .into_iter()
         .flatten()
         .collect();
     assert_eq!(secrets.len(), 1);
-    let key_id = first["keyId"].as_str().unwrap();
+    let key_id = first["key_id"].as_str().unwrap();
     let (entries, _) = fixture.store.range(b"", usize::MAX).await.unwrap();
     assert!(entries
         .iter()
@@ -917,7 +917,7 @@ async fn service_account_crud_and_key_replay() {
     assert_eq!(
         json_body(get).await,
         json!({
-            "name": key_path.strip_prefix("/v1/").unwrap(), "keyId": key_id, "disabled": false,
+            "name": key_path.strip_prefix("/v1/").unwrap(), "key_id": key_id, "disabled": false,
         })
     );
     for (action, disabled) in [("disable", true), ("enable", false)] {
@@ -926,7 +926,7 @@ async fn service_account_crud_and_key_replay() {
                 Method::POST,
                 &format!("{key_path}:{action}"),
                 Some(&admin),
-                Some(json!({"requestId": Uuid::new_v4()})),
+                Some(json!({"request_id": Uuid::new_v4()})),
             )
             .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -941,7 +941,7 @@ async fn service_account_crud_and_key_replay() {
         );
     }
 
-    let delete = format!("{endpoint}?requestId={}", Uuid::new_v4());
+    let delete = format!("{endpoint}?request_id={}", Uuid::new_v4());
     assert_eq!(
         fixture
             .request(Method::DELETE, &delete, Some(&admin), None)
@@ -1051,7 +1051,7 @@ async fn account_update_rejects_replaced_target() {
             Method::PATCH,
             &format!("/v1/{}", account.name),
             Some(&admin),
-            Some(json!({"requestId": Uuid::new_v4(), "disabled": true})),
+            Some(json!({"request_id": Uuid::new_v4(), "disabled": true})),
         )
         .await;
     assert_eq!(response.status(), StatusCode::CONFLICT);
@@ -1112,7 +1112,7 @@ async fn set_org_policy(fixture: &Fixture, caller: &str, policy: Value) -> Respo
             "/v1/org:set-policy",
             Some(caller),
             Some(json!({
-                "requestId": Uuid::new_v4(), "policy": policy,
+                "request_id": Uuid::new_v4(), "policy": policy,
             })),
         )
         .await
@@ -1145,7 +1145,7 @@ async fn project_owner_cannot_create_projects() {
             Method::POST,
             &admin_keys,
             Some(&owner),
-            Some(json!({"requestId": Uuid::new_v4()})),
+            Some(json!({"request_id": Uuid::new_v4()})),
         )
         .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
@@ -1416,7 +1416,7 @@ async fn key_creation_aborts_after_concurrent_revocation() {
                 Method::POST,
                 &format!("/v1/{resource}/keys"),
                 Some(&caller),
-                Some(json!({"requestId": Uuid::new_v4()})),
+                Some(json!({"request_id": Uuid::new_v4()})),
             )
             .await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
@@ -1606,9 +1606,9 @@ async fn access_key_revocation_is_scoped_and_replayable() {
         .unwrap();
     let (key, secret) = fixture.repo.create_access_key(&owner.id()).await.unwrap();
     let parent = format!("/v1/projects/{ADMIN_PROJECT}/service-accounts");
-    let wrong = format!("{parent}/admin/keys/{key}?requestId={}", Uuid::new_v4());
+    let wrong = format!("{parent}/admin/keys/{key}?request_id={}", Uuid::new_v4());
     let correct = format!(
-        "{parent}/{}/keys/{key}?requestId={}",
+        "{parent}/{}/keys/{key}?request_id={}",
         "credential",
         Uuid::new_v4()
     );
@@ -1660,9 +1660,9 @@ async fn project_owner_cannot_mint_keys_for_org_bound_sa() {
     );
     let (issued, _) = fixture.issue_key(&admin, "org-owner").await;
     let account = account_path("org-owner");
-    let revoke = format!("{account}/keys/{issued}?requestId={}", Uuid::new_v4());
-    let delete = format!("{account}?requestId={}", Uuid::new_v4());
-    let request = json!({"requestId": Uuid::new_v4()});
+    let revoke = format!("{account}/keys/{issued}?request_id={}", Uuid::new_v4());
+    let delete = format!("{account}?request_id={}", Uuid::new_v4());
+    let request = json!({"request_id": Uuid::new_v4()});
     for (method, path, body) in [
         (
             Method::POST,
@@ -1673,12 +1673,12 @@ async fn project_owner_cannot_mint_keys_for_org_bound_sa() {
         (
             Method::PATCH,
             account.clone(),
-            Some(json!({"requestId": Uuid::new_v4(), "disabled": true})),
+            Some(json!({"request_id": Uuid::new_v4(), "disabled": true})),
         ),
         (
             Method::PATCH,
             account.clone(),
-            Some(json!({"requestId": Uuid::new_v4(), "disabled": false})),
+            Some(json!({"request_id": Uuid::new_v4(), "disabled": false})),
         ),
         (Method::DELETE, delete, None),
     ] {
@@ -1719,7 +1719,7 @@ async fn project_owner_can_manage_ordinary_sa() {
         .unwrap();
     let (key, _) = fixture.issue_key(&owner, "ordinary").await;
     let account = account_path("ordinary");
-    let revoke = format!("{account}/keys/{key}?requestId={}", Uuid::new_v4());
+    let revoke = format!("{account}/keys/{key}?request_id={}", Uuid::new_v4());
     assert_eq!(
         fixture
             .request(Method::DELETE, &revoke, Some(&owner), None)
@@ -1734,14 +1734,14 @@ async fn project_owner_can_manage_ordinary_sa() {
                 &account,
                 Some(&owner),
                 Some(json!({
-                    "requestId": Uuid::new_v4(), "disabled": disabled,
+                    "request_id": Uuid::new_v4(), "disabled": disabled,
                 })),
             )
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(json_body(response).await["disabled"], disabled);
     }
-    let delete = format!("{account}?requestId={}", Uuid::new_v4());
+    let delete = format!("{account}?request_id={}", Uuid::new_v4());
     assert_eq!(
         fixture
             .request(Method::DELETE, &delete, Some(&owner), None)
@@ -1875,7 +1875,7 @@ async fn revoking_last_admin_key_rejected() {
     );
 
     let endpoint = format!(
-        "{}/keys/{key}?requestId={}",
+        "{}/keys/{key}?request_id={}",
         account_path(ADMIN_ACCOUNT),
         Uuid::new_v4()
     );
@@ -1926,7 +1926,7 @@ async fn disabling_last_admin_rejected() {
         TokenType::Access,
     )
     .unwrap();
-    let request = || json!({"requestId": Uuid::new_v4(), "disabled": true});
+    let request = || json!({"request_id": Uuid::new_v4(), "disabled": true});
     let endpoint = account_path(ADMIN_ACCOUNT);
     let response = fixture
         .request(Method::PATCH, &endpoint, Some(&operator), Some(request()))
@@ -1989,7 +1989,7 @@ async fn authenticated_selector_cannot_expand_the_editors_authority() {
             Method::POST,
             &format!("/v1/{project}:set-policy"),
             Some(&caller),
-            Some(json!({"requestId": Uuid::new_v4(), "policy": policy})),
+            Some(json!({"request_id": Uuid::new_v4(), "policy": policy})),
         )
         .await;
     assert_eq!(result.status(), StatusCode::FORBIDDEN);
@@ -2040,7 +2040,7 @@ async fn removing_org_admin_removes_key_minting() {
             &path,
             Some(&initial),
             Some(json!({
-                "requestId": Uuid::new_v4(),
+                "request_id": Uuid::new_v4(),
             })),
         )
         .await;
@@ -2067,11 +2067,11 @@ async fn last_admin_key_disable_and_account_delete_are_rejected() {
         (
             Method::POST,
             format!("{account}/keys/{key}:disable"),
-            Some(json!({"requestId": Uuid::new_v4()})),
+            Some(json!({"request_id": Uuid::new_v4()})),
         ),
         (
             Method::DELETE,
-            format!("{account}?requestId={}", Uuid::new_v4()),
+            format!("{account}?request_id={}", Uuid::new_v4()),
             None,
         ),
     ] {
@@ -2156,5 +2156,327 @@ async fn service_account_tokens_require_both_current_claims() {
             Err(cv_token::Error::InvalidClaims) => assert_eq!(status, StatusCode::UNAUTHORIZED),
             Err(error) => panic!("Unexpected token issuance failure: {error}"),
         }
+    }
+}
+
+#[tokio::test]
+async fn wildcard_grant_cannot_authorize_privileged_key_minting() {
+    let fixture = Fixture::memory();
+    let admin = fixture.admin_token().await;
+    let caller = fixture
+        .account_token("local-owner", Some("project.owner"))
+        .await;
+    let wildcard = cv_token::mint(
+        fixture.key.as_ref(),
+        &Claims::new(ISSUER, "user:*@example.internal", AUDIENCE),
+        TokenType::Access,
+    )
+    .unwrap();
+
+    // Write directly to storage to verify the evaluator independently of policy validation.
+    let mut stored = org_policy(&fixture, &admin).await;
+    stored["bindings"].as_array_mut().unwrap().extend([
+        json!({"role": "iam.sa-key-admin", "members": [
+            "authenticated", "user:*@example.internal",
+        ]}),
+        json!({"role": cv_iam::ORGANIZATION_ADMIN, "members": ["authenticated"]}),
+        json!({"role": cv_iam::PROJECT_CREATOR, "members": ["authenticated"]}),
+    ]);
+    fixture
+        .store
+        .put(
+            b"/iam/policies/org".to_vec(),
+            serde_json::to_vec(&stored).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // A malformed stored project policy cannot grant privileged keys on ordinary accounts either.
+    let project = format!("projects/{ADMIN_PROJECT}");
+    let raw = fixture.repo.get_iam_policy(&project).await.unwrap();
+    let mut raw = serde_json::to_value(raw).unwrap();
+    raw["bindings"].as_array_mut().unwrap().push(json!({
+        "role": "iam.sa-key-admin", "members": ["authenticated", "user:*@example.internal"],
+    }));
+    fixture
+        .store
+        .put(
+            format!("/iam/policies/{project}").into_bytes(),
+            serde_json::to_vec(&raw).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let path = format!("{}/keys", account_path(ADMIN_ACCOUNT));
+    for caller in [&caller, &wildcard] {
+        let response = fixture
+            .request(
+                Method::POST,
+                &path,
+                Some(caller),
+                Some(json!({
+                    "request_id": Uuid::new_v4(),
+                })),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        if caller == &wildcard {
+            let ordinary = fixture
+                .request(
+                    Method::POST,
+                    &format!("{}/keys", account_path("local-owner")),
+                    Some(caller),
+                    Some(json!({"request_id": Uuid::new_v4()})),
+                )
+                .await;
+            assert_eq!(ordinary.status(), StatusCode::FORBIDDEN);
+        }
+        let policy = fixture
+            .request(Method::POST, "/v1/org:get-policy", Some(caller), None)
+            .await;
+        assert_eq!(policy.status(), StatusCode::FORBIDDEN);
+        let operation = fixture
+            .submit("wildcard-project", caller, Uuid::new_v4())
+            .await;
+        assert_eq!(operation.status(), StatusCode::FORBIDDEN);
+    }
+    assert_eq!(
+        fixture
+            .store
+            .range(b"/iam/access-keys/", usize::MAX)
+            .await
+            .unwrap()
+            .0
+            .len(),
+        2
+    );
+    fixture.issue_key(&admin, ADMIN_ACCOUNT).await;
+}
+
+#[tokio::test]
+async fn wildcard_with_privileged_role_rejected_at_project() {
+    let fixture = Fixture::memory();
+    let admin = fixture.admin_token().await;
+    let project = format!("projects/{ADMIN_PROJECT}");
+    let endpoint = format!("/v1/{project}:set-policy");
+    let original = fixture.repo.get_iam_policy(&project).await.unwrap();
+    for (role, wildcard) in [
+        ("iam.sa-key-admin", "authenticated"),
+        ("iam.sa-user", "authenticated"),
+        ("iam.sa-token-creator", "authenticated"),
+        ("iam.policy-admin", "authenticated"),
+        ("compute.admin", "authenticated"),
+        ("project.owner", "user:*@example.internal"),
+    ] {
+        let mut policy = original.clone();
+        policy.bindings.push(Binding {
+            role: role.into(),
+            members: vec![wildcard.parse().unwrap()],
+            import_pair: None,
+        });
+        let response = fixture
+            .request(
+                Method::POST,
+                &endpoint,
+                Some(&admin),
+                Some(json!({
+                    "request_id": Uuid::new_v4(), "policy": policy,
+                })),
+            )
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "{role} {wildcard}"
+        );
+        assert_eq!(
+            json_body(response).await["error"]["message"],
+            format!("wildcard members are forbidden for role {role}")
+        );
+        assert_eq!(
+            fixture.repo.get_iam_policy(&project).await.unwrap(),
+            original
+        );
+    }
+
+    let mut allowed = original;
+    allowed.bindings.push(Binding {
+        role: "project.viewer".into(),
+        members: vec![Member::Authenticated],
+        import_pair: None,
+    });
+    let response = fixture
+        .request(
+            Method::POST,
+            &endpoint,
+            Some(&admin),
+            Some(json!({
+                "request_id": Uuid::new_v4(), "policy": allowed,
+            })),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn user_only_admin_policy_rejected_as_last_admin() {
+    let fixture = Fixture::memory();
+    let admin = fixture.admin_token().await;
+    let before = org_policy(&fixture, &admin).await;
+    for member in [
+        "user:backup@example.internal",
+        "group:admins@example.internal",
+    ] {
+        let mut policy = before.clone();
+        policy["bindings"] = json!([{"role": cv_iam::ORGANIZATION_ADMIN, "members": [member]}]);
+        let result = set_org_policy(&fixture, &admin, policy).await;
+        assert_eq!(result.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            json_body(result).await["error"]["status"],
+            "FAILED_PRECONDITION"
+        );
+        assert_eq!(org_policy(&fixture, &admin).await, before);
+    }
+}
+
+#[tokio::test]
+async fn revoke_last_sa_admin_key_rejected_even_with_user_admin() {
+    let fixture = Fixture::memory();
+    let (key, secret) = fixture.bootstrap().await;
+    let admin = fixture.exchange(&key, &secret).await;
+    let mut policy = org_policy(&fixture, &admin).await;
+    policy["bindings"][0]["members"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("user:backup@example.internal"));
+    assert_eq!(
+        set_org_policy(&fixture, &admin, policy).await.status(),
+        StatusCode::OK
+    );
+    let account = account_path(ADMIN_ACCOUNT);
+    let revoke = format!("{account}/keys/{key}?request_id={}", Uuid::new_v4());
+    let result = fixture
+        .request(Method::DELETE, &revoke, Some(&admin), None)
+        .await;
+    assert_eq!(result.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json_body(result).await["error"]["status"],
+        "FAILED_PRECONDITION"
+    );
+    assert!(fixture.repo.verify_access_key(&key, &secret).await.is_ok());
+}
+
+#[tokio::test]
+async fn verified_provenance_controls_authenticated_selector() {
+    use cv_api::TokenVerifier;
+    use cv_iam::Provenance;
+    let fixture = Fixture::memory();
+    fixture.bootstrap().await;
+    let project = format!("projects/{ADMIN_PROJECT}");
+    let mut policy = fixture.repo.get_iam_policy(&project).await.unwrap();
+    policy.bindings.push(Binding {
+        role: "project.viewer".into(),
+        members: vec![Member::Authenticated],
+        import_pair: None,
+    });
+    fixture.repo.set_iam_policy(&project, policy).await.unwrap();
+    let verifier = IamAuth {
+        repo: fixture.repo.clone(),
+        tokens: fixture.tokens.clone(),
+    };
+
+    let mut claims = Claims::new(ISSUER, format!("workload:{ADMIN_PROJECT}/worker"), AUDIENCE);
+    for (source, status) in [
+        (None, StatusCode::OK),
+        (
+            Some("https://upstream.example.internal"),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        claims.cv_federated_issuer = source.map(str::to_owned);
+        let token = cv_token::mint(fixture.key.as_ref(), &claims, TokenType::Access).unwrap();
+        let caller = verifier.verify(&token).await.unwrap();
+        assert_eq!(
+            caller.provenance,
+            source.map_or(Provenance::Native, |issuer| Provenance::Federated {
+                issuer: issuer.into()
+            })
+        );
+        assert!(caller.groups.is_empty());
+        assert_eq!(
+            fixture
+                .request(Method::GET, &format!("/v1/{project}"), Some(&token), None)
+                .await
+                .status(),
+            status
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_initial_owner_fails_project_creation_without_creating_a_project() {
+    let fixture = Fixture::memory();
+    let admin = fixture.admin_token().await;
+    for (name, delete) in [("disabled-creator", false), ("replaced-creator", true)] {
+        let account = fixture
+            .repo
+            .create_service_account(ADMIN_PROJECT, name)
+            .await
+            .unwrap();
+        let mut root = org_policy(&fixture, &admin).await;
+        root["bindings"].as_array_mut().unwrap().push(json!({
+            "role": cv_iam::PROJECT_CREATOR, "members": [member_for(name)],
+        }));
+        assert_eq!(
+            set_org_policy(&fixture, &admin, root).await.status(),
+            StatusCode::OK
+        );
+        let (key, secret) = fixture.issue_key(&admin, name).await;
+        let caller = fixture.exchange(&key, &secret).await;
+        let project = format!("project-{name}");
+        let accepted = fixture.submit(&project, &caller, Uuid::new_v4()).await;
+        assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+        let pending = json_body(accepted).await;
+        if delete {
+            fixture
+                .repo
+                .delete_service_account(&account.id())
+                .await
+                .unwrap();
+            fixture
+                .repo
+                .create_service_account(ADMIN_PROJECT, name)
+                .await
+                .unwrap();
+        } else {
+            fixture
+                .repo
+                .disable_service_account(&account.id())
+                .await
+                .unwrap();
+        }
+        maintenance_pass(
+            &Sweeper::new(fixture.store.clone()),
+            &ProjectCreates::new(fixture.store.clone(), fixture.repo.clone()),
+        )
+        .await
+        .unwrap();
+        let terminal = fixture.get_operation(&pending, &admin).await;
+        assert_eq!(terminal["state"], "done");
+        assert_eq!(terminal["error"]["status"], "FAILED_PRECONDITION");
+        assert!(fixture
+            .store
+            .get(format!("/iam/projects/{project}").as_bytes())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(fixture
+            .store
+            .get(format!("/iam/policies/projects/{project}").as_bytes())
+            .await
+            .unwrap()
+            .is_none());
     }
 }

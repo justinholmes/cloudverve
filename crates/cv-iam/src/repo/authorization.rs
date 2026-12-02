@@ -1,24 +1,14 @@
 use cv_meta::MetaStore;
 
 use crate::{
-    eval::{applies, effective_grants, scoped_permissions},
+    eval::{account_impersonation, delegation_grants, scoped_permissions},
     role,
     roles::{Condition, RoleGrant},
-    AuthorizationContext, ImportPair, Provenance,
+    AuthorizationContext, ImportPair,
 };
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 use super::*;
-
-const POLICY_REVISION: &[u8] = b"/iam/policy-revision";
-const ASSUME_ACCOUNT: &[&str] = &[
-    "iam:service-accounts.act-as",
-    "iam:service-accounts.mint-access-token",
-    "iam:service-accounts.mint-id-token",
-    "iam:service-accounts.sign-blob",
-    "iam:service-accounts.sign-jwt",
-    "iam:service-account-keys.create",
-];
 
 struct AuthorizationPolicies<'a> {
     target: ResourceName<'a>,
@@ -49,19 +39,20 @@ impl AuthorizationPolicies<'_> {
         )
     }
 
-    fn potential(
-        &self,
-        principal: &Principal,
-        proposed: Option<&Policy>,
-    ) -> HashSet<(RoleGrant, Option<ImportPair>)> {
+    fn delegation_grants<'a>(
+        &'a self,
+        principal: &'a Principal,
+    ) -> Vec<(RoleGrant, Option<&'a ImportPair>)> {
         self.policies
             .iter()
-            .flat_map(|(name, snapshot)| {
-                let policy = proposed
-                    .filter(|_| *name == self.target)
-                    .unwrap_or(&snapshot.policy);
-                effective_grants(principal, self.target, *name, policy, self.root_bound)
-                    .map(|(grant, pair)| (grant, pair.cloned()))
+            .flat_map(|(scope, snapshot)| {
+                delegation_grants(
+                    principal,
+                    self.target,
+                    *scope,
+                    &snapshot.policy,
+                    self.root_bound,
+                )
             })
             .collect()
     }
@@ -183,32 +174,14 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         Ok(compares)
     }
 
-    pub(super) async fn policy_revision_fence(&self) -> Result<Compare> {
-        let revision = self
-            .store
-            .get(POLICY_REVISION)
-            .await?
-            .map_or(0, |entry| entry.mod_revision);
-        Ok(Compare::ModRevision(POLICY_REVISION.to_vec(), revision))
-    }
-
-    pub(super) fn advance_policy_revision() -> Op {
-        Op::Put {
-            key: POLICY_REVISION.to_vec(),
-            value: vec![],
-            lease: None,
-        }
-    }
-
-    /// Plan an authorized replacement, with delegation evaluated against the policy
-    /// and identities that will still be current when the transaction commits.
+    /// Plan a policy replacement. Each added grant must be covered by the caller's
+    /// existing authority at the binding scope, including inherited grants.
     pub async fn plan_policy_write(
         &self,
         principal: &Principal,
         resource: &str,
         proposed: Policy,
     ) -> Result<IamMutation<Policy>> {
-        let fence = self.policy_revision_fence().await?;
         let target = ResourceName::parse(resource).map_err(invalid_argument)?;
         let set = match target.kind() {
             ResourceKind::Org => "org:policies.set",
@@ -244,127 +217,58 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         };
         let mut plan = self.plan_set_iam_policy(resource, proposed).await?;
         plan.compares.extend(set_fences);
-        if target.kind() != ResourceKind::Org {
-            let old = policies
-                .policies
-                .iter()
-                .find(|(name, _)| *name == target)
-                .map(|(_, snapshot)| &snapshot.policy)
-                .ok_or_else(|| invalid_argument("policy target does not exist"))?;
-            let previous = policy_memberships(old);
-            let new = policy_memberships(&plan.result);
-            let mut required = BTreeSet::new();
-            for (name, _, _) in new.difference(&previous) {
-                let role = role(name).ok_or(IamError::Internal)?;
-                required.extend(
-                    role.permissions
-                        .iter()
-                        .filter(|permission| {
-                            applies(permission, target, target, policies.root_bound)
-                        })
-                        .filter_map(|permission| delegation_gate(permission)),
-                );
-            }
-            let required: Vec<_> = required.into_iter().collect();
-            if policies.grants(principal, &required, ctx).len() != required.len() {
+        let old = policies
+            .policies
+            .iter()
+            .find(|(name, _)| *name == target)
+            .map(|(_, snapshot)| &snapshot.policy)
+            .ok_or_else(|| invalid_argument("policy target does not exist"))?;
+        let previous = policy_memberships(old);
+        let new = policy_memberships(&plan.result);
+        let available = policies.delegation_grants(principal);
+
+        for (name, _, pair) in new.difference(&previous) {
+            let delegated = role(name).ok_or(IamError::Internal)?;
+            if delegated.grants.iter().any(|required| {
+                !available
+                    .iter()
+                    .any(|&(held, held_pair)| covers(held, held_pair, *required, *pair))
+            }) {
                 return Err(denied());
             }
-
-            if !new.is_subset(&previous) {
-                let (reachable, fences) = self.assumable_accounts(principal).await?;
-                // One acting identity must satisfy all checks for a request.
-                // Adding a permission to an assumable account can combine it
-                // with other permissions that the original caller lacks.
-                for identity in &reachable {
-                    let before = policies.potential(identity, None);
-                    let after = policies.potential(identity, Some(&plan.result));
-                    for (grant, pair) in after.difference(&before) {
-                        let unrestricted = RoleGrant {
-                            permission: grant.permission,
-                            condition: Condition::Any,
-                        };
-                        if !before.contains(&(unrestricted, None)) || pair.is_some() {
-                            return Err(denied());
-                        }
-                    }
+            if target.kind() != ResourceKind::Org {
+                let gates: Vec<_> = delegated
+                    .permissions
+                    .iter()
+                    .filter_map(|permission| delegation_gate(permission))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                if policies.grants(principal, &gates, ctx).len() != gates.len() {
+                    return Err(denied());
                 }
-                plan.compares.extend(fences);
             }
         }
-        plan.compares.push(fence);
         plan.compares.extend(caller);
         plan.compares.extend(policies.fences());
         Ok(plan)
     }
+}
 
-    async fn assumable_accounts(
-        &self,
-        principal: &Principal,
-    ) -> Result<(Vec<Principal>, Vec<Compare>)> {
-        let records = self
-            .store
-            .range(b"/iam/service-accounts/", usize::MAX)
-            .await?
-            .0
-            .into_iter()
-            .map(|entry| {
-                let record: AccountRecord = serde_json::from_slice(&entry.value)?;
-                Ok((record, entry.mod_revision))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut identities = vec![principal.clone()];
-        let mut fences = Vec::new();
-        let mut accounts = Vec::new();
-        for (record, revision) in &records {
-            let account = &record.account;
-            if self
-                .store
-                .get(&project_key(service_account_project(&account.id())?))
-                .await?
-                .is_none()
-            {
-                continue;
+fn covers(
+    held: RoleGrant,
+    held_pair: Option<&ImportPair>,
+    required: RoleGrant,
+    required_pair: Option<&ImportPair>,
+) -> bool {
+    held.permission == required.permission
+        && match (held.condition, required.condition) {
+            (Condition::Any, _) | (Condition::OrgOperation, Condition::OwnCreation) => true,
+            (Condition::ImportJob | Condition::ImportKey, _) => {
+                held.condition == required.condition && held_pair == required_pair
             }
-            let target = ResourceName::parse(&account.name).map_err(invalid_argument)?;
-            fences.extend(account_preconditions(&account.id(), *revision)?);
-            accounts.push((account, self.authorization_policies(target).await?));
+            _ => held.condition == required.condition,
         }
-        loop {
-            let size = identities.len();
-            accounts.retain(|(account, policies)| {
-                let ctx = AuthorizationContext::None;
-                let can_assume = identities
-                    .iter()
-                    .any(|identity| !policies.grants(identity, ASSUME_ACCOUNT, ctx).is_empty());
-                let can_enable = !account.disabled
-                    || identities.iter().any(|identity| {
-                        !policies
-                            .grants(identity, &["iam:service-accounts.enable"], ctx)
-                            .is_empty()
-                    });
-                if !(can_assume && can_enable) {
-                    return true;
-                }
-                let member = Member::ServiceAccount {
-                    account: account.id(),
-                    uid: Some(account.uid.clone()),
-                };
-                if !identities
-                    .iter()
-                    .any(|identity| *identity.member() == member)
-                {
-                    let identity = Principal::new(member, vec![], Provenance::Native)
-                        .expect("stored account has a canonical identity");
-                    identities.push(identity);
-                }
-                false
-            });
-            if size == identities.len() {
-                break;
-            }
-        }
-        Ok((identities, fences))
-    }
 }
 
 fn delegation_gate(permission: &str) -> Option<&'static str> {
@@ -373,7 +277,7 @@ fn delegation_gate(permission: &str) -> Option<&'static str> {
             permission,
             "iam:service-account-keys.get" | "iam:service-account-keys.list"
         )
-        || ASSUME_ACCOUNT.contains(&permission)
+        || account_impersonation(permission)
         || permission == "iam:service-accounts.set-policy"
     {
         Some("iam:service-accounts.set-policy")

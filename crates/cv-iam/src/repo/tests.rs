@@ -1,9 +1,7 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cv_meta::{MemStore, MetaError, MetaStore};
 
-use crate::{
-    test_permissions, Binding, IamError, IamRepo, Member, Policy, Principal, Provenance, RepoError,
-};
+use crate::{test_permissions, Binding, IamError, IamRepo, Member, Policy, Principal, Provenance};
 
 const PROJECT: &str = "sample-project";
 const RESOURCE: &str = "projects/sample-project";
@@ -68,7 +66,7 @@ async fn set_policy_stale_etag_rejected() {
         (Ok(saved), Err(rejected)) | (Err(rejected), Ok(saved)) => (saved, rejected),
         results => panic!("expected one policy write to win, got {results:?}"),
     };
-    assert!(matches!(rejected, RepoError::Aborted(_)));
+    assert!(matches!(rejected, IamError::Aborted(_)));
     assert_eq!(repo.get_iam_policy(RESOURCE).await.unwrap(), saved);
 }
 
@@ -126,7 +124,7 @@ async fn recreated_service_account_does_not_inherit() {
     );
     assert!(matches!(
         repo.verify_access_key(&old_key, &old_secret).await,
-        Err(RepoError::Unauthenticated)
+        Err(IamError::Unauthenticated)
     ));
     let (new_key, new_secret) = repo.create_access_key(ACCOUNT).await.unwrap();
     let new_principal = repo.verify_access_key(&new_key, &new_secret).await.unwrap();
@@ -139,16 +137,16 @@ async fn project_id_never_reused() {
     assert_eq!(repo.get_project(PROJECT).await.unwrap().id, PROJECT);
     assert!(matches!(
         repo.create_project(PROJECT).await,
-        Err(RepoError::AlreadyExists(_))
+        Err(IamError::AlreadyExists(_))
     ));
     repo.delete_project(PROJECT).await.unwrap();
     assert!(matches!(
         repo.get_project(PROJECT).await,
-        Err(RepoError::NotFound(_))
+        Err(IamError::NotFound(_))
     ));
     assert!(matches!(
         repo.create_project(PROJECT).await,
-        Err(RepoError::AlreadyExists(_))
+        Err(IamError::AlreadyExists(_))
     ));
     assert!(repo
         .store
@@ -205,7 +203,7 @@ async fn access_key_secret_hashed_and_verified_constant_time() {
     ] {
         assert!(matches!(
             repo.verify_access_key(key, candidate).await,
-            Err(RepoError::Unauthenticated)
+            Err(IamError::Unauthenticated)
         ));
     }
 }
@@ -223,8 +221,7 @@ async fn max_ten_keys() {
     );
     assert!(matches!(
         (left, right),
-        (Ok(_), Err(RepoError::ResourceExhausted(_)))
-            | (Err(RepoError::ResourceExhausted(_)), Ok(_))
+        (Ok(_), Err(IamError::ResourceExhausted(_))) | (Err(IamError::ResourceExhausted(_)), Ok(_))
     ));
     repo.delete_access_key(&keys[0]).await.unwrap();
     repo.create_access_key(ACCOUNT).await.unwrap();
@@ -238,7 +235,7 @@ async fn deleted_key_rejected() {
     repo.delete_access_key(&key).await.unwrap();
     assert!(matches!(
         repo.verify_access_key(&key, &secret).await,
-        Err(RepoError::Unauthenticated)
+        Err(IamError::Unauthenticated)
     ));
     assert!(repo
         .store
@@ -260,7 +257,7 @@ async fn disable_and_enable_service_account() {
     );
     assert!(matches!(
         repo.verify_access_key(&key, &secret).await,
-        Err(RepoError::Unauthenticated)
+        Err(IamError::Unauthenticated)
     ));
     assert!(!repo.enable_service_account(ACCOUNT).await.unwrap().disabled);
     repo.verify_access_key(&key, &secret).await.unwrap();
@@ -311,15 +308,15 @@ async fn project_deletion_revokes_account_and_key_access() {
     repo.delete_project(PROJECT).await.unwrap();
     assert!(matches!(
         repo.get_iam_policy(RESOURCE).await,
-        Err(RepoError::NotFound(_))
+        Err(IamError::NotFound(_))
     ));
     assert!(matches!(
         repo.get_service_account(ACCOUNT).await,
-        Err(RepoError::NotFound(_))
+        Err(IamError::NotFound(_))
     ));
     assert!(matches!(
         repo.verify_access_key(&key, &secret).await,
-        Err(RepoError::Unauthenticated)
+        Err(IamError::Unauthenticated)
     ));
     assert!(matches!(
         repo.resolve_live_principal(&claimed).await,
@@ -524,6 +521,10 @@ async fn delegation_requires_the_service_policy_permission_at_the_grant_scope() 
             "iam.sa-policy-admin",
             "compute.admin",
             "secrets.policy-admin",
+            "iam.sa-token-creator",
+            "compute.tunnel-user",
+            "secrets.accessor",
+            "project.owner",
         ]
         .map(|role| binding(role, "user:alice@example.internal")),
     );
@@ -837,7 +838,7 @@ async fn importer_policy_requires_an_existing_key_and_jobs_record_the_pair() {
 }
 
 #[tokio::test]
-async fn delegation_cannot_combine_vm_and_disk_permissions_under_an_assumable_identity() {
+async fn same_scope_grant_can_delegate_permissions_it_holds() {
     let repo = account_repo().await;
     let caller = identity("user:alice@example.internal", vec![]);
     let vm = "projects/sample-project/zones/east/vms/worker";
@@ -859,38 +860,128 @@ async fn delegation_cannot_combine_vm_and_disk_permissions_under_an_assumable_id
     policy
         .bindings
         .push(binding("compute.vm-admin", "sa:sample-project/worker"));
-    assert!(matches!(
-        repo.plan_policy_write(&caller, vm, policy).await,
-        Err(IamError::PermissionDenied(_))
-    ));
+    assert!(repo.plan_policy_write(&caller, vm, policy).await.is_ok());
 }
 
 #[tokio::test]
-async fn adding_a_root_selector_resets_the_credentials_of_matching_accounts() {
-    use crate::{ORGANIZATION_ADMIN, ORGANIZATION_ROOT, PROJECT_CREATOR};
-    let repo = account_repo().await;
-    let (key, secret) = repo.create_access_key(ACCOUNT).await.unwrap();
-    let issued = repo.verify_access_key(&key, &secret).await.unwrap();
-
-    let mut root = repo.get_iam_policy(ORGANIZATION_ROOT).await.unwrap();
-    root.bindings
-        .push(binding(ORGANIZATION_ADMIN, "user:alice@example.internal"));
-    root.bindings
-        .push(binding(PROJECT_CREATOR, "authenticated"));
-    repo.set_iam_policy(ORGANIZATION_ROOT, root).await.unwrap();
-
-    assert!(matches!(
-        repo.resolve_live_principal(&issued).await,
-        Err(IamError::Unauthenticated)
-    ));
-    assert!(matches!(
-        repo.verify_access_key(&key, &secret).await,
-        Err(IamError::Unauthenticated)
-    ));
-    let policy = repo.get_iam_policy(ORGANIZATION_ROOT).await.unwrap();
-    let (bound, _) = repo
-        .root_service_account_membership(ACCOUNT, &policy)
+async fn root_selector_cannot_be_appointed() {
+    use crate::{ORGANIZATION_ROOT, PROJECT_CREATOR};
+    let repo = IamRepo::new(MemStore::new());
+    let plan = repo
+        .plan_bootstrap_owner(PROJECT, "admin", false, false)
         .await
         .unwrap();
-    assert!(bound);
+    let (credentials, _) = repo.commit(plan, IamError::Internal).await.unwrap();
+    let mut root = repo.get_iam_policy(ORGANIZATION_ROOT).await.unwrap();
+    root.bindings
+        .push(binding(PROJECT_CREATOR, "authenticated"));
+    assert!(matches!(
+        repo.set_iam_policy(ORGANIZATION_ROOT, root).await,
+        Err(IamError::InvalidArgument(_))
+    ));
+    assert!(repo
+        .verify_access_key(&credentials.0, &credentials.1)
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn cannot_grant_role_with_permissions_caller_lacks() {
+    let repo = project_repo().await;
+    let alice = "user:alice@example.internal";
+    let bob = "user:bob@example.internal";
+    let caller = identity(alice, vec![]);
+    let mut current = repo.get_iam_policy(RESOURCE).await.unwrap();
+    current.bindings.extend([
+        binding("iam.policy-admin", alice),
+        binding("project.viewer", bob),
+    ]);
+    let current = repo.set_iam_policy(RESOURCE, current).await.unwrap();
+
+    let mut addition = current.clone();
+    addition
+        .bindings
+        .push(binding("project.viewer", "user:carol@example.internal"));
+    assert!(matches!(
+        repo.plan_policy_write(&caller, RESOURCE, addition).await,
+        Err(IamError::PermissionDenied(_))
+    ));
+
+    let mut removal = current;
+    removal
+        .bindings
+        .retain(|binding| binding.role != "project.viewer");
+    assert!(repo
+        .plan_policy_write(&caller, RESOURCE, removal)
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn keyring_grant_of_version_rights_requires_caller_holds_them() {
+    let repo = project_repo().await;
+    let alice = "user:alice@example.internal";
+    let bob = "user:bob@example.internal";
+    let caller = identity(alice, vec![]);
+    let ring = "projects/sample-project/regions/r/kms/key-rings/ring";
+    let key = "projects/sample-project/regions/r/kms/key-rings/ring/keys/key";
+    let mut parent = repo.get_iam_policy(RESOURCE).await.unwrap();
+    parent.bindings.push(binding("kms.admin", alice));
+    let parent = repo.set_iam_policy(RESOURCE, parent).await.unwrap();
+
+    let mut ring_policy = repo.get_iam_policy(ring).await.unwrap();
+    ring_policy
+        .bindings
+        .push(binding("kms.public-key-reader", bob));
+    assert!(matches!(
+        repo.plan_policy_write(&caller, ring, ring_policy.clone())
+            .await,
+        Err(IamError::PermissionDenied(_))
+    ));
+
+    // Holding a permission for one key cannot authorize a grant over the ring.
+    let mut key_policy = repo.get_iam_policy(key).await.unwrap();
+    key_policy
+        .bindings
+        .push(binding("kms.public-key-reader", alice));
+    repo.set_iam_policy(key, key_policy).await.unwrap();
+    assert!(matches!(
+        repo.plan_policy_write(&caller, ring, ring_policy.clone())
+            .await,
+        Err(IamError::PermissionDenied(_))
+    ));
+
+    let mut parent = parent;
+    parent
+        .bindings
+        .push(binding("kms.public-key-reader", alice));
+    repo.set_iam_policy(RESOURCE, parent).await.unwrap();
+    assert!(repo
+        .plan_policy_write(&caller, ring, ring_policy)
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn project_owner_liveness_is_fenced_in_the_creation_transaction() {
+    let repo = account_repo().await;
+    let owner = claimed_account(&repo).await;
+    let mut plan = repo
+        .plan_create_project("fenced-project", Some(owner.member()))
+        .unwrap();
+    plan.compares.extend(
+        repo.project_owner_preconditions(owner.member())
+            .await
+            .unwrap(),
+    );
+    repo.disable_service_account(ACCOUNT).await.unwrap();
+    assert!(matches!(
+        repo.commit(plan, IamError::Aborted("owner changed".into()))
+            .await,
+        Err(IamError::Aborted(_))
+    ));
+    assert!(matches!(
+        repo.get_project("fenced-project").await,
+        Err(IamError::NotFound(_))
+    ));
 }

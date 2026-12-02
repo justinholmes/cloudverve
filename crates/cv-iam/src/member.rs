@@ -9,6 +9,7 @@ use crate::resource::{account_parts, valid_uuid};
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Member {
     User(String),
+    /// V1 control-plane requests cannot match group bindings before a group provider exists.
     Group(String),
     ServiceAccount {
         account: String,
@@ -44,9 +45,13 @@ pub enum MemberParseError {
     InvalidId,
 }
 
+fn trim_email(email: &str) -> &str {
+    email.trim_matches([' ', '\t', '\n', '\r', '\x0B', '\x0C'])
+}
+
 pub(crate) fn canonical_email(email: &str) -> Result<String, MemberParseError> {
     require_ascii(email)?;
-    let email = email.trim_ascii();
+    let email = trim_email(email);
     let (local, domain) = email
         .split_once('@')
         .ok_or(MemberParseError::InvalidEmail)?;
@@ -96,6 +101,14 @@ fn validate_account(account: &str, uid: Option<&str>) -> Result<(), MemberParseE
 }
 
 impl Member {
+    pub(crate) fn is_wildcard(&self) -> bool {
+        match self {
+            Self::Authenticated => true,
+            Self::User(email) | Self::Group(email) => email.contains('*'),
+            _ => false,
+        }
+    }
+
     pub(crate) fn canonicalized(&self) -> Result<Self, MemberParseError> {
         match self {
             Self::User(email) => return Ok(Self::User(canonical_email(email)?)),
@@ -173,15 +186,13 @@ impl FromStr for Member {
 impl fmt::Display for Member {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::User(email) => write!(
-                formatter,
-                "user:{}",
-                email.trim_ascii().to_ascii_lowercase()
-            ),
+            Self::User(email) => {
+                write!(formatter, "user:{}", trim_email(email).to_ascii_lowercase())
+            }
             Self::Group(email) => write!(
                 formatter,
                 "group:{}",
-                email.trim_ascii().to_ascii_lowercase()
+                trim_email(email).to_ascii_lowercase()
             ),
             Self::ServiceAccount { account, uid } => {
                 write!(formatter, "sa:{account}")?;

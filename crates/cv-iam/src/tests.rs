@@ -9,7 +9,7 @@ const UID: &str = "02c08df6-2631-4df0-8e31-9ba9a6ec961d";
 fn principal_spellings_round_trip() {
     let inputs = [
         (
-            "user: Alice.Test+Ops@Example.Internal\t",
+            "user:\x0B\x0C Alice.Test+Ops@Example.Internal\t\r\n",
             "user:alice.test+ops@example.internal",
         ),
         (

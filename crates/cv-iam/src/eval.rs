@@ -6,7 +6,7 @@ use crate::{
     member::canonical_email,
     role,
     roles::{Condition, RoleGrant},
-    ImportPair, Member, MemberParseError, Policy, ResourceKind, ResourceName,
+    Binding, ImportPair, Member, MemberParseError, Policy, ResourceKind, ResourceName,
 };
 
 /// Provenance provided by the authentication layer after verifying the identity.
@@ -170,12 +170,38 @@ pub fn scoped_permissions(
         .collect()
 }
 
-pub(crate) fn effective_grants<'a>(
+fn effective_grants<'a>(
     principal: &'a Principal,
     target: ResourceName<'a>,
     scope: ResourceName<'a>,
     policy: &'a Policy,
     root_bound: bool,
+) -> impl Iterator<Item = (RoleGrant, Option<&'a ImportPair>)> + 'a {
+    binding_grants(principal, scope, policy)
+        .filter(move |(grant, _)| applies(grant.permission, scope, target, root_bound))
+}
+
+/// Grants available at a policy scope, including grants used only by descendants.
+pub(crate) fn delegation_grants<'a>(
+    principal: &'a Principal,
+    target: ResourceName<'a>,
+    scope: ResourceName<'a>,
+    policy: &'a Policy,
+    root_bound: bool,
+) -> impl Iterator<Item = (RoleGrant, Option<&'a ImportPair>)> + 'a {
+    binding_grants(principal, scope, policy).filter(move |(grant, _)| {
+        if scope.kind() == ResourceKind::Org {
+            applies(grant.permission, scope, target, root_bound)
+        } else {
+            !root_bound || !org_managed(grant.permission)
+        }
+    })
+}
+
+fn binding_grants<'a>(
+    principal: &'a Principal,
+    scope: ResourceName<'a>,
+    policy: &'a Policy,
 ) -> impl Iterator<Item = (RoleGrant, Option<&'a ImportPair>)> + 'a {
     policy
         .bindings
@@ -186,32 +212,65 @@ pub(crate) fn effective_grants<'a>(
                 && role
                     .scopes
                     .iter()
-                    .any(|s| s.matches(scope.kind(), binding.import_pair.is_some()))
-                && binding
-                    .members
-                    .iter()
-                    .any(|member| principal.matches(member)))
-            .then_some((role, binding.import_pair.as_ref()))
+                    .any(|s| s.matches(scope.kind(), binding.import_pair.is_some())))
+            .then_some((role, binding))
         })
-        .flat_map(move |(role, pair)| {
+        .flat_map(move |(role, binding)| {
             role.grants
                 .iter()
                 .copied()
-                .filter(move |grant| applies(grant.permission, scope, target, root_bound))
-                .map(move |grant| (grant, pair))
+                .filter(move |grant| {
+                    matches_binding(
+                        principal,
+                        binding,
+                        scope.kind() == ResourceKind::Org,
+                        grant.permission,
+                    )
+                })
+                .map(move |grant| (grant, binding.import_pair.as_ref()))
         })
+}
+
+fn matches_binding(principal: &Principal, binding: &Binding, root: bool, permission: &str) -> bool {
+    let explicit = root
+        || requires_explicit_member(permission)
+        || org_managed(permission)
+            && !matches!(
+                permission,
+                "iam:service-account-keys.get" | "iam:service-account-keys.list"
+            );
+    binding
+        .members
+        .iter()
+        .any(|member| (!explicit || !member.is_wildcard()) && principal.matches(member))
+}
+
+pub(crate) fn requires_explicit_member(permission: &str) -> bool {
+    permission.ends_with(".set-policy")
+        || matches!(
+            permission,
+            "org:policies.set" | "iam:policies.set" | "iam:service-account-keys.create"
+        )
+        || account_impersonation(permission)
+}
+
+pub(crate) fn account_impersonation(permission: &str) -> bool {
+    matches!(
+        permission,
+        "iam:service-accounts.act-as"
+            | "iam:service-accounts.mint-access-token"
+            | "iam:service-accounts.mint-id-token"
+            | "iam:service-accounts.sign-blob"
+            | "iam:service-accounts.sign-jwt"
+    )
 }
 
 pub(crate) fn org_managed(permission: &str) -> bool {
     permission.starts_with("iam:service-account-keys.")
+        || account_impersonation(permission)
         || matches!(
             permission,
-            "iam:service-accounts.act-as"
-                | "iam:service-accounts.mint-access-token"
-                | "iam:service-accounts.mint-id-token"
-                | "iam:service-accounts.sign-blob"
-                | "iam:service-accounts.sign-jwt"
-                | "iam:service-accounts.disable"
+            "iam:service-accounts.disable"
                 | "iam:service-accounts.enable"
                 | "iam:service-accounts.delete"
                 | "iam:service-accounts.update"
@@ -219,7 +278,7 @@ pub(crate) fn org_managed(permission: &str) -> bool {
         )
 }
 
-pub(crate) fn applies(
+fn applies(
     permission: &str,
     scope: ResourceName<'_>,
     target: ResourceName<'_>,
@@ -308,15 +367,19 @@ pub fn test_permissions(
         .iter()
         .filter(|policy| policy.version == Policy::VERSION)
         .flat_map(|policy| &policy.bindings)
-        .filter(|binding| {
-            binding
-                .members
-                .iter()
-                .any(|member| principal.matches(member))
+        .filter_map(|binding| Some((binding, role(&binding.role)?)))
+        .flat_map(|(binding, role)| {
+            role.grants.iter().filter(move |grant| {
+                grant.condition == Condition::Any
+                    && wanted.contains(&grant.permission)
+                    && matches_binding(
+                        principal,
+                        binding,
+                        role.scopes == [crate::Scope::Org],
+                        grant.permission,
+                    )
+            })
         })
-        .filter_map(|binding| role(&binding.role))
-        .flat_map(|role| &role.grants)
-        .filter(|grant| grant.condition == Condition::Any && wanted.contains(&grant.permission))
         .map(|grant| grant.permission.to_owned())
         .collect()
 }
