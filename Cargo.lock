@@ -631,6 +631,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cv-node-inventory"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "cv-node-pki"
 version = "0.1.0"
 dependencies = [

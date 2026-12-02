@@ -1,0 +1,9 @@
+[
+  {"ifname":"lo","addr_info":[{"family":"inet","local":"127.0.0.1","prefixlen":8}]},
+  {"ifname":"eth0","addr_info":[
+    {"family":"inet6","local":"2001:db8::2","prefixlen":64},
+    {"family":"inet","local":"192.0.2.2","prefixlen":24},
+    {"family":"inet","local":"192.0.2.2","prefixlen":24}
+  ]},
+  {"ifname":"eth1"}
+]
