@@ -390,8 +390,10 @@ async fn remove_voter_cluster_keeps_quorum() {
     cluster.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn restart_during_membership_change_recovers() {
+    use openraft::RaftMetrics;
+
     let (_root, configs) = new_nodes(1, 3).await;
     let admin_identities: BTreeSet<_> = configs
         .iter()
@@ -404,6 +406,9 @@ async fn restart_during_membership_change_recovers() {
         cfg.admin_identities = admin_identities.clone();
         let mut reopened = cfg.clone();
         reopened.peers.clear();
+        // OpenRaft derives the AppendEntries deadline from the heartbeat interval.
+        reopened.heartbeat_interval_ms = 1_000;
+        reopened.rpc_timeout_ms = u64::try_from(WAIT.as_millis()).unwrap();
         restart.push(reopened);
         nodes.push(start((cfg, listener)).await);
     }
@@ -422,7 +427,7 @@ async fn restart_during_membership_change_recovers() {
 
     // Block joint apply so OpenRaft cannot submit the uniform entry before the caller is interrupted.
     let blocked = leader.node().state.begin_test_write().unwrap();
-    {
+    let joint = {
         let promote = leader.promote([2, 3]);
         tokio::pin!(promote);
         let waiter = leader.node().raft.wait(Some(WAIT));
@@ -439,35 +444,55 @@ async fn restart_during_membership_change_recovers() {
         );
         tokio::select! {
             result = &mut promote => panic!("promotion completed before joint apply: {result:?}"),
-            joint = wait => { joint.unwrap(); }
+            joint = wait => *joint.unwrap().membership_config.log_id(),
         }
     }
+    .expect("appended joint membership has a log ID");
     drop(blocked);
+    let joint_applied = |metrics: &RaftMetrics<TypeConfig>| {
+        metrics.committed_membership_config.log_id() == &Some(joint)
+            && metrics.last_applied >= Some(joint)
+    };
     for node in &nodes {
         node.node()
             .raft
             .wait(Some(WAIT))
-            .metrics(
-                |metrics| {
-                    let joint = &metrics.committed_membership_config;
-                    joint.membership().get_joint_config().len() == 2
-                        && metrics.last_applied.as_ref() >= joint.log_id().as_ref()
-                },
-                "joint configuration persisted and applied",
-            )
+            .metrics(joint_applied, "joint configuration persisted and applied")
             .await
             .unwrap();
     }
     for node in nodes {
-        node.shutdown().await.unwrap();
+        timeout(WAIT, node.shutdown()).await.unwrap().unwrap();
     }
 
-    let mut nodes = Vec::new();
-    for cfg in restart {
-        nodes.push(RaftStore::start(cfg).await.unwrap());
-    }
+    // Reopen together so the previous leader's startup campaign can reach its peers.
+    let nodes = timeout(
+        WAIT,
+        futures::future::try_join_all(restart.into_iter().map(RaftStore::start)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let cluster = Cluster { nodes, _root };
+    for node in &cluster.nodes {
+        node.node()
+            .raft
+            .wait(Some(WAIT))
+            .metrics(
+                joint_applied,
+                "reopened node restored the applied joint entry",
+            )
+            .await
+            .unwrap();
+    }
     let leader = cluster.leader().await;
+    let followers: Vec<_> = cluster
+        .nodes
+        .iter()
+        .map(id)
+        .filter(|&peer| peer != id(&cluster.nodes[leader]))
+        .collect();
+    wait_matched(&cluster.nodes[leader], &followers).await;
     let follower = &cluster.nodes[(leader + 1) % cluster.nodes.len()];
     let status = follower.status().await.unwrap();
     for node in &cluster.nodes {
