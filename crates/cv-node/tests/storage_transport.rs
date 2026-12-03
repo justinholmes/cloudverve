@@ -514,6 +514,13 @@ impl Services {
 }
 
 async fn verified_context(assignment: Uuid) -> Arc<VerifiedCallerContext> {
+    verified_context_with_budget(assignment, Duration::from_secs(2)).await
+}
+
+async fn verified_context_with_budget(
+    assignment: Uuid,
+    budget: Duration,
+) -> Arc<VerifiedCallerContext> {
     let pki = Pki::new();
     let server = pki.leaf("node-a", CredentialKind::Node, Uuid::new_v4()).1;
     let client = pki.leaf("control-a", CredentialKind::Command, assignment).1;
@@ -530,6 +537,7 @@ async fn verified_context(assignment: Uuid) -> Arc<VerifiedCallerContext> {
     )
     .unwrap();
     let mut request = request(&command(), "control-a", "node-a", "bound-token");
+    request.set_timeout(budget);
     request.extensions_mut().insert(server.connect_info());
     Arc::new(VerifiedCallerContext::from_request(&request, "node-a").unwrap())
 }
@@ -925,3 +933,7 @@ fn kernel_nvme_transport_rejects_substitution_and_downgrade() {
         .is_err());
     positive(tls);
 }
+
+#[cfg(target_os = "linux")]
+#[path = "support/storage_access.rs"]
+mod storage_access;

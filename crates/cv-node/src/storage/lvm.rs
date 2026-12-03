@@ -1,6 +1,10 @@
 //! UID-owned thin logical volumes in operator-assigned pools.
 
-use std::{collections::BTreeSet, path::PathBuf, process::Command};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    process::Command,
+};
 
 use cv_storage::{fabric::BackingVolume, model::DiskUid};
 use serde::Deserialize;
@@ -11,6 +15,7 @@ use super::host_command;
 #[derive(Clone)]
 pub struct ThinVolumes {
     pools: BTreeSet<(String, String)>,
+    qualified: BTreeMap<String, (String, String)>,
 }
 
 #[derive(Deserialize)]
@@ -42,7 +47,45 @@ impl ThinVolumes {
         {
             return Err(Status::invalid_argument("invalid storage pool"));
         }
-        Ok(Self { pools })
+        Ok(Self {
+            pools,
+            qualified: BTreeMap::new(),
+        })
+    }
+
+    pub fn with_qualified_pools(
+        qualified: BTreeMap<String, (String, String)>,
+    ) -> Result<Self, Status> {
+        let pools = qualified.values().cloned().collect();
+        let mut volumes = Self::new(pools)?;
+        if qualified.keys().any(|id| !valid_name(id)) || qualified.len() != volumes.pools.len() {
+            return Err(Status::invalid_argument(
+                "invalid qualified pool assignment",
+            ));
+        }
+        volumes.qualified = qualified;
+        Ok(volumes)
+    }
+
+    pub(super) fn verify_qualified(
+        &self,
+        id: &str,
+        spec: &BackingVolume,
+        uid: DiskUid,
+    ) -> Result<(), Status> {
+        if self.qualified.get(id) != Some(&(spec.volume_group.clone(), spec.thin_pool.clone())) {
+            return Err(Status::permission_denied(
+                "thin pool differs from the qualified reservation",
+            ));
+        }
+        if let Some(volume) = self.inspect_assigned(spec, uid)? {
+            if size(&volume)? != spec.size_bytes {
+                return Err(Status::failed_precondition(
+                    "thin volume size differs from reservation",
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn name(uid: DiskUid) -> String {

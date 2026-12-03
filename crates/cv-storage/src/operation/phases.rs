@@ -45,6 +45,7 @@ fn can_cleanup(kind: MutationKind) -> bool {
             | MutationKind::CreateVm
             | MutationKind::Attach
             | MutationKind::Transfer
+            | MutationKind::Recover
             | MutationKind::CreateSnapshot
     )
 }
@@ -60,12 +61,16 @@ pub(super) fn sequence(admitted: &CommittedStep) -> Vec<StepPhase> {
     match admitted.kind {
         Create => phases.push(Initialize),
         Clone => phases.extend([Initialize, Copy]),
-        Attach | Transfer => {
-            if admitted.kind == Transfer || admitted.transition.disks.iter().any(needs_fence) {
+        Attach | Transfer | Recover => {
+            if matches!(admitted.kind, Transfer | Recover)
+                || admitted.transition.disks.iter().any(needs_fence)
+            {
                 phases.push(Fence);
             }
             phases.extend([Promote, Map, ApplyLimits]);
         }
+        PromoteStorage => phases.extend([Fence, Promote, Map, ApplyLimits]),
+        StopAttachment => {}
         CreateVm => {
             let disks = &admitted.transition.disks;
             if disks.iter().any(|disk| disk.old.is_none()) {
@@ -143,19 +148,63 @@ pub(super) fn declare_evidence(
         };
 
         match transition.phase {
+            Verify
+                if matches!(
+                    admitted.kind,
+                    MutationKind::Attach
+                        | MutationKind::Transfer
+                        | MutationKind::Recover
+                        | MutationKind::PromoteStorage
+                ) =>
+            {
+                let attachment = disk
+                    .intended
+                    .attachment
+                    .as_ref()
+                    .ok_or_else(|| precondition("VM presentation requires an attachment"))?;
+                add(
+                    EvidenceKind::VmDeviceReady(disk.placement.settings),
+                    &attachment.compute,
+                    false,
+                );
+            }
+            Verify if admitted.kind == MutationKind::StopAttachment => {
+                let attachment = disk
+                    .intended
+                    .attachment
+                    .as_ref()
+                    .ok_or_else(|| precondition("Stop requires the recorded attachment"))?;
+                add(EvidenceKind::Unmapped, &attachment.compute, false);
+            }
             Initialize if disk.old.is_none() => {
                 for member in membership {
                     add(EvidenceKind::Initialized, &member.boot, false);
                 }
             }
             Fence
-                if matches!(admitted.kind, MutationKind::Delete | MutationKind::Detach)
-                    || needs_fence(disk) =>
+                if matches!(
+                    admitted.kind,
+                    MutationKind::Delete
+                        | MutationKind::Detach
+                        | MutationKind::Recover
+                        | MutationKind::PromoteStorage
+                ) || needs_fence(disk) =>
             {
-                for member in membership
-                    .iter()
-                    .filter(|member| member.record.backing.is_some() || diskless(disk, true))
-                {
+                for member in membership.iter().filter(|member| {
+                    if admitted.kind == MutationKind::PromoteStorage
+                        || (admitted.kind == MutationKind::Recover
+                            && !diskless(disk, false)
+                            && !diskless(disk, true)
+                            && disk.placement.layout != cv_api::values::ReplicaLayout::Single)
+                    {
+                        return disk
+                            .old
+                            .as_ref()
+                            .and_then(|old| old.primary.as_ref())
+                            .is_none_or(|primary| primary.node != member.boot);
+                    }
+                    member.record.backing.is_some() || diskless(disk, true)
+                }) {
                     add(EvidenceKind::Fence, &member.boot, true);
                 }
             }

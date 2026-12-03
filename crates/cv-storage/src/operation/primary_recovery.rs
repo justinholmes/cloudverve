@@ -16,6 +16,8 @@ pub(super) fn requires_current_primary(step: &CommittedStep) -> bool {
                 step.kind,
                 MutationKind::Attach
                     | MutationKind::Transfer
+                    | MutationKind::Recover
+                    | MutationKind::PromoteStorage
                     | MutationKind::CreateVm
                     | MutationKind::Grow
                     | MutationKind::Performance

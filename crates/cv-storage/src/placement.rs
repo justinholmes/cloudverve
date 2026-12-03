@@ -97,6 +97,15 @@ pub(crate) struct Reservation {
 }
 
 impl Reservation {
+    pub(crate) fn backing_bytes(&self, member: &PlacedReplica) -> Option<u64> {
+        let backing = member.record.backing.as_ref()?;
+        let key = format!(
+            "/storage/budgets/pools/{}/{}/{}",
+            member.record.region, member.record.node_id, backing.pool_id
+        );
+        self.charges.get(&key)?.get(&Metric::Data).copied()
+    }
+
     pub(crate) fn charge(&mut self, key: String, usage: Usage) {
         debug_assert!(!self.charges.contains_key(&key));
         self.charges.insert(key, usage);
@@ -524,7 +533,20 @@ pub(crate) fn refresh_members(
     nodes: &[PlacementNode],
     now: u64,
 ) -> Result<(), ApiError> {
+    refresh_members_except(draft, placement, nodes, now, None)
+}
+
+pub(crate) fn refresh_members_except(
+    draft: &mut Draft<'_>,
+    placement: &mut Placement,
+    nodes: &[PlacementNode],
+    now: u64,
+    outgoing: Option<&NodeBoot>,
+) -> Result<(), ApiError> {
     for member in &mut placement.members {
+        if outgoing == Some(&member.boot) {
+            continue;
+        }
         let node = find_node(nodes, &member.boot.node_id)?;
         let (inventory, config, link) = storage(node).ok_or_else(capacity)?;
         let evidence = inventory.storage.as_ref().ok_or_else(capacity)?;

@@ -184,8 +184,9 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         Ok(claimed.clone())
     }
 
-    /// Capture the account and home project versions that establish caller liveness.
-    async fn live_principal_preconditions(&self, claimed: &Principal) -> Result<Vec<Compare>> {
+    /// Capture the account, credential epoch and home project preconditions
+    /// for a transaction acting on behalf of an authenticated principal.
+    pub async fn live_principal_preconditions(&self, claimed: &Principal) -> Result<Vec<Compare>> {
         self.identity_preconditions(claimed.member(), Some(claimed.credential_epoch()))
             .await
     }

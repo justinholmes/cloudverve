@@ -93,6 +93,29 @@ struct DiskGate {
     excluded_boots: BTreeSet<Uuid>,
     #[serde(default)]
     excluded_endpoints: BTreeSet<SocketAddr>,
+    #[serde(default)]
+    removed_drbd_endpoints: BTreeSet<SocketAddr>,
+    #[serde(default)]
+    retired_peers: Vec<RetiredDrbdPeer>,
+    #[serde(default)]
+    retired_writers: Vec<cv_storage::fabric::DrbdWriter>,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct RetiredDrbdPeer {
+    writer: cv_storage::fabric::DrbdWriter,
+    kernel_id: u8,
+    address: SocketAddr,
+    credentials: BTreeSet<[u8; 32]>,
+}
+
+fn peer_credentials(resource: &cv_storage_model::DrbdResource, id: u8) -> BTreeSet<[u8; 32]> {
+    resource
+        .peers
+        .iter()
+        .filter(|peer| peer.node_ids.contains(&id))
+        .map(|peer| Sha256::digest(peer.secret.0.as_bytes()).into())
+        .collect()
 }
 
 #[allow(clippy::result_large_err)]
@@ -106,8 +129,131 @@ impl DiskGate {
             || new.membership_revision < old.membership_revision
             || new.attachment_generation < old.attachment_generation
             || new.primary_epoch < old.primary_epoch
-            || self.retired && !matches!(command.action, StorageAction::Retire)
+            || self.retired
+                && !matches!(
+                    command.action,
+                    StorageAction::Retire
+                        | StorageAction::RemoveDrbd(_)
+                        | StorageAction::RemoveBacking(_)
+                        | StorageAction::RemoveQualifiedBacking { .. }
+                )
         {
+            return Err(stale());
+        }
+        use StorageAction::*;
+        match &command.action {
+            InitializeDrbd(resource) | AdjustDrbd(resource) => {
+                if resource.nodes.iter().any(|node| {
+                    self.removed_drbd_endpoints.contains(&node.address)
+                        || self
+                            .retired_peers
+                            .iter()
+                            .any(|old| old.kernel_id == node.node_id || old.address == node.address)
+                }) {
+                    return Err(stale());
+                }
+            }
+            ConfigureDrbdConsumer {
+                resource,
+                attachment,
+                consumer_id,
+            } => {
+                let consumer = resource
+                    .nodes
+                    .iter()
+                    .find(|node| {
+                        node.node_id == *consumer_id
+                            && node.role == cv_storage_model::DrbdRole::Consumer
+                    })
+                    .ok_or_else(stale)?;
+                let credentials = peer_credentials(resource, *consumer_id);
+                if attachment.disk_uid != new.disk_uid
+                    || attachment.generation != new.attachment_generation
+                    || !attachment.is_diskless()
+                    || credentials.is_empty()
+                    || resource
+                        .nodes
+                        .iter()
+                        .any(|node| self.removed_drbd_endpoints.contains(&node.address))
+                    || self.retired_peers.iter().any(|old| {
+                        resource.nodes.iter().any(|node| {
+                            node.node_id == old.kernel_id || node.address == old.address
+                        }) && (old
+                            .writer
+                            .attachment
+                            .as_ref()
+                            .is_none_or(|retired| retired.generation >= attachment.generation)
+                            || new.membership_revision < old.writer.membership_revision
+                            || !credentials.is_disjoint(&old.credentials)
+                            || resource.nodes.iter().any(|node| {
+                                (node.node_id == old.kernel_id || node.address == old.address)
+                                    && node.node_id != consumer.node_id
+                            }))
+                    })
+                {
+                    return Err(stale());
+                }
+            }
+            RetireDrbdWriter { writer, .. } => {
+                if writer.node.node_id != new.recipient.node_id
+                    || (writer.node.boot_id != new.recipient.boot_id
+                        && writer.primary_epoch >= new.primary_epoch)
+                    || writer.membership_revision != new.membership_revision
+                    || writer.primary_epoch > new.primary_epoch
+                    || writer.attachment.as_ref().is_some_and(|attachment| {
+                        attachment.compute != writer.node
+                            || attachment.disk_uid != new.disk_uid
+                            || attachment.generation > new.attachment_generation
+                    })
+                {
+                    return Err(stale());
+                }
+            }
+            ExcludeDrbd {
+                resource,
+                writer,
+                peer_id,
+            } => {
+                if writer.node.node_id == new.recipient.node_id
+                    || writer.membership_revision != new.membership_revision
+                    || writer.primary_epoch > new.primary_epoch
+                    || !resource.nodes.iter().any(|node| {
+                        node.node_id == *peer_id
+                            && (node.role == cv_storage_model::DrbdRole::Consumer)
+                                == writer.attachment.is_some()
+                    })
+                    || writer.attachment.as_ref().is_some_and(|attachment| {
+                        attachment.compute != writer.node
+                            || attachment.disk_uid != new.disk_uid
+                            || attachment.generation > new.attachment_generation
+                    })
+                {
+                    return Err(stale());
+                }
+            }
+            _ => {}
+        }
+        if matches!(
+            command.action,
+            Promote(_)
+                | Map(_)
+                | PresentVm { .. }
+                | Export(_)
+                | ExportPath { .. }
+                | ConfigureDrbdConsumer { .. }
+        ) && self.retired_writers.iter().any(|writer| {
+            writer.node.node_id == new.recipient.node_id
+                && new.membership_revision <= writer.membership_revision
+                && writer.attachment.as_ref().map_or(
+                    new.primary_epoch <= writer.primary_epoch,
+                    |attachment| {
+                        new.attachment_generation < attachment.generation
+                            || (new.attachment_generation == attachment.generation
+                                && (new.recipient.boot_id == attachment.compute.boot_id
+                                    || new.primary_epoch <= writer.primary_epoch))
+                    },
+                )
+        }) {
             return Err(stale());
         }
         if self.fence_pending
@@ -115,9 +261,11 @@ impl DiskGate {
                 command.action,
                 StorageAction::Promote(_)
                     | StorageAction::Export(_)
+                    | StorageAction::ExportPath { .. }
                     | StorageAction::Format { .. }
                     | StorageAction::Map(_)
                     | StorageAction::PresentVm { .. }
+                    | StorageAction::ConfigureDrbdConsumer { .. }
             )
         {
             return Err(Status::failed_precondition(
@@ -127,9 +275,12 @@ impl DiskGate {
         let drbd = match &command.action {
             StorageAction::InitializeDrbd(resource)
             | StorageAction::AdjustDrbd(resource)
+            | StorageAction::SeedDrbd(resource)
             | StorageAction::Promote(resource)
             | StorageAction::Demote(resource) => Some(resource),
-            StorageAction::Export(change) => change.drbd_resource.as_ref(),
+            StorageAction::Export(change) | StorageAction::ExportPath { change, .. } => {
+                change.drbd_resource.as_ref()
+            }
             StorageAction::Format { drbd_resource, .. } => drbd_resource.as_ref(),
             StorageAction::Map(request) => match &request.path {
                 cv_storage::fabric::AttachmentPath::DrbdDiskless(resource) => Some(resource),
@@ -149,7 +300,7 @@ impl DiskGate {
         }) {
             return Err(stale());
         }
-        if let StorageAction::Export(change) = &command.action {
+        if let Some((change, _, false)) = command.action.target(new) {
             let hosts = change
                 .config
                 .subsystems
@@ -167,14 +318,17 @@ impl DiskGate {
     }
 
     fn accept(&mut self, command: &StorageCommand) {
-        self.fence_pending |= matches!(command.action, StorageAction::Fence(_));
+        self.fence_pending |= matches!(
+            command.action,
+            StorageAction::Fence(_) | StorageAction::FencePath { .. }
+        );
         match &command.action {
-            StorageAction::Fence(_)
+            StorageAction::Fence(_) | StorageAction::FencePath { .. }
                 if command.binding.attachment_generation > self.active_generation =>
             {
                 self.retired_hosts.append(&mut self.active_hosts);
             }
-            StorageAction::Export(change) => {
+            StorageAction::Export(change) | StorageAction::ExportPath { change, .. } => {
                 self.active_generation = command.binding.attachment_generation;
                 self.active_hosts.extend(
                     change
@@ -188,6 +342,28 @@ impl DiskGate {
             StorageAction::Exclude { peer, endpoint } => {
                 self.excluded_boots.insert(peer.boot_id);
                 self.excluded_endpoints.insert(*endpoint);
+            }
+            StorageAction::ExcludeDrbd {
+                resource,
+                writer,
+                peer_id,
+            } => {
+                if let Some(peer) = resource.nodes.iter().find(|node| node.node_id == *peer_id) {
+                    let retired = RetiredDrbdPeer {
+                        writer: writer.clone(),
+                        kernel_id: *peer_id,
+                        address: peer.address,
+                        credentials: peer_credentials(resource, *peer_id),
+                    };
+                    if !self.retired_peers.contains(&retired) {
+                        self.retired_peers.push(retired);
+                    }
+                }
+            }
+            StorageAction::RetireDrbdWriter { writer, .. } => {
+                if !self.retired_writers.contains(writer) {
+                    self.retired_writers.push(writer.clone());
+                }
             }
             _ => {}
         }
@@ -305,6 +481,8 @@ impl Agent {
         let _access = deadline.run(async { Ok(self.access.lock().await) }).await?;
         let verified = self.authorize(&caller, &command, deadline).await?;
         if !valid_step_id(&command.operation)
+            && !cv_iam::ResourceName::parse(&command.operation)
+                .is_ok_and(|name| name.kind() == cv_iam::ResourceKind::Operation)
             || !valid_step_id(&command.step)
             || !valid_step_id(command.effect_step_id())
             || !valid_step_id(command.node_effect_id())
@@ -481,13 +659,18 @@ impl Agent {
             excluded_boots: BTreeSet::new(),
             active_generation: 0,
             excluded_endpoints: BTreeSet::new(),
+            removed_drbd_endpoints: BTreeSet::new(),
+            retired_peers: vec![],
+            retired_writers: vec![],
         });
         gate.check(command)?;
         gate.accept(command);
         if complete {
             match command.action {
                 StorageAction::Retire => gate.retired = true,
-                StorageAction::Fence(_) => gate.fence_pending = false,
+                StorageAction::Fence(_) | StorageAction::FencePath { .. } => {
+                    gate.fence_pending = false
+                }
                 _ => {}
             }
         }
@@ -517,7 +700,7 @@ impl Agent {
         };
         if matches!(
             command.action,
-            StorageAction::Retire | StorageAction::Fence(_)
+            StorageAction::Retire | StorageAction::Fence(_) | StorageAction::FencePath { .. }
         ) {
             self.accept(command, deadline, true)?;
         }
@@ -527,7 +710,11 @@ impl Agent {
 
 fn effect_arguments(action: &StorageAction) -> StorageAction {
     let mut effect = action.clone();
-    if let StorageAction::Export(change) | StorageAction::Fence(change) = &mut effect {
+    if let StorageAction::Export(change)
+    | StorageAction::Fence(change)
+    | StorageAction::ExportPath { change, .. }
+    | StorageAction::FencePath { change, .. } = &mut effect
+    {
         // The full-node apply snapshot includes unchanged siblings and can
         // differ after reboot. Bind only the selected disk's target effect.
         let nqn = &change.subsystem_nqn;
@@ -606,5 +793,106 @@ impl wire::node_storage_server::NodeStorage for StorageRpc {
             .run(self.agent.inner.host.validate_drbd(&candidate, deadline))
             .await?;
         Ok(Response::new(wire::ValidateDrbdReply {}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cv_storage::{fabric::DrbdWriter, model::Attachment};
+    use cv_storage_model::{
+        DrbdNode, DrbdPeer, DrbdPeerSecret, DrbdRole, OnNoQuorum, Protocol, Quorum,
+    };
+
+    use super::*;
+
+    #[test]
+    fn diskless_reuse_requires_a_new_attachment_and_rotated_peer_credentials() {
+        let boot = |node_id: &str| NodeBoot {
+            node_id: node_id.into(),
+            boot_id: Uuid::new_v4(),
+        };
+        let storage = boot("storage-a");
+        let consumer = boot("compute-a");
+        let binding = CommandBinding {
+            disk_uid: Uuid::new_v4(),
+            membership_revision: 1,
+            attachment_generation: 2,
+            primary_epoch: 2,
+            recipient: storage,
+        };
+        let resource = |secret: &str| cv_storage_model::DrbdResource {
+            name: "cv-test".into(),
+            port: 7789,
+            protocol: Protocol::C,
+            quorum: Quorum::Majority,
+            on_no_quorum: OnNoQuorum::IoError,
+            volumes: vec![],
+            nodes: vec![
+                DrbdNode {
+                    node_id: 1,
+                    host: "storage-a".into(),
+                    address: "192.0.2.10:7789".parse().unwrap(),
+                    role: DrbdRole::Diskful,
+                    backing: Default::default(),
+                },
+                DrbdNode {
+                    node_id: 2,
+                    host: "compute-a".into(),
+                    address: "192.0.2.11:7789".parse().unwrap(),
+                    role: DrbdRole::Consumer,
+                    backing: Default::default(),
+                },
+            ],
+            peers: vec![DrbdPeer {
+                node_ids: [1, 2],
+                secret: DrbdPeerSecret(secret.into()),
+            }],
+        };
+        let old: Attachment = serde_json::from_value(serde_json::json!({
+            "disk_uid": binding.disk_uid, "vm_uid": Uuid::new_v4(), "compute": consumer, "method": "drbd-diskless", "generation": 1,
+        })).unwrap();
+        let mut gate: DiskGate =
+            serde_json::from_value(serde_json::json!({"accepted": binding, "retired": false}))
+                .unwrap();
+        let command = |action| StorageCommand {
+            operation: "reuse".into(),
+            step: "step".into(),
+            effect_step_id: None,
+            node_effect_id: None,
+            binding: binding.clone(),
+            deadline_unix_ms: u64::MAX,
+            action,
+        };
+        let exclude = command(StorageAction::ExcludeDrbd {
+            resource: resource("old-secret"),
+            writer: DrbdWriter {
+                node: consumer,
+                membership_revision: 1,
+                primary_epoch: 1,
+                attachment: Some(old.clone()),
+            },
+            peer_id: 2,
+        });
+        gate.check(&exclude).unwrap();
+        gate.accept(&exclude);
+        let configure = |attachment, secret| {
+            command(StorageAction::ConfigureDrbdConsumer {
+                resource: resource(secret),
+                attachment,
+                consumer_id: 2,
+            })
+        };
+        assert!(gate.check(&configure(old.clone(), "new-secret")).is_err());
+        let replacement = Attachment {
+            generation: 2,
+            ..old
+        };
+        assert!(gate
+            .check(&configure(replacement.clone(), "old-secret"))
+            .is_err());
+        assert!(gate
+            .check(&command(StorageAction::AdjustDrbd(resource("new-secret"))))
+            .is_err());
+        gate.check(&configure(replacement, "new-secret")).unwrap();
     }
 }

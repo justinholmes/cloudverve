@@ -474,7 +474,10 @@ fn endpoint_scope<'a>(
                 .as_ref()
                 .is_some_and(|attachment| attachment.compute.node_id == evidence.node.node_id);
             let role = match &evidence.kind {
-                EvidenceKind::Mapped | EvidenceKind::LimitsApplied(_) => Role::Compute,
+                EvidenceKind::Mapped
+                | EvidenceKind::Unmapped
+                | EvidenceKind::LimitsApplied(_)
+                | EvidenceKind::VmDeviceReady(_) => Role::Compute,
                 _ if member.is_none()
                     && consumer
                     && !matches!(evidence.kind, EvidenceKind::SnapshotRemoved(_)) =>

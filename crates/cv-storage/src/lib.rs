@@ -2,8 +2,10 @@
 
 pub mod admission;
 pub mod fabric;
+pub mod fence;
 mod key_hpke;
 pub mod keys;
+pub mod lifecycle;
 pub mod model;
 pub mod operation;
 pub mod placement;

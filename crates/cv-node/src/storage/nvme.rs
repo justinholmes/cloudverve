@@ -586,6 +586,11 @@ impl Target {
                 Some(deadline),
             )
             .map_err(apply_error)?;
+            self.remove_revoked_host_credentials(
+                &current.config,
+                &change.config,
+                &change.subsystem_nqn,
+            )?;
             if owned_mapper(uid)? {
                 configure_mapper(uid, block_bytes(&mapper_path(uid))?, None)?;
                 if namespace.is_none() {
@@ -599,6 +604,46 @@ impl Target {
         current.config = change.config.clone();
         current.pending_subsystem = None;
         persist_json(&manifest, &current)?;
+        Ok(())
+    }
+
+    fn remove_revoked_host_credentials(
+        &self,
+        previous: &NvmetConfig,
+        desired: &NvmetConfig,
+        nqn: &str,
+    ) -> Result<(), Status> {
+        let old_hosts = previous
+            .subsystems
+            .iter()
+            .filter(|sub| sub.nqn == nqn)
+            .flat_map(|sub| &sub.hosts);
+        for host in old_hosts {
+            if desired
+                .subsystems
+                .iter()
+                .any(|sub| sub.hosts.iter().any(|keep| keep.nqn == host.nqn))
+            {
+                continue;
+            }
+            // The manifest owns this host identity. Leave any configfs object
+            // still shared by another subsystem in place.
+            for subsystem in list(&self.root.join("subsystems"))? {
+                if list(&subsystem.join("allowed_hosts"))?.iter().any(|link| {
+                    fs::read_link(link).ok().is_some_and(|target| {
+                        target.file_name() == Some(std::ffi::OsStr::new(&host.nqn))
+                    })
+                }) {
+                    return Err(unverified());
+                }
+            }
+            before_mutation()?;
+            match fs::remove_dir(self.root.join("hosts").join(&host.nqn)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(unverified()),
+            }
+        }
         Ok(())
     }
 

@@ -19,6 +19,7 @@ cv-storage-model = { path = "../cv-storage-model" }
 prost = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tokio = { version = "1", features = ["time"] }
 tonic = "0.14"
 tonic-prost = "0.14"

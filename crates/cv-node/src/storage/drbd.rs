@@ -44,7 +44,7 @@ pub struct AssignedDrbdHost {
 pub struct Drbd {
     hostname: String,
     assignments: BTreeMap<String, AssignedDrbdHost>,
-    state_dir: PathBuf,
+    pub(super) state_dir: PathBuf,
     network: Arc<dyn StorageNetwork>,
 }
 
@@ -272,7 +272,11 @@ impl Drbd {
         uid: DiskUid,
         primary: bool,
     ) -> Result<bool, Status> {
-        let Some(status) = self.configured(resource, uid)? else {
+        let status = match self.configured(resource, uid)? {
+            Some(status) => Some(status),
+            None => super::access::after_peer_fence(self, resource, uid)?,
+        };
+        let Some(status) = status else {
             return Ok(false);
         };
         Ok((!primary || status.primary) && status.can_serve(resource))
