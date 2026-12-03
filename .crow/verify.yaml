@@ -1,0 +1,31 @@
+# Full branch verification on CrowCI, the same gate the local factory ran before:
+# every workspace test (TCP included), the #[ignore] tests that need a real
+# OpenBao (HTTP and HTTPS dev servers), clippy and rustfmt.
+# Privileged tests (linux_*, kernel_*) need a lab host and are skipped here.
+when:
+  - event: push
+    branch: feat/*
+  - event: manual
+
+steps:
+  - name: fmt
+    image: docker.io/library/rust:1.93.0-bookworm
+    depends_on: []
+    commands:
+      - cargo fmt --all --check
+
+  - name: clippy
+    image: docker.io/library/rust:1.93.0-bookworm
+    depends_on: []
+    environment:
+      CARGO_TERM_COLOR: never
+    commands:
+      - cargo clippy --workspace --all-targets -- -D warnings
+
+  - name: test
+    image: docker.io/library/rust:1.93.0-bookworm
+    depends_on: []
+    environment:
+      CARGO_TERM_COLOR: never
+    commands:
+      - bash scripts/ci/verify-tests.sh
