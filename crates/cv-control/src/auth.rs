@@ -5,7 +5,9 @@ use cv_api::{
     auth::invalid_bearer, ApiError, AuthenticatedPrincipal, OperationAccess, PolicyDecision,
     PolicySource, TokenVerifier,
 };
-use cv_iam::{AuthorizationContext, IamError, IamRepo, Principal, Provenance, ResourceName};
+use cv_iam::{
+    AuthorizationContext, IamError, IamRepo, Principal, Provenance, ResourceKind, ResourceName,
+};
 use cv_meta::{Compare, MetaStore};
 use cv_token::{Claims, Expectations, TokenType};
 
@@ -138,6 +140,9 @@ impl PolicySource for IamAuth {
         let Ok(target) = ResourceName::parse(&access.target) else {
             return PolicyDecision::Deny;
         };
+        if target.kind() != ResourceKind::Firewall {
+            return PolicyDecision::Deny;
+        }
         decision(
             self.authorize(
                 caller,

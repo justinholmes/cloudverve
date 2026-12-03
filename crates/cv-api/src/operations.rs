@@ -1,5 +1,8 @@
 //! Operations are stored by canonical resource name.
 
+mod restore;
+pub use restore::{firewall_restore_batches, is_api_restore_key};
+
 use std::{
     collections::BTreeSet,
     sync::Arc,
@@ -72,6 +75,13 @@ pub struct OperationAccess {
     pub firewall_mutation: FirewallMutationKind,
 }
 
+/// Identity used to authorize delegation for an already committed firewall mutation.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct FirewallOperationOrigin {
+    pub resource_uid: Uuid,
+    pub credential_epoch: u64,
+}
+
 fn optional_json<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
     Value::deserialize(deserializer).map(Some)
 }
@@ -118,6 +128,8 @@ struct OperationRecord {
     submitter: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     firewall_mutation: Option<FirewallMutationKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    firewall_origin: Option<FirewallOperationOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_work: Option<PendingWork>,
     #[serde(default)]
@@ -175,13 +187,43 @@ impl<S: MetaStore + ?Sized> Operations<S> {
         let project = target_project(target).ok_or_else(|| {
             ApiError::InvalidArgument("Operation target must belong to a project".into())
         })?;
-        self.plan_create_at(&format!("projects/{project}"), target, metadata, None, None)
+        self.plan_create_at(
+            &format!("projects/{project}"),
+            target,
+            metadata,
+            None,
+            None,
+            None,
+        )
     }
 
     /// Plans a pending firewall mutation with conditional access for its submitter.
     pub fn plan_create_firewall(
         &self,
         access: OperationAccess,
+        metadata: Option<Value>,
+    ) -> Result<MutationPlan<Operation>, ApiError> {
+        self.plan_firewall_record(access, None, metadata)
+    }
+
+    pub fn plan_create_firewall_with_origin(
+        &self,
+        access: OperationAccess,
+        origin: FirewallOperationOrigin,
+        metadata: Option<Value>,
+    ) -> Result<MutationPlan<Operation>, ApiError> {
+        if origin.resource_uid.is_nil() {
+            return Err(ApiError::InvalidArgument(
+                "Missing firewall resource UID".into(),
+            ));
+        }
+        self.plan_firewall_record(access, Some(origin), metadata)
+    }
+
+    fn plan_firewall_record(
+        &self,
+        access: OperationAccess,
+        origin: Option<FirewallOperationOrigin>,
         metadata: Option<Value>,
     ) -> Result<MutationPlan<Operation>, ApiError> {
         let target = ResourceName::parse(&access.target)
@@ -200,6 +242,7 @@ impl<S: MetaStore + ?Sized> Operations<S> {
             metadata,
             Some(access.submitter),
             Some(access.firewall_mutation),
+            origin,
         )
     }
 
@@ -215,6 +258,7 @@ impl<S: MetaStore + ?Sized> Operations<S> {
             metadata,
             Some(submitter),
             None,
+            None,
         )
     }
 
@@ -225,9 +269,18 @@ impl<S: MetaStore + ?Sized> Operations<S> {
         metadata: Option<Value>,
         submitter: Option<String>,
         firewall_mutation: Option<FirewallMutationKind>,
+        firewall_origin: Option<FirewallOperationOrigin>,
     ) -> Result<MutationPlan<Operation>, ApiError> {
+        let random = Uuid::new_v4();
+        // A custom UUID distinguishes the firewall lookup contract even after
+        // the operation expires. The canonical project operation path is the same.
+        let id = if firewall_origin.is_some() {
+            uuid::Builder::from_custom_bytes(*random.as_bytes()).into_uuid()
+        } else {
+            random
+        };
         let operation = Operation {
-            name: format!("{parent}/operations/{}", Uuid::new_v4()),
+            name: format!("{parent}/operations/{id}"),
             state: OperationState::Pending,
             error: None,
             response: None,
@@ -248,6 +301,7 @@ impl<S: MetaStore + ?Sized> Operations<S> {
             target: Some(target.into()),
             submitter,
             firewall_mutation,
+            firewall_origin,
             replay_until_ms: 0,
             expires_at_ms: None,
         };
@@ -369,10 +423,17 @@ impl<S: MetaStore + ?Sized> Operations<S> {
         Ok((record.operation, record.target))
     }
 
-    pub(crate) async fn get_with_firewall_access(
+    pub async fn get_with_firewall_access(
         &self,
         name: &str,
-    ) -> Result<(Operation, Option<OperationAccess>), ApiError> {
+    ) -> Result<
+        (
+            Operation,
+            Option<OperationAccess>,
+            Option<FirewallOperationOrigin>,
+        ),
+        ApiError,
+    > {
         let (record, _) = self.read(&operation_key(name)?).await?;
         let access = match (record.target, record.submitter, record.firewall_mutation) {
             (Some(target), Some(submitter), Some(firewall_mutation)) => Some(OperationAccess {
@@ -382,7 +443,7 @@ impl<S: MetaStore + ?Sized> Operations<S> {
             }),
             _ => None,
         };
-        Ok((record.operation, access))
+        Ok((record.operation, access, record.firewall_origin))
     }
 
     #[cfg(feature = "iam")]
@@ -502,6 +563,11 @@ pub(crate) fn retain_for_replay<T>(
 
 pub(crate) fn not_found() -> ApiError {
     ApiError::NotFound("Operation not found".into())
+}
+
+pub(crate) fn originated_firewall_id(id: &str) -> bool {
+    id.parse::<Uuid>()
+        .is_ok_and(|id| id.get_version() == Some(uuid::Version::Custom))
 }
 
 fn operation_key(name: &str) -> Result<Vec<u8>, ApiError> {

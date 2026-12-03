@@ -3579,3 +3579,94 @@ async fn retried_delete_is_idempotent_and_never_retires_replacement() {
             .unwrap()
     );
 }
+
+#[tokio::test]
+async fn originated_firewall_operation_polling_is_hidden_from_other_callers() {
+    use cv_api::{FirewallMutationKind, FirewallOperationOrigin, OperationAccess, Operations};
+
+    let fixture = Fixture::memory();
+    fixture.repo.create_project(ADMIN_PROJECT).await.unwrap();
+    let (key, secret) = fixture.account_credentials("submitter", None).await;
+    let principal = fixture.repo.verify_access_key(&key, &secret).await.unwrap();
+    let submitter = fixture.exchange(&key, &secret).await;
+    let peer = fixture
+        .account_token("peer-firewall", Some("compute.network-admin"))
+        .await;
+    let viewer = fixture
+        .account_token("firewall-viewer", Some("project.viewer"))
+        .await;
+    let operations = Operations::new(fixture.store.clone());
+    let plan = operations
+        .plan_create_firewall_with_origin(
+            OperationAccess {
+                target: format!("projects/{ADMIN_PROJECT}/firewalls/default-ingress"),
+                submitter: principal.stable_identity(),
+                firewall_mutation: FirewallMutationKind::Update,
+            },
+            FirewallOperationOrigin {
+                resource_uid: Uuid::new_v4(),
+                credential_epoch: principal.credential_epoch(),
+            },
+            None,
+        )
+        .unwrap();
+    assert!(
+        fixture
+            .store
+            .txn(plan.compares, plan.ops, vec![])
+            .await
+            .unwrap()
+            .succeeded
+    );
+    let path = format!("/v1/{}", plan.result.name);
+    for (token, expected) in [
+        (&submitter, StatusCode::OK),
+        (&viewer, StatusCode::OK),
+        (&peer, StatusCode::NOT_FOUND),
+    ] {
+        let got = fixture.request(Method::GET, &path, Some(token), None).await;
+        assert_eq!(got.status(), expected);
+        if expected == StatusCode::OK {
+            assert_eq!(
+                json_body(got).await,
+                serde_json::to_value(&plan.result).unwrap()
+            );
+        }
+    }
+    let id: Uuid = plan
+        .result
+        .name
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut absent = *id.as_bytes();
+    absent[15] ^= 1;
+    let unknown = format!(
+        "/v1/projects/{ADMIN_PROJECT}/operations/{}",
+        Uuid::from_bytes(absent)
+    );
+    assert_eq!(
+        fixture
+            .request(Method::GET, &unknown, Some(&peer), None)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    fixture
+        .repo
+        .delete_service_account(&format!("{ADMIN_PROJECT}/submitter"))
+        .await
+        .unwrap();
+    let replacement = fixture
+        .account_token("submitter", Some("compute.network-admin"))
+        .await;
+    assert_eq!(
+        fixture
+            .request(Method::GET, &path, Some(&replacement), None)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}

@@ -21,7 +21,10 @@ use cv_registry::{RegistryError, RegistryRepo, Role};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::topology::{preflight_snapshot, preflight_topology};
+use super::{
+    recovery::{RecoveryAuthority, RecoveryGate, RecoveryScope},
+    topology::{preflight_snapshot, preflight_topology},
+};
 
 const MAX_VNI: u32 = 16_777_215;
 
@@ -97,11 +100,19 @@ impl VerifiedWithdrawal {
 }
 
 pub(super) fn withdrawal_key(project: &str, key: AttachmentKey) -> Vec<u8> {
-    format!(
-        "/compute/projects/{project}/withdrawals/{}/{}",
-        key.id, key.generation
+    attachment_record_key(project, "withdrawals", key)
+}
+
+pub(super) fn attachment_record_key(
+    project: &str,
+    collection: &str,
+    key: AttachmentKey,
+) -> Vec<u8> {
+    project_key(
+        project,
+        collection,
+        &format!("{}/{}", key.id, key.generation),
     )
-    .into_bytes()
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -132,20 +143,20 @@ pub struct NetworkSettings {
 pub(super) struct GatewayMac {
     pub node: String,
     pub mac: [u8; 6],
-    assignment: Uuid,
+    pub(super) assignment: Uuid,
     generation: u64,
     pub address: Ipv4Addr,
 }
 
-struct AdmittedNode {
-    session: NodeSession,
-    assignment: Uuid,
-    fences: [Compare; 3],
+pub(super) struct AdmittedNode {
+    pub(super) session: NodeSession,
+    pub(super) assignment: Uuid,
+    pub(super) fences: [Compare; 3],
 }
 
 pub(super) struct ProjectState {
     pub overlay: ProjectAllocation,
-    overlay_fence: Compare,
+    pub(super) overlay_fence: Compare,
     pub networks: BTreeMap<String, (Network, Compare)>,
     pub attachments: BTreeMap<(String, String), (Attachment, Compare)>,
     pub gateway_macs: BTreeMap<String, GatewayMac>,
@@ -153,8 +164,9 @@ pub(super) struct ProjectState {
 
 pub struct NetworkRepo<S: MetaStore + ?Sized> {
     pub(super) store: Arc<S>,
-    iam: IamRepo<S>,
-    registry: RegistryRepo<S>,
+    pub(super) iam: IamRepo<S>,
+    pub(super) registry: RegistryRepo<S>,
+    pub(super) recovery: RecoveryGate<S>,
     pub(super) settings: NetworkSettings,
     exclusions: Vec<(u32, u32)>,
 }
@@ -202,6 +214,7 @@ impl<S: MetaStore + ?Sized> NetworkRepo<S> {
             .map_err(|_| invalid("Invalid networking region"))?;
         let repo = Self {
             iam: IamRepo::from_shared(store.clone()),
+            recovery: RecoveryGate::new(store.clone(), settings.region.clone()),
             store,
             registry,
             settings,
@@ -219,6 +232,21 @@ impl<S: MetaStore + ?Sized> NetworkRepo<S> {
         }
         reject_platform_conflicts(conflicts)?;
         Ok(repo)
+    }
+
+    /// Bind the restore authority and this connection's authenticated store
+    /// UUID from deployment configuration independent of MetaStore snapshots.
+    pub fn with_recovery_authority(
+        mut self,
+        authority: Arc<dyn RecoveryAuthority>,
+        store_id: Uuid,
+    ) -> Self {
+        self.recovery.set_authority(authority, store_id);
+        self
+    }
+
+    pub fn recovery_gate(&self) -> &RecoveryGate<S> {
+        &self.recovery
     }
 
     pub async fn plan_network(
@@ -246,6 +274,7 @@ impl<S: MetaStore + ?Sized> NetworkRepo<S> {
             return Err(ApiError::PermissionDenied("Permission denied".into()));
         }
         compares.push(self.iam.project_revision_precondition(project).await?);
+        compares.extend(self.recovery.fences(&RecoveryScope::Allocation).await?);
         let key = network_key(target).map_err(|_| corrupt())?;
         let mut state = self.load(project).await?;
         let previous = state.networks.remove(name);
@@ -365,6 +394,7 @@ impl<S: MetaStore + ?Sized> NetworkRepo<S> {
             .authorize_vm_attachments(caller, vm, intent.creating, &[], &networks)
             .await?;
         compares.push(self.iam.project_revision_precondition(project).await?);
+        compares.extend(self.recovery.fences(&RecoveryScope::Allocation).await?);
         let mut state = self.load(project).await?;
         if !intent.nics.is_empty() {
             self.check_platform_reservations(&state)?;
@@ -580,6 +610,7 @@ impl<S: MetaStore + ?Sized> NetworkRepo<S> {
     ) -> Result<MutationPlan<()>, ApiError> {
         let project = &proof.proof.project;
         let project_fence = self.iam.project_revision_precondition(project).await?;
+        let mut gate = self.recovery.fences(&RecoveryScope::Allocation).await?;
         let mut state = self.load(project).await?;
         let Some((entry_key, (attachment, compare))) = state
             .attachments
@@ -623,18 +654,13 @@ impl<S: MetaStore + ?Sized> NetworkRepo<S> {
                 state.overlay.revision,
             )?,
         ];
-        self.finish(
-            project,
-            state,
-            vec![
-                project_fence,
-                compare,
-                proof.committed.clone(),
-                fence(&entry),
-            ],
-            ops,
-            (),
-        )
+        gate.extend([
+            project_fence,
+            compare,
+            proof.committed.clone(),
+            fence(&entry),
+        ]);
+        self.finish(project, state, gate, ops, ())
     }
 
     pub async fn plan_project_retirement(
@@ -645,6 +671,8 @@ impl<S: MetaStore + ?Sized> NetworkRepo<S> {
         let mut plan =
             network_retirement::plan_project_retirement(self.store.as_ref(), project).await?;
         plan.compares.push(owner);
+        plan.compares
+            .extend(self.recovery.fences(&RecoveryScope::Allocation).await?);
         self.store.preflight_txn(&plan.compares, &plan.ops, &[])?;
         Ok(MutationPlan {
             compares: plan.compares,
@@ -673,8 +701,21 @@ impl<S: MetaStore + ?Sized> NetworkRepo<S> {
         project: &str,
         target: &NodeSession,
     ) -> Result<ProjectSnapshot, ApiError> {
-        self.iam.project_revision_precondition(project).await?;
-        let state = self.load(project).await?;
+        let project_fence = self.iam.project_revision_precondition(project).await?;
+        let mut gate = self.recovery.fences(&RecoveryScope::Forwarding).await?;
+        let mut state = self.load(project).await?;
+        // Keep address reservations until proof is committed, but stop advertising
+        // the assignment as soon as its withdrawal revision commits.
+        let mut withdrawing = Vec::new();
+        for (key, (attachment, _)) in &state.attachments {
+            let intent = attachment_record_key(project, "withdrawal-intents", attachment.key);
+            if self.store.get(&intent).await?.is_some() {
+                withdrawing.push(key.clone());
+            }
+        }
+        for key in withdrawing {
+            state.attachments.remove(&key);
+        }
         self.check_metadata_subnets(&state)?;
         self.check_platform_reservations(&state)?;
         let mut sessions = BTreeMap::new();
@@ -689,6 +730,7 @@ impl<S: MetaStore + ?Sized> NetworkRepo<S> {
                     "Node {node} registration changed since topology admission"
                 )));
             }
+            gate.extend(admitted.fences);
             sessions.insert(node.to_owned(), admitted.session);
         }
         if sessions.get(&target.node) != Some(target) {
@@ -698,11 +740,14 @@ impl<S: MetaStore + ?Sized> NetworkRepo<S> {
         }
         let snapshot = self.snapshot(project, &state, target, &sessions)?;
         preflight_snapshot(&snapshot)?;
-        self.check_overlay(&state.overlay_fence, project).await?;
+        gate.extend([project_fence, state.overlay_fence]);
+        if !self.store.txn(gate, vec![], vec![]).await?.succeeded {
+            return Err(changed());
+        }
         Ok(snapshot)
     }
 
-    async fn admitted_session(
+    pub(super) async fn admitted_session(
         &self,
         node: &str,
         zone: Option<&str>,
@@ -790,7 +835,7 @@ impl<S: MetaStore + ?Sized> NetworkRepo<S> {
         Ok(())
     }
 
-    async fn load(&self, project: &str) -> Result<ProjectState, ApiError> {
+    pub(super) async fn load(&self, project: &str) -> Result<ProjectState, ApiError> {
         let key = project_allocation_key(project);
         let entry = self.store.get(&key).await?;
         let overlay: ProjectAllocation =
@@ -896,7 +941,7 @@ impl<S: MetaStore + ?Sized> NetworkRepo<S> {
             .any(|&(start, end)| (start..=end).contains(&address))
     }
 
-    async fn scan(&self, prefix: Vec<u8>) -> Result<Vec<KeyValue>, ApiError> {
+    pub(super) async fn scan(&self, prefix: Vec<u8>) -> Result<Vec<KeyValue>, ApiError> {
         const PAGE: usize = 32;
         let mut entries: Vec<KeyValue> = Vec::new();
         loop {
@@ -1136,7 +1181,7 @@ fn attachment_prefix(project: &str) -> Vec<u8> {
     project_key(project, "attachments", "")
 }
 
-fn project_key(project: &str, collection: &str, id: &str) -> Vec<u8> {
+pub(super) fn project_key(project: &str, collection: &str, id: &str) -> Vec<u8> {
     format!("/compute/projects/{project}/{collection}/{id}").into_bytes()
 }
 
@@ -1214,17 +1259,17 @@ pub(super) fn project_id(project: &str) -> Result<(), ApiError> {
     }
 }
 
-fn next(revision: u64) -> Result<u64, ApiError> {
+pub(super) fn next(revision: u64) -> Result<u64, ApiError> {
     revision
         .checked_add(1)
         .ok_or_else(|| exhausted("Project topology revision exhausted"))
 }
 
-fn fence(entry: &KeyValue) -> Compare {
+pub(super) fn fence(entry: &KeyValue) -> Compare {
     Compare::ModRevision(entry.key.clone(), entry.mod_revision)
 }
 
-fn put(key: Vec<u8>, value: &impl Serialize) -> Result<Op, ApiError> {
+pub(super) fn put(key: Vec<u8>, value: &impl Serialize) -> Result<Op, ApiError> {
     let value = serde_json::to_vec(value).map_err(|_| corrupt())?;
     Ok(Op::Put {
         key,
@@ -1233,7 +1278,7 @@ fn put(key: Vec<u8>, value: &impl Serialize) -> Result<Op, ApiError> {
     })
 }
 
-fn decode<T: DeserializeOwned>(entry: &KeyValue) -> Result<T, ApiError> {
+pub(super) fn decode<T: DeserializeOwned>(entry: &KeyValue) -> Result<T, ApiError> {
     serde_json::from_slice(&entry.value).map_err(|_| corrupt())
 }
 
@@ -1245,7 +1290,7 @@ pub(super) fn changed() -> ApiError {
     ApiError::Aborted("Network intent changed during planning".into())
 }
 
-fn withdrawal_required() -> ApiError {
+pub(super) fn withdrawal_required() -> ApiError {
     ApiError::FailedPrecondition(
         "Complete withdrawal proof for the old attachment is required".into(),
     )
@@ -1255,7 +1300,7 @@ pub(super) fn invalid(message: &str) -> ApiError {
     ApiError::InvalidArgument(message.into())
 }
 
-fn exists(message: &str) -> ApiError {
+pub(super) fn exists(message: &str) -> ApiError {
     ApiError::AlreadyExists(message.into())
 }
 
