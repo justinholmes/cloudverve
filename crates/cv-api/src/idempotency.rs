@@ -70,9 +70,17 @@ impl CanonicalRequest {
                 "Invalid idempotency scope".into(),
             ));
         }
-        let principal = hex(&Sha256::digest(scope.principal.as_bytes()));
-        Ok(format!("/api/idem/{principal}/{}/{}", scope.method, self.request_id).into_bytes())
+        Ok(receipt_key(&scope.principal, scope.method, self.request_id))
     }
+}
+
+pub(crate) fn receipt_prefix(principal: &str, method: &str) -> String {
+    let principal = hex(&Sha256::digest(principal.as_bytes()));
+    format!("/api/idem/{principal}/{method}/")
+}
+
+pub(crate) fn receipt_key(principal: &str, method: &str, request_id: Uuid) -> Vec<u8> {
+    format!("{}{request_id}", receipt_prefix(principal, method)).into_bytes()
 }
 
 /// Canonicalization for state-dependent defaults and an equivalent encoding
@@ -91,10 +99,10 @@ pub struct MutationPlan<T> {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Record<T> {
+pub(crate) struct Record<T> {
     hash: [u8; 32],
-    expires_at: u64,
-    result: T,
+    pub(crate) expires_at: u64,
+    pub(crate) result: T,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     context: Option<Value>,
 }

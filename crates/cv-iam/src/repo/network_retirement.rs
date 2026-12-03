@@ -18,6 +18,34 @@ pub struct VniReservation {
     pub retired: bool,
 }
 
+/// The cutover barrier is shared by regional networking and IAM project deletion.
+pub const NETWORK_RESTORE_BARRIER: &[u8] = b"/compute/network-restore-barrier";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NetworkRestoreBarrier {
+    pub region: String,
+    pub epoch: uuid::Uuid,
+    #[serde(default)]
+    pub store_id: uuid::Uuid,
+    #[serde(default)]
+    pub reopen_store_id: uuid::Uuid,
+    pub open: bool,
+}
+
+pub async fn network_retirement_fence<S: MetaStore + ?Sized>(store: &S) -> Result<Compare> {
+    let key = NETWORK_RESTORE_BARRIER.to_vec();
+    let Some(entry) = store.get(&key).await? else {
+        return Ok(Compare::Missing(key));
+    };
+    let barrier: NetworkRestoreBarrier = serde_json::from_slice(&entry.value)?;
+    if !barrier.open || barrier.store_id.is_nil() || barrier.store_id != barrier.reopen_store_id {
+        return Err(IamError::FailedPrecondition(
+            "Network restore gate is closed".into(),
+        ));
+    }
+    Ok(Compare::Value(key, entry.value))
+}
+
 pub fn project_allocation_key(project: &str) -> Vec<u8> {
     format!("/compute/projects/{project}/overlay").into_bytes()
 }
@@ -33,7 +61,7 @@ pub async fn plan_project_retirement<S: MetaStore + ?Sized>(
     check_project_id(project)?;
     let key = project_allocation_key(project);
     let mut plan = IamMutation {
-        compares: vec![],
+        compares: vec![network_retirement_fence(store).await?],
         ops: vec![],
         result: (),
     };

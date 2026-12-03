@@ -30,9 +30,11 @@ use uuid::Uuid;
 
 use super::ipam::{network_prefix, withdrawal_key};
 use super::*;
+use recovery_tests::IndependentRecovery;
 
 const A: &str = "test-project";
 const B: &str = "other-project";
+const LIVE_STORE_ID: Uuid = Uuid::from_u128(1);
 const REGION: &str = "region-a";
 const OWNER: &str = "user:owner@example.internal";
 const VIEWER: &str = "user:viewer@example.internal";
@@ -157,7 +159,12 @@ impl Fixture {
                 .await
                 .unwrap();
         }
-        let repo = Arc::new(NetworkRepo::new(store.clone(), settings).await.unwrap());
+        let repo = Arc::new(
+            NetworkRepo::new(store.clone(), settings)
+                .await
+                .unwrap()
+                .with_recovery_authority(Arc::new(IndependentRecovery::default()), LIVE_STORE_ID),
+        );
         Self {
             store,
             clock,
@@ -707,7 +714,8 @@ async fn metadata_configuration_cannot_overlap_a_committed_subnet() {
     settings.metadata_ip = addr("10.1.0.2");
     let stale = NetworkRepo::new(f.store.clone(), settings.clone())
         .await
-        .unwrap();
+        .unwrap()
+        .with_recovery_authority(Arc::new(IndependentRecovery::default()), LIVE_STORE_ID);
     f.network(B, "lan", cidr("10.1.0.0", 24)).await;
     assert!(matches!(
         NetworkRepo::new(f.store.clone(), settings).await,
@@ -787,7 +795,8 @@ async fn platform_exclusion_changes_name_conflicting_guest_reservations() {
     reserved_range.reserved_ranges.push(cidr("10.1.0.2", 32));
     let stale = NetworkRepo::new(f.store.clone(), reserved_range.clone())
         .await
-        .unwrap();
+        .unwrap()
+        .with_recovery_authority(Arc::new(IndependentRecovery::default()), LIVE_STORE_ID);
     let mut dns_upstream = f.repo.settings.clone();
     dns_upstream.dns_upstreams.push(excluded_ip);
     let mut underlay_endpoint = f.repo.settings.clone();
@@ -834,7 +843,10 @@ async fn platform_exclusion_changes_name_conflicting_guest_reservations() {
     ));
     let mut compatible = f.repo.settings.clone();
     compatible.reserved_ranges.push(cidr("10.1.0.3", 32));
-    let accepted = NetworkRepo::new(f.store.clone(), compatible).await.unwrap();
+    let accepted = NetworkRepo::new(f.store.clone(), compatible)
+        .await
+        .unwrap()
+        .with_recovery_authority(Arc::new(IndependentRecovery::default()), LIVE_STORE_ID);
     let plan = accepted
         .plan_vm_network(&f.owner, &restart, &[])
         .await
@@ -1393,3 +1405,8 @@ async fn allocation_rechecks_iam_epoch_and_resource_ownership() {
         Err(ApiError::FailedPrecondition(_))
     ));
 }
+
+#[path = "convergence.rs"]
+mod convergence_tests;
+#[path = "recovery.rs"]
+mod recovery_tests;

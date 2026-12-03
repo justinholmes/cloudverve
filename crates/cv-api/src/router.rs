@@ -97,16 +97,35 @@ async fn get_operation<S: MetaStore + ?Sized>(
         return Ok(Json(operation));
     }
 
-    let denied = || ApiError::PermissionDenied("Permission denied".into());
-    let (operation, access) = state
+    let hidden = || {
+        if crate::operations::originated_firewall_id(&id) {
+            crate::operations::not_found()
+        } else {
+            ApiError::PermissionDenied("Permission denied".into())
+        }
+    };
+    let (operation, access, origin) = state
         .operations
         .get_with_firewall_access(&name)
         .await
         .map_err(|error| match error {
             ApiError::Unavailable(_) => error,
-            _ => denied(),
+            _ => hidden(),
         })?;
-    let access = access.ok_or_else(denied)?;
+    let access = access.ok_or_else(hidden)?;
+    if origin.is_some() {
+        let target =
+            ResourceName::parse(&access.target).map_err(|_| crate::operations::not_found())?;
+        if target.kind() == cv_iam::ResourceKind::Firewall
+            && target.project() == Some(project.as_str())
+            && principal
+                .as_iam_principal()
+                .is_some_and(|caller| caller.stable_identity() == access.submitter)
+        {
+            return Ok(Json(operation));
+        }
+        return Err(crate::operations::not_found());
+    }
     permission_result(
         state
             .policies

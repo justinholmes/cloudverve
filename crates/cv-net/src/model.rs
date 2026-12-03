@@ -350,6 +350,32 @@ pub struct AttachVmNetworkRequest {
     pub admission: Option<ForwardingAdmission>,
 }
 
+impl ForwardingAdmission {
+    /// Bind a committed admission to the command that staged the attachment.
+    pub fn activation_request(
+        &self,
+        staged: &AttachVmNetworkRequest,
+    ) -> Result<AttachVmNetworkRequest, NetError> {
+        if staged.admission.is_some()
+            || self.project != staged.project
+            || self.attachment != staged.attachment.key
+            || self.session.node != staged.attachment.node
+            || self.intent_revision <= staged.attachment.intent_revision
+            || self.topology_revision != staged.topology_revision
+            || self.policy_generation != staged.policy_generation
+            || self.policy_digest != staged.policy_digest
+        {
+            return Err(NetError::InvalidArgument(
+                "Forwarding admission does not match the staged attachment".into(),
+            ));
+        }
+        let mut activation = staged.clone();
+        activation.attachment.intent_revision = self.intent_revision;
+        activation.admission = Some(self.clone());
+        Ok(activation)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DetachVmNetworkRequest {
     pub project: String,
