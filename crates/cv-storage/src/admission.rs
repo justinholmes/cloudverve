@@ -422,7 +422,7 @@ impl StorageRepo {
                     parse(name, ResourceKind::Disk)?
                 }
             };
-            same_scope(vm, name)?;
+            same_scope(vm, name).map_err(hide_attachment_denial)?;
             if !names.insert(name.as_str()) {
                 return Err(invalid("A disk can be requested once per VM"));
             }
@@ -433,7 +433,9 @@ impl StorageRepo {
         admission.draft.compares.extend(
             self.iam
                 .authorize_vm_attachments(caller, vm, true, &existing, &[])
-                .await?,
+                .await
+                .map_err(ApiError::from)
+                .map_err(hide_attachment_denial)?,
         );
         let project = project(vm);
         admission
@@ -485,10 +487,14 @@ impl StorageRepo {
             match request {
                 VmDiskRequest::Existing { name } => {
                     let name = parse(name, ResourceKind::Disk)?;
-                    let (disk, state) = admission.load_idle(name).await?;
+                    let (disk, state) = admission
+                        .load_idle(name)
+                        .await
+                        .map_err(hide_attachment_denial)?;
                     admission
                         .attach(disk, state, &record, compute.clone(), &nodes, false)
-                        .await?;
+                        .await
+                        .map_err(hide_attachment_denial)?;
                 }
                 VmDiskRequest::Create { name, disk } => {
                     admission
@@ -571,6 +577,7 @@ impl<'a> Admission<'a> {
             kind: self.kind,
             target: self.target,
             submitter: self.caller.stable_identity(),
+            initiator: None,
             disks: self
                 .disks
                 .iter()

@@ -111,14 +111,43 @@ pub enum StorageAction {
     },
     PrepareBacking(BackingVolume),
     RemoveBacking(BackingVolume),
+    PrepareQualifiedBacking {
+        pool_id: String,
+        volume: BackingVolume,
+    },
+    RemoveQualifiedBacking {
+        pool_id: String,
+        volume: BackingVolume,
+    },
     ResizeBacking(BackingVolume),
     InitializeDrbd(DrbdResource),
+    InspectDrbd(DrbdResource),
+    VerifyQuorumLoss(DrbdResource),
+    SeedDrbd(DrbdResource),
     AdjustDrbd(DrbdResource),
+    ConfigureDrbdConsumer {
+        resource: DrbdResource,
+        attachment: crate::model::Attachment,
+        consumer_id: u8,
+    },
+    RetireDrbdWriter {
+        resource: DrbdResource,
+        writer: DrbdWriter,
+        luks_uuid: Uuid,
+    },
     Promote(DrbdResource),
     Demote(DrbdResource),
     RemoveDrbd(DrbdResource),
     Fence(TargetChange),
     Export(TargetChange),
+    FencePath {
+        change: TargetChange,
+        generation: u64,
+    },
+    ExportPath {
+        change: TargetChange,
+        generation: u64,
+    },
     Format {
         volume: CryptVolume,
         drbd_resource: Option<DrbdResource>,
@@ -130,6 +159,9 @@ pub enum StorageAction {
     PresentVm {
         vm_uid: Uuid,
         limits: IoLimits,
+    },
+    WithdrawVm {
+        vm_uid: Uuid,
     },
     Measure,
     Capture {
@@ -144,6 +176,11 @@ pub enum StorageAction {
         peer: NodeBoot,
         endpoint: SocketAddr,
     },
+    ExcludeDrbd {
+        resource: DrbdResource,
+        writer: DrbdWriter,
+        peer_id: u8,
+    },
     Retire,
 }
 
@@ -153,27 +190,46 @@ impl StorageAction {
     pub const fn name(&self) -> &'static str {
         match self {
             Self::Inspect { .. } => "inspect",
-            Self::PrepareBacking(_) => "prepare-backing",
-            Self::RemoveBacking(_) => "remove-backing",
+            Self::PrepareBacking(_) | Self::PrepareQualifiedBacking { .. } => "prepare-backing",
+            Self::RemoveBacking(_) | Self::RemoveQualifiedBacking { .. } => "remove-backing",
             Self::ResizeBacking(_) => "resize-backing",
             Self::InitializeDrbd(_) => "initialize-drbd",
+            Self::InspectDrbd(_) => "inspect-drbd",
+            Self::VerifyQuorumLoss(_) => "verify-quorum-loss",
+            Self::SeedDrbd(_) => "seed-drbd",
             Self::AdjustDrbd(_) => "adjust-drbd",
+            Self::ConfigureDrbdConsumer { .. } => "configure-drbd-consumer",
+            Self::RetireDrbdWriter { .. } => "retire-drbd-writer",
             Self::Promote(_) => "promote",
             Self::Demote(_) => "demote",
             Self::RemoveDrbd(_) => "remove-drbd",
             Self::Fence(_) => "fence",
             Self::Export(_) => "export",
+            Self::FencePath { .. } => "fence-path",
+            Self::ExportPath { .. } => "export-path",
             Self::Format { .. } => "format",
             Self::Map(_) => "map",
             Self::Unmap(_) => "unmap",
             Self::Resize(_) => "resize",
             Self::SetLimits(_) => "set-limits",
             Self::PresentVm { .. } => "present-vm",
+            Self::WithdrawVm { .. } => "withdraw-vm",
             Self::Measure => "measure",
             Self::Capture { .. } => "capture",
             Self::Copy { .. } => "copy",
             Self::Exclude { .. } => "exclude",
+            Self::ExcludeDrbd { .. } => "exclude-drbd",
             Self::Retire => "retire",
+        }
+    }
+
+    pub fn target(&self, binding: &CommandBinding) -> Option<(&TargetChange, u64, bool)> {
+        match self {
+            Self::Fence(change) => Some((change, binding.attachment_generation, true)),
+            Self::Export(change) => Some((change, binding.attachment_generation, false)),
+            Self::FencePath { change, generation } => Some((change, *generation, true)),
+            Self::ExportPath { change, generation } => Some((change, *generation, false)),
+            _ => None,
         }
     }
 }
@@ -184,6 +240,15 @@ pub struct BackingVolume {
     pub volume_group: String,
     pub thin_pool: String,
     pub size_bytes: u64,
+}
+
+/// A retired write authority remains retired if its kernel endpoint is reused.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DrbdWriter {
+    pub node: NodeBoot,
+    pub membership_revision: u64,
+    pub primary_epoch: u64,
+    pub attachment: Option<crate::model::Attachment>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -274,6 +339,9 @@ pub enum StorageObservation {
     VmDeviceReady {
         vm_uid: Uuid,
     },
+    VmDeviceWithdrawn {
+        vm_uid: Uuid,
+    },
     LimitsApplied(IoLimits),
     Measured {
         read_bytes: u64,
@@ -292,6 +360,15 @@ pub enum StorageObservation {
         peer: NodeBoot,
         endpoint: SocketAddr,
     },
+    DrbdExcluded {
+        writer: DrbdWriter,
+        original: DrbdObservation,
+        state: DrbdObservation,
+    },
+    DrbdWriterRetired {
+        writer: DrbdWriter,
+        state: DrbdObservation,
+    },
     Retired,
 }
 
@@ -301,57 +378,77 @@ impl StorageObservation {
         use StorageObservation as O;
         match (&command.action, self) {
             (A::Inspect { .. }, O::OwnedBacking(_))
-            | (A::RemoveBacking(_), O::OwnedBacking(None))
-            | (A::InitializeDrbd(_) | A::AdjustDrbd(_), O::Drbd(_))
+            | (A::RemoveBacking(_) | A::RemoveQualifiedBacking { .. }, O::OwnedBacking(None))
+            | (A::InspectDrbd(_) | A::InitializeDrbd(_) | A::AdjustDrbd(_), O::Drbd(_))
             | (A::RemoveDrbd(_), O::DrbdAbsent)
             | (A::Unmap(_), O::Unmapped)
             | (A::Measure, O::Measured { .. })
             | (A::Retire, O::Retired) => true,
             (
-                A::PrepareBacking(volume) | A::ResizeBacking(volume),
+                A::PrepareBacking(volume)
+                | A::PrepareQualifiedBacking { volume, .. }
+                | A::ResizeBacking(volume),
                 O::OwnedBacking(Some(bytes)),
             ) => *bytes == volume.size_bytes,
             (A::Promote(resource), O::Drbd(state)) => state.primary && state.can_serve(resource),
+            (A::SeedDrbd(_), O::Drbd(state)) => state.local_disk_state == "UpToDate",
+            (A::VerifyQuorumLoss(_), O::Drbd(state)) => !state.quorum && !state.io_suspended,
             (A::Demote(_), O::Drbd(state)) => !state.primary,
+            (A::ConfigureDrbdConsumer { consumer_id, .. }, O::Drbd(state)) => {
+                state.local_node_id.is_some()
+                    && (state.local_node_id != Some(*consumer_id) || !state.primary)
+            }
             (
-                A::Fence(change),
+                A::RetireDrbdWriter { writer, .. },
+                O::DrbdWriterRetired {
+                    writer: retired,
+                    state,
+                },
+            ) => writer == retired && !state.primary && state.local_node_id.is_some(),
+            (
+                A::Fence(_) | A::FencePath { .. },
                 O::Fenced {
                     subsystem_nqn,
                     generation,
                 },
-            ) => {
-                change.subsystem_nqn == *subsystem_nqn
-                    && command.binding.attachment_generation == *generation
-            }
+            ) => command
+                .action
+                .target(&command.binding)
+                .is_some_and(|(change, expected, _)| {
+                    change.subsystem_nqn == *subsystem_nqn && expected == *generation
+                }),
             (
-                A::Export(change),
+                A::Export(_) | A::ExportPath { .. },
                 O::Exported {
                     subsystem_nqn,
                     generation,
                     evidence: Some(evidence),
                 },
-            ) => {
-                change.subsystem_nqn == *subsystem_nqn
-                    && command.binding.attachment_generation == *generation
-                    && evidence.namespace.disk_uid == command.binding.disk_uid
-                    && change
-                        .config
-                        .subsystems
-                        .iter()
-                        .find(|sub| sub.nqn == *subsystem_nqn)
-                        .is_some_and(|sub| {
-                            let mut expected_hosts: Vec<_> =
-                                sub.hosts.iter().map(|host| &host.nqn).collect();
-                            expected_hosts.sort_unstable();
-                            evidence.allowed_hosts.iter().eq(expected_hosts)
-                                && sub.namespaces.first().is_some_and(|ns| {
-                                    ns.enabled
-                                        && ns.disk_uid == evidence.namespace.disk_uid
-                                        && ns.nsid == evidence.namespace.nsid
-                                        && ns.geometry == evidence.namespace.geometry
-                                })
-                        })
-            }
+            ) => command
+                .action
+                .target(&command.binding)
+                .is_some_and(|(change, expected, _)| {
+                    change.subsystem_nqn == *subsystem_nqn
+                        && expected == *generation
+                        && evidence.namespace.disk_uid == command.binding.disk_uid
+                        && change
+                            .config
+                            .subsystems
+                            .iter()
+                            .find(|sub| sub.nqn == *subsystem_nqn)
+                            .is_some_and(|sub| {
+                                let mut expected_hosts: Vec<_> =
+                                    sub.hosts.iter().map(|host| &host.nqn).collect();
+                                expected_hosts.sort_unstable();
+                                evidence.allowed_hosts.iter().eq(expected_hosts)
+                                    && sub.namespaces.first().is_some_and(|ns| {
+                                        ns.enabled
+                                            && ns.disk_uid == evidence.namespace.disk_uid
+                                            && ns.nsid == evidence.namespace.nsid
+                                            && ns.geometry == evidence.namespace.geometry
+                                    })
+                            })
+                }),
             (A::Format { volume, .. }, O::Formatted { luks_uuid }) => {
                 volume.luks_uuid == *luks_uuid
             }
@@ -360,6 +457,9 @@ impl StorageObservation {
             }
             (A::SetLimits(expected), O::LimitsApplied(actual)) => expected == actual,
             (A::PresentVm { vm_uid, .. }, O::VmDeviceReady { vm_uid: observed }) => {
+                vm_uid == observed
+            }
+            (A::WithdrawVm { vm_uid }, O::VmDeviceWithdrawn { vm_uid: observed }) => {
                 vm_uid == observed
             }
             (
@@ -380,6 +480,25 @@ impl StorageObservation {
                     endpoint: actual,
                 },
             ) => peer == excluded && endpoint == actual,
+            (
+                A::ExcludeDrbd {
+                    writer, peer_id, ..
+                },
+                O::DrbdExcluded {
+                    writer: observed,
+                    original,
+                    state,
+                },
+            ) => {
+                writer == observed
+                    && state.local_node_id != Some(*peer_id)
+                    && state.local_node_id == original.local_node_id
+                    && original.peers.iter().any(|peer| peer.node_id == *peer_id)
+                    && state
+                        .peers
+                        .iter()
+                        .all(|endpoint| endpoint.node_id != *peer_id)
+            }
             _ => false,
         }
     }

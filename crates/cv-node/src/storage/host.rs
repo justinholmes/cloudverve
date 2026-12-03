@@ -23,6 +23,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{
+    access,
     commands::StorageHost,
     crypt::{block_number, Crypt},
     drbd::Drbd,
@@ -184,6 +185,8 @@ impl StorageHost for LinuxStorage {
         match result {
             Observation::Node(observed) => Ok(observed),
             Observation::Workload(disk) => {
+                self.verify_presentation_limits(command, disk.as_ref(), deadline)
+                    .await?;
                 deadline
                     .run(
                         self.inner
@@ -235,23 +238,36 @@ impl StorageHost for LinuxStorage {
             })
             .await?;
         if let Convergence::Workload(disk) = result {
-            if let StorageAction::PresentVm { limits, .. } = command.action {
-                let disk = disk.as_ref().ok_or_else(uncertain)?;
-                if deadline
-                    .run(self.inner.workloads.limits(disk, deadline))
-                    .await?
-                    != limits
-                {
-                    return Err(Status::failed_precondition(
-                        "VM device limiter has not converged",
-                    ));
-                }
-            }
+            self.verify_presentation_limits(command, disk.as_ref(), deadline)
+                .await?;
             deadline
                 .run(self.inner.workloads.apply(command, disk.as_ref(), deadline))
                 .await?;
         }
         Ok(observed)
+    }
+}
+
+impl LinuxStorage {
+    async fn verify_presentation_limits(
+        &self,
+        command: &StorageCommand,
+        disk: Option<&MappedDisk>,
+        deadline: HostDeadline,
+    ) -> Result<(), Status> {
+        if let StorageAction::PresentVm { limits, .. } = command.action {
+            let disk = disk.ok_or_else(uncertain)?;
+            if deadline
+                .run(self.inner.workloads.limits(disk, deadline))
+                .await?
+                != limits
+            {
+                return Err(Status::failed_precondition(
+                    "VM device limiter has not converged",
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -301,12 +317,71 @@ impl LinuxHost {
                 .volumes
                 .prepared(spec, uid)?
                 .then_some(O::OwnedBacking(Some(spec.size_bytes))),
+            PrepareQualifiedBacking { pool_id, volume } => {
+                self.volumes.verify_qualified(pool_id, volume, uid)?;
+                self.volumes
+                    .prepared(volume, uid)?
+                    .then_some(O::OwnedBacking(Some(volume.size_bytes)))
+            }
+            RemoveQualifiedBacking { pool_id, volume } => {
+                self.volumes.verify_qualified(pool_id, volume, uid)?;
+                self.volumes
+                    .removed(volume, uid)?
+                    .then_some(O::OwnedBacking(None))
+            }
             RemoveBacking(spec) => self
                 .volumes
                 .removed(spec, uid)?
                 .then_some(O::OwnedBacking(None)),
             InitializeDrbd(resource) | AdjustDrbd(resource) => {
                 self.drbd.configured(resource, uid)?.map(O::Drbd)
+            }
+            InspectDrbd(resource) => self.drbd.inspect(resource, uid)?.map(O::Drbd),
+            VerifyQuorumLoss(resource) => self
+                .drbd
+                .configured(resource, uid)?
+                .filter(|state| !state.quorum && !state.io_suspended)
+                .map(O::Drbd),
+            SeedDrbd(resource) => access::seed_observed(&self.drbd, resource, uid)?.map(O::Drbd),
+            ExcludeDrbd {
+                resource,
+                writer,
+                peer_id,
+            } => access::excluded(&self.drbd, resource, uid, *peer_id, writer)?.map(
+                |(original, state)| O::DrbdExcluded {
+                    writer: writer.clone(),
+                    original,
+                    state,
+                },
+            ),
+            ConfigureDrbdConsumer {
+                resource,
+                consumer_id,
+                ..
+            } => {
+                if access::consumer_needs_reconciliation(&self.drbd, uid, *consumer_id)? {
+                    None
+                } else {
+                    self.drbd.configured(resource, uid)?.map(O::Drbd)
+                }
+            }
+            RetireDrbdWriter {
+                resource,
+                writer,
+                luks_uuid,
+            } => {
+                self.target.verify_inaccessible(uid)?;
+                if Crypt::absent(uid, *luks_uuid)? {
+                    self.drbd
+                        .inspect(resource, uid)?
+                        .filter(|state| !state.primary)
+                        .map(|state| O::DrbdWriterRetired {
+                            writer: writer.clone(),
+                            state,
+                        })
+                } else {
+                    None
+                }
             }
             Promote(resource) => {
                 if self.drbd.can_serve(resource, uid, true)? {
@@ -330,10 +405,13 @@ impl LinuxHost {
                 .inspect(resource, uid)?
                 .is_none()
                 .then_some(O::DrbdAbsent),
-            Fence(change) | Export(change) => {
-                let fence = matches!(cmd.action, Fence(_));
+            Fence(_) | Export(_) | FencePath { .. } | ExportPath { .. } => {
+                let (change, generation, fence) =
+                    cmd.action.target(&cmd.binding).ok_or_else(uncertain)?;
+                let mut binding = cmd.binding.clone();
+                binding.attachment_generation = generation;
                 self.verify_target_source(change, uid, fence)?;
-                self.target.observed(change, &cmd.binding, fence)?
+                self.target.observed(change, &binding, fence)?
             }
             Format {
                 volume,
@@ -374,7 +452,11 @@ impl LinuxHost {
                     self.existing_mapping(&cmd.binding)?.ok_or_else(uncertain)?,
                 )))
             }
-            Capture { .. } | Copy { .. } | Exclude { .. } | Retire => {
+            Retire => {
+                self.target.verify_inaccessible(uid)?;
+                Some(O::Retired)
+            }
+            Capture { .. } | Copy { .. } | Exclude { .. } | WithdrawVm { .. } => {
                 return Ok(Observation::Workload(None))
             }
         };
@@ -389,9 +471,21 @@ impl LinuxHost {
         use StorageAction::*;
         let uid = cmd.binding.disk_uid;
         match &cmd.action {
-            Inspect { .. } | Measure => {}
+            Inspect { .. }
+            | InspectDrbd(_)
+            | VerifyQuorumLoss(_)
+            | RetireDrbdWriter { .. }
+            | Measure => {}
             PrepareBacking(spec) => self.volumes.prepare(spec, uid)?,
             RemoveBacking(spec) => self.volumes.remove(spec, uid)?,
+            PrepareQualifiedBacking { pool_id, volume } => {
+                self.volumes.verify_qualified(pool_id, volume, uid)?;
+                self.volumes.prepare(volume, uid)?;
+            }
+            RemoveQualifiedBacking { pool_id, volume } => {
+                self.volumes.verify_qualified(pool_id, volume, uid)?;
+                self.volumes.remove(volume, uid)?;
+            }
             ResizeBacking(spec) => self.volumes.grow(spec, uid)?,
             InitializeDrbd(resource) | AdjustDrbd(resource) => self.drbd.adjust(
                 resource,
@@ -399,16 +493,35 @@ impl LinuxHost {
                 &self.volumes,
                 matches!(cmd.action, InitializeDrbd(_)),
             )?,
+            SeedDrbd(resource) => {
+                self.target.verify_inaccessible(uid)?;
+                access::seed(&self.drbd, resource, uid)?;
+            }
+            ExcludeDrbd {
+                resource,
+                writer,
+                peer_id,
+            } => access::exclude(&self.drbd, resource, uid, *peer_id, writer)?,
+            ConfigureDrbdConsumer {
+                resource,
+                consumer_id,
+                ..
+            } => {
+                access::reconcile_consumer(&self.drbd, resource, uid, *consumer_id, &self.volumes)?
+            }
             Promote(resource) => self.drbd.promote(resource, uid)?,
             Demote(resource) => {
                 self.target.verify_inaccessible(uid)?;
                 self.drbd.demote(resource, uid)?;
             }
             RemoveDrbd(resource) => self.drbd.remove(resource, uid)?,
-            Fence(change) | Export(change) => {
-                let fence = matches!(cmd.action, Fence(_));
+            Fence(_) | Export(_) | FencePath { .. } | ExportPath { .. } => {
+                let (change, generation, fence) =
+                    cmd.action.target(&cmd.binding).ok_or_else(uncertain)?;
+                let mut binding = cmd.binding.clone();
+                binding.attachment_generation = generation;
                 self.verify_target_source(change, uid, fence)?;
-                self.target.apply(change, &cmd.binding, fence, || {
+                self.target.apply(change, &binding, fence, || {
                     self.verify_target_source(change, uid, fence)
                 })?;
             }
@@ -483,7 +596,8 @@ impl LinuxHost {
                     self.existing_mapping(&cmd.binding)?.ok_or_else(uncertain)?,
                 )))
             }
-            Capture { .. } | Copy { .. } | Exclude { .. } | Retire => {
+            Retire => self.target.verify_inaccessible(uid)?,
+            Capture { .. } | Copy { .. } | Exclude { .. } | WithdrawVm { .. } => {
                 return Ok(Convergence::Workload(None))
             }
         }

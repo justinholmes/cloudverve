@@ -37,6 +37,9 @@ pub enum MutationKind {
     Attach,
     Detach,
     Transfer,
+    Recover,
+    PromoteStorage,
+    StopAttachment,
     Grow,
     Performance,
     Delete,
@@ -155,10 +158,12 @@ pub enum EvidenceKind {
     Promoted,
     DisklessPrimaryExcluded,
     Mapped,
+    Unmapped,
     GeometryApplied(DiskSettings),
     Captured { uid: Uuid, barrier: Uuid },
     Copied(Uuid),
     VmReady,
+    VmDeviceReady(DiskSettings),
     VmRemoved,
     DiskRemoved,
     SnapshotRemoved(Uuid),
@@ -273,6 +278,25 @@ pub struct PrimaryRecovery {
 }
 
 impl CommittedStep {
+    pub(crate) fn following_phase(&self, admitted: &Self) -> Result<StepPhase, ApiError> {
+        if self.transition.phase == StepPhase::Cleanup {
+            return Ok(StepPhase::Finalize);
+        }
+        if let Some(recovery) = &self.primary_recovery {
+            if self.transition.phase == StepPhase::Fence {
+                return Ok(StepPhase::Promote);
+            }
+            if !recovery.resume_steps.is_empty() {
+                return Err(precondition(
+                    "Primary recovery continuation requires its saved phase",
+                ));
+            }
+        }
+        phases::sequence(admitted)
+            .windows(2)
+            .find_map(|edge| (edge[0] == self.transition.phase).then_some(edge[1]))
+            .ok_or_else(|| precondition("Storage operation has no next phase"))
+    }
     /// Stable step component of the node-side effect key. The node must
     /// persist effects across boot and registration changes, keyed by the
     /// operation ID, this step ID, the resource UID, recipient node ID, and
@@ -319,12 +343,20 @@ pub(crate) struct Journal {
     pub(crate) kind: MutationKind,
     pub(crate) target: String,
     pub(crate) submitter: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) initiator: Option<JournalInitiator>,
     pub(crate) disks: BTreeMap<String, Uuid>,
     pub(crate) snapshot: Option<SnapshotIntent>,
     pub(crate) vm: Option<VmRecord>,
     pub(crate) limit_targets: BTreeMap<Uuid, Reservation>,
     pub(crate) step: String,
     pub(crate) done: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct JournalInitiator {
+    pub(crate) principal: String,
+    pub(crate) credential_epoch: u64,
 }
 
 pub struct WorkerClaim {
@@ -545,7 +577,7 @@ impl StorageRepo {
             .await
     }
 
-    async fn load_claimed_step(
+    pub(crate) async fn load_claimed_step(
         &self,
         draft: &mut Draft<'_>,
         claim: &WorkerClaim,
@@ -836,7 +868,10 @@ impl StorageRepo {
                         ))
                         || (matches!(
                             previous.kind,
-                            MutationKind::Attach | MutationKind::Transfer | MutationKind::CreateVm
+                            MutationKind::Attach
+                                | MutationKind::Transfer
+                                | MutationKind::Recover
+                                | MutationKind::CreateVm
                         ) && disk.attachment.is_some()))
                 {
                     return Err(precondition(
@@ -1096,7 +1131,9 @@ fn validate_transition(
                 (intent.intended == *binding || intent.old.as_ref() == Some(binding))
                     && (!matches!(
                         evidence.kind,
-                        EvidenceKind::Mapped | EvidenceKind::LimitsApplied(_)
+                        EvidenceKind::Mapped
+                            | EvidenceKind::LimitsApplied(_)
+                            | EvidenceKind::VmDeviceReady(_)
                     ) || binding
                         .attachment
                         .as_ref()
@@ -1300,15 +1337,15 @@ fn validate_step_id(step: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn journal_key(op: &str) -> String {
+pub(crate) fn journal_key(op: &str) -> String {
     format!("/storage/journals/{op}")
 }
 
-fn step_key(op: &str, step: &str) -> String {
+pub(crate) fn step_key(op: &str, step: &str) -> String {
     format!("/storage/steps/{op}/{step}")
 }
 
-fn lock_key(op: &str) -> Vec<u8> {
+pub(crate) fn lock_key(op: &str) -> Vec<u8> {
     format!("/storage/workers/{op}").into_bytes()
 }
 

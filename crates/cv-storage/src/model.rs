@@ -265,6 +265,10 @@ pub struct Attachment {
 }
 
 impl Attachment {
+    pub fn is_diskless(&self) -> bool {
+        self.method == AttachMethod::DrbdDiskless
+    }
+
     pub fn validate_for(&self, disk: &DiskRecord) -> Result<(), ApiError> {
         validate_attachment_method(disk.disk_type, self.method)?;
         if self.disk_uid != disk.uid {

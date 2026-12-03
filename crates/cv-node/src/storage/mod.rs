@@ -1,5 +1,6 @@
 //! Storage commands executed by the node agent.
 
+mod access;
 pub mod commands;
 pub mod crypt;
 pub mod drbd;
