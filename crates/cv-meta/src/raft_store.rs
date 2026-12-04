@@ -75,10 +75,15 @@ pub struct MetaConfig {
     /// Upper bound of the randomized election timeout, in milliseconds. Defaults to 2,000.
     #[serde(default = "election_timeout_max_ms")]
     pub election_timeout_max_ms: u64,
-    /// Heartbeat interval in milliseconds. Defaults to 250.
+    /// Heartbeat interval in milliseconds. Defaults to 250. Heartbeat RPCs use
+    /// OpenRaft's interval-derived deadline, capped by `rpc_timeout_ms`.
     #[serde(default = "heartbeat_interval_ms")]
     pub heartbeat_interval_ms: u64,
     /// Timeout in milliseconds for peer RPCs and client operations. Defaults to 5,000.
+    /// AppendEntries used for log replication get this budget, including empty
+    /// log probes. Snapshot installs get the larger of this budget and
+    /// `snapshot_transfer_ttl_ms`.
+    /// Heartbeats and election RPCs may use shorter OpenRaft deadlines.
     #[serde(default = "rpc_timeout_ms")]
     pub rpc_timeout_ms: u64,
     /// Maximum encoded protobuf message size, capped at the default of 4 MiB.

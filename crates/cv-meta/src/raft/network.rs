@@ -153,6 +153,8 @@ pub(crate) struct Network {
     channels: Arc<Mutex<HashMap<(String, String), Channel>>>,
     #[cfg(test)]
     test_channels: Arc<Mutex<HashMap<String, Channel>>>,
+    #[cfg(test)]
+    pub(super) test_append_delay_ms: Arc<std::sync::atomic::AtomicU64>,
     timeout: Duration,
     connect_timeout: Duration,
     max_message_bytes: usize,
@@ -213,6 +215,8 @@ impl Network {
             channels: Arc::default(),
             #[cfg(test)]
             test_channels: Arc::default(),
+            #[cfg(test)]
+            test_append_delay_ms: Arc::default(),
             snapshots: Weak::new(),
             oversized_snapshots: Arc::default(),
         }
@@ -623,9 +627,17 @@ impl RaftNetworkFactory<TypeConfig> for Network {
             sender: self.sender,
             client: self.client(node),
             timeout: self.timeout,
+            heartbeat: false,
             max_message_bytes: self.max_message_bytes,
             snapshots: self.snapshots.clone(),
             oversized_snapshots: self.oversized_snapshots.clone(),
+        }
+    }
+
+    async fn new_heartbeat_client(&mut self, id: u64, node: &MemberNode) -> Peer {
+        Peer {
+            heartbeat: true,
+            ..self.new_client(id, node).await
         }
     }
 }
@@ -636,6 +648,7 @@ pub(crate) struct Peer {
     sender: u64,
     client: Result<Client, MetaError>,
     timeout: Duration,
+    heartbeat: bool,
     max_message_bytes: usize,
     snapshots: Weak<SnapshotSource>,
     oversized_snapshots: OversizedSnapshots,
@@ -828,11 +841,20 @@ impl RaftNetworkV2<TypeConfig> for Peer {
         let prev = rpc.prev_log_id;
         let last = rpc.last_log_id();
         let committed = rpc.leader_commit;
+        // OpenRaft 0.10 supplies a heartbeat-derived TTL to both streams. Keep
+        // that deadline for the heartbeat worker, which waits for each response
+        // before sending another. Replication uses the configured RPC budget
+        // even for empty log probes.
+        let budget = if self.heartbeat {
+            self.timeout.min(option.soft_ttl())
+        } else {
+            self.timeout
+        };
         let request = deadline(
             append_payload(rpc, self.max_message_bytes)?,
             self.sender,
             self.id,
-            self.timeout.min(option.soft_ttl()),
+            budget,
         );
         let reply = self.client()?.append_entries(request).await;
         let response = match reply {

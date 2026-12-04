@@ -179,6 +179,129 @@ impl DuplexNode {
     }
 }
 
+#[tokio::test]
+async fn slow_first_append_commits_and_survivors_elect_after_leader_shutdown() {
+    use std::sync::atomic::Ordering;
+
+    let root = tempfile::tempdir().unwrap();
+    let configs = bootstrap_configs(root.path(), 3);
+    // Of the independently initialized logs, node 3's genesis has the highest
+    // log ID and can win the first election.
+    let (first_cfg, second_cfg, leader_cfg) = (&configs[0], &configs[1], &configs[2]);
+    let (leader, first, second) = tokio::try_join!(
+        DuplexNode::start(leader_cfg),
+        DuplexNode::start(first_cfg),
+        DuplexNode::start(second_cfg),
+    )
+    .unwrap();
+
+    // Delay every append on both followers so retries cannot bypass the old
+    // 187.5 ms transport deadline (with the default 250 ms heartbeat).
+    for (peer, cfg) in [(&first, first_cfg), (&second, second_cfg)] {
+        peer.node
+            .network
+            .test_append_delay_ms
+            .store(400, Ordering::Relaxed);
+        let channel = peer.channel(cfg, &leader_cfg.tls).await;
+        leader
+            .node
+            .network
+            .set_test_channel(cfg.peers[&cfg.node_id].node_id.clone(), channel);
+    }
+    for (from, from_cfg, to, to_cfg) in [
+        (&first, first_cfg, &second, second_cfg),
+        (&second, second_cfg, &first, first_cfg),
+    ] {
+        let channel = to.channel(to_cfg, &from_cfg.tls).await;
+        from.node
+            .network
+            .set_test_channel(to_cfg.peers[&to_cfg.node_id].node_id.clone(), channel);
+    }
+
+    leader.node.raft.runtime_config().elect(true);
+    leader.node.raft.trigger().elect(false).await.unwrap();
+    let elected = leader
+        .node
+        .raft
+        .wait(Some(WAIT))
+        .metrics(
+            |m| m.current_leader == Some(leader_cfg.node_id) && applied_leader(m).is_some(),
+            "leader commits its first entry through delayed appends",
+        )
+        .await
+        .unwrap();
+    for peer in [&first, &second] {
+        peer.node
+            .raft
+            .wait(Some(WAIT))
+            .metrics(
+                |m| {
+                    m.current_leader == Some(leader_cfg.node_id)
+                        && m.current_term == elected.current_term
+                        && m.last_log_index.is_some_and(|index| index >= 1)
+                },
+                "follower learns the leader and receives its first entry",
+            )
+            .await
+            .unwrap();
+    }
+
+    // Commit with node 1 while keeping node 2 behind. This forces the case
+    // where letting only node 2 campaign would leave the cluster without a
+    // leader because node 1 must reject its stale log.
+    let first_delay = &first.node.network.test_append_delay_ms;
+    let second_delay = &second.node.network.test_append_delay_ms;
+    first_delay.store(0, Ordering::Relaxed);
+    second_delay.store(2 * leader_cfg.rpc_timeout_ms, Ordering::Relaxed);
+    let key = b"before-leader-shutdown";
+    let written = timeout(
+        WAIT,
+        leader.node.raft.client_write(Command::Put {
+            key: key.to_vec(),
+            value: b"committed".to_vec(),
+            lease: None,
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    written.data.unwrap();
+    let written_index = written.log_id.index;
+
+    leader.node.shutdown().await.unwrap();
+    let second_log_index = second.node.raft.metrics().borrow_watched().last_log_index;
+    assert!(
+        second_log_index.is_some_and(|index| index < written_index),
+        "node 2 must lag the committed write at {written_index}, last log {second_log_index:?}"
+    );
+    second_delay.store(0, Ordering::Relaxed);
+
+    for peer in [&first, &second] {
+        peer.node.raft.runtime_config().elect(true);
+    }
+    second
+        .node
+        .raft
+        .wait(Some(WAIT))
+        .metrics(
+            |m| {
+                m.current_term > elected.current_term
+                    && m.current_leader == Some(first_cfg.node_id)
+                    && applied_leader(m).is_some()
+            },
+            "survivor with the newest log wins and commits in a new term",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        second.node.state.get(key).unwrap().unwrap().value,
+        b"committed"
+    );
+
+    first.node.shutdown().await.unwrap();
+    second.node.shutdown().await.unwrap();
+}
+
 fn bootstrap_configs(root: &Path, voters: u64) -> Vec<MetaConfig> {
     let certs = Certificates::new(root, "bootstrap-ca");
     // Missing ports keep disconnected peers out of Tonic's TCP connector.
