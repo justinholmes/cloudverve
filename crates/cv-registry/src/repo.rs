@@ -28,6 +28,8 @@ pub enum RegistryError {
     InvalidNodeId,
     #[error("invalid region ID")]
     InvalidRegion,
+    #[error("invalid operator underlay configuration")]
+    InvalidUnderlay,
     #[error("invalid zone ID")]
     InvalidZone,
     #[error("invalid placement configuration")]
@@ -194,6 +196,13 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
         let keys = self.assignment_keys(assignment)?;
         if !valid_id(&operator.zone) {
             return Err(RegistryError::InvalidZone);
+        }
+        if operator
+            .underlay
+            .as_ref()
+            .is_some_and(|config| !config.valid())
+        {
+            return Err(RegistryError::InvalidUnderlay);
         }
         let node = StoredNode {
             assignment: assignment.clone(),
@@ -465,6 +474,106 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
         Ok(result.succeeded.then_some(target.operator.roles))
     }
 
+    pub(crate) async fn assignment_compares(
+        &self,
+        assignment: &NodeAssignment,
+    ) -> Result<Vec<Compare>, RegistryError> {
+        let keys = self.assignment_keys(assignment)?;
+        let (_, record) = self.load_assignment(assignment, &keys).await?;
+        Ok(vec![
+            record,
+            Compare::Missing(revocation_key(assignment)),
+            Compare::Missing(self.retirement_key(assignment.assignment_id())),
+        ])
+    }
+
+    pub(crate) async fn command_fences(
+        &self,
+        caller: &NodeAssignment,
+        target: &NodeAssignment,
+        target_generation: u64,
+        compute: bool,
+    ) -> Result<Vec<Compare>, RegistryError> {
+        let caller_keys = self.assignment_keys(caller)?;
+        let (caller, caller_record) = self.load_assignment(caller, &caller_keys).await?;
+        if !caller.operator.roles.contains(&Role::Control) {
+            return Err(RegistryError::AuthorizationChanged);
+        }
+        let target_keys = self.assignment_keys(target)?;
+        let (target, target_record) = self.load_assignment(target, &target_keys).await?;
+        if target
+            .registration
+            .as_ref()
+            .map(|registration| registration.agent.generation)
+            != Some(target_generation)
+        {
+            return Err(RegistryError::AuthorizationChanged);
+        }
+        if compute && !target.operator.roles.contains(&Role::Compute) {
+            return Err(RegistryError::AuthorizationChanged);
+        }
+        Ok(vec![
+            caller_record,
+            target_record,
+            Compare::Missing(revocation_key(&caller.assignment)),
+            Compare::Missing(revocation_key(&target.assignment)),
+            Compare::Missing(self.retirement_key(caller.assignment.assignment_id())),
+            Compare::Missing(self.retirement_key(target.assignment.assignment_id())),
+            Compare::Value(target_keys.alive, target_generation.to_be_bytes().to_vec()),
+        ])
+    }
+
+    pub(crate) async fn check_command_fences(
+        &self,
+        compares: Vec<Compare>,
+    ) -> Result<Option<cv_meta::Revision>, RegistryError> {
+        let result = self.store.txn(compares, vec![], vec![]).await?;
+        Ok(result.succeeded.then_some(result.revision))
+    }
+
+    /// Obtain comparisons for a current leased, role-qualified session.
+    pub async fn session_compares(
+        &self,
+        node_id: &str,
+        generation: u64,
+        role: Role,
+    ) -> Result<Vec<Compare>, RegistryError> {
+        let (status, fences) = self
+            .get_fenced(node_id)
+            .await?
+            .ok_or(RegistryError::NotAdmitted)?;
+        let agent = status.record.agent.ok_or(RegistryError::NotRegistered)?;
+        if agent.generation != generation || generation == 0 {
+            return Err(RegistryError::StaleGeneration {
+                current: agent.generation,
+            });
+        }
+        if !status.alive {
+            return Err(RegistryError::LeaseExpired);
+        }
+        if !status.record.operator.roles.contains(&role) {
+            return Err(RegistryError::AuthorizationChanged);
+        }
+        let mut compares = vec![
+            fences[0].clone(),
+            fences[1].clone(),
+            Compare::Missing(revocation_key(&status.record.assignment)),
+        ];
+        // Include the inventory fence when its contents affect placement in the caller.
+        if role == Role::Compute {
+            compares.push(fences[2].clone());
+        }
+        if !self
+            .store
+            .txn(compares.clone(), vec![], vec![])
+            .await?
+            .succeeded
+        {
+            return Err(RegistryError::AuthorizationChanged);
+        }
+        Ok(compares)
+    }
+
     pub(crate) async fn is_live_session(
         &self,
         assignment: &NodeAssignment,
@@ -508,6 +617,22 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
             Compare::Value(keys.alive, generation.to_be_bytes().to_vec()),
         ]);
         Ok(self.store.txn(compares, vec![], vec![]).await?.succeeded)
+    }
+
+    /// Apply an operator-owned underlay profile. Leased inventory still has to
+    /// match the updated profile before the node can be selected for placement.
+    pub async fn set_underlay(
+        &self,
+        node_id: &str,
+        underlay: Option<crate::UnderlayConfig>,
+    ) -> Result<(), RegistryError> {
+        if underlay.as_ref().is_some_and(|config| !config.valid()) {
+            return Err(RegistryError::InvalidUnderlay);
+        }
+        self.update_operator(node_id, &[], |operator| {
+            operator.underlay.clone_from(&underlay)
+        })
+        .await
     }
 
     /// Updates roles from trusted operator configuration.

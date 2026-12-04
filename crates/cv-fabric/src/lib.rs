@@ -116,16 +116,7 @@ pub fn authorize_peer(peer: &PeerIdentity, expected: Option<&str>) -> Result<(),
     Ok(())
 }
 
-/// Checks the spec 0003 identifier syntax and the node PKI's reserved labels.
-pub fn valid_node_id(id: &str) -> bool {
-    let alphanumeric = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
-    (1..=63).contains(&id.len())
-        && ![FABRIC_NAME, META_NAME, COMMAND_NAME].contains(&id)
-        && id.as_bytes().first().copied().is_some_and(alphanumeric)
-        && id.as_bytes().last().copied().is_some_and(alphanumeric)
-        && id.bytes().all(|byte| alphanumeric(byte) || byte == b'-')
-        && id.bytes().any(|byte| !byte.is_ascii_digit())
-}
+pub use cv_iam::resource::valid_node_id;
 
 /// Parses the canonical node DNS SAN from a fabric leaf. The caller verifies its TLS provenance.
 pub fn certificate_node_id<'a>(leaf: &'a CertificateDer<'_>) -> Option<&'a str> {

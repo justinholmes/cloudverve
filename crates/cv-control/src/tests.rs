@@ -663,6 +663,23 @@ async fn live_principal_permission_denied_returns_generic_403() {
 
 #[test]
 fn token_endpoint_saturation_429() {
+    // Argon2 admission is process-wide. Filling it here must not reject
+    // tokens for other tests running in parallel.
+    const ISOLATED: &str = "CV_TEST_ISOLATED_TOKEN_SATURATION";
+    if std::env::var_os(ISOLATED).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::token_endpoint_saturation_429"])
+            .env(ISOLATED, "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .max_blocking_threads(1)
         .enable_all()
@@ -2949,6 +2966,7 @@ async fn node_routes_require_the_action_permission_at_org() {
                 roles: vec![Role::Compute],
                 labels: Default::default(),
                 schedulable: true,
+                underlay: None,
                 drain: DrainState::None,
             },
         )
@@ -3497,6 +3515,7 @@ async fn retried_delete_is_idempotent_and_never_retires_replacement() {
         roles: vec![cv_registry::Role::Compute],
         labels: Default::default(),
         schedulable: true,
+        underlay: None,
         drain: DrainState::None,
     };
     registry.admit(&old, fields.clone()).await.unwrap();

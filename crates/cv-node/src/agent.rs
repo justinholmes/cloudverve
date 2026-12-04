@@ -199,13 +199,21 @@ pub async fn sample_inventory(
     period: Duration,
     mut roles: watch::Receiver<Vec<Role>>,
     output: watch::Sender<Option<Snapshot>>,
+    underlay: Option<(cv_net::overlay::Underlay, cv_net::overlay::PathHealth)>,
 ) -> Result<(), Status> {
     loop {
         let started = Instant::now();
         let config = config.clone();
         let collected_roles = roles.borrow_and_update().clone();
+        let underlay = underlay.clone();
         let inventory = spawn_blocking(move || {
-            let bytes = config.collect(&collected_roles)?.to_json()?;
+            let mut inventory = config.collect(&collected_roles)?;
+            if collected_roles.contains(&Role::Compute) {
+                inventory.network = underlay
+                    .as_ref()
+                    .map(|(profile, health)| cv_node::network::probe_readiness(profile, health));
+            }
+            let bytes = inventory.to_json()?;
             Ok::<_, cv_node_inventory::Error>(Snapshot {
                 roles: collected_roles,
                 bytes,

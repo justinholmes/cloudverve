@@ -12,6 +12,9 @@ use cv_node_inventory::{Inventory, MAX_INVENTORY_BYTES};
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
+mod command;
+pub use command::{command_fence_digest, CommandAuthorizationService};
+
 use crate::{AgentFields, NodeAssignment, RegistrationRequest, RegistryError, RegistryRepo, Role};
 
 #[allow(clippy::result_large_err)]
@@ -21,20 +24,33 @@ pub mod rpc {
 
 use rpc::{
     registry_server::{Registry, RegistryServer},
-    CommandCheck, CommandTarget, Empty, Event, InventoryReport, Observation, ObserveRequest,
-    RegisterRequest, Registration, Session,
+    CommandAuthorization, CommandCheck, CommandDecision, CommandTarget, Empty, Event,
+    InventoryReport, Observation, ObserveRequest, RegisterRequest, Registration, Session,
 };
 
 pub struct RegistryService<S: MetaStore + ?Sized> {
     node_id: String,
     repo: Arc<RegistryRepo<S>>,
+    command_authorization: Option<CommandAuthorizationService<S>>,
 }
 
 #[allow(clippy::result_large_err)]
 impl<S: MetaStore + ?Sized> RegistryService<S> {
     pub fn new(node_id: String, repo: Arc<RegistryRepo<S>>) -> Result<Self, RegistryError> {
         crate::model::validate_node_id(&node_id)?;
-        Ok(Self { node_id, repo })
+        Ok(Self {
+            node_id,
+            repo,
+            command_authorization: None,
+        })
+    }
+
+    pub fn with_command_authorization(
+        mut self,
+        authorization: CommandAuthorizationService<S>,
+    ) -> Self {
+        self.command_authorization = Some(authorization);
+        self
     }
 
     pub fn into_rpc(self) -> RegistryServer<Self> {
@@ -203,6 +219,21 @@ impl<S: MetaStore + ?Sized + 'static> Registry for RegistryService<S> {
         Ok(Response::new(Empty {}))
     }
 
+    async fn authorize_command(
+        &self,
+        request: Request<CommandAuthorization>,
+    ) -> Result<Response<CommandDecision>, Status> {
+        let peer = BoundPeer::from_request(&request, &self.node_id)?;
+        peer.require_kind(CredentialKind::Node)?;
+        let authorization = self
+            .command_authorization
+            .as_ref()
+            .ok_or(cv_fabric::service::ServiceAuthError::Unavailable)?;
+        Ok(Response::new(
+            authorization.decide(&self.repo, &peer, request).await?,
+        ))
+    }
+
     async fn check_command(
         &self,
         request: Request<CommandCheck>,
@@ -233,6 +264,45 @@ impl<S: MetaStore + ?Sized + 'static> Registry for RegistryService<S> {
             roles: wire_roles(roles),
         }))
     }
+}
+
+/// Method grants shared by the compute service and registry command authorization.
+pub fn network_command_method(name: &str) -> Option<cv_fabric::service::ServiceMethod> {
+    use cv_fabric::service::{ServiceGrant, ServiceMethod};
+    use cv_iam::{ComponentKind, ServiceResource};
+
+    let (rpc, permission) = match name {
+        "EnsureProjectNetwork" => (
+            "EnsureProjectNetwork",
+            "system:commands.ensure-project-network",
+        ),
+        "AttachVmNetwork" => ("AttachVmNetwork", "system:commands.attach-vm-network"),
+        "DetachVmNetwork" => ("DetachVmNetwork", "system:commands.detach-vm-network"),
+        "ApplyProjectFirewall" => (
+            "ApplyProjectFirewall",
+            "system:commands.apply-project-firewall",
+        ),
+        "RemoveProjectNetwork" => (
+            "RemoveProjectNetwork",
+            "system:commands.remove-project-network",
+        ),
+        "DescribeProjectNetwork" => (
+            "DescribeProjectNetwork",
+            "system:commands.describe-project-network",
+        ),
+        _ => return None,
+    };
+    Some(ServiceMethod {
+        rpc,
+        audience: ServiceResource::NodeAgent,
+        credential: CredentialKind::Command,
+        component: ComponentKind::Control,
+        grant: ServiceGrant::Iam(
+            permission
+                .parse()
+                .expect("registered compute command permission"),
+        ),
+    })
 }
 
 fn wire_roles(roles: Vec<Role>) -> Vec<String> {
@@ -292,7 +362,7 @@ fn registry_status(error: RegistryError) -> Status {
         | Store(MetaError::TooLarge) => {
             Status::resource_exhausted("registry request exceeds its storage budget")
         }
-        InvalidNodeId | InvalidRegion | InvalidZone => {
+        InvalidNodeId | InvalidRegion | InvalidZone | InvalidUnderlay => {
             Status::invalid_argument("invalid node assignment")
         }
         Store(MetaError::NotLeader { .. } | MetaError::Unavailable(_)) => {

@@ -1,7 +1,9 @@
 use std::{error::Error, pin::Pin, sync::Arc};
 
 use cv_fabric::{
+    network as pb,
     node::{
+        compute_network_server::{ComputeNetwork, ComputeNetworkServer},
         node_server::{Node, NodeServer},
         DescribeReply, DescribeRequest, PingReply, PingRequest,
     },
@@ -24,6 +26,7 @@ use tonic::{Request, Response, Status, Streaming};
 use crate::{
     clients::RegistryClients,
     config::{CommandGrant, CommandMethod},
+    network::{Mutation, NetworkCommands},
 };
 
 struct Grant {
@@ -87,6 +90,7 @@ pub struct Commands {
     authority: Arc<CommandAuthority>,
     registry: RegistryClients,
     generation: watch::Receiver<Option<u64>>,
+    network: Option<Arc<NetworkCommands>>,
 }
 
 impl Commands {
@@ -102,7 +106,53 @@ impl Commands {
             authority: Arc::new(authority),
             registry,
             generation,
+            network: None,
         }
+    }
+
+    pub fn with_network(mut self, commands: NetworkCommands) -> Self {
+        self.network = Some(Arc::new(commands));
+        self
+    }
+
+    pub fn network_path_health(&self) -> Option<cv_net::overlay::PathHealth> {
+        self.network.as_ref()?.path_health()
+    }
+
+    async fn authorize_compute<T>(
+        &self,
+        request: &Request<T>,
+        method: CommandMethod,
+    ) -> Result<(BoundPeer, &NetworkCommands), Status> {
+        let peer = BoundPeer::from_request(request, &self.node_id)?;
+        let target = self.authorize(&peer, method).await?;
+        if !target.roles.iter().any(|role| role == "compute") {
+            return Err(Status::permission_denied(
+                "command requires the compute role",
+            ));
+        }
+        let commands = self
+            .network
+            .as_deref()
+            .ok_or_else(|| Status::unavailable("compute network writer is unavailable"))?;
+        Ok((peer, commands))
+    }
+
+    async fn mutate_network<T: Mutation>(
+        &self,
+        request: Request<T>,
+        method: CommandMethod,
+    ) -> Result<Response<T::Reply>, Status> {
+        let (peer, commands) = self.authorize_compute(&request, method).await?;
+        commands
+            .mutate(request, &peer, &self.node_id, &self.generation)
+            .await
+    }
+
+    pub fn into_network_rpc(self) -> ComputeNetworkServer<Self> {
+        ComputeNetworkServer::new(self)
+            .max_decoding_message_size(MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_MESSAGE_BYTES)
     }
 
     pub fn into_rpc(self) -> NodeServer<Self> {
@@ -187,5 +237,60 @@ impl Node for Commands {
             Ok(Some((PingReply {}, (service, peer, requests))))
         });
         Ok(Response::new(Box::pin(stream)))
+    }
+}
+
+#[tonic::async_trait]
+impl ComputeNetwork for Commands {
+    async fn ensure_project_network(
+        &self,
+        request: Request<pb::EnsureProjectNetworkCommand>,
+    ) -> Result<Response<pb::ProjectObservation>, Status> {
+        self.mutate_network(request, CommandMethod::EnsureProjectNetwork)
+            .await
+    }
+
+    async fn attach_vm_network(
+        &self,
+        request: Request<pb::AttachVmNetworkCommand>,
+    ) -> Result<Response<pb::ProjectObservation>, Status> {
+        self.mutate_network(request, CommandMethod::AttachVmNetwork)
+            .await
+    }
+
+    async fn detach_vm_network(
+        &self,
+        request: Request<pb::DetachVmNetworkCommand>,
+    ) -> Result<Response<pb::WithdrawalProof>, Status> {
+        self.mutate_network(request, CommandMethod::DetachVmNetwork)
+            .await
+    }
+
+    async fn apply_project_firewall(
+        &self,
+        request: Request<pb::ApplyProjectFirewallCommand>,
+    ) -> Result<Response<pb::PolicyAck>, Status> {
+        self.mutate_network(request, CommandMethod::ApplyProjectFirewall)
+            .await
+    }
+
+    async fn remove_project_network(
+        &self,
+        request: Request<pb::RemoveProjectNetworkCommand>,
+    ) -> Result<Response<pb::ProjectObservation>, Status> {
+        self.mutate_network(request, CommandMethod::RemoveProjectNetwork)
+            .await
+    }
+
+    async fn describe_project_network(
+        &self,
+        request: Request<pb::DescribeProjectNetworkRequest>,
+    ) -> Result<Response<pb::ProjectObservation>, Status> {
+        let (peer, commands) = self
+            .authorize_compute(&request, CommandMethod::DescribeProjectNetwork)
+            .await?;
+        commands
+            .describe(request, &peer, &self.node_id, &self.generation)
+            .await
     }
 }

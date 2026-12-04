@@ -40,6 +40,7 @@ struct NodeSeed {
     assignment_id: String,
     zone: String,
     roles: Vec<Role>,
+    underlay: Option<cv_registry::UnderlayConfig>,
     #[serde(default)]
     labels: BTreeMap<String, String>,
     schedulable: bool,
@@ -87,6 +88,7 @@ impl Settings {
                         labels: seed.labels,
                         schedulable: seed.schedulable,
                         drain: DrainState::None,
+                        underlay: seed.underlay,
                     },
                 ),
             );

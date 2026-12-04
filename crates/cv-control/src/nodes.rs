@@ -81,13 +81,18 @@ impl FabricRegistry {
         settings: Settings,
         store: Arc<dyn MetaStore>,
         issuer_retirement: Option<Arc<dyn IssuerRetirement>>,
+        service_tokens: Option<&cv_control::service_tokens::ServiceTokens>,
     ) -> Result<Self, Box<dyn Error>> {
         let repo = Arc::new(
             RegistryRepo::new(store, settings.region)?
                 .with_lease_ttl(settings.lease_ttl_seconds)?
                 .with_issuer_retirement(issuer_retirement),
         );
-        let service = RegistryService::new(settings.node_id, repo.clone())?;
+        let mut service = RegistryService::new(settings.node_id, repo.clone())?;
+        if let Some(tokens) = service_tokens {
+            service =
+                service.with_command_authorization(tokens.command_authorization(repo.clone())?);
+        }
         let roots = cv_tls::load_roots(&settings.trust_roots)?;
         let identity = cv_tls::load_cert_resolver(&settings.identity.cert, &settings.identity.key)?;
         let tls = transport::server_tls(identity, roots)?;

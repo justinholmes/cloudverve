@@ -239,6 +239,16 @@ pub fn valid_id(value: &str) -> bool {
             .all(|byte| boundary(byte) || *byte == b'-')
 }
 
+/// Checks canonical node labels and reserves the fabric credential markers.
+pub fn valid_node_id(id: &str) -> bool {
+    valid_id(id)
+        && !matches!(
+            id,
+            "cloudverve-fabric" | "cloudverve-meta" | "cloudverve-command"
+        )
+        && id.bytes().any(|byte| !byte.is_ascii_digit())
+}
+
 pub fn valid_project_id(value: &str) -> bool {
     (6..=30).contains(&value.len()) && value.as_bytes()[0].is_ascii_lowercase() && valid_id(value)
 }

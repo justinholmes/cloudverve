@@ -1,7 +1,6 @@
 mod agent;
-mod clients;
-mod command;
-mod config;
+
+use cv_node::{clients, command, config};
 
 use std::{error::Error, io, path::PathBuf, time::Duration};
 
@@ -80,6 +79,10 @@ async fn run(settings: Settings) -> Result<(), Box<dyn Error>> {
                 .into(),
         ),
     };
+    let underlay = settings
+        .network
+        .map(|network| network.underlay)
+        .zip(commands.network_path_health());
     let poll_interval = Duration::from_secs(settings.inventory.poll_interval_seconds);
     let server = Server::builder()
         .timeout(transport::RPC_TIMEOUT)
@@ -90,7 +93,7 @@ async fn run(settings: Settings) -> Result<(), Box<dyn Error>> {
     tokio::select! {
         result = server => Ok(result?),
         result = agent.run(roles, inventory, generation) => Ok(result?),
-        result = sample_inventory(settings.inventory.into(), poll_interval, assigned, observed_inventory) => Ok(result?),
+        result = sample_inventory(settings.inventory.into(), poll_interval, assigned, observed_inventory, underlay) => Ok(result?),
     }
 }
 

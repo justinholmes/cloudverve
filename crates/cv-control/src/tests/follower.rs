@@ -136,6 +136,7 @@ async fn node_routes_work_on_follower() {
                     roles: vec![Role::Compute],
                     labels: Default::default(),
                     schedulable: true,
+                    underlay: None,
                     drain: DrainState::None,
                 },
             )

@@ -2,10 +2,21 @@ syntax = "proto3";
 
 package cloudverve.node.v1;
 
+import "network.proto";
+
 service Node {
   rpc Ping (PingRequest) returns (PingReply);
   rpc Describe (DescribeRequest) returns (DescribeReply);
   rpc PingStream (stream PingRequest) returns (stream PingReply);
+}
+
+service ComputeNetwork {
+  rpc EnsureProjectNetwork (cloudverve.network.v1.EnsureProjectNetworkCommand) returns (cloudverve.network.v1.ProjectObservation);
+  rpc AttachVmNetwork (cloudverve.network.v1.AttachVmNetworkCommand) returns (cloudverve.network.v1.ProjectObservation);
+  rpc DetachVmNetwork (cloudverve.network.v1.DetachVmNetworkCommand) returns (cloudverve.network.v1.WithdrawalProof);
+  rpc ApplyProjectFirewall (cloudverve.network.v1.ApplyProjectFirewallCommand) returns (cloudverve.network.v1.PolicyAck);
+  rpc RemoveProjectNetwork (cloudverve.network.v1.RemoveProjectNetworkCommand) returns (cloudverve.network.v1.ProjectObservation);
+  rpc DescribeProjectNetwork (cloudverve.network.v1.DescribeProjectNetworkRequest) returns (cloudverve.network.v1.ProjectObservation);
 }
 
 message PingRequest {}

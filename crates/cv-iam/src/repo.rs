@@ -159,6 +159,12 @@ pub struct IamRepo<S: MetaStore + ?Sized> {
     store: Arc<S>,
 }
 
+impl<S: MetaStore + ?Sized> Clone for IamRepo<S> {
+    fn clone(&self) -> Self {
+        Self::from_shared(self.store.clone())
+    }
+}
+
 impl<S: MetaStore> IamRepo<S> {
     pub fn new(store: S) -> Self {
         Self::from_shared(Arc::new(store))

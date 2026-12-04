@@ -657,6 +657,7 @@ fn control_operator() -> cv_registry::OperatorFields {
         roles: vec![cv_registry::Role::Control],
         labels: BTreeMap::new(),
         schedulable: false,
+        underlay: None,
         drain: cv_registry::DrainState::None,
     }
 }
