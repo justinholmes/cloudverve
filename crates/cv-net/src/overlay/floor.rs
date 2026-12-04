@@ -10,8 +10,8 @@ use serde_json::Value;
 
 use super::{
     bridge_floor, has_flag, has_tenant_group, install_table, json_command, kernel, number,
-    replace_bridge_floor, valid_project_id, NetError, PathHealth, TENANT_DEVICE_GROUP,
-    UNDERLAY_TABLE,
+    replace_bridge_floor, valid_project_id, verify_table, NetError, PathHealth,
+    TENANT_DEVICE_GROUP, UNDERLAY_TABLE,
 };
 
 #[derive(Default)]
@@ -80,7 +80,13 @@ impl FloorWatch {
 
     fn refresh_locked(&self, state: &mut FloorState) -> Result<(), NetError> {
         let repaired = state.refresh(
-            bridge_floor,
+            || {
+                bridge_floor()?;
+                if !verify_table("inet", UNDERLAY_TABLE, &self.underlay_rules)? {
+                    return Err(kernel("host underlay gate could not be verified"));
+                }
+                Ok(())
+            },
             || {
                 self.health
                     .0
@@ -237,7 +243,7 @@ fn fence_owned_links(health: &PathHealth) -> Result<(), NetError> {
 
 // RTM_NEWLINK takes the ifindex from the verified link dump. A name lookup at
 // the mutation boundary could lower a replacement device after a rename.
-fn fence_by_index(index: u32, assign_group: bool) -> Result<(), NetError> {
+pub(super) fn fence_by_index(index: u32, assign_group: bool) -> Result<(), NetError> {
     #[repr(C)]
     struct Request {
         header: libc::nlmsghdr,

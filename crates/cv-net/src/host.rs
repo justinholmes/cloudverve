@@ -61,9 +61,21 @@ pub trait HostKernel: Send {
     }
     fn boot_id(&self) -> Result<String, NetError>;
     fn install_base(&mut self, owned: &[(String, u32)]) -> Result<(), NetError>;
+    /// Reserve an unused zone after verifying that no stale state remains.
+    fn prepare_zone(&mut self, reserved: &BTreeSet<u16>) -> Result<u16, NetError> {
+        (1..=u16::MAX)
+            .find(|zone| !reserved.contains(zone))
+            .ok_or_else(|| NetError::Kernel("no free conntrack zones".into()))
+    }
+    /// Reset a journaled zone only after its network paths have been closed.
+    fn reset_zone(&mut self, _project: &str, _vni: u32, _zone: u16) -> Result<(), NetError> {
+        Ok(())
+    }
     /// Close unverifiable paths without re-enabling any forwarding.
     fn quarantine(&mut self, project: &str, vni: u32) -> Result<(), NetError>;
-    fn withdraw(&mut self, intent: &ProjectIntent<'_>) -> Result<(), NetError>;
+    fn withdraw(&mut self, intent: &ProjectIntent<'_>) -> Result<(), NetError> {
+        self.reconcile(intent)
+    }
     fn reconcile(&mut self, intent: &ProjectIntent<'_>) -> Result<(), NetError>;
     fn inspect(&self, intent: &ProjectIntent<'_>) -> Result<KernelState, NetError>;
     fn withdrawn(
@@ -95,11 +107,27 @@ impl HostNetwork {
             .iter()
             .map(|(project, record)| (project.clone(), record.vni))
             .collect::<Vec<_>>();
+        let mut zones = BTreeSet::new();
+        let mut vnis = BTreeSet::new();
+        if journal.state.projects.iter().any(|(project, record)| {
+            !cv_iam::resource::valid_project_id(project)
+                || !(1..=0xff_ffff).contains(&record.vni)
+                || !vnis.insert(record.vni)
+                || record.zone == 0
+                || !zones.insert(record.zone)
+        }) {
+            kernel.install_base(&[])?;
+            return Err(NetError::Journal(
+                "invalid project or conntrack zone ownership".into(),
+            ));
+        }
         kernel.install_base(&owned)?;
         let reboot = journal.state.boot != boot;
         let mut adopted = Vec::new();
         let mut topology_receipts = Vec::new();
         let mut quarantined = Vec::new();
+        let mut quarantine_error = None;
+        let mut policy_receipts = Vec::new();
         for (project, record) in &journal.state.projects {
             let desired = intent(project, record);
             let verified = !reboot
@@ -112,6 +140,23 @@ impl HostNetwork {
                     }
                     false
                 });
+            let verified_policy = !reboot
+                && !verified
+                && record.pending
+                && record.pending_effect.is_none()
+                && record.pending_activation.is_none()
+                && record.policy != record.installed_policy
+                && record.policy.as_ref().is_some_and(|policy| {
+                    let mut desired = desired.clone();
+                    desired.policy = Some(policy);
+                    kernel.inspect(&desired).is_ok_and(|state| {
+                        if matches_intent(&desired, &state).unwrap_or(false) {
+                            policy_receipts.push((project.clone(), policy.clone()));
+                            return true;
+                        }
+                        false
+                    })
+                });
             let verified_previous = !reboot
                 && !verified
                 && before_activation(record).is_some_and(|staged| {
@@ -121,14 +166,23 @@ impl HostNetwork {
                             matches_intent(&intent(project, &staged), &state).unwrap_or(false)
                         })
                 });
-            if !verified && !verified_previous {
-                kernel.quarantine(project, record.vni)?;
+            if !verified && !verified_policy && !verified_previous {
+                if let Err(error) = kernel.quarantine(project, record.vni) {
+                    quarantine_error.get_or_insert(error);
+                }
                 quarantined.push(project.clone());
             } else if verified && !record.pending && record.installed_topology.is_none() {
                 if let Some(topology) = &record.topology {
                     topology_receipts.push((project.clone(), digest(topology)?));
                 }
             }
+        }
+        if let Some(error) = quarantine_error {
+            return Err(error);
+        }
+        for project in &quarantined {
+            let record = &journal.state.projects[project];
+            kernel.reset_zone(project, record.vni, record.zone)?;
         }
         let awaiting_intent = journal
             .state
@@ -137,7 +191,11 @@ impl HostNetwork {
             .filter(|(_, record)| record.topology.is_some())
             .map(|(project, _)| project.clone())
             .collect();
-        if reboot || !adopted.is_empty() || !quarantined.is_empty() || !topology_receipts.is_empty()
+        if reboot
+            || !adopted.is_empty()
+            || !quarantined.is_empty()
+            || !topology_receipts.is_empty()
+            || !policy_receipts.is_empty()
         {
             let mut state = journal.state.clone();
             state.boot = boot;
@@ -154,6 +212,11 @@ impl HostNetwork {
                         .get_mut(&project)
                         .expect("quarantined project"),
                 );
+            }
+            for (project, policy) in policy_receipts {
+                let record = state.projects.get_mut(&project).expect("verified policy");
+                record.installed_policy = Some(policy);
+                record.pending = false;
             }
             for (project, receipt) in topology_receipts {
                 state
@@ -194,9 +257,13 @@ impl HostNetwork {
             None => {
                 let zones: BTreeSet<_> =
                     state.projects.values().map(|record| record.zone).collect();
-                (1..=u16::MAX)
-                    .find(|zone| !zones.contains(zone))
-                    .ok_or_else(|| NetError::Kernel("no free conntrack zones".into()))?
+                let zone = self.kernel.prepare_zone(&zones)?;
+                if zone == 0 || zones.contains(&zone) {
+                    return Err(NetError::Kernel(
+                        "kernel returned an ineligible conntrack zone".into(),
+                    ));
+                }
+                zone
             }
         };
         let record = state
