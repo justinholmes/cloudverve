@@ -124,8 +124,13 @@ pub async fn authenticate(
 ) -> Result<Response, ApiError> {
     let token = bearer_token(request.headers()).ok_or_else(invalid_bearer)?;
     let principal = verifier.verify(token).await?;
+    let origin = principal.as_iam_principal();
     request.extensions_mut().insert(principal);
-    Ok(next.run(request).await)
+    let reply = match origin {
+        Some(origin) => cv_iam::with_forward_origin(origin, next.run(request)).await,
+        None => next.run(request).await,
+    };
+    Ok(reply)
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {

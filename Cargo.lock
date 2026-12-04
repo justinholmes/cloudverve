@@ -626,6 +626,7 @@ name = "cv-iam"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "async-trait",
  "aws-lc-rs",
  "base64 0.22.1",
  "cv-meta",
@@ -650,6 +651,7 @@ dependencies = [
  "base64 0.22.1",
  "cv-api",
  "cv-bao",
+ "cv-fabric",
  "cv-iam",
  "cv-meta",
  "secrecy",
@@ -676,8 +678,10 @@ dependencies = [
  "async-trait",
  "cv-config",
  "cv-fabric",
+ "cv-iam",
  "cv-meta-core",
  "cv-tls",
+ "cv-token",
  "futures",
  "h2",
  "hyper-util",

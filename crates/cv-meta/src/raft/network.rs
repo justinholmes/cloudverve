@@ -10,7 +10,12 @@ use std::{
     time::Duration,
 };
 
-use cv_fabric::{ClientTls, CredentialKind};
+use cv_fabric::{
+    service::{ServiceChannel, ServiceTokenManager},
+    transport::FabricEndpoint,
+    ClientTls, CredentialKind, ServerBinding,
+};
+use cv_iam::ServiceResource;
 use futures::{stream, StreamExt};
 use hyper_util::rt::TokioIo;
 use openraft::{
@@ -26,7 +31,10 @@ use openraft::{
     Membership, RaftLogReader, RaftSnapshotBuilder,
 };
 use prost::Message;
-use rustls::pki_types::{DnsName, ServerName};
+use rustls::{
+    pki_types::{DnsName, ServerName},
+    RootCertStore,
+};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -54,6 +62,7 @@ use super::{
         meta_rpc_client::MetaRpcClient, snapshot_frame::Frame, snapshot_reply::Reply, Payload,
         ProbeRequest, ReadIndexRequest, SnapshotChunk, SnapshotFrame, SnapshotHeader,
     },
+    service_identity::{MetaServiceIdentity, ServiceSlot},
     Command, CommandResponse, MemberNode, RedbLogStore, RedbStateMachine, SnapshotData, TypeConfig,
 };
 
@@ -63,6 +72,7 @@ pub(super) const SNAPSHOT_CHUNK_BYTES: usize =
 pub(super) const APPEND_OVERHEAD: usize = 256;
 
 pub(super) type Client = MetaRpcClient<InterceptedService<Channel, ClusterHeader>>;
+pub(super) type ServiceClient = MetaRpcClient<InterceptedService<ServiceChannel, ClusterHeader>>;
 
 #[derive(Clone)]
 pub(super) struct ClusterHeader(ClusterDigest);
@@ -144,11 +154,17 @@ pub(super) fn redact_write_failure(error: WriteFailure) -> WriteFailure {
 
 pub(super) type ReadIndexResult = Result<LogIdOf<TypeConfig>, MetaError>;
 
+type ServiceChannels = Arc<tokio::sync::Mutex<HashMap<(String, String, String), ServiceChannel>>>;
+
 #[derive(Clone)]
 pub(crate) struct Network {
     tls: ClientTls,
     cluster_digest: ClusterDigest,
     sender: u64,
+    peer_assignments: Arc<BTreeMap<String, String>>,
+    services: Arc<ServiceSlot>,
+    roots: RootCertStore,
+    service_channels: ServiceChannels,
     runtime: Handle,
     channels: Arc<Mutex<HashMap<(String, String), Channel>>>,
     #[cfg(test)]
@@ -208,6 +224,10 @@ impl Network {
             tls,
             cluster_digest,
             sender,
+            peer_assignments: Arc::default(),
+            services: Arc::default(),
+            roots: RootCertStore::empty(),
+            service_channels: Arc::default(),
             runtime: Handle::current(),
             timeout,
             connect_timeout,
@@ -220,6 +240,76 @@ impl Network {
             snapshots: Weak::new(),
             oversized_snapshots: Arc::default(),
         }
+    }
+
+    pub(super) fn with_service_identity(
+        mut self,
+        assignments: BTreeMap<String, String>,
+        roots: RootCertStore,
+        services: Arc<ServiceSlot>,
+    ) -> Self {
+        self.peer_assignments = Arc::new(assignments);
+        self.roots = roots;
+        self.services = services;
+        self
+    }
+
+    fn server_binding(&self, node: &str) -> Result<ServerBinding, MetaError> {
+        let assignment_id = self
+            .peer_assignments
+            .get(node)
+            .ok_or_else(|| MetaError::InvalidArgument("peer assignment binding is missing".into()))?
+            .clone();
+        Ok(ServerBinding {
+            component: "meta-peer".into(),
+            assignment_id,
+        })
+    }
+
+    async fn service_client(&self, member: &MemberNode) -> Result<ServiceClient, MetaError> {
+        let identity = self.services.get().map_err(unavailable)?;
+        let tokens = identity.client.current().await.map_err(unavailable)?;
+        self.service_client_with(member, &tokens).await
+    }
+
+    async fn service_client_with(
+        &self,
+        member: &MemberNode,
+        tokens: &Arc<ServiceTokenManager>,
+    ) -> Result<ServiceClient, MetaError> {
+        let address = PeerAddress::parse(&member.addr)?;
+        let key = (
+            address.authority.to_owned(),
+            member.node_id.clone(),
+            tokens.client_id().to_owned(),
+        );
+        let mut channels = self.service_channels.lock().await;
+        let channel = if let Some(channel) = channels.get(&key) {
+            channel.renew_for(tokens).await.map_err(unavailable)?;
+            channel.clone()
+        } else {
+            let endpoint = FabricEndpoint {
+                address: key.0.clone(),
+                node_id: key.1.clone(),
+            };
+            let channel = tokens
+                .bind(
+                    ServiceResource::Meta,
+                    endpoint,
+                    self.roots.clone(),
+                    CredentialKind::MetaPeer,
+                    self.server_binding(&member.node_id)?,
+                )
+                .await
+                .map_err(unavailable)?;
+            channels.insert(key, channel.clone());
+            channel
+        };
+        Ok(service_rpc_client(
+            channel,
+            self.max_message_bytes,
+            self.cluster_digest,
+        ))
     }
 
     pub(super) fn with_snapshots(mut self, source: &Arc<SnapshotSource>) -> Self {
@@ -289,7 +379,11 @@ impl Network {
             .connect_with_connector_lazy(Connector {
                 tls: TlsConnector::from(
                     self.tls
-                        .for_peer(expected, CredentialKind::MetaPeer)
+                        .for_server(
+                            expected,
+                            CredentialKind::MetaPeer,
+                            &self.server_binding(expected)?,
+                        )
                         .map_err(unavailable)?,
                 ),
                 timeout: self.connect_timeout,
@@ -307,6 +401,9 @@ impl Network {
     ) -> Result<(), MetaError> {
         // Verify a fresh connection before publishing it under the new address.
         let address = PeerAddress::parse(&member.addr)?;
+        let binding = self.server_binding(&member.node_id).map_err(|_| {
+            MetaError::InvalidArgument(format!("new address does not identify Raft node {id}"))
+        })?;
         let channel = self.dial(&address, &member.node_id)?;
         let mut client = rpc_client(channel.clone(), self.max_message_bytes, self.cluster_digest);
         let budget = until.saturating_duration_since(Instant::now());
@@ -317,7 +414,11 @@ impl Network {
         .await
         .map_err(unavailable)?
         {
-            Ok(reply) if reply.get_ref().node_id == id => (),
+            Ok(reply)
+                if reply.get_ref().raft_id == id
+                    && reply.get_ref().node_id == member.node_id
+                    && reply.get_ref().credential_kind == "meta-peer"
+                    && reply.get_ref().assignment_id == binding.assignment_id => {}
             Err(error)
                 if error.code() != tonic::Code::FailedPrecondition
                     && !is_server_identity_error(&error) =>
@@ -342,12 +443,51 @@ impl Network {
 
     pub(crate) async fn forward(
         &self,
+        service: Option<&MetaServiceIdentity>,
         id: u64,
         member: &MemberNode,
         command: &Command,
         until: Instant,
     ) -> WriteAttempt {
-        self.forward_request(id, member, command, until, async |client, request| {
+        let prepare = async {
+            let service =
+                service.ok_or_else(|| unavailable("metadata client identity unavailable"))?;
+            let tokens = service.client.current().await.map_err(unavailable)?;
+            let target = self.server_binding(&member.node_id)?;
+            let proof = service
+                .sign_forward(self.sender, target.assignment_id, command, &tokens, false)
+                .await
+                .map_err(super::node::service_error)?;
+            let channel = self.service_client_with(member, &tokens).await?;
+            Ok::<_, MetaError>((channel, proof))
+        };
+        let (client, proof) = match timeout_at(until, prepare).await {
+            Ok(Ok(ready)) => ready,
+            Ok(Err(error @ MetaError::PermissionDenied(_))) => return Ok(Err(error)),
+            Ok(Err(error)) => return Err(WriteFailure::NotSent(error.to_string())),
+            Err(error) => return Err(WriteFailure::NotSent(error.to_string())),
+        };
+        let proof = proof.as_deref().map(delegation_metadata).transpose()?;
+        self.send_request(id, client, command, until, async |client, mut request| {
+            if let Some(proof) = proof {
+                request.metadata_mut().insert("cv-delegation", proof);
+            }
+            client.forward(request).await
+        })
+        .await
+    }
+
+    pub(crate) async fn forward_delegated(
+        &self,
+        id: u64,
+        member: &MemberNode,
+        command: &Command,
+        delegation: &str,
+        until: Instant,
+    ) -> WriteAttempt {
+        let proof = delegation_metadata(delegation)?;
+        self.forward_request(id, member, command, until, async |client, mut request| {
+            request.metadata_mut().insert("cv-delegation", proof);
             client.forward(request).await
         })
         .await
@@ -360,13 +500,28 @@ impl Network {
         request: &impl Serialize,
         until: Instant,
         send: impl AsyncFnOnce(
-            &mut Client,
+            &mut ServiceClient,
             Request<Payload>,
         ) -> Result<tonic::Response<Payload>, Status>,
     ) -> WriteAttempt<T> {
-        let mut client = self
-            .client(member)
+        let client = timeout_at(until, self.service_client(member))
+            .await
+            .map_err(|error| WriteFailure::NotSent(error.to_string()))?
             .map_err(|error| WriteFailure::NotSent(error.to_string()))?;
+        self.send_request(id, client, request, until, send).await
+    }
+
+    async fn send_request<T: DeserializeOwned>(
+        &self,
+        id: u64,
+        mut client: ServiceClient,
+        request: &impl Serialize,
+        until: Instant,
+        send: impl AsyncFnOnce(
+            &mut ServiceClient,
+            Request<Payload>,
+        ) -> Result<tonic::Response<Payload>, Status>,
+    ) -> WriteAttempt<T> {
         let payload = encode(request).map_err(|error| WriteFailure::NotSent(error.to_string()))?;
         let budget = until.saturating_duration_since(Instant::now());
         if budget.is_zero() {
@@ -374,18 +529,13 @@ impl Network {
                 "forward deadline elapsed before dispatch".into(),
             ));
         }
-        let response = match timeout_at(
+        let response = timeout_at(
             until,
             send(&mut client, deadline(payload, self.sender, id, budget)),
         )
         .await
-        .map_err(WriteFailure::unknown)?
-        {
-            Ok(response) => response,
-            Err(status) if is_access_denied(&status) => return Ok(Err(permission_denied())),
-            Err(status) => return Err(forward_transport_error(status)),
-        };
-        decode(&response.into_inner().data).map_err(WriteFailure::unknown)?
+        .map_err(WriteFailure::unknown)?;
+        forward_response(response)
     }
 
     pub(crate) async fn read_index(
@@ -394,13 +544,55 @@ impl Network {
         member: &MemberNode,
         budget: Duration,
     ) -> ReadIndexResult {
-        let mut client = self.client(member)?;
-        let request = deadline(ReadIndexRequest {}, self.sender, id, budget);
-        let response = client
-            .read_index(request)
-            .await
-            .map_err(client_status_error)?;
+        let service = self.services.get().map_err(unavailable)?;
+        self.read_index_with(&service, id, member, budget).await
+    }
+
+    pub(crate) async fn read_index_with(
+        &self,
+        service: &MetaServiceIdentity,
+        id: u64,
+        member: &MemberNode,
+        budget: Duration,
+    ) -> ReadIndexResult {
+        let until = Instant::now() + budget;
+        let response = timeout_at(until, async {
+            let tokens = service.client.current().await.map_err(unavailable)?;
+            let mut client = self.service_client_with(member, &tokens).await?;
+            let request = deadline(
+                ReadIndexRequest {},
+                self.sender,
+                id,
+                until.saturating_duration_since(Instant::now()),
+            );
+            client
+                .read_index(request)
+                .await
+                .map_err(client_status_error)
+        })
+        .await
+        .map_err(unavailable)??;
         decode(&response.into_inner().data).map_err(unavailable)?
+    }
+}
+
+fn delegation_metadata(
+    delegation: &str,
+) -> Result<MetadataValue<tonic::metadata::Ascii>, WriteFailure> {
+    let mut proof: MetadataValue<_> = delegation
+        .parse()
+        .map_err(|_| WriteFailure::NotSent("invalid delegation metadata".into()))?;
+    proof.set_sensitive(true);
+    Ok(proof)
+}
+
+pub(super) fn forward_response<T: DeserializeOwned>(
+    response: Result<tonic::Response<Payload>, Status>,
+) -> WriteAttempt<T> {
+    match response {
+        Ok(response) => decode(&response.into_inner().data).map_err(WriteFailure::unknown)?,
+        Err(status) if is_access_denied(&status) => Ok(Err(permission_denied())),
+        Err(status) => Err(forward_transport_error(status)),
     }
 }
 
@@ -455,6 +647,16 @@ fn forward_transport_error(status: Status) -> WriteFailure {
         source = error.source();
     }
     WriteFailure::unknown(status)
+}
+
+pub(super) fn service_rpc_client(
+    channel: ServiceChannel,
+    max_message_bytes: usize,
+    cluster_digest: ClusterDigest,
+) -> ServiceClient {
+    MetaRpcClient::with_interceptor(channel, ClusterHeader(cluster_digest))
+        .max_decoding_message_size(max_message_bytes)
+        .max_encoding_message_size(max_message_bytes)
 }
 
 pub(super) fn rpc_client(

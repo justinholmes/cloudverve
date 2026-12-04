@@ -7,7 +7,7 @@ use std::{
 use async_trait::async_trait;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cv_iam::ServiceResource;
-use cv_token::{verify_certificate_bound, Claims, VerificationKey};
+use cv_token::{verify_certificate_bound, Claims, MetaDelegation, VerificationKey};
 use rustls::{pki_types::CertificateDer, ClientConfig, RootCertStore};
 use serde::Deserialize;
 use tokio::{
@@ -27,6 +27,16 @@ const MAX_KEYS: usize = 128;
 pub trait JwksSource: Send + Sync {
     /// Load the configured issuer's current public signing keys.
     async fn fetch(&self) -> Result<Vec<VerificationKey>, ServiceAuthError>;
+}
+
+/// JWKS backed by the issuer's local publication source.
+pub struct PublishedKeys(pub Arc<dyn cv_token::SigningKeyProvider>);
+
+#[async_trait]
+impl JwksSource for PublishedKeys {
+    async fn fetch(&self) -> Result<Vec<VerificationKey>, ServiceAuthError> {
+        self.0.verification_keys().map_err(|_| Unavailable)
+    }
 }
 
 /// Fetches keys from the configured issuer's cloudverve JWKS endpoint over HTTPS.
@@ -178,6 +188,21 @@ impl IssuerKeys {
         let check = |keys: &[VerificationKey]| {
             verify_certificate_bound(keys, token, &self.issuer, audience, node, leaf.as_ref())
         };
+        self.verify_with(check).await
+    }
+
+    pub async fn verify_meta_delegation(
+        &self,
+        token: &str,
+    ) -> Result<MetaDelegation, ServiceAuthError> {
+        self.verify_with(|keys| MetaDelegation::verify(keys, token, &self.issuer))
+            .await
+    }
+
+    async fn verify_with<T>(
+        &self,
+        check: impl Fn(&[VerificationKey]) -> cv_token::Result<T> + Copy,
+    ) -> Result<T, ServiceAuthError> {
         // Reject malformed headers without contacting the issuer, even on a cold cache.
         if !matches!(check(&[]), Err(cv_token::Error::UnknownKey)) {
             return Err(InvalidCredentials);
@@ -233,11 +258,11 @@ impl IssuerKeys {
         })
     }
 
-    fn check_cached(
+    fn check_cached<T>(
         &self,
         cache: &KeyCache,
-        check: impl FnOnce(&[VerificationKey]) -> cv_token::Result<Claims>,
-    ) -> Result<Option<Claims>, ServiceAuthError> {
+        check: impl FnOnce(&[VerificationKey]) -> cv_token::Result<T>,
+    ) -> Result<Option<T>, ServiceAuthError> {
         let Some(keys) = self.fresh_keys(cache) else {
             return Ok(None);
         };

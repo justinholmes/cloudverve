@@ -723,6 +723,7 @@ pub(crate) async fn controller(f: &Fixture) -> cv_iam::Principal {
             &[SystemControlSeed {
                 account: client.into(),
                 instance: InstanceSpec {
+                    meta_grants: Vec::new(),
                     client_id: client.into(),
                     tls_client_auth_san_dns: identity.node_id.clone(),
                     identity: identity.clone(),

@@ -207,7 +207,7 @@ async fn storage_command_buffers_disk_gate_writes() {
     assert!(writes <= 2, "persisting the gate took {writes} write calls");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn node_replay_checks_all_bindings_before_touching_access() {
     let cmd = command();
     let dir = state_dir();
@@ -301,7 +301,7 @@ async fn node_replay_checks_all_bindings_before_touching_access() {
     assert_eq!(host.applied.load(Ordering::SeqCst), 2);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn stable_node_effect_rebinds_the_receipt_without_repeating_a_persistent_mutation() {
     let mut cmd = command();
     cmd.action = StorageAction::PrepareBacking(cv_storage::fabric::BackingVolume {
@@ -352,7 +352,7 @@ async fn stable_node_effect_rebinds_the_receipt_without_repeating_a_persistent_m
     assert_eq!(host.applied.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn completed_grow_mapping_rebinds_only_through_a_new_epoch_attempt_on_same_compute_boot() {
     use cv_kms::WrappedDek;
     use cv_storage::fabric::{AttachmentPath, GrowMapping, MapRequest, NvmePaths};
@@ -435,7 +435,7 @@ async fn completed_grow_mapping_rebinds_only_through_a_new_epoch_attempt_on_same
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn effects_in_one_step_have_distinct_disk_action_and_effect_keys() {
     use cv_storage::fabric::BackingVolume;
 
@@ -483,7 +483,7 @@ async fn effects_in_one_step_have_distinct_disk_action_and_effect_keys() {
     assert_eq!(journal.len(), 5);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn completed_map_reconnects_after_confirmed_path_loss_under_fresh_authorization() {
     use cv_kms::WrappedDek;
     use cv_storage::fabric::{AttachmentPath, MapRequest, NvmePaths};
@@ -693,7 +693,7 @@ fn request(
     request
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fabric_rejects_unauthorized_storage_commands_on_open_channel() {
     let cmd = command();
     let pki = Pki::new();

@@ -2,6 +2,7 @@ use std::{
     collections::BTreeMap,
     future::Future,
     io,
+    path::PathBuf,
     sync::{Arc, OnceLock, RwLock},
     time::Duration,
 };
@@ -41,7 +42,7 @@ use super::{
 };
 use crate::{
     transport::{parse_address, FabricEndpoint, RPC_TIMEOUT},
-    ClientTls, CredentialKind, PeerIdentity,
+    ClientTls, CredentialKind, PeerIdentity, ServerBinding,
 };
 
 const MAX_EXCHANGE_BYTES: usize = 16 * 1024;
@@ -109,12 +110,21 @@ pub trait TokenExchange: Send + Sync {
 pub struct HttpTokenExchange {
     endpoint: Url,
     roots: RootCertStore,
+    binding: ServerBinding,
 }
 
 impl HttpTokenExchange {
-    pub fn new(endpoint: Url, roots: RootCertStore) -> Result<Self, ServiceAuthError> {
+    pub fn new(
+        endpoint: Url,
+        roots: RootCertStore,
+        binding: ServerBinding,
+    ) -> Result<Self, ServiceAuthError> {
         cv_token::advertise_mtls(&mut serde_json::json!({}), &endpoint).map_err(|_| Unavailable)?;
-        Ok(Self { endpoint, roots })
+        Ok(Self {
+            endpoint,
+            roots,
+            binding,
+        })
     }
 }
 
@@ -133,7 +143,14 @@ impl TokenExchange for HttpTokenExchange {
         audience: ServiceResource,
         credential: &ServiceCredential,
     ) -> Result<String, ServiceAuthError> {
-        let http = issuer_client(&credential.tls(self.roots.clone()))?;
+        let tls = ClientTls::new(
+            self.roots.clone(),
+            Arc::new(SingleCertAndKey::from(credential.identity.clone())),
+            vec![],
+        )
+        .for_https_server(&self.binding)
+        .map_err(|_| InvalidCredentials)?;
+        let http = issuer_client(&tls)?;
         let form = [
             ("grant_type", "client_credentials"),
             ("client_id", client_id),
@@ -221,6 +238,41 @@ impl ServiceTokenManager {
                 .map(|resource| (resource, TokenSlot::default()))
                 .collect(),
         })
+    }
+
+    pub(super) async fn local_credentials(
+        &self,
+        audience: ServiceResource,
+    ) -> Result<(Arc<ServiceCredential>, AsciiMetadataValue), ServiceAuthError> {
+        Ok((self.credential.clone(), self.metadata(audience).await?))
+    }
+
+    pub async fn verified_claims(
+        &self,
+        audience: ServiceResource,
+    ) -> Result<cv_token::Claims, ServiceAuthError> {
+        let header = self.metadata(audience).await?;
+        let token = header
+            .to_str()
+            .map_err(|_| InvalidCredentials)?
+            .strip_prefix("Bearer ")
+            .ok_or(InvalidCredentials)?;
+        self.issuer
+            .verify(
+                token,
+                audience,
+                self.credential.peer.node_id(),
+                self.credential.leaf(),
+            )
+            .await
+    }
+
+    pub fn client_id(&self) -> &str {
+        &self.client_id
+    }
+
+    pub fn credential(&self) -> &ServiceCredential {
+        &self.credential
     }
 
     async fn metadata(
@@ -360,6 +412,7 @@ impl ServiceTokenManager {
         endpoint: FabricEndpoint,
         roots: RootCertStore,
         server_kind: CredentialKind,
+        server_binding: ServerBinding,
     ) -> Result<ServiceChannel, ServiceAuthError> {
         let authority = parse_address(&endpoint.address).map_err(|_| Unavailable)?;
         let host = authority.host().trim_matches(['[', ']']).to_owned();
@@ -368,6 +421,7 @@ impl ServiceTokenManager {
             endpoint,
             roots,
             server_kind,
+            server_binding,
         };
         self.bind_with(audience, destination, move || {
             let host = host.clone();
@@ -377,6 +431,33 @@ impl ServiceTokenManager {
                 Ok(stream)
             }
         })
+        .await
+    }
+
+    /// Bind a pinned service to a caller-supplied transport, including in-memory I/O.
+    pub async fn bind_with_connector<I, F>(
+        self: &Arc<Self>,
+        audience: ServiceResource,
+        endpoint: FabricEndpoint,
+        roots: RootCertStore,
+        server_kind: CredentialKind,
+        server_binding: ServerBinding,
+        dial: impl Fn() -> F + Send + Sync + 'static,
+    ) -> Result<ServiceChannel, ServiceAuthError>
+    where
+        I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        F: Future<Output = io::Result<I>> + Send + 'static,
+    {
+        self.bind_with(
+            audience,
+            Destination {
+                endpoint,
+                roots,
+                server_kind,
+                server_binding,
+            },
+            dial,
+        )
         .await
     }
 
@@ -443,6 +524,7 @@ pub(super) struct Destination {
     pub(super) endpoint: FabricEndpoint,
     pub(super) roots: RootCertStore,
     pub(super) server_kind: CredentialKind,
+    pub(super) server_binding: ServerBinding,
 }
 
 impl Destination {
@@ -463,7 +545,11 @@ impl Destination {
             .map_err(|_| Unavailable)?;
         let config = credential
             .fabric_tls(self.roots.clone())
-            .for_peer(&self.endpoint.node_id, self.server_kind)
+            .for_server(
+                &self.endpoint.node_id,
+                self.server_kind,
+                &self.server_binding,
+            )
             .map_err(|_| InvalidCredentials)?;
         let server_name =
             ServerName::try_from(self.endpoint.node_id.clone()).map_err(|_| InvalidCredentials)?;
@@ -502,6 +588,49 @@ type Connect = Arc<
         + Sync,
 >;
 
+/// Retains one token manager per current file-backed leaf. Existing channels
+/// pair a replacement with its token through `renew_for`.
+pub struct RotatingServiceTokens {
+    current: Mutex<Arc<ServiceTokenManager>>,
+    files: OnceLock<(PathBuf, PathBuf)>,
+}
+
+impl RotatingServiceTokens {
+    pub fn new(manager: Arc<ServiceTokenManager>) -> Self {
+        Self {
+            current: Mutex::new(manager),
+            files: OnceLock::new(),
+        }
+    }
+
+    pub fn watch_files(&self, certificate: PathBuf, key: PathBuf) -> Result<(), ServiceAuthError> {
+        self.files.set((certificate, key)).map_err(|_| Unavailable)
+    }
+
+    pub async fn current(&self) -> Result<Arc<ServiceTokenManager>, ServiceAuthError> {
+        let mut current = self.current.lock().await;
+        if let Some((certificate, key)) = self.files.get().cloned() {
+            let certified = tokio::task::spawn_blocking(move || {
+                let resolver =
+                    cv_tls::load_cert_resolver(&certificate, &key).map_err(|_| Unavailable)?;
+                rustls::client::ResolvesClientCert::resolve(resolver.as_ref(), &[], &[])
+                    .ok_or(InvalidCredentials)
+            })
+            .await
+            .map_err(|_| Unavailable)??;
+            if certified.cert.first() != Some(current.credential.leaf()) {
+                *current = Arc::new(ServiceTokenManager::new(
+                    current.issuer.clone(),
+                    current.exchange.clone(),
+                    current.client_id.clone(),
+                    Arc::new(ServiceCredential::new((*certified).clone())?),
+                )?);
+            }
+        }
+        Ok(current.clone())
+    }
+}
+
 struct ChannelGeneration {
     tokens: Arc<ServiceTokenManager>,
     channel: Channel,
@@ -523,6 +652,16 @@ pub struct ServiceChannel {
 }
 
 impl ServiceChannel {
+    pub async fn renew_for(
+        &self,
+        tokens: &Arc<ServiceTokenManager>,
+    ) -> Result<(), ServiceAuthError> {
+        if Arc::ptr_eq(&self.generation()?.tokens, tokens) {
+            return Ok(());
+        }
+        self.renew(tokens).await
+    }
+
     pub async fn renew(&self, tokens: &Arc<ServiceTokenManager>) -> Result<(), ServiceAuthError> {
         let _renewal = self.inner.renewal.lock().await;
         let current = self.generation()?;

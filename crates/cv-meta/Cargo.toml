@@ -9,7 +9,7 @@ publish.workspace = true
 default = ["raft"]
 sim = ["raft", "dep:openraft-rt-tokio", "dep:rand"]
 raft = [
-    "cv-meta-core/raft", "dep:cv-fabric", "dep:cv-tls", "dep:hyper-util", "dep:openraft", "dep:prost", "dep:redb",
+    "cv-meta-core/raft", "dep:cv-fabric", "dep:cv-iam", "dep:cv-token", "dep:cv-tls", "dep:hyper-util", "dep:openraft", "dep:prost", "dep:redb",
     "dep:rustls", "dep:sha2", "dep:tempfile", "dep:tokio-rustls", "dep:tonic", "dep:tonic-prost",
     "dep:tracing", "dep:tonic-prost-build", "dep:protoc-bin-vendored",
     "tokio/fs", "tokio/io-util", "tokio/macros", "tokio/net", "tokio/rt", "tokio/time",
@@ -26,6 +26,8 @@ required-features = ["sim"]
 async-trait = "0.1"
 cv-meta-core = { path = "../cv-meta-core" }
 cv-fabric = { path = "../cv-fabric", optional = true }
+cv-token = { path = "../cv-token", optional = true }
+cv-iam = { path = "../cv-iam", optional = true }
 cv-tls = { path = "../cv-tls", optional = true }
 futures = "0.3"
 hyper-util = { version = "0.1", features = ["tokio"], optional = true }
@@ -35,6 +37,7 @@ prost = { version = "0.14", optional = true }
 redb = { version = "5", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"], optional = true }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = { version = "0.10", optional = true }
 tempfile = { version = "3", optional = true }
 thiserror = "2"
@@ -57,7 +60,6 @@ cv-meta-core = { path = "../cv-meta-core", features = ["test-support"] }
 cv-config = { path = "../cv-config" }
 h2 = "0.4"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
-serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }
 

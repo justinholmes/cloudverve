@@ -1,13 +1,17 @@
 //! Authenticated node reports and live command eligibility checks.
 
-use std::sync::Arc;
+use std::{any::Any, sync::Arc};
 
 use cv_fabric::{
+    service::{
+        AssignmentAuthorizer, AuthorizedService, IssuerKeys, NodeTarget, RpcTarget,
+        ServiceAuthError, ServiceCaller, ServiceGrant, ServiceMethod, ServiceTrust,
+    },
     transport::{parse_address, BoundPeer, MAX_MESSAGE_BYTES},
     CredentialKind,
 };
-use cv_iam::resource::valid_uuid;
-use cv_meta::{MetaError, MetaStore};
+use cv_iam::{ComponentKind, IamRepo, ServiceResource};
+use cv_meta::{Compare, MetaError, MetaStore};
 use cv_node_inventory::{Inventory, MAX_INVENTORY_BYTES};
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
@@ -31,25 +35,86 @@ use rpc::{
 pub struct RegistryService<S: MetaStore + ?Sized> {
     node_id: String,
     repo: Arc<RegistryRepo<S>>,
-    command_authorization: Option<CommandAuthorizationService<S>>,
+    mutations: Arc<RegistryRepo<S>>,
+    command_authorization: CommandAuthorizationService<S>,
+}
+
+struct RegistryAssignments<S: MetaStore + ?Sized>(Arc<RegistryRepo<S>>);
+
+#[async_trait::async_trait]
+impl<S: MetaStore + ?Sized> AssignmentAuthorizer for RegistryAssignments<S> {
+    async fn authorize(
+        &self,
+        caller: &ServiceCaller,
+        _: ServiceMethod,
+        _: RpcTarget<'_>,
+        _: &(dyn Any + Sync),
+    ) -> Result<Vec<Compare>, ServiceAuthError> {
+        let instance = caller.instance();
+        let assignment = node_assignment(
+            &instance.trust.region,
+            &instance.node_id,
+            &instance.assignment_id,
+        )?;
+        self.0
+            .assignment_fences(&assignment)
+            .await
+            .map_err(|error| match error {
+                RegistryError::Retired => ServiceAuthError::Denied,
+                RegistryError::NotAdmitted | RegistryError::WrongRegion => ServiceAuthError::Denied,
+                _ => ServiceAuthError::Unavailable,
+            })
+    }
+}
+
+fn node_assignment(region: &str, node: &str, id: &str) -> Result<NodeAssignment, ServiceAuthError> {
+    NodeAssignment::new(
+        region,
+        node,
+        id.parse()
+            .map_err(|_| ServiceAuthError::InvalidCredentials)?,
+    )
+    .map_err(|_| ServiceAuthError::InvalidCredentials)
+}
+
+pub fn command_method(name: &str) -> Option<ServiceMethod> {
+    let (rpc, permission) = match name {
+        "Ping" => ("Ping", "system:commands.ping"),
+        "PingStream" => ("PingStream", "system:commands.ping"),
+        "Describe" => ("Describe", "system:commands.describe"),
+        _ => return network_command_method(name),
+    };
+    Some(ServiceMethod {
+        rpc,
+        audience: ServiceResource::NodeAgent,
+        credential: CredentialKind::Command,
+        component: ComponentKind::Control,
+        grant: ServiceGrant::Iam(permission.parse().expect("registered command permission")),
+    })
 }
 
 #[allow(clippy::result_large_err)]
-impl<S: MetaStore + ?Sized> RegistryService<S> {
-    pub fn new(node_id: String, repo: Arc<RegistryRepo<S>>) -> Result<Self, RegistryError> {
+impl<S: MetaStore + ?Sized + 'static> RegistryService<S> {
+    pub fn new(
+        node_id: String,
+        repo: Arc<RegistryRepo<S>>,
+        iam: IamRepo<S>,
+        trust: Arc<ServiceTrust>,
+        issuer: Arc<IssuerKeys>,
+    ) -> Result<Self, RegistryError> {
         crate::model::validate_node_id(&node_id)?;
+        let command_authorization =
+            CommandAuthorizationService::new(iam, issuer, trust, repo.clone());
         Ok(Self {
             node_id,
+            mutations: repo.clone(),
             repo,
-            command_authorization: None,
+            command_authorization,
         })
     }
 
-    pub fn with_command_authorization(
-        mut self,
-        authorization: CommandAuthorizationService<S>,
-    ) -> Self {
-        self.command_authorization = Some(authorization);
+    pub fn with_mutation_repo(mut self, repo: Arc<RegistryRepo<S>>) -> Self {
+        self.mutations = repo;
         self
     }
 
@@ -59,33 +124,47 @@ impl<S: MetaStore + ?Sized> RegistryService<S> {
             .max_encoding_message_size(MAX_MESSAGE_BYTES)
     }
 
-    fn assignment_for(&self, node_id: &str, id: Option<&str>) -> Result<NodeAssignment, Status> {
-        match id {
-            Some(id) if valid_uuid(id) => {
-                let id = id
-                    .parse()
-                    .map_err(|_| Status::unauthenticated("invalid assignment UUID"))?;
-                NodeAssignment::new(self.repo.region(), node_id, id)
-            }
-            Some(_) => return Err(Status::unauthenticated("invalid assignment UUID")),
-            None => NodeAssignment::legacy(self.repo.region(), node_id),
-        }
-        .map_err(registry_status)
-    }
-
-    async fn assignment(&self, peer: BoundPeer) -> Result<NodeAssignment, Status> {
-        peer.require_kind(CredentialKind::Node)?;
-        let assignment = self.assignment_for(peer.node_id(), peer.assignment_id()?.as_deref())?;
-        if self
-            .repo
-            .credential_revoked(&assignment)
-            .await
-            .map_err(registry_status)?
-        {
-            return Err(Status::permission_denied("node credential is retired"));
+    async fn authorize<T: Any + Sync>(
+        &self,
+        request: &Request<T>,
+        rpc: &'static str,
+        permission: &'static str,
+        target: Option<NodeTarget<'_>>,
+    ) -> Result<(NodeAssignment, AuthorizedService), Status> {
+        let peer = BoundPeer::from_request(request, &self.node_id)?;
+        let id = peer
+            .assignment_id()?
+            .ok_or(ServiceAuthError::InvalidCredentials)?;
+        let own_node = NodeTarget {
+            region: self.repo.region(),
+            node_id: peer.node_id(),
+            assignment_id: &id,
+        };
+        let evidence = self
+            .command_authorization
+            .verifier()
+            .authorize(
+                request,
+                ServiceMethod {
+                    rpc,
+                    audience: ServiceResource::Registry,
+                    credential: CredentialKind::Node,
+                    component: ComponentKind::NodeAgent,
+                    grant: ServiceGrant::Iam(
+                        permission.parse().expect("registered registry permission"),
+                    ),
+                },
+                RpcTarget::system(Some(target.unwrap_or(own_node))),
+            )
+            .await?;
+        if target.is_some_and(|target| target.region != self.repo.region()) {
+            return Err(ServiceAuthError::Denied.into());
         }
         peer.ensure_current()?;
-        Ok(assignment)
+        Ok((
+            node_assignment(own_node.region, own_node.node_id, own_node.assignment_id)?,
+            evidence,
+        ))
     }
 
     async fn observe_assignment(&self, assignment: &NodeAssignment) -> Result<Observation, Status> {
@@ -115,8 +194,8 @@ impl<S: MetaStore + ?Sized + 'static> Registry for RegistryService<S> {
         &self,
         request: Request<ObserveRequest>,
     ) -> Result<Response<Observation>, Status> {
-        let assignment = self
-            .assignment(BoundPeer::from_request(&request, &self.node_id)?)
+        let (assignment, _) = self
+            .authorize(&request, "Observe", "system:nodes.register", None)
             .await?;
         Ok(Response::new(self.observe_assignment(&assignment).await?))
     }
@@ -125,8 +204,8 @@ impl<S: MetaStore + ?Sized + 'static> Registry for RegistryService<S> {
         &self,
         request: Request<RegisterRequest>,
     ) -> Result<Response<Registration>, Status> {
-        let assignment = self
-            .assignment(BoundPeer::from_request(&request, &self.node_id)?)
+        let (assignment, evidence) = self
+            .authorize(&request, "Register", "system:nodes.register", None)
             .await?;
         let body = request.into_inner();
         let request_id = body
@@ -145,8 +224,8 @@ impl<S: MetaStore + ?Sized + 'static> Registry for RegistryService<S> {
             return Err(Status::invalid_argument("invalid agent version"));
         }
         let generation = self
-            .repo
-            .register(
+            .mutations
+            .register_fenced(
                 &assignment,
                 &RegistrationRequest {
                     expected_generation: body.expected_generation,
@@ -157,6 +236,7 @@ impl<S: MetaStore + ?Sized + 'static> Registry for RegistryService<S> {
                     },
                     inventory: decode_inventory(&body.inventory_json)?,
                 },
+                evidence.compares(),
             )
             .await
             .map_err(registry_status)?;
@@ -164,13 +244,13 @@ impl<S: MetaStore + ?Sized + 'static> Registry for RegistryService<S> {
     }
 
     async fn renew(&self, request: Request<Session>) -> Result<Response<Observation>, Status> {
-        let assignment = self
-            .assignment(BoundPeer::from_request(&request, &self.node_id)?)
+        let (assignment, evidence) = self
+            .authorize(&request, "Renew", "system:nodes.renew", None)
             .await?;
         let generation = request.into_inner().generation;
         let ttl = self
-            .repo
-            .renew(&assignment, generation)
+            .mutations
+            .renew_fenced(&assignment, generation, evidence.compares())
             .await
             .map_err(registry_status)?;
         let mut observation = self.observe_assignment(&assignment).await?;
@@ -185,21 +265,31 @@ impl<S: MetaStore + ?Sized + 'static> Registry for RegistryService<S> {
         &self,
         request: Request<InventoryReport>,
     ) -> Result<Response<Empty>, Status> {
-        let assignment = self
-            .assignment(BoundPeer::from_request(&request, &self.node_id)?)
+        let (assignment, evidence) = self
+            .authorize(
+                &request,
+                "PublishInventory",
+                "system:nodes.publish-inventory",
+                None,
+            )
             .await?;
         let body = request.into_inner();
         let inventory = decode_inventory(&body.inventory_json)?;
-        self.repo
-            .publish_inventory(&assignment, body.generation, &inventory)
+        self.mutations
+            .publish_inventory_fenced(
+                &assignment,
+                body.generation,
+                &inventory,
+                evidence.compares(),
+            )
             .await
             .map_err(registry_status)?;
         Ok(Response::new(Empty {}))
     }
 
     async fn report_event(&self, request: Request<Event>) -> Result<Response<Empty>, Status> {
-        let assignment = self
-            .assignment(BoundPeer::from_request(&request, &self.node_id)?)
+        let (assignment, evidence) = self
+            .authorize(&request, "ReportEvent", "system:nodes.report-event", None)
             .await?;
         let event = request.into_inner();
         if event.message.is_empty() || event.message.len() > 4096 {
@@ -207,7 +297,7 @@ impl<S: MetaStore + ?Sized + 'static> Registry for RegistryService<S> {
         }
         if !self
             .repo
-            .is_live_session(&assignment, event.generation)
+            .is_live_session(&assignment, event.generation, evidence.compares())
             .await
             .map_err(registry_status)?
         {
@@ -215,7 +305,21 @@ impl<S: MetaStore + ?Sized + 'static> Registry for RegistryService<S> {
                 "event requires a live registration",
             ));
         }
-        tracing::info!(node_id = assignment.node_id(), event = ?event.message, "node event");
+        let mut message = String::new();
+        for character in event.message.chars() {
+            if message.len() + character.len_utf8() > 512 {
+                break;
+            }
+            let character = if character.is_control()
+                || matches!(character, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            {
+                ' '
+            } else {
+                character
+            };
+            message.push(character);
+        }
+        tracing::info!(node_id = assignment.node_id(), event = ?message, "node event");
         Ok(Response::new(Empty {}))
     }
 
@@ -225,12 +329,10 @@ impl<S: MetaStore + ?Sized + 'static> Registry for RegistryService<S> {
     ) -> Result<Response<CommandDecision>, Status> {
         let peer = BoundPeer::from_request(&request, &self.node_id)?;
         peer.require_kind(CredentialKind::Node)?;
-        let authorization = self
-            .command_authorization
-            .as_ref()
-            .ok_or(cv_fabric::service::ServiceAuthError::Unavailable)?;
         Ok(Response::new(
-            authorization.decide(&self.repo, &peer, request).await?,
+            self.command_authorization
+                .decide(&self.repo, &peer, request)
+                .await?,
         ))
     }
 
@@ -238,28 +340,26 @@ impl<S: MetaStore + ?Sized + 'static> Registry for RegistryService<S> {
         &self,
         request: Request<CommandCheck>,
     ) -> Result<Response<CommandTarget>, Status> {
-        // The authenticated agent is the command target. The caller field is a
-        // read-only query about a peer the agent authenticated on its own transport.
-        let target = self
-            .assignment(BoundPeer::from_request(&request, &self.node_id)?)
+        let (target, evidence) = self
+            .authorize(&request, "CheckCommand", "system:commands.authorize", None)
             .await?;
         let check = request.into_inner();
-        let denied = || Status::permission_denied("command eligibility could not be established");
-        let caller = self
-            .assignment_for(&check.caller_node_id, check.caller_assignment_id.as_deref())
-            .map_err(|_| denied())?;
-        let roles = match self
-            .repo
-            .command_roles(&caller, &target, check.target_generation)
-            .await
-        {
-            Ok(Some(roles)) => roles,
-            Ok(None)
-            | Err(
-                RegistryError::NotAdmitted | RegistryError::Retired | RegistryError::InvalidNodeId,
-            ) => return Err(denied()),
-            Err(error) => return Err(registry_status(error)),
+        let caller = match check.caller_assignment_id {
+            Some(id) => node_assignment(self.repo.region(), &check.caller_node_id, &id)?,
+            None => NodeAssignment::legacy(self.repo.region(), &check.caller_node_id)
+                .map_err(|_| ServiceAuthError::Denied)?,
         };
+        let (roles, mut compares) = self
+            .repo
+            .command_fences(&caller, &target, check.target_generation, false)
+            .await
+            .map_err(command::registry_status)?;
+        compares.extend_from_slice(evidence.compares());
+        self.repo
+            .check_command_fences(compares)
+            .await
+            .map_err(command::registry_status)?
+            .ok_or(ServiceAuthError::Denied)?;
         Ok(Response::new(CommandTarget {
             roles: wire_roles(roles),
         }))
@@ -305,7 +405,7 @@ pub fn network_command_method(name: &str) -> Option<cv_fabric::service::ServiceM
     })
 }
 
-fn wire_roles(roles: Vec<Role>) -> Vec<String> {
+pub fn wire_roles(roles: Vec<Role>) -> Vec<String> {
     roles
         .into_iter()
         .map(|role| {
@@ -353,6 +453,9 @@ fn registry_status(error: RegistryError) -> Status {
         }
         LeaseExpired | NotRegistered => {
             Status::failed_precondition("registration lease is not live")
+        }
+        Store(MetaError::ReRegistrationRequired) => {
+            Status::failed_precondition("re-register required")
         }
         RegistrationConflict => {
             Status::already_exists("registration ID reused with different arguments")

@@ -112,7 +112,7 @@ impl Member {
                 if project == crate::SYSTEM_PROJECT)
     }
 
-    pub(crate) fn is_wildcard(&self) -> bool {
+    pub fn is_wildcard(&self) -> bool {
         match self {
             Self::Authenticated => true,
             Self::User(email) | Self::Group(email) => email.contains('*'),

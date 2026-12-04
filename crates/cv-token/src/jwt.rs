@@ -2,7 +2,7 @@ use aws_lc_rs::signature::{UnparsedPublicKey, ED25519};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cv_iam::{
     resource::{valid_id, valid_uuid},
-    Member, Principal, Provenance, ServiceResource,
+    ForwardGrant, ForwardServiceGrant, Member, Principal, Provenance, ServiceResource,
 };
 use serde::{
     de::{self, DeserializeOwned, MapAccess, SeqAccess, Visitor},
@@ -344,6 +344,110 @@ pub(crate) fn validate_time(iat: i64, nbf: i64, exp: i64, leeway: Duration) -> R
     Ok(())
 }
 
+const META_DELEGATION_TYPE: &str = "cv-meta-delegation+jwt";
+const META_DELEGATION_LIFETIME: i64 = 30;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestOrigin {
+    pub groups: Vec<String>,
+    pub federated_issuer: Option<String>,
+    pub grants: Vec<ForwardGrant>,
+    pub services: Vec<ForwardServiceGrant>,
+}
+
+/// Origin authority for an exact forwarded mutation and recipient.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetaDelegation {
+    pub issuer: String,
+    pub principal: String,
+    pub uid: String,
+    pub credential_epoch: u64,
+    pub origin_assignment: String,
+    pub origin_sender: u64,
+    pub request_origin: Option<RequestOrigin>,
+    pub forwarding_assignment: String,
+    pub recipient_assignment: String,
+    pub cluster: [u8; 32],
+    pub command_sha256: [u8; 32],
+    pub issued_at: i64,
+    pub expires_at: i64,
+}
+
+impl MetaDelegation {
+    pub fn mint(&self, provider: &dyn SigningKeyProvider) -> Result<String> {
+        self.validate(&self.issuer)?;
+        sign_payload(provider, self, META_DELEGATION_TYPE)
+    }
+
+    pub fn verify(keys: &[VerificationKey], token: &str, issuer: &str) -> Result<Self> {
+        let claims: Self =
+            serde_json::from_value(verified_payload(keys, token, META_DELEGATION_TYPE)?)
+                .map_err(|_| Error::InvalidClaims)?;
+        claims.validate(issuer)?;
+        Ok(claims)
+    }
+
+    pub fn origin_principal(&self) -> Option<Principal> {
+        let mut member = self.principal.parse::<Member>().ok()?;
+        if member.to_string() != self.principal
+            || member.is_wildcard()
+            || self.request_origin.is_some() == member.references_system_project()
+        {
+            return None;
+        }
+        match &mut member {
+            Member::ServiceAccount { uid, .. } if uid.is_none() && valid_uuid(&self.uid) => {
+                *uid = Some(self.uid.clone());
+            }
+            Member::User(_) | Member::WorkloadIdentity { .. }
+                if self.request_origin.is_some()
+                    && self.uid.is_empty()
+                    && self.credential_epoch == 0 => {}
+            _ => return None,
+        }
+        let groups = self
+            .request_origin
+            .as_ref()
+            .map_or_else(Vec::new, |origin| origin.groups.clone());
+        let provenance = self
+            .request_origin
+            .as_ref()
+            .and_then(|origin| origin.federated_issuer.clone())
+            .map_or(Provenance::Native, |issuer| Provenance::Federated {
+                issuer,
+            });
+        Principal::new(member, groups, provenance)
+            .ok()
+            .map(|principal| principal.with_credential_epoch(self.credential_epoch))
+    }
+
+    fn validate(&self, issuer: &str) -> Result<()> {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        if self.issuer != issuer
+            || self.issued_at > now
+            || self.expires_at <= now
+            || !(1..=META_DELEGATION_LIFETIME)
+                .contains(&self.expires_at.saturating_sub(self.issued_at))
+            || [
+                &self.origin_assignment,
+                &self.forwarding_assignment,
+                &self.recipient_assignment,
+            ]
+            .into_iter()
+            .any(|id| !valid_uuid(id))
+            || self.origin_principal().is_none()
+            || self.request_origin.as_ref().is_some_and(|origin| {
+                origin.grants.is_empty() || origin.grants.len() > 12 || origin.services.len() > 4
+            })
+        {
+            return Err(Error::InvalidClaims);
+        }
+        Ok(())
+    }
+}
+
 /// Verify a service access token against the exact resource and authenticated leaf.
 pub fn verify_certificate_bound(
     keys: &[VerificationKey],
@@ -463,6 +567,85 @@ mod tests {
     use crate::SigningKey;
     use aws_lc_rs::{rand::SystemRandom, signature::Ed25519KeyPair};
     use serde_json::json;
+
+    #[test]
+    fn meta_delegation_has_a_distinct_type_and_exact_issuer() {
+        let provider = provider();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let id = Uuid::new_v4().to_string();
+        let delegation = MetaDelegation {
+            issuer: ISSUER.into(),
+            principal: "sa:cv-system/origin".into(),
+            uid: id.clone(),
+            credential_epoch: 2,
+            origin_assignment: id,
+            origin_sender: 1,
+            request_origin: None,
+            forwarding_assignment: Uuid::new_v4().to_string(),
+            recipient_assignment: Uuid::new_v4().to_string(),
+            cluster: [1; 32],
+            command_sha256: [2; 32],
+            issued_at: now,
+            expires_at: now + 30,
+        };
+        let token = delegation.mint(&provider).unwrap();
+        let keys = provider.verification_keys().unwrap();
+        assert_eq!(
+            MetaDelegation::verify(&keys, &token, ISSUER).unwrap(),
+            delegation
+        );
+        assert!(MetaDelegation::verify(&keys, &token, "https://other.example.internal").is_err());
+        assert!(matches!(
+            verify(&keys, &token, &expected()),
+            Err(Error::TokenTypeMismatch)
+        ));
+    }
+
+    #[test]
+    fn meta_delegation_carries_tenant_uid_epoch_and_authorization() {
+        let provider = provider();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let uid = Uuid::new_v4().to_string();
+        let assignment = Uuid::new_v4().to_string();
+        let delegation = MetaDelegation {
+            issuer: ISSUER.into(),
+            principal: "sa:project-a/tenant".into(),
+            uid: uid.clone(),
+            credential_epoch: 7,
+            origin_assignment: assignment.clone(),
+            origin_sender: 2,
+            request_origin: Some(RequestOrigin {
+                groups: vec![],
+                federated_issuer: None,
+                services: vec![],
+                grants: vec![ForwardGrant {
+                    resource: "projects/project-a".into(),
+                    permissions: vec!["compute:vms.create".into()],
+                    direct_role: None,
+                    iam_epoch: serde_json::from_value(serde_json::json!({"Missing": [47]}))
+                        .unwrap(),
+                }],
+            }),
+            forwarding_assignment: assignment,
+            recipient_assignment: Uuid::new_v4().to_string(),
+            cluster: [1; 32],
+            command_sha256: [2; 32],
+            issued_at: now,
+            expires_at: now + 30,
+        };
+        let token = delegation.mint(&provider).unwrap();
+        let claims =
+            MetaDelegation::verify(&provider.verification_keys().unwrap(), &token, ISSUER).unwrap();
+        let principal = claims.origin_principal().unwrap();
+        assert_eq!(principal.stable_identity(), uid);
+        assert_eq!(principal.credential_epoch(), 7);
+        assert_eq!(claims, delegation);
+        let forged = MetaDelegation {
+            principal: "sa:cv-system/tenant".into(),
+            ..delegation
+        };
+        assert!(forged.mint(&provider).is_err());
+    }
 
     const ISSUER: &str = "https://example.internal/";
     const AUDIENCE: &str = "cloudverve";

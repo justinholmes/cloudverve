@@ -79,8 +79,10 @@ Supply `--issuer-id` with the UUID verified against the CA already deployed
 for that credential. Then rerun `provision` with the scoped token.
 
 Include only the relevant public CAs in each regional trust bundle. Put the command CAs in
-`cv-node`'s `command_grants`, outside its ordinary fabric trust bundle. Use only
-meta-peer CAs in `meta.raft.tls.ca`. Store the peer and command leaf keys and
+the node's `service_identity.command_cas`, outside its ordinary fabric trust
+bundle. Use meta-peer CAs in `meta.raft.tls.ca` and the separate MetaStore
+client CAs in `meta.raft.service_client_ca`. Bind the signed peer assignment
+UUIDs in `meta.raft.peer_assignments`. Store the peer and command leaf keys and
 their bootstrap files in private directories owned by their respective service
 users, with mode 0600 for keys and wrapping tokens. Generate each leaf key
 under that service user. For static credentials, use a P-256 CSR and exchange

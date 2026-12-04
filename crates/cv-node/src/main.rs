@@ -1,19 +1,19 @@
-mod agent;
-
-use cv_node::{clients, command, config};
-
-use std::{error::Error, ffi::OsStr, io, path::PathBuf, time::Duration};
+use std::{error::Error, ffi::OsStr, io, path::PathBuf, sync::Arc, time::Duration};
 
 use clap::Parser;
-use cv_fabric::{transport, ClientTls};
+use cv_fabric::{
+    service::{HttpJwks, HttpTokenExchange, IssuerKeys, ServiceCa, ServiceTrust, ServiceVerifier},
+    transport,
+};
+use cv_iam::ComponentKind;
 use cv_node_pki::NodeIdentity;
 use tokio::{net::TcpListener, sync::watch};
 use tonic::transport::Server;
 
-use crate::{
+use cv_node::{
     agent::{sample_inventory, Agent},
-    clients::RegistryClients,
-    command::{CommandAuthority, Commands},
+    clients::{RegistryClients, RegistryIdentity},
+    command::{CommandAuthorizer, Commands},
     config::{Settings, DEFAULT_RENEW_INTERVAL_MS},
 };
 
@@ -60,22 +60,97 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
 async fn run(settings: Settings) -> Result<(), Box<dyn Error>> {
     let roots = cv_tls::load_roots(&settings.trust_roots)?;
-    let (authority, server_roots) = CommandAuthority::load(settings.command_grants, &roots)?;
-    let identity = NodeIdentity::load_or_bootstrap(
+    let mut command_methods = std::collections::BTreeMap::new();
+    let command_cas = settings
+        .service_identity
+        .command_cas
+        .into_iter()
+        .map(|ca| {
+            let mut certificates = cv_tls::load_cert_chain(&ca.ca_pem)?;
+            if certificates.len() != 1 {
+                return Err(std::io::Error::other(
+                    "command CA file must contain exactly one certificate",
+                ));
+            }
+            let certificate = certificates.remove(0);
+            command_methods.insert(
+                cv_fabric::service::certificate_thumbprint(certificate.as_ref()),
+                ca.methods,
+            );
+            Ok(ServiceCa {
+                region: ca.region,
+                component: ComponentKind::Control,
+                certificate,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let trust = Arc::new(ServiceTrust::new(command_cas)?);
+    if trust.roots().roots.iter().any(|ca| {
+        roots
+            .roots
+            .iter()
+            .any(|root| ca.subject_public_key_info == root.subject_public_key_info)
+    }) {
+        return Err("command and registry credentials require distinct CA keys".into());
+    }
+    let assignment = settings.pki.assignment_id.clone();
+    let identity = Arc::new(
+        NodeIdentity::load_or_bootstrap(
+            settings
+                .pki
+                .into_config(settings.node_id.clone(), settings.trust_roots)?,
+        )
+        .await?,
+    );
+    let issuer_ca = cv_tls::load_roots(&settings.service_identity.issuer_ca)?;
+    let issuer = Arc::new(IssuerKeys::new(
+        settings.service_identity.issuer.clone(),
+        Arc::new(HttpJwks::new(
+            &settings.service_identity.issuer,
+            issuer_ca.clone(),
+        )?),
+        Duration::from_secs(30),
+    )?);
+    let exchange = Arc::new(HttpTokenExchange::new(
+        settings.service_identity.token_endpoint.parse()?,
+        issuer_ca,
         settings
-            .pki
-            .into_config(settings.node_id.clone(), settings.trust_roots)?,
-    )
-    .await?;
-    let client_tls = ClientTls::new(roots, identity.client_resolver(), vec![b"h2".to_vec()]);
-    let server_tls = transport::server_tls(identity.server_resolver(), server_roots)?;
+            .service_identity
+            .token_server
+            .ok_or("token issuer binding is required")?,
+    )?);
+    let server_tls = transport::server_tls(identity.server_resolver(), trust.roots().clone())?;
     let listener = TcpListener::bind(settings.listen.expect("validated listener")).await?;
-    let clients =
-        RegistryClients::new(&settings.node_id, &settings.control_endpoints, &client_tls)?;
+    let clients = RegistryClients::new(
+        &settings.node_id,
+        settings.control_endpoints,
+        roots,
+        RegistryIdentity {
+            identity,
+            issuer: issuer.clone(),
+            exchange,
+            client_id: settings.service_identity.client_id,
+        },
+    );
     let (generation, active) = watch::channel(None);
     let (roles, assigned) = watch::channel(settings.roles_hint);
     let (observed_inventory, inventory) = watch::channel(None);
-    let commands = Commands::new(&settings.node_id, authority, clients.clone(), active);
+    let verifier = ServiceVerifier::new(
+        trust,
+        issuer,
+        Arc::new(CommandAuthorizer {
+            registry: clients.clone(),
+            generation: active,
+            methods: command_methods,
+        }),
+    );
+    let commands = Commands::new(
+        &settings.node_id,
+        &settings.region,
+        &assignment,
+        verifier,
+        assigned.clone(),
+    );
     let agent = Agent {
         clients,
         address: settings.fabric_address,
@@ -105,6 +180,3 @@ async fn run(settings: Settings) -> Result<(), Box<dyn Error>> {
         result = sample_inventory(settings.inventory.into(), poll_interval, assigned, observed_inventory, underlay) => Ok(result?),
     }
 }
-
-#[cfg(test)]
-mod tests;

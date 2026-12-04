@@ -6,8 +6,11 @@ use std::{
 };
 
 use cv_control::listener::TlsFiles;
-use cv_fabric::{transport, ClientTls, CredentialKind};
-use cv_iam::ServiceResource;
+use cv_fabric::{
+    service::{ServiceCredential, ServiceTokenManager},
+    transport, CredentialKind, ServerBinding,
+};
+use cv_iam::{ComponentKind, InstanceSpec, ServiceResource};
 use cv_meta::{MetaConfig, TlsPaths};
 use cv_node_inventory::{Component, ComponentStatus, Cpu, Inventory, Memory};
 use cv_registry::{
@@ -17,13 +20,12 @@ use cv_registry::{
     },
     IssuerRetirement, NodeAssignment, RegistryError, Role,
 };
-use hyper_util::rt::TokioIo;
 use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
-use rustls::{pki_types::ServerName, RootCertStore};
+use rustls::{client::ResolvesClientCert, pki_types::ServerName, RootCertStore};
 use tokio::sync::mpsc;
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_rustls::TlsAcceptor;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::transport::{Endpoint, Server};
+use tonic::transport::Server;
 
 use super::*;
 
@@ -73,15 +75,15 @@ fn deployment(assignments: &[NodeAssignment; 3]) -> Value {
     json!({ "region": REGION, "nodes": nodes })
 }
 
-struct Ca {
+pub(super) struct Ca {
     issuer: Issuer<'static, KeyPair>,
-    pem: PathBuf,
+    pub(super) pem: PathBuf,
     roots: RootCertStore,
     fingerprint: String,
 }
 
 impl Ca {
-    fn new(directory: &Path, name: &str) -> Self {
+    pub(super) fn new(directory: &Path, name: &str) -> Self {
         let mut params = CertificateParams::default();
         params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         params.distinguished_name.push(DnType::CommonName, name);
@@ -98,7 +100,7 @@ impl Ca {
         }
     }
 
-    fn leaf(
+    pub(super) fn leaf(
         &self,
         directory: &Path,
         label: &str,
@@ -220,10 +222,12 @@ fn production_configuration_requires_service_identity() {
         "meta": { "mode": "raft", "raft": {
             "node_id": 1, "listen": "127.0.0.1:7443", "data_dir": "/var/lib/cloudverve/meta",
             "initial_members": {"1": CONTROL}, "cluster_token": "startup-test",
-            "peer_identities": [CONTROL], "tls": {"ca": "ca.pem", "cert": "cert.pem", "key": "key.pem"}
+            "peer_identities": [CONTROL],
+        "tls": {"ca": "ca.pem", "cert": "cert.pem", "key": "key.pem"}
         }},
         "token_ttl_secs": 900
-    })).unwrap();
+    }))
+    .unwrap();
     assert!(
         matches!(Config::try_from(settings), Err(config::ConfigError::Invalid(message))
         if message.contains("service_identity is required"))
@@ -264,19 +268,28 @@ async fn first_control_bootstraps_three_node_lifecycle() {
         "control",
         instance,
     );
-    let settings = service_settings(&registry, &command, control, instance);
+    let mut settings = service_settings(&registry, &command, control, instance);
+    settings
+        .issuing_cas
+        .push(cv_control::service_tokens::IssuingCaFile {
+            region: REGION.into(),
+            component: ComponentKind::NodeAgent,
+            cert: fabric.pem.clone(),
+        });
     let bootstrap = serde_json::from_value::<bootstrap::Settings>(deployment(&assignments))
         .unwrap()
         .validate(None, Some((REGION, CONTROL)), Some(&settings))
         .unwrap();
-    let issuer = ServiceTokens::new(
-        settings,
-        ISSUER.into(),
-        fixture.key.clone(),
-        fixture.store.clone(),
-        [(REGION.into(), fixture.store.clone())].into(),
-    )
-    .unwrap();
+    let issuer = Arc::new(
+        ServiceTokens::new(
+            settings,
+            ISSUER.into(),
+            fixture.key.clone(),
+            fixture.store.clone(),
+            [(REGION.into(), fixture.store.clone())].into(),
+        )
+        .unwrap(),
+    );
     let exchange = || {
         issuer.issue_in_process(
             cv_tls::client_config(
@@ -348,9 +361,19 @@ async fn first_control_bootstraps_three_node_lifecycle() {
     )
     .unwrap();
     let (connections, incoming) = mpsc::channel::<io::Result<_>>(2);
-    let rpc = RegistryService::new(CONTROL.into(), repo.clone())
-        .unwrap()
-        .into_rpc();
+    let (id, secret) = fixture.bootstrap().await;
+    let admin = fixture.repo.verify_access_key(&id, &secret).await.unwrap();
+    let keys = issuer.issuer_keys().unwrap();
+    let trust = issuer.trust();
+    let rpc = RegistryService::new(
+        CONTROL.into(),
+        repo.clone(),
+        IamRepo::from_shared(fixture.store.clone()),
+        trust.clone(),
+        keys.clone(),
+    )
+    .unwrap()
+    .into_rpc();
     let server = tokio::spawn(
         Server::builder()
             .add_service(rpc)
@@ -367,31 +390,96 @@ async fn first_control_bootstraps_three_node_lifecycle() {
             "node-agent",
             Uuid::new_v4(),
         );
-        let client_tls = ClientTls::new(
-            fabric.roots.clone(),
-            cv_tls::load_cert_resolver(&files.cert, &files.key).unwrap(),
-            vec![b"h2".to_vec()],
+        let key = cv_tls::load_cert_resolver(&files.cert, &files.key)
+            .unwrap()
+            .resolve(&[], &[])
+            .unwrap();
+        let identity = trust.identify(&key.cert[0], CredentialKind::Node).unwrap();
+        let account = fixture
+            .repo
+            .create_service_account("cv-system", name)
+            .await
+            .unwrap();
+        let account_name = format!("cv-system/{name}");
+        fixture
+            .repo
+            .register_system_instance(
+                &admin,
+                InstanceSpec {
+                    client_id: name.into(),
+                    tls_client_auth_san_dns: name.into(),
+                    identity,
+                    resources: [ServiceResource::Registry].into(),
+                    meta_grants: vec![],
+                },
+                &account_name,
+                &account.uid,
+            )
+            .await
+            .unwrap();
+        let mut policy = fixture
+            .repo
+            .get_iam_policy("projects/cv-system")
+            .await
+            .unwrap();
+        let member = format!("sa:{account_name}#{}", account.uid)
+            .parse()
+            .unwrap();
+        if let Some(binding) = policy
+            .bindings
+            .iter_mut()
+            .find(|binding| binding.role == "system.node-agent")
+        {
+            binding.members.push(member);
+        } else {
+            policy.bindings.push(Binding {
+                role: "system.node-agent".into(),
+                members: vec![member],
+                import_pair: None,
+            });
+        }
+        fixture
+            .repo
+            .set_iam_policy("projects/cv-system", policy)
+            .await
+            .unwrap();
+        let manager = Arc::new(
+            ServiceTokenManager::new(
+                keys.clone(),
+                Arc::new(issuer.clone().in_process_exchange(fabric.roots.clone())),
+                name.into(),
+                Arc::new(ServiceCredential::new((*key).clone()).unwrap()),
+            )
+            .unwrap(),
         );
-        let connector = TlsConnector::from(client_tls.for_node(CONTROL).unwrap());
         let acceptor = TlsAcceptor::from(tls.clone());
         let connections = connections.clone();
-        let channel = Endpoint::from_static("http://control-one")
-            .connect_with_connector(tower::service_fn(move |_| {
-                let (connector, acceptor, connections) =
-                    (connector.clone(), acceptor.clone(), connections.clone());
-                async move {
-                    let (client, server) = tokio::io::duplex(32 * 1024);
-                    let (client, server) = tokio::try_join!(
-                        connector.connect(ServerName::try_from(CONTROL).unwrap(), client),
-                        acceptor.accept(server),
-                    )?;
-                    connections
-                        .send(Ok(server))
-                        .await
-                        .map_err(io::Error::other)?;
-                    Ok::<_, io::Error>(TokioIo::new(client))
-                }
-            }))
+        let channel = manager
+            .bind_with_connector(
+                ServiceResource::Registry,
+                transport::FabricEndpoint {
+                    address: "control-one:8444".into(),
+                    node_id: CONTROL.into(),
+                },
+                fabric.roots.clone(),
+                CredentialKind::Node,
+                ServerBinding {
+                    component: "registry".into(),
+                    assignment_id: control.assignment_id().to_string(),
+                },
+                move || {
+                    let (acceptor, connections) = (acceptor.clone(), connections.clone());
+                    async move {
+                        let (client, server) = tokio::io::duplex(64 * 1024);
+                        tokio::spawn(async move {
+                            if let Ok(server) = acceptor.accept(server).await {
+                                let _ = connections.send(Ok(server)).await;
+                            }
+                        });
+                        Ok(client)
+                    }
+                },
+            )
             .await
             .unwrap();
         let mut client = RegistryClient::new(channel);
@@ -433,7 +521,6 @@ async fn first_control_bootstraps_three_node_lifecycle() {
     };
     assert_eq!(placements().await, [COMPUTE_A, COMPUTE_B]);
 
-    fixture.bootstrap().await;
     let operator = "user:operator@example.internal";
     let mut policy = fixture.repo.get_iam_policy("org").await.unwrap();
     policy.bindings.push(Binding {
@@ -530,6 +617,7 @@ async fn first_control_raft_genesis_seeds_once() {
         "cluster_token": "first-control-test",
         "peers": {"1": {"addr": addr, "node_id": CONTROL}},
         "peer_identities": [CONTROL],
+        "peer_assignments": { CONTROL: assignments[0].assignment_id().to_string() },
         "tls": TlsPaths { ca: ca.pem, cert: files.cert, key: files.key }
     }))
     .unwrap();

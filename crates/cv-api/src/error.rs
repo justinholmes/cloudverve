@@ -130,7 +130,10 @@ impl From<MetaError> for ApiError {
             MetaError::NotLeader { .. }
             | MetaError::Unavailable(_)
             | MetaError::Compacted { .. }
-            | MetaError::LeaseNotFound(_) => Self::Unavailable("Metadata store unavailable".into()),
+            | MetaError::LeaseNotFound(_)
+            | MetaError::ReRegistrationRequired => {
+                Self::Unavailable("Metadata store unavailable".into())
+            }
             MetaError::TooLarge => Self::ResourceExhausted("Metadata size limit exceeded".into()),
             MetaError::InvalidArgument(_) | MetaError::Storage(_) => {
                 Self::Internal("Metadata store failure".into())

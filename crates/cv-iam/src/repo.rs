@@ -28,8 +28,9 @@ pub use resources::{
     disk_record_key, BucketNamespace, BucketOwnership, UploadAction, UploadRecord,
 };
 pub use system::{
-    system_bootstrap_applied, ComponentKind, InstanceIdentity, InstanceRegistration, InstanceSpec,
-    ServiceResource, SystemBootstrap, SystemControlSeed, TrustIdentity,
+    system_bootstrap_applied, system_seed_applied, ComponentKind, InstanceIdentity,
+    InstanceRegistration, InstanceSpec, MetaAction, MetaGrant, ServiceResource, SystemBootstrap,
+    SystemControlSeed, TrustIdentity,
 };
 #[cfg(test)]
 mod tests;
@@ -154,14 +155,24 @@ impl IamMutation<Policy> {
     }
 }
 
+/// Service authentication for authorization calls from a colocated component.
+#[async_trait::async_trait]
+pub trait IamAuthorization: Send + Sync {
+    async fn authorize(&self, resource: &str, actions: &[&str]) -> Result<Vec<Compare>>;
+}
+
 /// Repository for projects, policies, service accounts, and access keys.
 pub struct IamRepo<S: MetaStore + ?Sized> {
     store: Arc<S>,
+    service: Option<Arc<dyn IamAuthorization>>,
 }
 
 impl<S: MetaStore + ?Sized> Clone for IamRepo<S> {
     fn clone(&self) -> Self {
-        Self::from_shared(self.store.clone())
+        Self {
+            store: self.store.clone(),
+            service: self.service.clone(),
+        }
     }
 }
 
@@ -173,7 +184,26 @@ impl<S: MetaStore> IamRepo<S> {
 
 impl<S: MetaStore + ?Sized> IamRepo<S> {
     pub fn from_shared(store: Arc<S>) -> Self {
-        Self { store }
+        Self {
+            store,
+            service: None,
+        }
+    }
+
+    pub fn with_service(mut self, service: Arc<dyn IamAuthorization>) -> Self {
+        self.service = Some(service);
+        self
+    }
+
+    async fn authorize_service(
+        &self,
+        resource: ResourceName<'_>,
+        actions: &[&str],
+    ) -> Result<Vec<Compare>> {
+        match &self.service {
+            Some(service) => service.authorize(resource.as_str(), actions).await,
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Validate the current IAM identity behind trusted authentication claims.

@@ -25,7 +25,10 @@ message ReadIndexRequest {}
 message ProbeRequest {}
 
 message ProbeResponse {
-  uint64 node_id = 1;
+  string node_id = 1;
+  uint64 raft_id = 2;
+  string credential_kind = 3;
+  string assignment_id = 4;
 }
 
 // The sender first sends a header and waits for the receiver's offset.

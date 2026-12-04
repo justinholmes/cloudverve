@@ -1,5 +1,7 @@
 //! Certificate-bound service authentication and authorization for internal RPCs.
 
+pub use cv_token::certificate_thumbprint;
+
 mod client;
 mod client_connection;
 mod issuer;
@@ -7,15 +9,16 @@ mod trust;
 mod verify;
 
 pub use client::{
-    HttpTokenExchange, ServiceChannel, ServiceCredential, ServiceTokenManager, TokenExchange,
+    HttpTokenExchange, RotatingServiceTokens, ServiceChannel, ServiceCredential,
+    ServiceTokenManager, TokenExchange,
 };
-pub use issuer::{HttpJwks, IssuerKeys, JwksSource};
+pub use issuer::{HttpJwks, IssuerKeys, JwksSource, PublishedKeys};
 pub use trust::{ServiceCa, ServiceTrust};
 pub use verify::{
     AssignmentAuthorizer, AuthorizationDecision, AuthorizedService, CommandQuery,
-    IamServiceAuthorizer, NodeTarget, RegistryCommandAuthorizer, RegistryCommandDecision,
-    RpcTarget, ServiceAuth, ServiceAuthLayer, ServiceAuthorizer, ServiceCaller, ServiceGrant,
-    ServiceMethod, ServiceVerifier,
+    IamServiceAuthorizer, InProcessClient, NodeTarget, RegistryCommandAuthorizer,
+    RegistryCommandDecision, RpcTarget, ServiceAuth, ServiceAuthLayer, ServiceAuthorizer,
+    ServiceCaller, ServiceGrant, ServiceMethod, ServiceVerifier, VerifiedMetaDelegation,
 };
 
 /// Service routes return generic errors regardless of the failed check.

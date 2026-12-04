@@ -18,7 +18,7 @@ use axum::{
     extract::{Path, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -41,6 +41,13 @@ use support::*;
 async fn transit_tcp_request_uses_selected_backing_and_fences_disabled_versions() {
     let calls = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
     let router = Router::new()
+        .route(
+            "/v1/sys/health",
+            get(|headers: HeaderMap| async move {
+                assert!(!headers.contains_key("x-vault-token"));
+                StatusCode::OK
+            }),
+        )
         .route("/v1/transit/keys/{name}", post(mock_generate))
         .route("/v1/transit/{action}/{name}", post(mock_crypto))
         .with_state(calls.clone());
@@ -51,6 +58,7 @@ async fn transit_tcp_request_uses_selected_backing_and_fences_disabled_versions(
         test_support::loopback_client(addr.parse().unwrap(), "crypto-session".into()).unwrap();
     let lifecycle =
         test_support::loopback_client(addr.parse().unwrap(), "lifecycle-session".into()).unwrap();
+    test_support::wait_for_dev_server(&lifecycle).await.unwrap();
     let fixture = Fixture::new(
         Arc::new(BaoTransit::new(crypto, lifecycle, "transit".into()).unwrap()),
         ManualClock::new(),
@@ -237,9 +245,15 @@ async fn openbao_with_clock(clock: ManualClock) -> (Fixture, BaoClient, String) 
         .parse()
         .unwrap();
     let token = std::env::var("BAO_TOKEN").expect("set BAO_TOKEN for the disposable server");
-    let client = test_support::loopback_client(addr, token.into()).unwrap();
+    let client = test_support::loopback_client(addr, token.into())
+        .expect("BAO_ADDR must be an HTTP loopback URL for the disposable server");
+    test_support::wait_for_dev_server(&client)
+        .await
+        .expect("the disposable OpenBao server at BAO_ADDR must be reachable and unsealed");
     let mount = format!("cv-kms-test-{}", Uuid::new_v4());
-    test_support::enable_transit(&client, &mount).await.unwrap();
+    test_support::enable_transit(&client, &mount)
+        .await
+        .expect("enable Transit on the disposable OpenBao server");
     let fixture = Fixture::new(
         Arc::new(BaoTransit::new(client.clone(), client.clone(), mount.clone()).unwrap()),
         clock,

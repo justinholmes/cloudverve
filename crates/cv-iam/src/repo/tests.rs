@@ -1923,6 +1923,7 @@ async fn tenants_cannot_bind_or_impersonate_system_principals() {
         assignment_id: system.uid.clone(),
     };
     let spec = crate::InstanceSpec {
+        meta_grants: vec![],
         client_id: "control-one".into(),
         tls_client_auth_san_dns: "control-one".into(),
         identity,
@@ -2037,6 +2038,7 @@ fn system_seed() -> (crate::SystemBootstrap, crate::SystemControlSeed) {
     let seed = SystemControlSeed {
         account: "controller".into(),
         instance: InstanceSpec {
+            meta_grants: vec![],
             client_id: "control-one".into(),
             tls_client_auth_san_dns: "control-one".into(),
             identity: InstanceIdentity {

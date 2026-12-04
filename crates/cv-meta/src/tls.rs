@@ -17,7 +17,15 @@ pub struct TlsPaths {
     pub key: PathBuf,
 }
 
+#[cfg(test)]
 pub(crate) fn configs(paths: &TlsPaths) -> io::Result<(Arc<ServerConfig>, ClientTls)> {
+    configs_with_clients(paths, None)
+}
+
+pub(crate) fn configs_with_clients(
+    paths: &TlsPaths,
+    client_ca: Option<&std::path::Path>,
+) -> io::Result<(Arc<ServerConfig>, ClientTls)> {
     let roots = load_roots(&paths.ca)?;
     let leaf = load_cert_chain(&paths.cert)?;
     if PeerIdentity::from_leaf(&leaf[0]).is_none_or(|peer| peer.kind() != CredentialKind::MetaPeer)
@@ -28,8 +36,24 @@ pub(crate) fn configs(paths: &TlsPaths) -> io::Result<(Arc<ServerConfig>, Client
         ));
     }
     let resolver = load_cert_resolver(&paths.cert, &paths.key)?;
-    let mut server = server_config(resolver.clone(), ClientAuth::Required(roots.clone()))
-        .map_err(io::Error::other)?;
+    let mut inbound = roots.clone();
+    if let Some(ca) = client_ca {
+        let clients = load_roots(ca)?;
+        if clients.roots.iter().any(|client| {
+            roots
+                .roots
+                .iter()
+                .any(|peer| client.subject_public_key_info == peer.subject_public_key_info)
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "MetaStore client and peer CAs must be distinct",
+            ));
+        }
+        inbound.extend(clients.roots);
+    }
+    let mut server =
+        server_config(resolver.clone(), ClientAuth::Required(inbound)).map_err(io::Error::other)?;
     let client = ClientTls::new(roots, resolver, vec![b"h2".to_vec()]);
     Arc::make_mut(&mut server).alpn_protocols = vec![b"h2".to_vec()];
     Ok((server, client))

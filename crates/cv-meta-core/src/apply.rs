@@ -106,6 +106,14 @@ fn matches(
         }
         Compare::Value(key, value) => storage.get(&key)?.is_some_and(|entry| entry.value == value),
         Compare::BeforeDeadline(deadline) => as_of_ms < deadline,
+        Compare::All(compares) => {
+            for compare in compares {
+                if !matches(storage, compare, as_of_ms)? {
+                    return Ok(false);
+                }
+            }
+            true
+        }
     })
 }
 
@@ -307,6 +315,17 @@ pub fn validate_value(value: &[u8]) -> Result<(), MetaError> {
 pub fn validate_compare(compare: &Compare) -> Result<(), MetaError> {
     match compare {
         Compare::BeforeDeadline(_) => Ok(()),
+        Compare::All(compares) => {
+            for compare in compares {
+                if matches!(compare, Compare::All(_) | Compare::BeforeDeadline(_)) {
+                    return Err(MetaError::InvalidArgument(
+                        "invalid conjunctive comparison".into(),
+                    ));
+                }
+                validate_compare(compare)?;
+            }
+            Ok(())
+        }
         Compare::Exists(key) | Compare::Missing(key) | Compare::ModRevision(key, _) => {
             validate_key(key)
         }

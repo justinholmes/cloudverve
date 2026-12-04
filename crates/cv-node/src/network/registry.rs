@@ -1,36 +1,27 @@
-use std::{
-    any::Any,
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{any::Any, sync::Arc};
 
 use cv_fabric::{
     service::{
         AuthorizationDecision, AuthorizedService, CommandQuery, RegistryCommandDecision, RpcTarget,
-        ServiceAuthError, ServiceAuthorizer, ServiceCaller, ServiceChannel, ServiceMethod,
-        ServiceTokenManager,
+        ServiceAuthError, ServiceAuthorizer, ServiceCaller, ServiceMethod, ServiceTokenManager,
     },
-    transport::{self, FabricEndpoint, MAX_MESSAGE_BYTES, RPC_TIMEOUT},
+    transport::{FabricEndpoint, MAX_MESSAGE_BYTES},
     CredentialKind,
 };
 use cv_iam::ServiceResource;
-use cv_registry::service::{
-    command_fence_digest,
-    rpc::{registry_client::RegistryClient, CommandAuthorization},
-};
+use cv_registry::service::{command_fence_digest, rpc::registry_client::RegistryClient};
 use rustls::RootCertStore;
-use tokio::{sync::watch, time::Instant};
-use tonic::{Code, Status};
+use tokio::sync::watch;
+use tonic::Status;
 
 use super::CommitAuthority;
+use crate::clients::{OpenClient, RegistryClients};
 
 /// Supplies the verifier's exact registry decision and rechecks its fences at
 /// the host writer. The node agent's TLS credential and registry token travel
 /// on the same M4 service channel.
 pub struct RegistryCommandClient {
-    client: RegistryClient<ServiceChannel>,
-    node: String,
-    endpoint: String,
+    registry: RegistryClients,
     generation: watch::Receiver<Option<u64>>,
 }
 
@@ -39,6 +30,7 @@ impl RegistryCommandClient {
         tokens: &Arc<ServiceTokenManager>,
         endpoint: FabricEndpoint,
         roots: RootCertStore,
+        registry_assignment_id: String,
         node: String,
         generation: watch::Receiver<Option<u64>>,
     ) -> Result<Self, ServiceAuthError> {
@@ -48,14 +40,18 @@ impl RegistryCommandClient {
                 endpoint.clone(),
                 roots,
                 CredentialKind::Node,
+                cv_fabric::ServerBinding {
+                    component: "registry".into(),
+                    assignment_id: registry_assignment_id,
+                },
             )
             .await?;
+        let client = RegistryClient::new(channel)
+            .max_encoding_message_size(MAX_MESSAGE_BYTES)
+            .max_decoding_message_size(MAX_MESSAGE_BYTES);
+        let open: OpenClient = Arc::new(move || Box::pin(std::future::ready(Ok(client.clone()))));
         Ok(Self {
-            client: RegistryClient::new(channel)
-                .max_encoding_message_size(MAX_MESSAGE_BYTES)
-                .max_decoding_message_size(MAX_MESSAGE_BYTES),
-            node,
-            endpoint: endpoint.node_id,
+            registry: RegistryClients::from_openers(&node, vec![(endpoint.node_id, open)]),
             generation,
         })
     }
@@ -66,56 +62,17 @@ impl RegistryCommandClient {
         generation: u64,
         expected_fences: Vec<u8>,
     ) -> Result<RegistryCommandDecision, ServiceAuthError> {
-        if query.target_node != self.node || *self.generation.borrow() != Some(generation) {
+        if *self.generation.borrow() != Some(generation) {
             return Err(ServiceAuthError::Denied);
         }
-        let check = CommandAuthorization {
-            caller_assignment_id: query.caller_assignment.clone(),
-            caller_principal: query.principal.clone(),
-            caller_uid: query.uid.clone(),
-            credential_epoch: query.credential_epoch,
-            method: query.method.into(),
-            target_region: query.target_region.clone(),
-            target_node: query.target_node.clone(),
-            target_assignment_id: query.target_assignment.clone(),
-            target_generation: generation,
-            expected_fences,
-        };
-        let started = Instant::now();
-        let request = transport::request(check.clone(), &self.node, &self.endpoint, RPC_TIMEOUT);
-        let reply = self
-            .client
-            .clone()
-            .authorize_command(request)
-            .await
-            .map_err(|error| match error.code() {
-                Code::PermissionDenied | Code::Unauthenticated => ServiceAuthError::Denied,
-                _ => ServiceAuthError::Unavailable,
-            })?
-            .into_inner();
-        if !reply.allowed
-            || reply.query.as_ref() != Some(&check)
-            || *self.generation.borrow() != Some(generation)
-        {
+        let decision = self
+            .registry
+            .command_decision(query, generation, expected_fences)
+            .await?;
+        if *self.generation.borrow() != Some(generation) {
             return Err(ServiceAuthError::Denied);
         }
-        let expires = UNIX_EPOCH
-            .checked_add(Duration::from_millis(reply.valid_until_unix_ms))
-            .ok_or(ServiceAuthError::Unavailable)?;
-        let remaining = expires
-            .duration_since(SystemTime::now())
-            .map_err(|_| ServiceAuthError::Unavailable)?;
-        let valid_until = (Instant::now() + remaining.min(Duration::from_secs(30)))
-            .min(started + Duration::from_secs(30));
-        let compares = serde_json::from_slice(&reply.comparisons_json)
-            .map_err(|_| ServiceAuthError::Unavailable)?;
-        Ok(RegistryCommandDecision {
-            query: query.clone(),
-            allowed: true,
-            valid_until,
-            revision: reply.decision_revision,
-            compares,
-        })
+        Ok(decision)
     }
 }
 
@@ -147,12 +104,33 @@ impl CommitAuthority for RegistryCommandClient {
         generation: u64,
         evidence: &AuthorizedService,
     ) -> Result<(), Status> {
+        if *self.generation.borrow() != Some(generation) {
+            return Err(ServiceAuthError::Denied.into());
+        }
+        self.registry.check(query, generation, evidence).await?;
+        if *self.generation.borrow() != Some(generation) {
+            return Err(ServiceAuthError::Denied.into());
+        }
+        Ok(())
+    }
+}
+
+#[tonic::async_trait]
+impl CommitAuthority for RegistryClients {
+    async fn check(
+        &self,
+        query: &CommandQuery,
+        generation: u64,
+        evidence: &AuthorizedService,
+    ) -> Result<(), Status> {
         if evidence.command_revision().is_none() || evidence.compares().is_empty() {
             return Err(ServiceAuthError::Denied.into());
         }
         let digest =
             command_fence_digest(evidence.compares()).map_err(|_| ServiceAuthError::Unavailable)?;
-        let decision = self.decide(query, generation, digest.to_vec()).await?;
+        let decision = self
+            .command_decision(query, generation, digest.to_vec())
+            .await?;
         if command_fence_digest(&decision.compares).map_err(|_| ServiceAuthError::Unavailable)?
             != digest
         {

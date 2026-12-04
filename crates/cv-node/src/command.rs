@@ -1,4 +1,9 @@
-use std::{error::Error, pin::Pin, sync::Arc};
+use std::{
+    any::Any,
+    collections::{BTreeMap, BTreeSet},
+    pin::Pin,
+    sync::Arc,
+};
 
 use cv_fabric::{
     network as pb,
@@ -7,16 +12,16 @@ use cv_fabric::{
         node_server::{Node, NodeServer},
         DescribeReply, DescribeRequest, PingReply, PingRequest,
     },
+    service::{
+        AuthorizationDecision, NodeTarget, RpcTarget, ServiceAuthError, ServiceAuthorizer,
+        ServiceCaller, ServiceMethod, ServiceVerifier,
+    },
     transport::{BoundPeer, MAX_MESSAGE_BYTES},
     CredentialKind,
 };
-use cv_registry::service::rpc::{CommandCheck, CommandTarget};
+use cv_node_inventory::Role;
+use cv_registry::service::{command_method, wire_roles};
 use futures::{stream::try_unfold, Stream};
-use rustls::{
-    pki_types::UnixTime,
-    server::{danger::ClientCertVerifier, WebPkiClientVerifier},
-    RootCertStore,
-};
 use tokio::{
     sync::watch,
     time::{timeout_at, Instant},
@@ -25,108 +30,100 @@ use tonic::{Request, Response, Status, Streaming};
 
 use crate::{
     clients::RegistryClients,
-    config::{CommandGrant, CommandMethod},
     network::{Mutation, NetworkCommands},
 };
 
-struct Grant {
-    node_id: String,
-    verifier: Arc<dyn ClientCertVerifier>,
-    methods: Vec<CommandMethod>,
+pub struct CommandAuthorizer {
+    pub registry: RegistryClients,
+    pub generation: watch::Receiver<Option<u64>>,
+    pub methods: BTreeMap<String, BTreeSet<String>>,
 }
 
-pub struct CommandAuthority(Vec<Grant>);
-
-impl CommandAuthority {
-    pub fn load(
-        grants: Vec<CommandGrant>,
-        ordinary_roots: &RootCertStore,
-    ) -> Result<(Self, RootCertStore), Box<dyn Error>> {
-        let mut authorities = Vec::new();
-        let mut tls_roots = ordinary_roots.clone();
-        for grant in grants {
-            let roots = cv_tls::load_roots(&grant.ca_pem)?;
-            if roots.roots.iter().any(|root| {
-                ordinary_roots.roots.iter().any(|ordinary| {
-                    root.subject_public_key_info == ordinary.subject_public_key_info
-                })
-            }) {
-                return Err("command grants require a separate issuing CA".into());
-            }
-            tls_roots.extend(roots.roots.clone());
-            let verifier = WebPkiClientVerifier::builder_with_provider(
-                Arc::new(roots),
-                Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
-            )
-            .build()?;
-            authorities.push(Grant {
-                node_id: grant.node_id,
-                verifier,
-                methods: grant.methods,
-            });
+#[tonic::async_trait]
+impl ServiceAuthorizer for CommandAuthorizer {
+    async fn authorize(
+        &self,
+        caller: &ServiceCaller,
+        method: ServiceMethod,
+        target: RpcTarget<'_>,
+        _: &(dyn Any + Sync),
+    ) -> Result<AuthorizationDecision, ServiceAuthError> {
+        if !self
+            .methods
+            .get(&caller.instance().trust.issuer_sha256)
+            .is_some_and(|methods| methods.contains(method.rpc))
+        {
+            return Err(ServiceAuthError::Denied);
         }
-        Ok((Self(authorities), tls_roots))
-    }
-
-    fn permits(&self, peer: &BoundPeer, method: CommandMethod) -> bool {
-        let [leaf, intermediates @ ..] = peer.chain() else {
-            return false;
-        };
-        self.0.iter().any(|grant| {
-            grant.node_id == peer.node_id()
-                && grant.methods.contains(&method)
-                && grant
-                    .verifier
-                    .verify_client_cert(leaf, intermediates, UnixTime::now())
-                    .is_ok()
-        })
+        let query = cv_fabric::service::CommandQuery::for_call(caller, method, target)?
+            .ok_or(ServiceAuthError::Denied)?;
+        let generation = (*self.generation.borrow()).ok_or(ServiceAuthError::Denied)?;
+        let decision = self.registry.authorize_command(&query, generation).await?;
+        if *self.generation.borrow() != Some(generation) {
+            return Err(ServiceAuthError::Denied);
+        }
+        Ok(
+            AuthorizationDecision::allow_until(decision.valid_until, vec![])?
+                .with_registry_command(decision),
+        )
     }
 }
 
 #[derive(Clone)]
 pub struct Commands {
     node_id: Arc<str>,
+    region: Arc<str>,
+    assignment: Arc<str>,
     started: Instant,
-    authority: Arc<CommandAuthority>,
-    registry: RegistryClients,
+    verifier: ServiceVerifier,
+    roles: watch::Receiver<Vec<Role>>,
+    network: Option<Arc<ComputeCommands>>,
+}
+
+struct ComputeCommands {
+    writer: NetworkCommands,
     generation: watch::Receiver<Option<u64>>,
-    network: Option<Arc<NetworkCommands>>,
 }
 
 impl Commands {
     pub fn new(
         node_id: &str,
-        authority: CommandAuthority,
-        registry: RegistryClients,
-        generation: watch::Receiver<Option<u64>>,
+        region: &str,
+        assignment: &str,
+        verifier: ServiceVerifier,
+        roles: watch::Receiver<Vec<Role>>,
     ) -> Self {
         Self {
             node_id: node_id.into(),
+            region: region.into(),
+            assignment: assignment.into(),
             started: Instant::now(),
-            authority: Arc::new(authority),
-            registry,
-            generation,
+            verifier,
+            roles,
             network: None,
         }
     }
 
-    pub fn with_network(mut self, commands: NetworkCommands) -> Self {
-        self.network = Some(Arc::new(commands));
+    pub fn with_network(
+        mut self,
+        writer: NetworkCommands,
+        generation: watch::Receiver<Option<u64>>,
+    ) -> Self {
+        self.network = Some(Arc::new(ComputeCommands { writer, generation }));
         self
     }
 
     pub fn network_path_health(&self) -> Option<cv_net::overlay::PathHealth> {
-        self.network.as_ref()?.path_health()
+        self.network.as_ref()?.writer.path_health()
     }
 
     async fn authorize_compute<T>(
         &self,
         request: &Request<T>,
-        method: CommandMethod,
-    ) -> Result<(BoundPeer, &NetworkCommands), Status> {
+    ) -> Result<(BoundPeer, &ComputeCommands), Status> {
         let peer = BoundPeer::from_request(request, &self.node_id)?;
-        let target = self.authorize(&peer, method).await?;
-        if !target.roles.iter().any(|role| role == "compute") {
+        peer.require_kind(CredentialKind::Command)?;
+        if !self.roles.borrow().contains(&Role::Compute) {
             return Err(Status::permission_denied(
                 "command requires the compute role",
             ));
@@ -141,11 +138,17 @@ impl Commands {
     async fn mutate_network<T: Mutation>(
         &self,
         request: Request<T>,
-        method: CommandMethod,
     ) -> Result<Response<T::Reply>, Status> {
-        let (peer, commands) = self.authorize_compute(&request, method).await?;
+        let (peer, commands) = self.authorize_compute(&request).await?;
         commands
-            .mutate(request, &peer, &self.node_id, &self.generation)
+            .writer
+            .mutate(
+                request,
+                &peer,
+                &self.node_id,
+                &commands.generation,
+                &self.verifier,
+            )
             .await
     }
 
@@ -161,37 +164,30 @@ impl Commands {
             .max_encoding_message_size(MAX_MESSAGE_BYTES)
     }
 
-    async fn authorize(
+    async fn authorize<T: Any + Sync>(
         &self,
+        request: &Request<T>,
         peer: &BoundPeer,
-        method: CommandMethod,
-    ) -> Result<CommandTarget, Status> {
-        let denied = || Status::permission_denied("command authorization could not be established");
+        method: &'static str,
+    ) -> Result<(), Status> {
         peer.ensure_current()?;
         peer.require_kind(CredentialKind::Command)?;
-        if !self.authority.permits(peer, method) {
-            return Err(denied());
-        }
-        let generation = (*self.generation.borrow()).ok_or_else(denied)?;
-        let check = CommandCheck {
-            caller_node_id: peer.node_id().into(),
-            target_generation: generation,
-            caller_assignment_id: peer.assignment_id()?,
-        };
-        let target = timeout_at(
+        let target = RpcTarget::system(Some(NodeTarget {
+            region: &self.region,
+            node_id: &self.node_id,
+            assignment_id: &self.assignment,
+        }));
+        timeout_at(
             peer.deadline(),
-            self.registry.call(check, |mut client, request| async move {
-                client.check_command(request).await
-            }),
+            self.verifier.authorize(
+                request,
+                command_method(method).expect("agent method"),
+                target,
+            ),
         )
         .await
-        .map_err(|_| denied())?
-        .map_err(|_| denied())?;
-        if *self.generation.borrow() != Some(generation) {
-            return Err(denied());
-        }
-        peer.ensure_current()?;
-        Ok(target)
+        .map_err(|_| ServiceAuthError::Unavailable)??;
+        peer.ensure_current()
     }
 }
 
@@ -199,7 +195,7 @@ impl Commands {
 impl Node for Commands {
     async fn ping(&self, request: Request<PingRequest>) -> Result<Response<PingReply>, Status> {
         let peer = BoundPeer::from_request(&request, &self.node_id)?;
-        self.authorize(&peer, CommandMethod::Ping).await?;
+        self.authorize(&request, &peer, "Ping").await?;
         Ok(Response::new(PingReply {}))
     }
 
@@ -208,11 +204,11 @@ impl Node for Commands {
         request: Request<DescribeRequest>,
     ) -> Result<Response<DescribeReply>, Status> {
         let peer = BoundPeer::from_request(&request, &self.node_id)?;
-        let target = self.authorize(&peer, CommandMethod::Describe).await?;
+        self.authorize(&request, &peer, "Describe").await?;
         Ok(Response::new(DescribeReply {
             node_id: self.node_id.to_string(),
             version: env!("CARGO_PKG_VERSION").into(),
-            roles: target.roles,
+            roles: wire_roles(self.roles.borrow().clone()),
             uptime_seconds: self.started.elapsed().as_secs(),
         }))
     }
@@ -224,18 +220,28 @@ impl Node for Commands {
         request: Request<Streaming<PingRequest>>,
     ) -> Result<Response<Self::PingStreamStream>, Status> {
         let peer = BoundPeer::from_request(&request, &self.node_id)?;
-        self.authorize(&peer, CommandMethod::PingStream).await?;
-        let state = (self.clone(), peer, request.into_inner());
-        let stream = try_unfold(state, |(service, peer, mut requests)| async move {
-            let message = timeout_at(peer.deadline(), requests.message())
-                .await
-                .map_err(|_| Status::deadline_exceeded("command stream deadline elapsed"))??;
-            if message.is_none() {
-                return Ok(None);
-            }
-            service.authorize(&peer, CommandMethod::PingStream).await?;
-            Ok(Some((PingReply {}, (service, peer, requests))))
-        });
+        let (metadata, extensions, requests) = request.into_parts();
+        let credentials = Request::from_parts(metadata, extensions, ());
+        self.authorize(&credentials, &peer, "PingStream").await?;
+        let state = (self.clone(), peer, credentials, requests);
+        let stream = try_unfold(
+            state,
+            |(service, peer, credentials, mut requests)| async move {
+                let message = timeout_at(peer.deadline(), requests.message())
+                    .await
+                    .map_err(|_| Status::deadline_exceeded("command stream deadline elapsed"))??;
+                let Some(message) = message else {
+                    return Ok(None);
+                };
+                let request = Request::from_parts(
+                    credentials.metadata().clone(),
+                    credentials.extensions().clone(),
+                    message,
+                );
+                service.authorize(&request, &peer, "PingStream").await?;
+                Ok(Some((PingReply {}, (service, peer, credentials, requests))))
+            },
+        );
         Ok(Response::new(Box::pin(stream)))
     }
 }
@@ -246,51 +252,51 @@ impl ComputeNetwork for Commands {
         &self,
         request: Request<pb::EnsureProjectNetworkCommand>,
     ) -> Result<Response<pb::ProjectObservation>, Status> {
-        self.mutate_network(request, CommandMethod::EnsureProjectNetwork)
-            .await
+        self.mutate_network(request).await
     }
 
     async fn attach_vm_network(
         &self,
         request: Request<pb::AttachVmNetworkCommand>,
     ) -> Result<Response<pb::ProjectObservation>, Status> {
-        self.mutate_network(request, CommandMethod::AttachVmNetwork)
-            .await
+        self.mutate_network(request).await
     }
 
     async fn detach_vm_network(
         &self,
         request: Request<pb::DetachVmNetworkCommand>,
     ) -> Result<Response<pb::WithdrawalProof>, Status> {
-        self.mutate_network(request, CommandMethod::DetachVmNetwork)
-            .await
+        self.mutate_network(request).await
     }
 
     async fn apply_project_firewall(
         &self,
         request: Request<pb::ApplyProjectFirewallCommand>,
     ) -> Result<Response<pb::PolicyAck>, Status> {
-        self.mutate_network(request, CommandMethod::ApplyProjectFirewall)
-            .await
+        self.mutate_network(request).await
     }
 
     async fn remove_project_network(
         &self,
         request: Request<pb::RemoveProjectNetworkCommand>,
     ) -> Result<Response<pb::ProjectObservation>, Status> {
-        self.mutate_network(request, CommandMethod::RemoveProjectNetwork)
-            .await
+        self.mutate_network(request).await
     }
 
     async fn describe_project_network(
         &self,
         request: Request<pb::DescribeProjectNetworkRequest>,
     ) -> Result<Response<pb::ProjectObservation>, Status> {
-        let (peer, commands) = self
-            .authorize_compute(&request, CommandMethod::DescribeProjectNetwork)
-            .await?;
+        let (peer, commands) = self.authorize_compute(&request).await?;
         commands
-            .describe(request, &peer, &self.node_id, &self.generation)
+            .writer
+            .describe(
+                request,
+                &peer,
+                &self.node_id,
+                &commands.generation,
+                &self.verifier,
+            )
             .await
     }
 }

@@ -1,14 +1,12 @@
 use std::{
-    any::Any,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use cv_fabric::{
     service::{
-        AssignmentAuthorizer, IamServiceAuthorizer, IssuerKeys, NodeTarget, RpcTarget,
-        ServiceAuthError, ServiceCaller, ServiceGrant, ServiceMethod, ServiceTrust,
-        ServiceVerifier,
+        IamServiceAuthorizer, IssuerKeys, NodeTarget, RpcTarget, ServiceAuthError, ServiceGrant,
+        ServiceMethod, ServiceTrust, ServiceVerifier,
     },
     transport::BoundPeer,
     CredentialKind,
@@ -20,10 +18,11 @@ use tokio::time::timeout_at;
 use tonic::{Request, Status};
 
 use super::{
-    network_command_method,
+    command_method, network_command_method, node_assignment,
     rpc::{CommandAuthorization, CommandDecision},
+    RegistryAssignments,
 };
-use crate::{NodeAssignment, RegistryError, RegistryRepo};
+use crate::{RegistryError, RegistryRepo};
 
 /// Digest BTree-ordered encoded comparisons so the recheck binds every fence.
 pub fn command_fence_digest(compares: &[Compare]) -> Result<[u8; 32], serde_json::Error> {
@@ -50,13 +49,17 @@ impl<S: MetaStore + ?Sized + 'static> CommandAuthorizationService<S> {
         registry: Arc<RegistryRepo<S>>,
     ) -> Self {
         let authorizer =
-            IamServiceAuthorizer::new(iam.clone(), Arc::new(RegistryAssignment(registry)));
+            IamServiceAuthorizer::new(iam.clone(), Arc::new(RegistryAssignments(registry)));
         let verifier = ServiceVerifier::new(trust, issuer.clone(), Arc::new(authorizer));
         Self {
             iam,
             issuer,
             verifier,
         }
+    }
+
+    pub(super) fn verifier(&self) -> &ServiceVerifier {
+        &self.verifier
     }
 
     pub(super) async fn decide(
@@ -112,8 +115,12 @@ impl<S: MetaStore + ?Sized + 'static> CommandAuthorizationService<S> {
                 })),
             )
             .await?;
-        let (permission, compute) =
-            caller_permission(&query.method).ok_or(ServiceAuthError::Denied)?;
+        let method = command_method(&query.method).ok_or(ServiceAuthError::Denied)?;
+        let ServiceGrant::Iam(permission) = method.grant else {
+            return Err(ServiceAuthError::Denied);
+        };
+        let permission = permission.as_str();
+        let compute = network_command_method(&query.method).is_some();
         let registration = self
             .iam
             .system_assignment(&query.caller_assignment_id)
@@ -160,23 +167,23 @@ impl<S: MetaStore + ?Sized + 'static> CommandAuthorizationService<S> {
         if !grants.contains(permission) {
             return Err(ServiceAuthError::Denied);
         }
-        let caller = assignment(
+        let caller = node_assignment(
             &identity.trust.region,
             &identity.node_id,
             &identity.assignment_id,
         )?;
-        let target = assignment(
+        let target = node_assignment(
             &query.target_region,
             &query.target_node,
             &query.target_assignment_id,
         )?;
+        let (_, session) = repo
+            .command_fences(&caller, &target, query.target_generation, compute)
+            .await
+            .map_err(registry_status)?;
         compares.extend(iam);
         compares.extend_from_slice(agent.compares());
-        compares.extend(
-            repo.command_fences(&caller, &target, query.target_generation, compute)
-                .await
-                .map_err(registry_status)?,
-        );
+        compares.extend(session);
         if !query.expected_fences.is_empty()
             && query.expected_fences
                 != command_fence_digest(&compares).map_err(|_| ServiceAuthError::Unavailable)?
@@ -209,50 +216,6 @@ impl<S: MetaStore + ?Sized + 'static> CommandAuthorizationService<S> {
     }
 }
 
-fn caller_permission(name: &str) -> Option<(&'static str, bool)> {
-    match name {
-        "Ping" | "PingStream" => Some(("system:commands.ping", false)),
-        "Describe" => Some(("system:commands.describe", false)),
-        _ => network_command_method(name).and_then(|method| match method.grant {
-            ServiceGrant::Iam(permission) => Some((permission.as_str(), true)),
-            ServiceGrant::MetaRegistration => None,
-        }),
-    }
-}
-
-struct RegistryAssignment<S: MetaStore + ?Sized>(Arc<RegistryRepo<S>>);
-
-#[tonic::async_trait]
-impl<S: MetaStore + ?Sized> AssignmentAuthorizer for RegistryAssignment<S> {
-    async fn authorize(
-        &self,
-        caller: &ServiceCaller,
-        _: ServiceMethod,
-        _: RpcTarget<'_>,
-        _: &(dyn Any + Sync),
-    ) -> Result<Vec<Compare>, ServiceAuthError> {
-        let identity = caller.instance();
-        let node = assignment(
-            &identity.trust.region,
-            &identity.node_id,
-            &identity.assignment_id,
-        )?;
-        self.0
-            .assignment_compares(&node)
-            .await
-            .map_err(registry_status)
-    }
-}
-
-fn assignment(region: &str, node: &str, id: &str) -> Result<NodeAssignment, ServiceAuthError> {
-    NodeAssignment::new(
-        region,
-        node,
-        id.parse().map_err(|_| ServiceAuthError::Denied)?,
-    )
-    .map_err(|_| ServiceAuthError::Denied)
-}
-
 fn iam_status(error: IamError) -> ServiceAuthError {
     match error {
         IamError::Unauthenticated
@@ -262,7 +225,7 @@ fn iam_status(error: IamError) -> ServiceAuthError {
     }
 }
 
-fn registry_status(error: RegistryError) -> ServiceAuthError {
+pub(super) fn registry_status(error: RegistryError) -> ServiceAuthError {
     match error {
         RegistryError::Store(_) => ServiceAuthError::Unavailable,
         _ => ServiceAuthError::Denied,

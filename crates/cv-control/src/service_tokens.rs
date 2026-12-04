@@ -21,7 +21,7 @@ use axum::{
 };
 use cv_fabric::{
     service::{
-        IssuerKeys, JwksSource, ServiceAuthError, ServiceCa, ServiceCredential, ServiceTrust,
+        IssuerKeys, PublishedKeys, ServiceAuthError, ServiceCa, ServiceCredential, ServiceTrust,
         TokenExchange,
     },
     CredentialKind, PeerIdentity,
@@ -54,6 +54,21 @@ pub struct ServiceIdentitySettings {
     pub tls: TlsFiles,
     pub issuing_cas: Vec<IssuingCaFile>,
     pub controls: Vec<SystemControlSeed>,
+    pub meta_client: Option<MetaClientSettings>,
+    #[serde(default)]
+    pub components: Vec<SystemControlSeed>,
+    #[serde(default)]
+    pub local_clients: BTreeMap<ComponentKind, MetaClientSettings>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetaClientSettings {
+    pub client_id: String,
+    pub identity: TlsFiles,
+    pub issuer_ca: PathBuf,
+    pub token_endpoint: String,
+    pub token_server: cv_fabric::ServerBinding,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -90,28 +105,18 @@ pub struct ServiceTokens {
     trust: Arc<ServiceTrust>,
     bootstrap: SystemBootstrap,
     controls: Vec<SystemControlSeed>,
+    local_clients: BTreeMap<ComponentKind, MetaClientSettings>,
     repo: IamRepo<dyn MetaStore>,
     registries: BTreeMap<String, RegistryRepo<dyn MetaStore>>,
     registry_region: String,
     keys: Arc<dyn SigningKeyProvider>,
 }
 
-struct IssuerSource(Arc<dyn SigningKeyProvider>);
-
-#[tonic::async_trait]
-impl JwksSource for IssuerSource {
-    async fn fetch(&self) -> Result<Vec<cv_token::VerificationKey>, ServiceAuthError> {
-        self.0
-            .verification_keys()
-            .map_err(|_| ServiceAuthError::Unavailable)
-    }
-}
-
 impl ServiceTokens {
     /// Supply authoritative registry stores keyed by region. Use leader-local
     /// stores for replicated metadata to avoid forwarding issuer liveness reads.
     pub fn new(
-        settings: ServiceIdentitySettings,
+        mut settings: ServiceIdentitySettings,
         issuer: String,
         keys: Arc<dyn SigningKeyProvider>,
         store: Arc<dyn MetaStore>,
@@ -136,12 +141,22 @@ impl ServiceTokens {
                 certificate: chain.remove(0),
             });
         }
-        let trust = ServiceTrust::new(authorities)?;
+        let trust = Arc::new(ServiceTrust::new(authorities)?);
         if settings.controls.is_empty() {
             return Err(invalid_config(
                 "service identity requires the initial control instances",
             ));
         }
+        if settings
+            .controls
+            .iter()
+            .any(|seed| seed.instance.identity.trust.component != ComponentKind::Control)
+        {
+            return Err(invalid_config(
+                "bootstrap controls must use control credentials",
+            ));
+        }
+        settings.controls.append(&mut settings.components);
         let registries: BTreeMap<_, _> = regional_stores
             .into_iter()
             .map(|(region, store)| {
@@ -162,8 +177,9 @@ impl ServiceTokens {
                 issuer,
                 trust: trust.identities().cloned().collect(),
             },
-            trust: Arc::new(trust),
+            trust,
             controls: settings.controls,
+            local_clients: settings.local_clients,
             repo: IamRepo::from_shared(store),
             registries,
             registry_region: settings.registry_region,
@@ -171,22 +187,20 @@ impl ServiceTokens {
         })
     }
 
-    pub fn command_authorization(
-        &self,
-        registry: Arc<RegistryRepo<dyn MetaStore>>,
-    ) -> Result<cv_registry::service::CommandAuthorizationService<dyn MetaStore>, ServiceAuthError>
-    {
-        let issuer = Arc::new(IssuerKeys::new(
+    pub fn trust(&self) -> Arc<ServiceTrust> {
+        self.trust.clone()
+    }
+
+    pub fn issuer_keys(&self) -> Result<Arc<IssuerKeys>, ServiceAuthError> {
+        Ok(Arc::new(IssuerKeys::new(
             self.bootstrap.issuer.clone(),
-            Arc::new(IssuerSource(self.keys.clone())),
+            Arc::new(PublishedKeys(self.keys.clone())),
             Duration::from_secs(30),
-        )?);
-        Ok(cv_registry::service::CommandAuthorizationService::new(
-            self.repo.clone(),
-            issuer,
-            self.trust.clone(),
-            registry,
-        ))
+        )?))
+    }
+
+    pub fn delegation_signer(&self) -> Arc<dyn SigningKeyProvider> {
+        self.keys.clone()
     }
 
     pub fn registry_region(&self) -> &str {
@@ -209,6 +223,170 @@ impl ServiceTokens {
         self.repo
             .bootstrap_system_identity_with(&self.bootstrap, &self.controls, extra)
             .await
+    }
+
+    pub fn registry_meta_client(
+        &self,
+        raft: &cv_meta::RaftStore,
+        identity: &cv_meta::MetaServiceIdentity,
+        sender: u64,
+    ) -> io::Result<cv_meta::RaftStore> {
+        let settings = self
+            .local_clients
+            .get(&ComponentKind::Registry)
+            .ok_or_else(|| invalid_config("registry requires a dedicated MetaStore client"))?;
+        let tokens = self.client_tokens(settings)?;
+        self.verify_meta_client(
+            &settings.client_id,
+            tokens.credential(),
+            raft,
+            sender,
+            false,
+        )?;
+        raft.component_client(
+            identity,
+            tokens,
+            settings.identity.cert.clone(),
+            settings.identity.key.clone(),
+        )
+        .map_err(io::Error::other)
+    }
+
+    pub fn client_tokens(
+        &self,
+        settings: &MetaClientSettings,
+    ) -> io::Result<Arc<cv_fabric::service::ServiceTokenManager>> {
+        use cv_fabric::service::{HttpTokenExchange, ServiceTokenManager};
+        let resolver = cv_tls::load_cert_resolver(&settings.identity.cert, &settings.identity.key)?;
+        let key = rustls::client::ResolvesClientCert::resolve(resolver.as_ref(), &[], &[])
+            .ok_or_else(|| invalid_config("local component key is unavailable"))?;
+        let credential =
+            Arc::new(ServiceCredential::new((*key).clone()).map_err(io::Error::other)?);
+        let exchange = Arc::new(
+            HttpTokenExchange::new(
+                settings.token_endpoint.parse().map_err(io::Error::other)?,
+                cv_tls::load_roots(&settings.issuer_ca)?,
+                settings.token_server.clone(),
+            )
+            .map_err(io::Error::other)?,
+        );
+        Ok(Arc::new(
+            ServiceTokenManager::new(
+                self.issuer_keys().map_err(io::Error::other)?,
+                exchange,
+                settings.client_id.clone(),
+                credential,
+            )
+            .map_err(io::Error::other)?,
+        ))
+    }
+
+    pub fn local_client(
+        &self,
+        component: ComponentKind,
+        store: Arc<dyn MetaStore>,
+    ) -> io::Result<cv_fabric::service::InProcessClient> {
+        use cv_fabric::service::{
+            IamServiceAuthorizer, InProcessClient, RotatingServiceTokens, ServiceVerifier,
+        };
+        let settings = self
+            .local_clients
+            .get(&component)
+            .ok_or_else(|| invalid_config("a local component service client is required"))?;
+        let manager = self.client_tokens(settings)?;
+        let identity = self
+            .trust
+            .identify(manager.credential().leaf(), CredentialKind::Node)
+            .ok_or_else(|| {
+                invalid_config("local service client does not match configured trust")
+            })?;
+        if identity.trust.component != component
+            || identity.trust.region != self.registry_region
+            || !self.controls.iter().any(|seed| {
+                seed.instance.identity == identity
+                    && seed.instance.client_id == settings.client_id
+                    && seed.instance.resources.contains(&ServiceResource::Control)
+            })
+        {
+            return Err(invalid_config(
+                "local service client has no committed control audience grant",
+            ));
+        }
+        let keys = self.issuer_keys().map_err(io::Error::other)?;
+        let tokens = RotatingServiceTokens::new(manager);
+        tokens
+            .watch_files(
+                settings.identity.cert.clone(),
+                settings.identity.key.clone(),
+            )
+            .map_err(io::Error::other)?;
+        let authorizer = IamServiceAuthorizer::new(
+            IamRepo::from_shared(store.clone()),
+            Arc::new(ActiveComponent(store)),
+        );
+        Ok(InProcessClient::new(
+            ServiceVerifier::new(self.trust(), keys, Arc::new(authorizer)),
+            tokens,
+            component,
+        ))
+    }
+
+    pub fn verify_meta_client(
+        &self,
+        client_id: &str,
+        credential: &ServiceCredential,
+        raft: &cv_meta::RaftStore,
+        sender: u64,
+        control: bool,
+    ) -> io::Result<()> {
+        let identity = self
+            .trust
+            .identify(credential.leaf(), CredentialKind::Node)
+            .ok_or_else(|| invalid_config("MetaStore client does not match configured trust"))?;
+        let seed = self
+            .controls
+            .iter()
+            .find(|seed| {
+                seed.instance.identity == identity
+                    && seed.instance.client_id == client_id
+                    && seed.instance.resources.contains(&ServiceResource::Meta)
+            })
+            .ok_or_else(|| invalid_config("MetaStore client has no committed service seed"))?;
+        raft.verify_client_member(&identity.node_id)
+            .map_err(io::Error::other)?;
+        let cluster = raft.cluster_digest();
+        let granted = |action, relay| {
+            seed.instance.meta_grants.iter().any(|grant| {
+                grant.cluster == cluster
+                    && grant.sender == sender
+                    && grant.action == action
+                    && (action != cv_iam::MetaAction::Forward
+                        || if control {
+                            !grant.key_prefixes.is_empty()
+                        } else {
+                            registry_forward_ready(grant, &self.registry_region)
+                        })
+                    && grant.relay == relay
+            })
+        };
+        use cv_iam::MetaAction;
+        let component = if control {
+            ComponentKind::MetaClient
+        } else {
+            ComponentKind::Registry
+        };
+        if identity.trust.component != component
+            || identity.trust.region != self.registry_region
+            || !granted(MetaAction::Forward, false)
+            || !granted(MetaAction::ReadIndex, false)
+            || !granted(MetaAction::Forward, true)
+            || (control && !granted(MetaAction::Status, false))
+        {
+            return Err(invalid_config(
+                "MetaStore client is missing required cluster and sender grants",
+            ));
+        }
+        Ok(())
     }
 
     pub async fn bind(&self) -> io::Result<BoundListener> {
@@ -496,6 +674,36 @@ impl ServiceTokens {
     }
 }
 
+struct ActiveComponent(Arc<dyn MetaStore>);
+
+#[async_trait::async_trait]
+impl cv_fabric::service::AssignmentAuthorizer for ActiveComponent {
+    async fn authorize(
+        &self,
+        caller: &cv_fabric::service::ServiceCaller,
+        _: cv_fabric::service::ServiceMethod,
+        _: cv_fabric::service::RpcTarget<'_>,
+        _: &(dyn std::any::Any + Sync),
+    ) -> Result<Vec<cv_meta::Compare>, ServiceAuthError> {
+        let identity = caller.instance();
+        let key = format!(
+            "node-assignments-retired/{}/{}",
+            identity.trust.region, identity.assignment_id
+        )
+        .into_bytes();
+        if self
+            .0
+            .get(&key)
+            .await
+            .map_err(|_| ServiceAuthError::Unavailable)?
+            .is_some()
+        {
+            return Err(ServiceAuthError::InvalidCredentials);
+        }
+        Ok(vec![cv_meta::Compare::Missing(key)])
+    }
+}
+
 struct InProcessExchange {
     issuer: Arc<ServiceTokens>,
     roots: RootCertStore,
@@ -530,6 +738,15 @@ impl TokenExchange for InProcessExchange {
                 _ => ServiceAuthError::InvalidCredentials,
             })
     }
+}
+
+fn registry_forward_ready(grant: &cv_iam::MetaGrant, region: &str) -> bool {
+    let retired = format!("node-assignments-retired/{region}/");
+    cv_meta::valid_registry_forward_grant(grant, region)
+        && grant.manage_leases
+        && ["nodes/", "node-registrations/", retired.as_str()]
+            .into_iter()
+            .all(|prefix| grant.key_prefixes.contains(prefix))
 }
 
 fn invalid_config(message: &'static str) -> io::Error {
