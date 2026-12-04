@@ -1,6 +1,11 @@
 //! Linux project overlays and mandatory packet gates.
 
+mod admission;
+mod fence;
 mod floor;
+mod gate;
+mod policy;
+mod zone;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,8 +27,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use self::floor::{FloorGuard, FloorWatch, FloorWorker};
+use self::{
+    admission::{LinkWatch, ADMITTED},
+    floor::{FloorGuard, FloorWatch, FloorWorker},
+};
 use crate::{
+    firewall::{
+        apply_firewall, compile_firewall_with_ports, firewall_table, FirewallPorts, BRIDGE_PVID,
+        PORT_GROUP_MAX, PORT_GROUP_MIN,
+    },
     firewall_owner::{
         ActivationDeadline, Candidate, FirewallOwner, GateActivation, GateCandidate, Transaction,
         DEFAULT_SOCKET,
@@ -40,7 +52,7 @@ const UNDERLAY_TABLE: &str = "cv_underlay";
 // 255.255.255.255 cannot be a verified IPv4 underlay endpoint.
 const POLICY_PASS: u32 = u32::MAX;
 // Multicast is outside the admitted underlay endpoint space.
-const OVERLAY_PASS: u32 = 0xe100_0000;
+const LEGACY_OVERLAY_PASS: u32 = 0xe100_0000;
 const POLICY_STAMP: &str = "cv-host-verified";
 const BRIDGE_FLOOR: &str = "cv_bridge_floor";
 const FLOOR_POLICY: &str = "verified_policy";
@@ -64,7 +76,7 @@ fn bridge_floor_objects() -> Vec<Value> {
     }
     objects
         .push(json!({"chain": {"family": "bridge", "table": BRIDGE_FLOOR, "name": FLOOR_POLICY}}));
-    for mark in [POLICY_PASS, OVERLAY_PASS] {
+    for mark in [POLICY_PASS, LEGACY_OVERLAY_PASS] {
         objects.push(bridge_floor_rule(
             "reset",
             json!([
@@ -73,6 +85,14 @@ fn bridge_floor_objects() -> Vec<Value> {
             ]),
         ));
     }
+    objects.push(bridge_floor_rule(
+        "reset",
+        json!([
+            {"match": {"op": "==", "left": {"meta": {"key": "iifgroup"}}, "right": TENANT_DEVICE_GROUP}},
+            {"mangle": {"key": {"meta": {"key": "priority"}},
+                "value": {"&": [{"meta": {"key": "priority"}}, !ADMITTED]}}}
+        ]),
+    ));
     // Bridge input and output each supply only one port. Evaluating a group
     // expression on the missing side would skip the exemption for every frame.
     let ingress = ("ibrname", "iifgroup");
@@ -95,9 +115,15 @@ fn bridge_floor_objects() -> Vec<Value> {
         }
         let mut expr: Vec<_> = ports
             .iter()
-            .map(|(_, key)| {
-                json!({"match": {"op": "!=", "left": {"meta": {"key": key}},
-                    "right": TENANT_DEVICE_GROUP}})
+            .flat_map(|(_, key)| {
+                [
+                    json!(TENANT_DEVICE_GROUP),
+                    json!({"range": [PORT_GROUP_MIN, PORT_GROUP_MAX]}),
+                ]
+                .map(|group| {
+                    json!({"match": {"op": "!=", "left": {"meta": {"key": key}},
+                        "right": group}})
+                })
             })
             .collect();
         expr.push(json!({"accept": null}));
@@ -110,6 +136,8 @@ fn bridge_floor_objects() -> Vec<Value> {
             json!([
                 {"match": {"op": "==", "left": {"meta": {"key": "mark"}}, "right": POLICY_PASS}},
                 {"mangle": {"key": {"meta": {"key": "mark"}}, "value": 0}},
+                {"mangle": {"key": {"meta": {"key": "priority"}},
+                    "value": {"&": [{"meta": {"key": "priority"}}, !ADMITTED]}}},
                 {"accept": null}
             ]),
         ),
@@ -158,17 +186,20 @@ fn bridge_floor_matches(snapshot: &Value) -> Result<bool, NetError> {
     Ok(bridge_floor_digest(objects)? == bridge_floor_digest(&bridge_floor_objects())?)
 }
 
+fn unflagged_table(family: &str, name: &str) -> Result<bool, NetError> {
+    // Older JSON printers omit table flags.
+    let listing = run("nft", &["-s", "list", "table", family, name])?;
+    Ok(!String::from_utf8_lossy(&listing)
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .take_while(|line| !line.starts_with("chain ") && *line != "}")
+        .any(|line| line.starts_with("flags ")))
+}
+
 fn bridge_floor() -> Result<(), NetError> {
     if let Some(snapshot) = table("bridge", BRIDGE_FLOOR)? {
-        // Older JSON printers omit table flags. Check the table header as well.
-        let listing = run("nft", &["-s", "list", "table", "bridge", BRIDGE_FLOOR])?;
-        let flagged = String::from_utf8_lossy(&listing)
-            .lines()
-            .skip(1)
-            .map(str::trim)
-            .take_while(|line| !line.starts_with("chain ") && *line != "}")
-            .any(|line| line.starts_with("flags "));
-        if !flagged && bridge_floor_matches(&snapshot)? {
+        if bridge_floor_matches(&snapshot)? && unflagged_table("bridge", BRIDGE_FLOOR)? {
             return Ok(());
         }
     }
@@ -233,7 +264,9 @@ pub trait ProjectFeatures: Send {
         kernel: &mut dyn ProjectKernel,
         topology: &ProjectSnapshot,
         policy: &FirewallSnapshot,
-    ) -> Result<(), NetError>;
+    ) -> Result<(), NetError> {
+        apply_firewall(kernel, topology, policy, &topology.target).map(drop)
+    }
 
     fn reconcile(&mut self, intent: &ProjectIntent<'_>, namespace: &str) -> Result<(), NetError>;
 
@@ -290,6 +323,7 @@ impl PathHealth {
 
 pub struct LinuxOverlay {
     floor_worker: Option<FloorWorker>,
+    link_watch: Option<LinkWatch>,
     floor: Arc<FloorWatch>,
     underlay: Underlay,
     ownership: Box<dyn TapOwnership>,
@@ -309,6 +343,7 @@ impl LinuxOverlay {
         let health = PathHealth::default();
         Ok(Self {
             floor_worker: None,
+            link_watch: None,
             floor: Arc::new(FloorWatch::new(
                 health.clone(),
                 underlay_base_rules(underlay.endpoint),
@@ -338,8 +373,18 @@ impl LinuxOverlay {
         NetError::Quarantined(error.to_string())
     }
 
+    fn link_watch(&self) -> Result<&LinkWatch, NetError> {
+        self.link_watch
+            .as_ref()
+            .ok_or_else(|| kernel("bridge link monitor is absent"))
+    }
+
     fn close_project(&self, project: &str, vni: u32) -> Result<(), NetError> {
         self.health.set(project, false);
+        let unwatch = self
+            .link_watch
+            .as_ref()
+            .map_or(Ok(()), |watch| watch.forget(vni, None));
         let bridge = bridge_name(vni);
         let rules = closed_gate(&bridge);
         let gate = match table("bridge", &bridge) {
@@ -358,11 +403,13 @@ impl LinuxOverlay {
         };
         // If the owner cannot close a surviving gate, disable the switch.
         // The extra quarantine table is only a drop fence during recovery.
-        let link = gate.or_else(|_| down_link(&bridge, "bridge", &owner(project)));
+        let link = gate
+            .and_then(|()| fence::verify_bridge_name(project, vni))
+            .or_else(|_| fence::project(project, vni));
         let path = down_link(&vxlan_name(vni), "vxlan", &owner(project));
         let filter = delete_table("inet", &bridge);
         let fence = install_table("bridge", &quarantine_table(vni), &rules);
-        link.and(path).and(filter).and(fence)
+        link.and(path).and(filter).and(fence).and(unwatch)
     }
 
     fn apply_policy_only(
@@ -372,59 +419,109 @@ impl LinuxOverlay {
         overlay: &Overlay,
     ) -> Result<(), NetError> {
         let policy = intent.policy.expect("firewall command has a policy");
-        let active: Vec<_> = intent
+        let serving = intent
             .attachments
             .iter()
-            .copied()
-            .filter(|request| request.admission.is_some())
-            .collect();
+            .any(|request| request.admission.is_some());
         let installed = overlay
             .verify(topology, &self.underlay, false)
-            .unwrap_or(false);
-        if !active.is_empty() {
-            let verified = installed
-                && has_open_gate(&overlay.bridge, intent.vni, &active)?
-                && read_policy(intent.vni, intent.project).is_ok_and(|policy| policy.is_some());
-            if !verified {
+            .unwrap_or(false)
+            && zone::namespace_matches(&overlay.bridge, intent.zone).unwrap_or(false);
+        if !installed {
+            if serving {
+                return Err(self.fail_closed(
+                    intent.project,
+                    intent.vni,
+                    kernel("previously active topology cannot be verified"),
+                ));
+            }
+            return Err(NetError::Pending(
+                "topology must be realized by its own command".into(),
+            ));
+        }
+        let expected = policy_identity(policy)?;
+        let ownership = self.ownership.as_ref();
+        let underlay = &self.underlay;
+        let verify_ports = |snapshot: &ProjectSnapshot| {
+            if snapshot != topology
+                || !overlay.verify(snapshot, underlay, false)?
+                || !zone::namespace_matches(&overlay.bridge, intent.zone)?
+            {
+                return Err(kernel("firewall links are not verified for this snapshot"));
+            }
+            let taps = Self::verify_taps(ownership, &intent.attachments, overlay)?;
+            let ports = overlay.firewall_ports(&taps)?;
+            overlay.verify_members(&ports)?;
+            Ok(ports)
+        };
+        let ports = verify_ports(topology)
+            .map_err(|error| self.fail_closed(intent.project, intent.vni, error))?;
+        if serving {
+            let verified = (|| {
+                let taps = intent
+                    .attachments
+                    .iter()
+                    .map(|request| {
+                        let key = request.attachment.key;
+                        (key, ports.ifindices[&ports.taps[&key]])
+                    })
+                    .collect();
+                let readiness = self.features.inspect(intent, &overlay.bridge)?;
+                let gate = overlay.gate(intent, &taps, &ports, &readiness)?;
+                Ok::<_, NetError>(
+                    readiness.services
+                        && table("bridge", &quarantine_table(intent.vni))?.is_none()
+                        && verify_owned_gate(&overlay.bridge, &gate)?
+                        && read_policy(intent.vni, intent.project)?.is_some(),
+                )
+            })();
+            if !verified.unwrap_or(false) {
                 return Err(self.fail_closed(
                     intent.project,
                     intent.vni,
                     kernel("previously active ports or firewall cannot be verified"),
                 ));
             }
-            self.verify_taps(&active, overlay)
-                .map_err(|error| self.fail_closed(intent.project, intent.vni, error))?;
         }
-        if !installed {
-            return Err(NetError::Pending(
-                "topology must be realized by its own command".into(),
-            ));
-        }
-        let expected = policy_identity(policy)?;
-        let topology_digest = policy_topology_digest(topology)?;
+        let topology_digest = policy_topology_digest(topology, &ports)?;
+        let expected_batch = compile_firewall_with_ports(topology, policy, intent.zone, &ports)?;
+        let owner_batch = policy::compile(topology, policy, intent.zone)?;
         let mut handle = LinuxProjectKernel {
             project: intent.project,
             vni: intent.vni,
             zone: intent.zone,
             pending: expected,
             topology_digest: &topology_digest,
-            repair_closed: active.is_empty(),
+            repair_closed: !serving,
             firewall: &self.firewall,
             policy_guard: intent.policy_guard,
+            verify_ports: &verify_ports,
+            expected_batch,
+            owner_batch: Some(owner_batch),
         };
         if handle.active_policy()? != Some(expected)
             || !has_policy_topology(intent.vni, &topology_digest)?
         {
             check_guard(intent.policy_guard)?;
             if let Err(error) = self.features.apply_policy(&mut handle, topology, policy) {
-                return match error {
-                    NetError::Quarantined(_) => {
-                        Err(self.fail_closed(intent.project, intent.vni, error))
-                    }
-                    _ => Err(error),
-                };
+                if matches!(error, NetError::Quarantined(_))
+                    || (serving
+                        && (!matches!(handle.active_policy(), Ok(Some(_)))
+                            || !handle
+                                .firewall_ports(topology)
+                                .is_ok_and(|current| current == ports)))
+                {
+                    return Err(self.fail_closed(intent.project, intent.vni, error));
+                }
+                return Err(error);
             }
-            if handle.active_policy()? != Some(expected) {
+            if !handle
+                .active_policy()
+                .is_ok_and(|policy| policy == Some(expected))
+                || !handle
+                    .firewall_ports(topology)
+                    .is_ok_and(|current| current == ports)
+            {
                 return Err(self.fail_closed(
                     intent.project,
                     intent.vni,
@@ -578,7 +675,7 @@ impl LinuxOverlay {
     }
 
     fn verify_taps(
-        &self,
+        ownership: &dyn TapOwnership,
         attachments: &[&crate::model::AttachVmNetworkRequest],
         overlay: &Overlay,
     ) -> Result<BTreeMap<AttachmentKey, u32>, NetError> {
@@ -591,10 +688,11 @@ impl LinuxOverlay {
             if tap["master"] != overlay.bridge
                 || !has_flag(&tap, "UP")
                 || tap["mtu"] != overlay.mtu
+                || !has_tenant_group(&tap)
                 || tap["linkinfo"]["info_data"]["type"] != "tap"
                 || !static_fdb(&name, attachment.mac)?
                 || (request.admission.is_some()
-                    && !self.ownership.owns(&attachment.vm, attachment.key, index)?)
+                    && !ownership.owns(&attachment.vm, attachment.key, index)?)
             {
                 return Err(kernel(
                     "TAP is incompatible or its VMM ownership cannot be verified",
@@ -611,29 +709,36 @@ impl LinuxOverlay {
         attachment: &Attachment,
     ) -> Result<(), NetError> {
         let owner = tap_owner(&owner(intent.project), attachment.key);
-        down_link(&tap_name(intent.vni, attachment.key), "tun", &owner)?;
+        let name = tap_name(intent.vni, attachment.key);
+        let mut drift = None;
+        for stale in fence::links()?
+            .iter()
+            .filter(|link| link["ifalias"] == owner && link["ifname"] != name)
+        {
+            let error = fence::down(stale, "tun", &owner)
+                .err()
+                .unwrap_or_else(|| kernel("cannot withdraw a renamed TAP"));
+            drift.get_or_insert(error);
+        }
+        if let Some(error) = drift {
+            return Err(error);
+        }
+        down_link(&name, "tun", &owner)?;
         self.features.withdraw(intent.project, attachment)?;
         delete_link(&tap_name(intent.vni, attachment.key), "tun", &owner)?;
         // Conntrack logs zero deletions with exit status 1. Match that result
         // explicitly so a failed netlink request never yields a proof.
+        let zone = intent.zone.to_string();
+        let address = attachment.ip.to_string();
+        let bridge = bridge_name(intent.vni);
         for selector in ["--orig-src", "--orig-dst", "--reply-src", "--reply-dst"] {
-            let output = output(
-                "conntrack",
-                &[
-                    "-D",
-                    "-f",
-                    "ipv4",
-                    "--zone",
-                    &intent.zone.to_string(),
-                    selector,
-                    &attachment.ip.to_string(),
-                ],
-            )?;
-            let empty = output.status.code() == Some(1)
-                && String::from_utf8_lossy(&output.stderr)
-                    .contains("0 flow entries have been deleted");
-            if !(output.status.success() || empty) {
-                return Err(command_error("conntrack", &output));
+            let args = ["-D", "-f", "ipv4", "--zone", &zone, selector, &address];
+            let deleted = output("conntrack", &args)?;
+            verify_conntrack_deletion(&deleted)?;
+            if namespace_exists(&bridge) {
+                let mut nested = vec!["netns", "exec", &bridge, "/usr/sbin/conntrack"];
+                nested.extend(args);
+                verify_conntrack_deletion(&output("ip", &nested)?)?;
             }
         }
         Ok(())
@@ -662,33 +767,39 @@ impl HostKernel for LinuxOverlay {
         self.host_lock = Some(host_lock);
         self.floor.refresh()?;
         delete_table("bridge", "cv_bridge_guard")?;
+        for legacy in ["cv-bridge-admission", "cv-bridge-firewall"] {
+            if table("bridge", legacy)?.is_some() {
+                fence::projects()?;
+                delete_table("bridge", legacy)?;
+            }
+        }
         install_table(
             "inet",
             UNDERLAY_TABLE,
             &underlay_base_rules(self.underlay.endpoint),
         )?;
         self.floor_worker = Some(FloorWorker::start(self.floor.clone())?);
-        let links = json_command("ip", &["-j", "-d", "link", "show", "type", "bridge"])?;
-        for link in links.as_array().into_iter().flatten() {
-            let Some(project) = link["ifalias"]
-                .as_str()
-                .and_then(|alias| alias.strip_prefix("cloudverve:projects/"))
-            else {
-                continue;
-            };
-            let vni = link["ifname"]
-                .as_str()
-                .and_then(|name| name.strip_prefix(TENANT_BRIDGE_PREFIX))
-                .and_then(|suffix| u32::from_str_radix(suffix, 16).ok())
-                .ok_or_else(|| kernel("invalid owned bridge name"))?;
-            if !owned
-                .iter()
-                .any(|(owner, id)| owner == project && *id == vni)
-            {
-                self.quarantine(project, vni)?;
+        self.link_watch = Some(LinkWatch::start(self.health.clone()).or_else(|error| {
+            fence::projects()?;
+            Err(error)
+        })?);
+        match fence::fence_orphans(owned) {
+            Ok(false) => Ok(()),
+            Ok(true) => fence::projects(),
+            Err(error) => {
+                fence::projects()?;
+                Err(error)
             }
         }
-        Ok(())
+    }
+
+    fn prepare_zone(&mut self, reserved: &BTreeSet<u16>) -> Result<u16, NetError> {
+        zone::prepare(reserved)
+    }
+
+    fn reset_zone(&mut self, project: &str, vni: u32, zone: u16) -> Result<(), NetError> {
+        fence::project(project, vni)?;
+        zone::flush(zone)
     }
 
     fn quarantine(&mut self, project: &str, vni: u32) -> Result<(), NetError> {
@@ -725,15 +836,19 @@ impl HostKernel for LinuxOverlay {
         install_table("bridge", &withdrawal_table(intent.vni), &rules)?;
         for attachment in &intent.withdrawals {
             check_guard(intent.commit_guard)?;
+            self.link_watch()?
+                .forget(intent.vni, Some(&tap_name(intent.vni, attachment.key)))?;
             self.withdraw_attachment(intent, attachment)?;
         }
         Ok(())
     }
 
     fn reconcile(&mut self, intent: &ProjectIntent<'_>) -> Result<(), NetError> {
+        self.link_watch()?.sync()?;
         let Some(topology) = intent.topology else {
             check_guard(intent.commit_guard)?;
             self.quarantine(intent.project, intent.vni)?;
+            fence::verify_bridge_name(intent.project, intent.vni)?;
             let bridge = bridge_name(intent.vni);
             self.features.reconcile(intent, &bridge)?;
             let owner = owner(intent.project);
@@ -743,20 +858,24 @@ impl HostKernel for LinuxOverlay {
             delete_link(&service_name(intent.vni), "veth", &owner)?;
             delete_link(&bridge, "bridge", &owner)?;
             self.firewall.retire(intent.project, intent.vni)?;
+            zone::flush(intent.zone)?;
             delete_table("bridge", &quarantine_table(intent.vni))?;
             delete_table("bridge", &withdrawal_table(intent.vni))?;
             self.health.set(intent.project, true);
             return Ok(());
         };
         let floor = self.floor.require()?;
+        fence::verify_bridge_name(intent.project, intent.vni)
+            .map_err(|error| self.fail_closed(intent.project, intent.vni, error))?;
         let overlay = self.overlay(intent)?;
         if intent.policy_guard.is_some() {
             return self.apply_policy_only(intent, topology, &overlay);
         }
-        let path = self.verify_paths(topology, true);
+        let path = self
+            .verify_paths(topology, true)
+            .and_then(|()| overlay.underlay_rules(topology));
         // The probe can block while the RPC's authoritative comparisons change.
         check_guard(intent.commit_guard)?;
-        let underlay = overlay.underlay_rules(topology);
         let previously_active: Vec<_> = intent
             .attachments
             .iter()
@@ -767,7 +886,8 @@ impl HostKernel for LinuxOverlay {
             .collect();
         let installed = overlay
             .verify(topology, &self.underlay, false)
-            .unwrap_or(false);
+            .unwrap_or(false)
+            && zone::namespace_matches(&overlay.bridge, intent.zone).unwrap_or(false);
         if let Some(key) = intent.activating {
             let admission = intent
                 .attachments
@@ -815,7 +935,7 @@ impl HostKernel for LinuxOverlay {
                         "previously active ports or firewall cannot be verified",
                     ));
                 }
-                self.verify_taps(&previously_active, &overlay)?;
+                Self::verify_taps(self.ownership.as_ref(), &previously_active, &overlay)?;
                 Ok(())
             })();
             if let Err(error) = result {
@@ -826,11 +946,17 @@ impl HostKernel for LinuxOverlay {
             self.health.set(intent.project, false);
             check_guard(intent.commit_guard)?;
             self.close_project(intent.project, intent.vni)?;
-            overlay.configure(topology, &self.underlay, intent.commit_guard, &floor)?;
+            overlay.configure(
+                topology,
+                &self.underlay,
+                intent.zone,
+                intent.commit_guard,
+                &floor,
+            )?;
         }
         let restored = path.is_ok();
         match path {
-            Ok(()) => self.restore_path(intent, topology, &overlay, &underlay, &floor)?,
+            Ok(underlay) => self.restore_path(intent, topology, &overlay, &underlay, &floor)?,
             Err(error) => {
                 check_guard(intent.commit_guard)?;
                 self.quarantine_path(topology, &error)?;
@@ -844,7 +970,10 @@ impl HostKernel for LinuxOverlay {
         }) {
             let expected = (policy.generation, policy.digest()?);
             if read_policy(intent.vni, intent.project).ok().flatten() != Some(expected)
-                || !has_policy_topology(intent.vni, &policy_topology_digest(topology)?)?
+                || !has_policy_topology(
+                    intent.vni,
+                    &policy_topology_digest(topology, &overlay.firewall_ports(&BTreeMap::new())?)?,
+                )?
             {
                 return Err(self.fail_closed(
                     intent.project,
@@ -873,7 +1002,7 @@ impl HostKernel for LinuxOverlay {
             overlay.stage_tap(&request.attachment, &floor)?;
         }
         self.features.reconcile(intent, &overlay.bridge)?;
-        let taps = self.verify_taps(&intent.attachments, &overlay)?;
+        let taps = Self::verify_taps(self.ownership.as_ref(), &intent.attachments, &overlay)?;
         let readiness = self.features.inspect(intent, &overlay.bridge)?;
         if !active.is_empty() && !readiness.services {
             return Err(kernel("attachment service bindings are unavailable"));
@@ -891,7 +1020,11 @@ impl HostKernel for LinuxOverlay {
                 }
             }
         }
-        let gate = overlay.gate(intent, &taps, &readiness)?;
+        let ports = overlay.firewall_ports(&taps)?;
+        overlay
+            .verify_members(&ports)
+            .map_err(|error| self.fail_closed(intent.project, intent.vni, error))?;
+        let gate = overlay.gate(intent, &taps, &ports, &readiness)?;
         if let Some(check) = intent.activation_guard.or(intent.commit_guard) {
             check()?;
         }
@@ -934,28 +1067,46 @@ impl HostKernel for LinuxOverlay {
                 kernel("bridge gate could not be verified"),
             ));
         }
+        self.link_watch()?
+            .observe(intent.project, intent.vni, &ports)
+            .map_err(|error| self.fail_closed(intent.project, intent.vni, error))?;
         let fence = quarantine_table(intent.vni);
-        if table("bridge", &fence)?.is_some() {
+        let fenced = table("bridge", &fence)?.is_some();
+        if fenced {
             check_guard(intent.activation_guard.or(intent.commit_guard))?;
-            run("nft", &["delete", "table", "bridge", &fence])?;
         }
-        delete_table("bridge", &withdrawal_table(intent.vni))?;
-        if restored {
-            floor.while_verified(|| {
-                self.health.set(intent.project, true);
-                Ok(())
-            })?;
-        }
-        Ok(())
+        self.link_watch()?
+            .while_observed(intent.vni, || {
+                floor.while_verified(|| {
+                    if fenced {
+                        delete_table("bridge", &fence)?;
+                    }
+                    delete_table("bridge", &withdrawal_table(intent.vni))?;
+                    if restored {
+                        self.health.set(intent.project, true);
+                    }
+                    Ok(())
+                })
+            })
+            .map_err(|error| self.fail_closed(intent.project, intent.vni, error))
     }
 
     fn inspect(&self, intent: &ProjectIntent<'_>) -> Result<KernelState, NetError> {
+        self.link_watch()?.sync()?;
+        fence::verify_bridge_name(intent.project, intent.vni)
+            .map_err(|error| self.fail_closed(intent.project, intent.vni, error))?;
         let Some(topology) = intent.topology else {
             if link(&bridge_name(intent.vni))?.is_some()
                 || link(&vxlan_name(intent.vni))?.is_some()
                 || link(&service_name(intent.vni))?.is_some()
                 || namespace_exists(&bridge_name(intent.vni))
                 || table("inet", &bridge_name(intent.vni))?.is_some()
+                || table("bridge", &bridge_name(intent.vni))?.is_some()
+                || table("bridge", &policy_name(intent.vni))?.is_some()
+                || table("bridge", &firewall_table(intent.project))?.is_some()
+                || table("bridge", &withdrawal_table(intent.vni))?.is_some()
+                || table("bridge", &quarantine_table(intent.vni))?.is_some()
+                || table("inet", &format!("cv-vtep-{}", intent.project))?.is_some()
             {
                 return Err(kernel("removed project paths remain"));
             }
@@ -983,29 +1134,72 @@ impl HostKernel for LinuxOverlay {
             Err(_) if !serving => None,
             Err(error) => return Err(self.fail_closed(intent.project, intent.vni, error)),
         };
-        if !overlay.verify(topology, &self.underlay, false)? {
-            return Ok(KernelState {
-                policy,
-                ..KernelState::default()
-            });
+        if !overlay
+            .verify(topology, &self.underlay, false)
+            .unwrap_or(false)
+            || !zone::namespace_matches(&overlay.bridge, intent.zone).unwrap_or(false)
+        {
+            if serving {
+                return Err(self.fail_closed(
+                    intent.project,
+                    intent.vni,
+                    kernel("active overlay or conntrack zone differs"),
+                ));
+            }
+            return Ok(KernelState::default());
         }
-        let path_ready = match self.verify_paths(topology, false) {
-            Ok(()) => self.health.project_ready(intent.project),
+        let underlay = match self
+            .verify_paths(topology, false)
+            .and_then(|()| overlay.underlay_rules(topology))
+        {
+            Ok(underlay) => Some(underlay),
             Err(error) => {
                 self.quarantine_path(topology, &error)?;
-                false
+                None
             }
         };
-        let taps = self.verify_taps(&intent.attachments, &overlay)?;
+        let taps = match Self::verify_taps(self.ownership.as_ref(), &intent.attachments, &overlay) {
+            Err(error) if serving && intent.activating.is_none() => {
+                return Err(self.fail_closed(intent.project, intent.vni, error));
+            }
+            result => result?,
+        };
         let readiness = self.features.inspect(intent, &overlay.bridge)?;
-        let gate = overlay.gate(intent, &taps, &readiness)?;
-        let underlay = overlay.underlay_rules(topology);
-        let local_ready = table("bridge", &quarantine_table(intent.vni))?.is_none()
+        let ports = overlay.firewall_ports(&taps)?;
+        // A staged TAP or a just-withdrawn TAP can make the desired inventory
+        // temporarily differ. The protected gate still binds its live ports.
+        let members_verified = overlay.verify_members(&ports).is_ok();
+        let policy = if policy.is_some()
+            && !has_policy_topology(intent.vni, &policy_topology_digest(topology, &ports)?)?
+        {
+            if serving {
+                return Err(self.fail_closed(
+                    intent.project,
+                    intent.vni,
+                    kernel("forwarding policy topology differs"),
+                ));
+            }
+            None
+        } else {
+            policy
+        };
+        let gate = overlay.gate(intent, &taps, &ports, &readiness)?;
+        let local_ready = members_verified
+            && table("bridge", &quarantine_table(intent.vni))?.is_none()
             && verify_owned_gate(&overlay.bridge, &gate)?;
-        let path_ready = local_ready
-            && path_ready
-            && overlay.verify(topology, &self.underlay, true)?
-            && verify_table("inet", &overlay.bridge, &underlay)?;
+        let path_ready = if let Some(underlay) = underlay {
+            local_ready
+                && self.health.project_ready(intent.project)
+                && overlay.verify(topology, &self.underlay, true)?
+                && verify_table("inet", &overlay.bridge, &underlay)?
+        } else {
+            false
+        };
+        if local_ready {
+            self.link_watch()?
+                .observe(intent.project, intent.vni, &ports)
+                .map_err(|error| self.fail_closed(intent.project, intent.vni, error))?;
+        }
         if !path_ready && local_ready {
             self.health.set(intent.project, false);
         }
@@ -1042,8 +1236,20 @@ impl HostKernel for LinuxOverlay {
         vni: u32,
         attachment: AttachmentKey,
     ) -> Result<bool, NetError> {
+        let alias = tap_owner(&owner(project), attachment);
         Ok(link(&tap_name(vni, attachment))?.is_none()
+            && !fence::links()?.iter().any(|link| link["ifalias"] == alias)
             && self.features.withdrawn(project, attachment)?)
+    }
+}
+
+fn verify_conntrack_deletion(deleted: &Output) -> Result<(), NetError> {
+    let empty = deleted.status.code() == Some(1)
+        && String::from_utf8_lossy(&deleted.stderr).contains("0 flow entries have been deleted");
+    if deleted.status.success() || empty {
+        Ok(())
+    } else {
+        Err(command_error("conntrack", deleted))
     }
 }
 
@@ -1128,6 +1334,9 @@ struct LinuxProjectKernel<'a> {
     repair_closed: bool,
     firewall: &'a FirewallOwner,
     policy_guard: Option<&'a dyn Fn() -> Result<(), NetError>>,
+    verify_ports: &'a dyn Fn(&ProjectSnapshot) -> Result<FirewallPorts, NetError>,
+    expected_batch: KernelBatch,
+    owner_batch: Option<KernelBatch>,
 }
 
 fn has_policy_topology(vni: u32, digest: &str) -> Result<bool, NetError> {
@@ -1140,6 +1349,15 @@ impl ProjectKernel for LinuxProjectKernel<'_> {
         self.policy_guard
             .ok_or_else(|| NetError::Stale("firewall authorization is required".into()))?(
         )?;
+        if batch != self.expected_batch {
+            return Err(kernel(
+                "submitted firewall differs from the trusted compiler output",
+            ));
+        }
+        let batch = self
+            .owner_batch
+            .take()
+            .ok_or_else(|| kernel("firewall already committed"))?;
         self.firewall.replace(Candidate {
             project: self.project.into(),
             vni: self.vni,
@@ -1158,6 +1376,10 @@ impl ProjectKernel for LinuxProjectKernel<'_> {
 
     fn conntrack_zone(&self) -> Result<u16, NetError> {
         Ok(self.zone)
+    }
+
+    fn firewall_ports(&self, topology: &ProjectSnapshot) -> Result<FirewallPorts, NetError> {
+        (self.verify_ports)(topology)
     }
 }
 
@@ -1181,9 +1403,9 @@ pub(crate) fn commit_owned_firewall(
         return Err(invalid("invalid firewall topology digest"));
     }
     let marker = policy_name(vni);
-    let firewall = format!("cv-fw-{project}");
+    let firewall = firewall_table(&project);
     let underlay = format!("cv-vtep-{project}");
-    let (rules, objects) = policy_objects(commands, &firewall, &underlay)?;
+    let (rules, mut objects) = policy_objects(commands, &firewall, &underlay)?;
     let has_vtep = objects.iter().any(|object| {
         object["add"]
             .as_object()
@@ -1192,6 +1414,24 @@ pub(crate) fn commit_owned_firewall(
             .any(|(_, object)| object["family"] == "inet")
     });
 
+    let bridge = bridge_name(vni);
+    objects.extend([
+            json!({"add": {"chain": {
+                "family": "bridge", "table": firewall, "name": POLICY_STAMP,
+                "type": "filter", "hook": "forward", "prio": 50, "policy": "accept"
+            }}}),
+            json!({"add": {"rule": {
+                "family": "bridge", "table": firewall, "chain": POLICY_STAMP,
+                "expr": [
+                    {"match": {"op": "==", "left": {"meta": {"key": "ibrname"}}, "right": bridge}},
+                    {"match": {"op": "==", "left": {"meta": {"key": "obrname"}}, "right": bridge}},
+                    {"match": {"op": "==", "left": {"&": [{"meta": {"key": "priority"}}, ADMITTED]}, "right": ADMITTED}},
+                    {"mangle": {"key": {"meta": {"key": "mark"}}, "value": POLICY_PASS}}
+                ]
+            }}}),
+    ]);
+    let fingerprint =
+        gate::reference_policy(vni, &firewall, &underlay, has_vtep, &objects, &transact)?;
     let mut batch = Vec::new();
     // Keep existing owner tables throughout the atomic replacement. New
     // protected tables are empty and carry no packet stamp until verified.
@@ -1236,40 +1476,27 @@ pub(crate) fn commit_owned_firewall(
             "expr": [{"return": null}],
             "comment": format!("{}:{}", identity.0, hex(&identity.1))
         }}}),
+        json!({"add": {"rule": {
+            "family": "bridge", "table": marker, "chain": "manifest",
+            "expr": [{"return": null}], "comment": fingerprint,
+        }}}),
     ]);
+    bridge_floor()?;
     transact(Transaction::Json(batch))?;
 
     let verify = || {
         let policy = list_firewall(&project)?
             .ok_or_else(|| kernel("firewall table missing after commit"))?;
         let vtep = policy_table("inet", &underlay)?;
-        if !owned(&policy) || vtep.as_ref().is_some_and(|vtep| !owned(vtep)) {
-            return Err(kernel(
-                "the kernel did not lock the complete firewall generation",
-            ));
-        }
+        let receipt = policy_table("bridge", &marker)?
+            .ok_or_else(|| kernel("firewall receipt missing after commit"))?;
         verify_policy_objects(&policy, vtep.as_ref(), &rules, identity)?;
-        let fingerprint = policy_fingerprint(&policy, vtep.as_ref())?;
-        let bridge = bridge_name(vni);
-        transact(Transaction::Json(vec![
-            json!({"add": {"chain": {
-                "family": "bridge", "table": firewall, "name": POLICY_STAMP,
-                "type": "filter", "hook": "forward", "prio": 50, "policy": "accept"
-            }}}),
-            json!({"add": {"rule": {
-                "family": "bridge", "table": firewall, "chain": POLICY_STAMP,
-                "expr": [
-                    {"match": {"op": "==", "left": {"meta": {"key": "ibrname"}}, "right": bridge}},
-                    {"match": {"op": "==", "left": {"meta": {"key": "obrname"}}, "right": bridge}},
-                    {"match": {"op": "==", "left": {"meta": {"key": "mark"}}, "right": OVERLAY_PASS}},
-                    {"mangle": {"key": {"meta": {"key": "mark"}}, "value": POLICY_PASS}}
-                ]
-            }}}),
-            json!({"add": {"rule": {
-                "family": "bridge", "table": marker, "chain": "manifest",
-                "expr": [{"return": null}], "comment": fingerprint
-            }}}),
-        ]))
+        check_policy_receipt(
+            &receipt,
+            &policy,
+            vtep.as_ref(),
+            &format!("{}:{}", identity.0, hex(&identity.1)),
+        )
     };
     verify().map_err(|error| NetError::Quarantined(error.to_string()))
 }
@@ -1590,6 +1817,9 @@ fn verify_policy_objects(
         .filter_map(|entry| entry.get("rule"))
     {
         if let (Some(table), Some(chain)) = (rule["table"].as_str(), rule["chain"].as_str()) {
+            if chain == POLICY_STAMP {
+                continue;
+            }
             *rules.entry((table.into(), chain.into())).or_default() += 1;
         }
     }
@@ -1622,20 +1852,6 @@ fn policy_comment<'a>(table: &'a Value, chain: &str) -> Option<&'a str> {
     matches.next().is_none().then_some(comment)
 }
 
-fn policy_fingerprint(policy: &Value, vtep: Option<&Value>) -> Result<String, NetError> {
-    let entries = [Some(policy), vtep]
-        .into_iter()
-        .flatten()
-        .flat_map(policy_entries)
-        .filter(|entry| {
-            entry.get("metainfo").is_none()
-                && entry["chain"]["name"] != POLICY_STAMP
-                && entry["rule"]["chain"] != POLICY_STAMP
-        })
-        .collect::<Vec<_>>();
-    Ok(hex(&crate::journal::digest(&entries)?))
-}
-
 fn read_policy(vni: u32, project: &str) -> Result<Option<(u64, SnapshotDigest)>, NetError> {
     let Some(marker) = policy_table("bridge", &policy_name(vni))? else {
         return Ok(None);
@@ -1657,7 +1873,7 @@ fn read_policy(vni: u32, project: &str) -> Result<Option<(u64, SnapshotDigest)>,
     let policy =
         list_firewall(project)?.ok_or_else(|| kernel("installed firewall table is missing"))?;
     let vtep = policy_table("inet", &format!("cv-vtep-{project}"))?;
-    check_policy_receipt(&marker, &policy, vtep.as_ref(), vni, comment)?;
+    check_policy_receipt(&marker, &policy, vtep.as_ref(), comment)?;
     Ok(Some((generation, decoded)))
 }
 
@@ -1665,7 +1881,6 @@ fn check_policy_receipt(
     marker: &Value,
     policy: &Value,
     vtep: Option<&Value>,
-    vni: u32,
     generation: &str,
 ) -> Result<(), NetError> {
     if !owned(marker) || !owned(policy) || vtep.is_some_and(|vtep| !owned(vtep)) {
@@ -1673,36 +1888,23 @@ fn check_policy_receipt(
             "installed firewall tables are mutable outside their owner",
         ));
     }
-    let bridge = bridge_name(vni);
     let mut hooks = policy_entries(policy).filter(|entry| entry["chain"]["name"] == POLICY_STAMP);
     let mut stamps = policy_entries(policy).filter(|entry| entry["rule"]["chain"] == POLICY_STAMP);
     let hook = hooks
         .next()
         .ok_or_else(|| kernel("verified forwarding hook is missing"))?;
-    let stamp = stamps
-        .next()
-        .ok_or_else(|| kernel("verified forwarding stamp is missing"))?;
-    let expr = &stamp["rule"]["expr"];
-    let scoped = expr.as_array().is_some_and(|expr| expr.len() == 4)
-        && expr[0]["match"]["op"] == "=="
-        && expr[0]["match"]["left"]["meta"]["key"] == "ibrname"
-        && expr[0]["match"]["right"] == bridge
-        && expr[1]["match"]["op"] == "=="
-        && expr[1]["match"]["left"]["meta"]["key"] == "obrname"
-        && expr[1]["match"]["right"] == bridge
-        && expr[2]["match"]["op"] == "=="
-        && expr[2]["match"]["left"]["meta"]["key"] == "mark"
-        && expr[2]["match"]["right"] == OVERLAY_PASS
-        && expr[3]["mangle"]["key"]["meta"]["key"] == "mark"
-        && expr[3]["mangle"]["value"] == POLICY_PASS;
     if hooks.next().is_some()
+        || stamps.next().is_none()
         || stamps.next().is_some()
-        || !scoped
         || hook["chain"]["hook"] != "forward"
         || hook["chain"]["prio"] != 50
+        || hook["chain"]["type"] != "filter"
+        || hook["chain"]["policy"] != "accept"
+        || policy_comment(marker, "generation") != Some(generation)
         || policy_comment(policy, "policy-identity")
             != Some(format!("cv-policy:{generation}").as_str())
-        || policy_comment(marker, "manifest") != Some(policy_fingerprint(policy, vtep)?.as_str())
+        || policy_comment(marker, "manifest")
+            != Some(gate::policy_fingerprint(policy, vtep)?.as_str())
     {
         return Err(kernel(
             "installed firewall differs from its verified generation",
@@ -1712,16 +1914,24 @@ fn check_policy_receipt(
 }
 
 fn list_firewall(project: &str) -> Result<Option<Value>, NetError> {
-    policy_table("bridge", &format!("cv-fw-{project}"))
+    policy_table("bridge", &firewall_table(project))
 }
 
-fn policy_topology_digest(topology: &ProjectSnapshot) -> Result<String, NetError> {
+fn policy_topology_digest(
+    topology: &ProjectSnapshot,
+    ports: &FirewallPorts,
+) -> Result<String, NetError> {
     let mut topology = topology.clone();
     topology.target.generation = 0;
     for endpoint in &mut topology.endpoints {
         endpoint.session.generation = 0;
     }
-    Ok(hex(&crate::journal::digest(&topology)?))
+    let indices = [&ports.bridge, &ports.vxlan, &ports.service].map(|name| ports.ifindices[name]);
+    Ok(hex(&crate::journal::digest(&(
+        topology,
+        indices,
+        "conntrack-admission",
+    ))?))
 }
 
 struct Overlay {
@@ -1759,10 +1969,90 @@ impl Overlay {
         tap_name(self.vni, key)
     }
 
+    fn firewall_ports(
+        &self,
+        taps: &BTreeMap<AttachmentKey, u32>,
+    ) -> Result<FirewallPorts, NetError> {
+        let mut ifindices = BTreeMap::new();
+        for (name, kind) in [
+            (&self.bridge, "bridge"),
+            (&self.vxlan, "vxlan"),
+            (&self.service, "veth"),
+        ] {
+            let link = require_link(name, kind, &self.owner)?;
+            verify_tenant_link(&link, kind, &self.owner)?;
+            ifindices.insert(name.clone(), number(&link["ifindex"])?);
+        }
+        let taps = taps
+            .iter()
+            .map(|(&key, &index)| {
+                let name = self.tap(key);
+                ifindices.insert(name.clone(), index);
+                (key, name)
+            })
+            .collect();
+        Ok(FirewallPorts {
+            bridge: self.bridge.clone(),
+            vxlan: self.vxlan.clone(),
+            service: self.service.clone(),
+            taps,
+            ifindices,
+            blocked_egress: Vec::new(),
+        })
+    }
+
+    fn verify_members(&self, ports: &FirewallPorts) -> Result<(), NetError> {
+        self.verify_members_in(ports, &fence::links()?)
+    }
+
+    fn verify_members_in(&self, ports: &FirewallPorts, links: &[Value]) -> Result<(), NetError> {
+        let mut expected = ports.ifindices.clone();
+        let bridge_index = expected.remove(&self.bridge);
+        let tap_owners: BTreeMap<_, _> = ports
+            .taps
+            .iter()
+            .map(|(&key, name)| (name.as_str(), tap_owner(&self.owner, key)))
+            .collect();
+        let mut found = false;
+        for link in links {
+            if link["ifname"] == self.bridge {
+                verify_link(link, "bridge", &self.owner)?;
+                found = has_tenant_group(link) && Some(number(&link["ifindex"])?) == bridge_index;
+            }
+            if link["master"] == self.bridge {
+                let name = link["ifname"]
+                    .as_str()
+                    .ok_or_else(|| kernel("unnamed bridge port"))?;
+                if !has_tenant_group(link)
+                    || expected.remove(name) != Some(number(&link["ifindex"])?)
+                {
+                    return Err(kernel("unexpected bridge port identity"));
+                }
+                if name == self.vxlan {
+                    verify_link(link, "vxlan", &self.owner)?;
+                } else if name == self.service {
+                    verify_link(link, "veth", &self.owner)?;
+                } else if let Some(alias) = tap_owners.get(name) {
+                    verify_link(link, "tun", alias)?;
+                    if link["linkinfo"]["info_data"]["type"] != "tap" {
+                        return Err(kernel("unexpected bridge port type"));
+                    }
+                } else {
+                    return Err(kernel("unexpected bridge port name"));
+                }
+            }
+        }
+        if !found || !expected.is_empty() {
+            return Err(kernel("bridge membership could not be verified"));
+        }
+        Ok(())
+    }
+
     fn configure(
         &self,
         topology: &ProjectSnapshot,
         underlay: &Underlay,
+        zone: u16,
         guard: Option<&dyn Fn() -> Result<(), NetError>>,
         floor: &FloorGuard<'_>,
     ) -> Result<(), NetError> {
@@ -1772,6 +2062,23 @@ impl Overlay {
             "bridge",
             &["type", "bridge", "stp_state", "0", "mcast_snooping", "0"],
         )?;
+        check_guard(guard)?;
+        run(
+            "ip",
+            &[
+                "link",
+                "set",
+                "dev",
+                &self.bridge,
+                "type",
+                "bridge",
+                "vlan_default_pvid",
+                "0",
+                "vlan_filtering",
+                "1",
+            ],
+        )?;
+        set_bridge_pvid(&self.bridge, "self")?;
         check_guard(guard)?;
         self.link(
             &self.vxlan,
@@ -1836,6 +2143,8 @@ impl Overlay {
         require_link(&self.service, "veth", &self.owner)?;
         let peer = namespace_link(&self.bridge)?;
         verify_link(&peer, "veth", &self.owner)?;
+        check_guard(guard)?;
+        zone::install_namespace(&self.bridge, zone)?;
         run(
             "ip",
             &[
@@ -1853,18 +2162,7 @@ impl Overlay {
             ],
         )?;
         self.port(&self.service, Some(floor))?;
-        run(
-            "bridge",
-            &[
-                "fdb",
-                "replace",
-                &mac(self.local_mac),
-                "dev",
-                &self.service,
-                "master",
-                "static",
-            ],
-        )?;
+        replace_static_fdb(&self.service, &mac(self.local_mac))?;
         // Keep the pre-decap source mark attached to one inner packet.
         // Aggregating inner flows could combine different sending endpoints.
         check_guard(guard)?;
@@ -1926,6 +2224,8 @@ impl Overlay {
                     &address,
                     "dev",
                     &self.vxlan,
+                    "vlan",
+                    &BRIDGE_PVID.to_string(),
                     "master",
                     "static",
                 ])?;
@@ -1955,27 +2255,20 @@ impl Overlay {
     }
 
     fn port(&self, name: &str, floor: Option<&FloorGuard<'_>>) -> Result<(), NetError> {
-        let configure = |state| {
-            run(
-                "ip",
-                &[
-                    "link",
-                    "set",
-                    "dev",
-                    name,
-                    "master",
-                    &self.bridge,
-                    "mtu",
-                    &self.mtu.to_string(),
-                    state,
-                ],
-            )
-        };
-        if let Some(floor) = floor {
-            floor.while_verified(|| configure("up"))?;
-        } else {
-            configure("down")?;
-        }
+        run(
+            "ip",
+            &[
+                "link",
+                "set",
+                "dev",
+                name,
+                "master",
+                &self.bridge,
+                "mtu",
+                &self.mtu.to_string(),
+            ],
+        )?;
+        set_bridge_pvid(name, "master")?;
         run(
             "bridge",
             &[
@@ -1994,8 +2287,13 @@ impl Overlay {
                 "hairpin",
                 "off",
             ],
-        )
-        .map(drop)
+        )?;
+        if let Some(floor) = floor {
+            floor.while_verified(|| run("ip", &["link", "set", "dev", name, "up"]))?;
+        } else {
+            run("ip", &["link", "set", "dev", name, "down"])?;
+        }
+        Ok(())
     }
 
     fn stage_tap(&self, attachment: &Attachment, floor: &FloorGuard<'_>) -> Result<(), NetError> {
@@ -2019,19 +2317,7 @@ impl Overlay {
         }
         require_link(&name, "tun", &owner)?;
         self.port(&name, Some(floor))?;
-        run(
-            "bridge",
-            &[
-                "fdb",
-                "replace",
-                &mac(attachment.mac),
-                "dev",
-                &name,
-                "master",
-                "static",
-            ],
-        )
-        .map(drop)
+        replace_static_fdb(&name, &mac(attachment.mac))
     }
 
     fn verify(
@@ -2052,7 +2338,12 @@ impl Overlay {
             }
         }
         let data = &vxlan["linkinfo"]["info_data"];
-        if vxlan["mtu"] != self.mtu
+        let bridge_data = &bridge["linkinfo"]["info_data"];
+        if bridge_data["vlan_filtering"] != 1
+            || bridge_data["vlan_default_pvid"] != 0
+            || !has_tenant_group(&vxlan)
+            || !has_tenant_group(&service)
+            || vxlan["mtu"] != self.mtu
             || (require_remote && !has_flag(&vxlan, "UP"))
             || vxlan["master"] != self.bridge
             || service["master"] != self.bridge
@@ -2121,22 +2412,27 @@ impl Overlay {
         entries
     }
 
-    fn underlay_rules(&self, topology: &ProjectSnapshot) -> String {
+    fn underlay_rules(&self, topology: &ProjectSnapshot) -> Result<String, NetError> {
         let mut rules = String::from(
             "chain members { type filter hook prerouting priority -450; policy accept;\n",
         );
         for (source, path) in &topology.endpoint_ingress_paths {
-            writeln!(rules, "iifname \"{path}\" ip saddr {source} ip daddr {} udp dport {VXLAN_PORT} @th,64,8 0x08 @th,72,24 0 @th,96,32 {} meta mark set {} accept",
+            let ingress = link(path)?
+                .filter(|link| link["ifname"] == path.as_str() && has_flag(link, "UP"))
+                .ok_or_else(|| kernel("configured remote ingress path is unverified"))?;
+            let index = number(&ingress["ifindex"])?;
+            writeln!(rules, "iifname \"{path}\" meta iif {index} ip saddr {source} ip daddr {} udp dport {VXLAN_PORT} @th,64,8 0x08 @th,72,24 0 @th,96,32 {} meta mark set {} accept",
                 self.local_ip, self.vni << 8, u32::from(*source)).expect("string write");
         }
         rules.push_str("}\n");
-        rules
+        Ok(rules)
     }
 
     fn gate(
         &self,
         intent: &ProjectIntent<'_>,
         taps: &BTreeMap<AttachmentKey, u32>,
+        ports: &FirewallPorts,
         readiness: &FeatureReadiness,
     ) -> Result<String, NetError> {
         let topology = intent.topology.expect("overlay has topology");
@@ -2152,34 +2448,61 @@ impl Overlay {
             .iter()
             .filter(|nic| nic.node != topology.target.node)
             .collect();
-        let forwarding = if active.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "chain verified_ports {{ type filter hook forward priority 40; policy accept;
-                    meta ibrname \"{bridge}\" meta obrname \"{bridge}\" jump forward_sources
-                    meta ibrname \"{bridge}\" meta obrname \"{bridge}\" jump destinations
-                    meta ibrname \"{bridge}\" meta obrname \"{bridge}\" meta mark set {OVERLAY_PASS}
-                }}\n"
-            )
+        let port_rule = |direction: &str, name: &str| {
+            format!("{direction}name \"{name}\" meta {direction} {} meta {direction}group {TENANT_DEVICE_GROUP}", ports.ifindices[name])
         };
+        let ingress = |name: &str| port_rule("iif", name);
+        let egress = |name: &str| port_rule("oif", name);
+        let active_ports: Vec<_> = active
+            .iter()
+            .map(|nic| self.tap(nic.key))
+            .chain([self.vxlan.clone(), self.service.clone()])
+            .collect();
+        let input = format!("meta ibrname \"{bridge}\" meta ibrpvid {BRIDGE_PVID}");
+        let output = format!("meta obrname \"{bridge}\"");
+        let mut ingress_rules = String::new();
+        let mut inputs = String::new();
+        let mut outputs = String::new();
+        for name in &active_ports {
+            let from = ingress(name);
+            let to = egress(name);
+            writeln!(ingress_rules, "{input} {from} jump sources").expect("string write");
+            writeln!(inputs, "{from} return").expect("string write");
+            writeln!(outputs, "{to} return").expect("string write");
+        }
         let mut rules = format!(
             "chain ingress {{ type filter hook prerouting priority -350; policy accept;
-                meta ibrname \"{bridge}\" jump sources
+                {ingress_rules}
+                meta ibrname \"{bridge}\" drop
             }}
             chain zone {{ type filter hook prerouting priority -300; policy accept;
-                meta ibrname \"{bridge}\" ether type ip ct zone set {}
+                {input} ether type ip ct zone set {}
             }}
             chain forward {{ type filter hook forward priority -350; policy accept;
-                meta ibrname \"{bridge}\" jump forward_sources
-                meta obrname \"{bridge}\" jump destinations
+                {input} {output} jump admitted_ports
+                meta ibrname \"{bridge}\" drop
+                {output} drop
             }}
-            {forwarding}
             chain local_input {{ type filter hook input priority -350; policy accept;
                 meta ibrname \"{bridge}\" drop
             }}
             chain local_output {{ type filter hook output priority -350; policy accept;
                 meta obrname \"{bridge}\" drop
+            }}
+            chain admitted_ports {{
+                jump ingress_ports
+                jump egress_ports
+                jump forward_sources
+                jump destinations
+                meta priority set meta priority | {ADMITTED:#x} accept
+            }}
+            chain ingress_ports {{
+                {inputs}
+                drop
+            }}
+            chain egress_ports {{
+                {outputs}
+                drop
             }}
             chain sources {{\n",
             intent.zone
@@ -2194,11 +2517,7 @@ impl Overlay {
         }
         for nic in &active {
             let port = self.tap(nic.key);
-            let source = format!(
-                "iifname \"{port}\" meta iif {} ether saddr {}",
-                taps[&nic.key],
-                mac(nic.mac)
-            );
+            let source = format!("{} ether saddr {}", ingress(&port), mac(nic.mac));
             writeln!(rules, "{source} ip saddr {} accept", nic.ip).expect("string write");
             for target in active
                 .iter()
@@ -2440,15 +2759,15 @@ pub fn tap_name(vni: u32, key: AttachmentKey) -> String {
     format!("cvt-{}", &hex(&digest.finalize()[..6])[..11])
 }
 
-fn bridge_name(vni: u32) -> String {
+pub(crate) fn bridge_name(vni: u32) -> String {
     format!("{TENANT_BRIDGE_PREFIX}{vni:06x}")
 }
 
-fn vxlan_name(vni: u32) -> String {
+pub(crate) fn vxlan_name(vni: u32) -> String {
     format!("cvx-{vni:06x}")
 }
 
-fn service_name(vni: u32) -> String {
+pub(crate) fn service_name(vni: u32) -> String {
     format!("cvs-{vni:06x}")
 }
 
@@ -2620,11 +2939,50 @@ fn resource(name: &str, kind: ResourceKind, project: &str) -> bool {
         .is_ok_and(|name| name.kind() == kind && name.project() == Some(project))
 }
 
+fn set_bridge_pvid(device: &str, scope: &str) -> Result<(), NetError> {
+    run(
+        "bridge",
+        &[
+            "vlan",
+            "add",
+            "dev",
+            device,
+            "vid",
+            &BRIDGE_PVID.to_string(),
+            "pvid",
+            "untagged",
+            scope,
+        ],
+    )
+    .map(drop)
+}
+
+fn replace_static_fdb(port: &str, address: &str) -> Result<(), NetError> {
+    run(
+        "bridge",
+        &[
+            "fdb",
+            "replace",
+            address,
+            "dev",
+            port,
+            "vlan",
+            &BRIDGE_PVID.to_string(),
+            "master",
+            "static",
+        ],
+    )
+    .map(drop)
+}
+
 fn static_fdb(port: &str, address: [u8; 6]) -> Result<bool, NetError> {
     let address = mac(address);
     let entries = json_command("bridge", &["-j", "fdb", "show", "dev", port])?;
     Ok(entries.as_array().into_iter().flatten().any(|entry| {
-        entry["mac"] == address && entry["master"].is_string() && entry["state"] == "static"
+        entry["mac"] == address
+            && entry["master"].is_string()
+            && entry["state"] == "static"
+            && entry["vlan"] == BRIDGE_PVID
     }))
 }
 
@@ -2762,7 +3120,7 @@ fn verify_table(family: &str, name: &str, body: &str) -> Result<bool, NetError> 
     let Some(table) = table(family, name)? else {
         return Ok(false);
     };
-    Ok(snapshot_matches(&table, body))
+    Ok(snapshot_matches(&table, body) && unflagged_table(family, name)?)
 }
 
 fn verify_owned_gate(name: &str, body: &str) -> Result<bool, NetError> {
@@ -2775,6 +3133,32 @@ fn verify_owned_gate(name: &str, body: &str) -> Result<bool, NetError> {
 
 fn snapshot_matches(table: &Value, body: &str) -> bool {
     let digest = hex(&Sha256::digest(body));
+    let expected_chains: BTreeMap<_, _> = body.lines().filter_map(|line| {
+        let fields = line.split_whitespace().collect::<Vec<_>>();
+        match fields.as_slice() {
+            ["chain", name, "{", "type", kind, "hook", hook, "priority", prio, "policy", policy, ..] =>
+                Some((*name, (Some(*kind), Some(*hook), prio.trim_end_matches(';').parse::<i64>().ok(), Some(policy.trim_end_matches(';'))))),
+            ["chain", name, "{", ..] => Some((*name, (None, None, None, None))),
+            _ => None,
+        }
+    }).collect();
+    let chains: BTreeMap<_, _> = policy_entries(table)
+        .filter_map(|entry| {
+            let chain = entry.get("chain")?;
+            Some((
+                chain["name"].as_str()?,
+                (
+                    chain["type"].as_str(),
+                    chain["hook"].as_str(),
+                    chain["prio"].as_i64(),
+                    chain["policy"].as_str(),
+                ),
+            ))
+        })
+        .collect();
+    if chains != expected_chains {
+        return false;
+    }
     let comments: Vec<_> = table["nftables"]
         .as_array()
         .into_iter()
@@ -2966,6 +3350,14 @@ mod tests {
                 false,
             ),
             (
+                "renamed project group",
+                "forward",
+                Some(("renamed-bridge", PORT_GROUP_MIN + 77)),
+                uplink,
+                0,
+                false,
+            ),
+            (
                 "verified policy mark",
                 "forward",
                 foreign,
@@ -2994,6 +3386,15 @@ mod tests {
                     let matched = matches.iter().all(|expr| {
                         let condition = &expr["match"];
                         let right = &condition["right"];
+                        let different_group = |group: u32| {
+                            if let Some(range) = right["range"].as_array() {
+                                let first = number(&range[0]).unwrap();
+                                let last = number(&range[1]).unwrap();
+                                !(first..=last).contains(&group)
+                            } else {
+                                right != group
+                            }
+                        };
                         match (
                             condition["left"]["meta"]["key"].as_str(),
                             condition["op"].as_str(),
@@ -3007,10 +3408,10 @@ mod tests {
                                 name.starts_with("cvb-")
                             }),
                             (Some("iifgroup"), Some("!=")) => {
-                                ingress.is_some_and(|(_, group)| right != group)
+                                ingress.is_some_and(|(_, group)| different_group(group))
                             }
                             (Some("oifgroup"), Some("!=")) => {
-                                egress.is_some_and(|(_, group)| right != group)
+                                egress.is_some_and(|(_, group)| different_group(group))
                             }
                             (Some("mark"), Some("!=")) => right != mark,
                             comparison => panic!("unexpected match {comparison:?}"),
@@ -3122,31 +3523,32 @@ mod tests {
             {"rule":{"chain":"policy-identity","comment":"cv-policy:1:0123"}},
             {"chain":{"name":"forward","hook":"forward","prio":0}},
             {"rule":{"chain":"forward","expr":[{"drop":null}]}},
-            {"chain":{"name":POLICY_STAMP,"hook":"forward","prio":50}},
+            {"chain":{"name":POLICY_STAMP,"hook":"forward","prio":50,"type":"filter","policy":"accept"}},
             {"rule":{"chain":POLICY_STAMP,"expr":[
                 {"match":{"op":"==","left":{"meta":{"key":"ibrname"}},"right":bridge}},
                 {"match":{"op":"==","left":{"meta":{"key":"obrname"}},"right":bridge}},
-                {"match":{"op":"==","left":{"meta":{"key":"mark"}},"right":OVERLAY_PASS}},
+                {"match":{"op":"==","left":{"&":[{"meta":{"key":"priority"}},ADMITTED]},"right":ADMITTED}},
                 {"mangle":{"key":{"meta":{"key":"mark"}},"value":POLICY_PASS}}
             ]}}
         ]});
-        let marker = json!({"nftables":[{"table":{"flags":["owner"]}},{"rule":{"chain":"manifest",
-            "comment":policy_fingerprint(&table, None).unwrap()}}]});
-        check_policy_receipt(&marker, &table, None, 77, generation).unwrap();
+        let marker = json!({"nftables":[{"table":{"flags":["owner"]}},
+            {"rule":{"chain":"generation","comment":generation}},{"rule":{"chain":"manifest",
+            "comment":gate::policy_fingerprint(&table, None).unwrap()}}]});
+        check_policy_receipt(&marker, &table, None, generation).unwrap();
         let mut incomplete = table.clone();
         incomplete["nftables"].as_array_mut().unwrap().remove(3);
-        assert!(check_policy_receipt(&marker, &incomplete, None, 77, generation).is_err());
+        assert!(check_policy_receipt(&marker, &incomplete, None, generation).is_err());
         let mut persistent = table.clone();
         persistent["nftables"][0]["table"]["flags"] = json!(["owner", "persist"]);
-        assert!(check_policy_receipt(&marker, &persistent, None, 77, generation).is_err());
+        assert!(check_policy_receipt(&marker, &persistent, None, generation).is_err());
         let mut no_overlay_proof = table.clone();
         no_overlay_proof["nftables"][5]["rule"]["expr"]
             .as_array_mut()
             .unwrap()
             .remove(2);
-        assert!(check_policy_receipt(&marker, &no_overlay_proof, None, 77, generation).is_err());
+        assert!(check_policy_receipt(&marker, &no_overlay_proof, None, generation).is_err());
         table["nftables"][5]["rule"]["expr"][0]["match"]["right"] = json!("another-bridge");
-        assert!(check_policy_receipt(&marker, &table, None, 77, generation).is_err());
+        assert!(check_policy_receipt(&marker, &table, None, generation).is_err());
     }
 
     #[test]
@@ -3172,5 +3574,50 @@ mod tests {
         for rejected in [partial, foreign, stamp, expiring] {
             assert!(policy_objects(vec![forward.clone(), rejected], firewall, underlay).is_err());
         }
+    }
+
+    #[test]
+    fn bridge_readiness_rejects_reused_port_index() {
+        let overlay = Overlay {
+            vni: 17,
+            mtu: 1450,
+            bridge: bridge_name(17),
+            vxlan: vxlan_name(17),
+            service: service_name(17),
+            local_mac: [2, 0, 0, 0, 0, 1],
+            local_ip: Ipv4Addr::new(192, 0, 2, 1),
+            owner: owner("project-a"),
+        };
+        let ports = FirewallPorts {
+            bridge: overlay.bridge.clone(),
+            vxlan: overlay.vxlan.clone(),
+            service: overlay.service.clone(),
+            taps: BTreeMap::new(),
+            ifindices: BTreeMap::from([
+                (overlay.bridge.clone(), 10),
+                (overlay.vxlan.clone(), 11),
+                (overlay.service.clone(), 12),
+            ]),
+            blocked_egress: Vec::new(),
+        };
+        let mut links = vec![
+            json!({"ifindex": 10, "group": TENANT_DEVICE_GROUP, "ifname": overlay.bridge, "ifalias": overlay.owner,
+                "linkinfo": {"info_kind": "bridge"}}),
+            json!({"ifindex": 11, "group": TENANT_DEVICE_GROUP, "ifname": overlay.vxlan, "ifalias": overlay.owner,
+                "master": overlay.bridge, "linkinfo": {"info_kind": "vxlan"}}),
+            json!({"ifindex": 12, "group": TENANT_DEVICE_GROUP, "ifname": overlay.service, "ifalias": overlay.owner,
+                "master": overlay.bridge, "linkinfo": {"info_kind": "veth"}}),
+        ];
+        assert!(overlay.verify_members_in(&ports, &links).is_ok());
+        assert!(overlay.verify_members_in(&ports, &links[..2]).is_err());
+        links[1]["group"] = json!(0);
+        assert!(overlay.verify_members_in(&ports, &links).is_err());
+
+        links[1] = json!({"ifindex": 11, "group": TENANT_DEVICE_GROUP, "ifname": vxlan_name(18), "ifalias": owner("project-b"),
+            "master": bridge_name(18), "linkinfo": {"info_kind": "vxlan"}});
+        assert!(overlay.verify_members_in(&ports, &links).is_err());
+        links[1]["ifname"] = json!(overlay.vxlan);
+        links[1]["master"] = json!(overlay.bridge);
+        assert!(overlay.verify_members_in(&ports, &links).is_err());
     }
 }

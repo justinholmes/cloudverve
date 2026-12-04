@@ -1,7 +1,9 @@
 //! Shared tenant networking models and the project kernel interface.
 
 pub mod bootstrap;
+pub mod conntrack;
 pub mod dns;
+pub mod firewall;
 pub mod firewall_owner;
 pub mod host;
 mod journal;

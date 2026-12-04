@@ -13,14 +13,13 @@ use std::{
 
 use cv_net::{
     host::{HostNetwork, ProjectIntent, TapOwnership},
-    kernel::{KernelBatch, NetError, ProjectKernel},
+    kernel::NetError,
     model::{
-        Attachment, AttachmentKey, DetachVmNetworkRequest, Endpoint, FirewallSnapshot,
-        ForwardingAdmission, NodeSession, ProjectSnapshot,
+        Action, Attachment, AttachmentKey, DetachVmNetworkRequest, Direction, Endpoint,
+        FirewallRule, ForwardingAdmission, NodeSession, ProjectSnapshot, Protocol,
     },
     overlay::{tap_name, FeatureReadiness, LinuxOverlay, ProjectFeatures, Underlay},
 };
-use serde_json::json;
 use support::{policy, stage, topology};
 use uuid::Uuid;
 
@@ -53,31 +52,6 @@ struct Services {
 }
 
 impl ProjectFeatures for Services {
-    fn apply_policy(
-        &mut self,
-        kernel: &mut dyn ProjectKernel,
-        topology: &ProjectSnapshot,
-        policy: &FirewallSnapshot,
-    ) -> Result<(), NetError> {
-        // Use a full fixture generation so the host's independent TAP and
-        // VXLAN checks are exercised even when the policy allows the packets.
-        let name = format!("cv-fw-{}", topology.project);
-        let digest: String = policy
-            .digest()?
-            .into_iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        kernel.commit(KernelBatch { commands: vec![
-            json!({"add": {"table": {"family": "bridge", "name": name}}}),
-            json!({"delete": {"table": {"family": "bridge", "name": name}}}),
-            json!({"add": {"table": {"family": "bridge", "name": name}}}),
-            json!({"add": {"chain": {"family": "bridge", "table": name, "name": "policy-identity"}}}),
-            json!({"add": {"chain": {"family": "bridge", "table": name, "name": "forward", "type": "filter", "hook": "forward", "prio": 0, "policy": "accept"}}}),
-            json!({"add": {"rule": {"family":"bridge","table":name,"chain":"forward","expr":[{"accept":null}]}}}),
-            json!({"add": {"rule": {"family": "bridge", "table": name, "chain": "policy-identity", "expr": [{"drop": null}], "comment": format!("cv-policy:{}:{digest}", policy.generation)}}}),
-        ] })
-    }
-
     fn reconcile(&mut self, intent: &ProjectIntent<'_>, namespace: &str) -> Result<(), NetError> {
         self.published.extend(
             intent
@@ -409,7 +383,18 @@ fn overlay_fixture(test: &str, flush_with_dead_owner: bool) {
         .status
         .success());
     assert!(host.ensure(&topology).unwrap().path_ready);
-    let policy = policy(&topology);
+    let mut policy = policy(&topology);
+    policy.generation = 1;
+    policy.rules.push(FirewallRule {
+        name: format!("projects/{}/firewalls/fixture-ingress", topology.project),
+        priority: 100,
+        direction: Direction::Ingress,
+        action: Action::Allow,
+        protocol: Protocol::Udp,
+        source: None,
+        destination: None,
+        destination_ports: Some((23456, 23456)),
+    });
     host.apply_policy(&policy).unwrap();
     let first = stage(&topology, &policy);
     let mut second = first.clone();
