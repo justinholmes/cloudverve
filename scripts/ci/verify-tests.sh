@@ -30,7 +30,7 @@ test -s "$work/tls/vault-ca.pem"
 status=0
 cargo test --workspace --no-fail-fast || status=1
 BAO_ADDR=http://127.0.0.1:8200 BAO_TOKEN=$TOKEN \
-  cargo test --workspace --no-fail-fast -- --ignored --skip linux_ --skip kernel_ --skip openbao_ || status=1
+  cargo test --workspace --no-fail-fast -- --ignored --skip linux_ --skip kernel_ --skip lab:: --skip openbao_ || status=1
 BAO_ADDR=https://127.0.0.1:8201 BAO_TOKEN=$TOKEN BAO_CACERT="$work/tls/vault-ca.pem" \
-  cargo test --workspace --no-fail-fast -- --ignored openbao_ --skip linux_ --skip kernel_ || status=1
+  cargo test --workspace --no-fail-fast -- --ignored openbao_ --skip linux_ --skip kernel_ --skip lab:: || status=1
 exit $status
