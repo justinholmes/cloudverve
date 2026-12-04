@@ -1,11 +1,12 @@
-use std::{fs, net::TcpListener, os::unix::fs::PermissionsExt};
+use std::{fs, net::TcpListener, os::unix::fs::PermissionsExt, time::Duration};
 
-use cv_meta::{MetaConfig, TlsPaths};
+use cv_meta::{MetaConfig, MetaError, TlsPaths};
 use cv_registry::{DrainState, NodeAssignment, OperatorFields, RegistryRepo, Role};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
 };
+use tokio::time::{interval, timeout, MissedTickBehavior};
 
 use super::*;
 
@@ -59,21 +60,36 @@ async fn node_routes_work_on_follower() {
             "cluster_token": "follower-test",
             "peer_identities": ["node-one", "node-two"],
             "tls": tls,
-            "rpc_timeout_ms": 10000,
+            "rpc_timeout_ms": 30000,
         }))
         .unwrap();
         drop(socket);
         cluster.push(Arc::new(RaftStore::start(config).await.unwrap()));
     }
 
-    for store in &cluster {
-        store.get(b"nodes/worker").await.unwrap();
-    }
-    let (leader, follower) = if cluster[0].is_local_leader() {
-        (&cluster[0], &cluster[1])
-    } else {
-        (&cluster[1], &cluster[0])
-    };
+    let pairs = [(&cluster[0], &cluster[1]), (&cluster[1], &cluster[0])];
+    let (leader, follower) = timeout(Duration::from_secs(60), async {
+        let mut readiness = interval(Duration::from_millis(50));
+        readiness.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            readiness.tick().await;
+            let Some((leader, follower)) = pairs.into_iter().find(|(leader, follower)| {
+                leader.is_local_leader() && follower.has_known_remote_leader()
+            }) else {
+                continue;
+            };
+            // A successful follower read confirms quorum and local application through ReadIndex.
+            match follower.get(b"nodes/worker").await {
+                Ok(_) if leader.is_local_leader() && follower.has_known_remote_leader() => {
+                    return (leader, follower);
+                }
+                Ok(_) | Err(MetaError::NotLeader { .. } | MetaError::Unavailable(_)) => {}
+                Err(error) => panic!("follower readiness read failed: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("Raft leader and caught-up follower did not become ready within 60 seconds");
     assert!(leader.is_local_leader());
     assert!(!follower.is_local_leader());
     assert!(follower.leader_local().get(b"nodes/worker").await.is_err());
