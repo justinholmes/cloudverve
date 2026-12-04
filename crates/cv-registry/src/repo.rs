@@ -286,6 +286,15 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
         assignment: &NodeAssignment,
         request: &RegistrationRequest,
     ) -> Result<u64, RegistryError> {
+        self.register_fenced(assignment, request, &[]).await
+    }
+
+    pub(crate) async fn register_fenced(
+        &self,
+        assignment: &NodeAssignment,
+        request: &RegistrationRequest,
+        authorization: &[Compare],
+    ) -> Result<u64, RegistryError> {
         let keys = self.assignment_keys(assignment)?;
         let inventory = request.inventory.to_json()?;
         let result_key = keys.registration_result(assignment, request.request_id);
@@ -301,6 +310,15 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
             if let Some(entry) = self.store.get(&result_key).await? {
                 let result: RegistrationResult = serde_json::from_slice(&entry.value)?;
                 if result.fingerprint == fingerprint {
+                    if !authorization.is_empty()
+                        && !self
+                            .store
+                            .txn(with_authorization(compare, authorization), vec![], vec![])
+                            .await?
+                            .succeeded
+                    {
+                        return Err(RegistryError::AuthorizationChanged);
+                    }
                     return Ok(result.generation);
                 }
                 return Err(RegistryError::RegistrationConflict);
@@ -349,7 +367,11 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
             let result = self
                 .store
                 .txn(
-                    vec![compare, Compare::Missing(result_key.clone())],
+                    {
+                        let mut compares = with_authorization(compare, authorization);
+                        compares.push(Compare::Missing(result_key.clone()));
+                        compares
+                    },
                     vec![
                         keys.put_node(&node)?,
                         Op::Put {
@@ -374,6 +396,9 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
             // The failed comparison proves no keys attached to this lease. With an
             // ambiguous commit outcome, the lease is left to expire on its own.
             let _ = self.store.lease_revoke(lease).await;
+            if !authorization.is_empty() {
+                return Err(RegistryError::AuthorizationChanged);
+            }
         }
     }
 
@@ -382,9 +407,23 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
         assignment: &NodeAssignment,
         generation: u64,
     ) -> Result<u32, RegistryError> {
+        self.renew_fenced(assignment, generation, &[]).await
+    }
+
+    pub(crate) async fn renew_fenced(
+        &self,
+        assignment: &NodeAssignment,
+        generation: u64,
+        authorization: &[Compare],
+    ) -> Result<u32, RegistryError> {
         let keys = self.assignment_keys(assignment)?;
         loop {
             let (lease, compare) = self.load_session(assignment, &keys, generation).await?;
+            let compare = if authorization.is_empty() {
+                compare
+            } else {
+                Compare::All(with_authorization(compare, authorization))
+            };
             if let Some(ttl_s) = self
                 .store
                 .lease_keepalive_if(lease, compare)
@@ -392,6 +431,9 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
                 .map_err(lease_error)?
             {
                 return Ok(ttl_s);
+            }
+            if !authorization.is_empty() {
+                return Err(RegistryError::AuthorizationChanged);
             }
         }
     }
@@ -402,6 +444,17 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
         generation: u64,
         inventory: &Inventory,
     ) -> Result<(), RegistryError> {
+        self.publish_inventory_fenced(assignment, generation, inventory, &[])
+            .await
+    }
+
+    pub(crate) async fn publish_inventory_fenced(
+        &self,
+        assignment: &NodeAssignment,
+        generation: u64,
+        inventory: &Inventory,
+        authorization: &[Compare],
+    ) -> Result<(), RegistryError> {
         let keys = self.assignment_keys(assignment)?;
         let bytes = inventory.to_json()?;
         loop {
@@ -409,7 +462,7 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
             let result = self
                 .store
                 .txn(
-                    vec![compare],
+                    with_authorization(compare, authorization),
                     vec![keys.put_inventory(bytes.clone(), lease)],
                     vec![],
                 )
@@ -417,6 +470,9 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
                 .map_err(lease_error)?;
             if result.succeeded {
                 return Ok(());
+            }
+            if !authorization.is_empty() {
+                return Err(RegistryError::AuthorizationChanged);
             }
         }
     }
@@ -434,52 +490,15 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
         Ok(node.into_record())
     }
 
-    /// A diagnostic command requires the current control assignment and the
-    /// target's live registration. Check both in one committed view.
-    pub(crate) async fn command_roles(
-        &self,
-        caller: &NodeAssignment,
-        target: &NodeAssignment,
-        target_generation: u64,
-    ) -> Result<Option<Vec<Role>>, RegistryError> {
-        let caller_keys = self.assignment_keys(caller)?;
-        let (caller, caller_compare) = self.load_assignment(caller, &caller_keys).await?;
-        if !caller.operator.roles.contains(&Role::Control) {
-            return Ok(None);
-        }
-        let keys = self.assignment_keys(target)?;
-        let (target, target_compare) = self.load_assignment(target, &keys).await?;
-        if target
-            .registration
-            .as_ref()
-            .map(|registration| registration.agent.generation)
-            != Some(target_generation)
-        {
-            return Ok(None);
-        }
-        let result = self
-            .store
-            .txn(
-                vec![
-                    Compare::Missing(revocation_key(&caller.assignment)),
-                    Compare::Missing(revocation_key(&target.assignment)),
-                    caller_compare,
-                    target_compare,
-                    Compare::Value(keys.alive, target_generation.to_be_bytes().to_vec()),
-                ],
-                vec![],
-                vec![],
-            )
-            .await?;
-        Ok(result.succeeded.then_some(target.operator.roles))
-    }
-
-    pub(crate) async fn assignment_compares(
+    pub(crate) async fn assignment_fences(
         &self,
         assignment: &NodeAssignment,
     ) -> Result<Vec<Compare>, RegistryError> {
         let keys = self.assignment_keys(assignment)?;
         let (_, record) = self.load_assignment(assignment, &keys).await?;
+        if self.credential_revoked(assignment).await? {
+            return Err(RegistryError::Retired);
+        }
         Ok(vec![
             record,
             Compare::Missing(revocation_key(assignment)),
@@ -493,7 +512,7 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
         target: &NodeAssignment,
         target_generation: u64,
         compute: bool,
-    ) -> Result<Vec<Compare>, RegistryError> {
+    ) -> Result<(Vec<Role>, Vec<Compare>), RegistryError> {
         let caller_keys = self.assignment_keys(caller)?;
         let (caller, caller_record) = self.load_assignment(caller, &caller_keys).await?;
         if !caller.operator.roles.contains(&Role::Control) {
@@ -512,15 +531,18 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
         if compute && !target.operator.roles.contains(&Role::Compute) {
             return Err(RegistryError::AuthorizationChanged);
         }
-        Ok(vec![
-            caller_record,
-            target_record,
-            Compare::Missing(revocation_key(&caller.assignment)),
-            Compare::Missing(revocation_key(&target.assignment)),
-            Compare::Missing(self.retirement_key(caller.assignment.assignment_id())),
-            Compare::Missing(self.retirement_key(target.assignment.assignment_id())),
-            Compare::Value(target_keys.alive, target_generation.to_be_bytes().to_vec()),
-        ])
+        Ok((
+            target.operator.roles,
+            vec![
+                caller_record,
+                target_record,
+                Compare::Missing(revocation_key(&caller.assignment)),
+                Compare::Missing(revocation_key(&target.assignment)),
+                Compare::Missing(self.retirement_key(caller.assignment.assignment_id())),
+                Compare::Missing(self.retirement_key(target.assignment.assignment_id())),
+                Compare::Value(target_keys.alive, target_generation.to_be_bytes().to_vec()),
+            ],
+        ))
     }
 
     pub(crate) async fn check_command_fences(
@@ -578,21 +600,16 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
         &self,
         assignment: &NodeAssignment,
         generation: u64,
+        authorization: &[Compare],
     ) -> Result<bool, RegistryError> {
         let keys = self.assignment_keys(assignment)?;
         let (_, compare) = self.load_session(assignment, &keys, generation).await?;
-        Ok(self
-            .store
-            .txn(
-                vec![
-                    compare,
-                    Compare::Value(keys.alive, generation.to_be_bytes().to_vec()),
-                ],
-                vec![],
-                vec![],
-            )
-            .await?
-            .succeeded)
+        let mut compares = with_authorization(compare, authorization);
+        compares.push(Compare::Value(
+            keys.alive,
+            generation.to_be_bytes().to_vec(),
+        ));
+        Ok(self.store.txn(compares, vec![], vec![]).await?.succeeded)
     }
 
     /// Check the current compute role and leased session in the same committed

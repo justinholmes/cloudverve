@@ -86,7 +86,45 @@ async fn meta_peer_leaf_accepted() {
     bootstrap(&raft, &cfg).await;
     let (io, stop, server) = serve_duplex(&cfg, &raft, &state);
     let mut client = connect_duplex(io, &cfg).await;
-    client.probe(targeted(ProbeRequest {}, 1, 1)).await.unwrap();
+    let reply = client
+        .probe(targeted(ProbeRequest {}, 1, 1))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reply.node_id, "node-1");
+    assert_eq!(reply.raft_id, 1);
+    assert_eq!(reply.credential_kind, "meta-peer");
+    assert_eq!(reply.assignment_id, raft_config::assignment("node-1"));
+    let denied = [
+        client
+            .forward(targeted(Payload::default(), 1, 1))
+            .await
+            .unwrap_err(),
+        client
+            .read_index(targeted(ReadIndexRequest {}, 1, 1))
+            .await
+            .unwrap_err(),
+        client
+            .admin(targeted(Payload::default(), 1, 1))
+            .await
+            .unwrap_err(),
+    ];
+    assert!(denied
+        .iter()
+        .all(|status| status.code() == Code::Unauthenticated));
+    finish_server(stop, server).await;
+}
+
+#[tokio::test]
+async fn client_leaf_and_cv_meta_token_accepted() {
+    let (_root, cfg, raft, state, _) = rpc_fixture().await;
+    bootstrap(&raft, &cfg).await;
+    let (mut client, stop, server) =
+        super::service_identity::serve(&cfg, &raft, &state, 1, "node-1").await;
+    client
+        .read_index(targeted(ReadIndexRequest {}, 1, 1))
+        .await
+        .unwrap();
     let command = Command::Put {
         key: b"peer-key".to_vec(),
         value: b"value".to_vec(),
@@ -110,7 +148,7 @@ async fn vote_from_unbound_sender_not_persisted_on_learner() {
     let root = tempfile::tempdir().unwrap();
     let certs = Certificates::new(root.path(), "cluster-ca");
     let mut cfg = local_config(root.path(), &certs, 2);
-    cfg.peers.clear();
+    cfg.peers = [(1, member(1, "no-endpoint"))].into();
     cfg.peer_identities.insert("node-1".into());
     let (_, tls) = tls::configs(&cfg.tls).unwrap();
     let network = Network::new(
@@ -644,31 +682,20 @@ async fn persisted_vote_cannot_authorize_peer_from_endpoint_config() {
     finish_server(stop, server).await;
 }
 
-#[tokio::test]
-async fn forwarded_fabric_denials_return_a_terminal_generic_error() {
-    use crate::raft::admin::AdminRequest;
+#[test]
+fn forwarded_fabric_denials_return_a_terminal_generic_error() {
     use tonic::Status;
 
-    let (_root, cfg, raft, _, network) = rpc_fixture().await;
     for status in [
         Status::permission_denied("detailed remote authorization failure"),
         Status::unauthenticated("detailed remote identity failure"),
     ] {
-        let result: WriteAttempt<()> = network
-            .forward_request(
-                1,
-                &cfg.peers[&1],
-                &AdminRequest::Status,
-                Instant::now() + WAIT,
-                async move |_, _| Err(status),
-            )
-            .await;
+        let result: WriteAttempt<()> = crate::raft::network::forward_response(Err(status));
         assert!(matches!(
             result,
             Ok(Err(MetaError::PermissionDenied(message))) if message == "fabric request denied"
         ));
     }
-    raft.try_shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -715,8 +742,8 @@ async fn forward_with_spoofed_sender_rejected() {
     let (_root, cfg, raft, state, _) = rpc_fixture().await;
     bootstrap(&raft, &cfg).await;
     admit_learner(&raft).await;
-    let (io, stop, server) = serve_duplex(&cfg, &raft, &state);
-    let mut client = connect_duplex(io, &cfg).await;
+    let (mut client, stop, server) =
+        super::service_identity::serve(&cfg, &raft, &state, 1, "node-1").await;
 
     let command = Command::Put {
         key: b"spoofed-key".to_vec(),
@@ -838,7 +865,8 @@ async fn vote_and_snapshot_payloads_must_name_the_authenticated_sender() {
 async fn removed_member_loses_access_on_an_open_connection() {
     let root = tempfile::tempdir().unwrap();
     let certs = Certificates::new(root.path(), "cluster-ca");
-    let cfg = local_config(root.path(), &certs, 1);
+    let mut cfg = local_config(root.path(), &certs, 1);
+    cfg.peer_identities.insert("node-2".into());
     let learner = certs.meta_peer(root.path(), "node-2");
     let (_, client_tls) = tls::configs(&cfg.tls).unwrap();
     let network = Network::new(
@@ -881,6 +909,47 @@ async fn removed_member_loses_access_on_an_open_connection() {
     finish_server(stop, server).await;
 }
 
+#[tokio::test]
+async fn configured_probe_sender_can_check_an_initialized_member_before_joining() {
+    let root = tempfile::tempdir().unwrap();
+    let certs = Certificates::new(root.path(), "cluster-ca");
+    let mut cfg = local_config(root.path(), &certs, 1);
+    cfg.peer_identities.insert("node-2".into());
+    cfg.peer_assignments
+        .insert("node-2".into(), raft_config::assignment("node-2"));
+    cfg.probe_members.insert(2, "node-2".into());
+    let learner = certs.meta_peer(root.path(), "node-2");
+    let (_, client_tls) = tls::configs(&cfg.tls).unwrap();
+    let network = Network::new(
+        client_tls,
+        1,
+        WAIT,
+        WAIT,
+        cfg.max_rpc_message_bytes,
+        test_cluster(&cfg).digest,
+    );
+    let (raft, state) = raft_without_listener(&cfg.data_dir, cfg.node_id, network).await;
+    bootstrap(&raft, &cfg).await;
+    let (io, stop, server) = serve_duplex(&cfg, &raft, &state);
+    let mut client = connect_duplex_as(io, &cfg, &learner).await;
+    let result = client
+        .probe(targeted(ProbeRequest {}, 2, 1))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(result.raft_id, 1);
+    assert_eq!(result.node_id, "node-1");
+    assert_eq!(result.credential_kind, "meta-peer");
+    assert_eq!(result.assignment_id, raft_config::assignment("node-1"));
+    assert!(raft
+        .metrics()
+        .borrow_watched()
+        .committed_membership_config
+        .get_node(&2)
+        .is_none());
+    finish_server(stop, server).await;
+}
+
 async fn admit_learner(raft: &MetaRaft) {
     raft.change_membership(
         ChangeMembers::AddNodes(BTreeMap::from([(2, member(2, "no-endpoint"))])),
@@ -899,7 +968,11 @@ async fn admit_learner(raft: &MetaRaft) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn client_rejects_server_with_wrong_node_id_even_by_ip() {
-    let cluster = Cluster::start(2).await;
+    let cluster = Cluster::start_with(2, |cfg| {
+        cfg.peer_assignments
+            .insert("wrong-node".into(), raft_config::assignment("wrong-node"));
+    })
+    .await;
     let leader = cluster.leader().await;
     let server = &cluster.nodes[leader];
     let client = &cluster.nodes[1 - leader];

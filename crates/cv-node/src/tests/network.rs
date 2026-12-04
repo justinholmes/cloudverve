@@ -3,6 +3,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+use crate::network::{command_intent_digest, CommitAuthority, NetworkCommands};
 use cv_fabric::{
     network as pb,
     node::compute_network_client::ComputeNetworkClient,
@@ -19,7 +20,6 @@ use cv_net::{
     kernel::NetError,
     model::AttachmentKey,
 };
-use cv_node::network::{command_intent_digest, CommitAuthority, NetworkCommands};
 use cv_token::{Claims, SigningKey, SigningKeyProvider, TokenType, VerificationKey};
 use tokio::time::Instant;
 
@@ -47,6 +47,7 @@ impl JwksSource for Keys {
 struct Grant {
     allowed: AtomicBool,
     revoke_at_commit: AtomicBool,
+    repo: Arc<RegistryRepo<MemStore>>,
     store: Arc<MemStore>,
 }
 
@@ -67,6 +68,14 @@ impl ServiceAuthorizer for Grant {
         if method.rpc != "EnsureProjectNetwork"
             || permission.as_str() != "system:commands.ensure-project-network"
             || !self.allowed.load(Ordering::SeqCst)
+            || !self
+                .repo
+                .record(CONTROL)
+                .await
+                .unwrap()
+                .operator
+                .roles
+                .contains(&Role::Control)
         {
             return Err(ServiceAuthError::Denied);
         }
@@ -212,49 +221,51 @@ fn ensure(key: &str, generation: u64, revision: u64, mtu: u32) -> pb::EnsureProj
     }
 }
 
-// The duplex test exercises the actual deadline checks with a virtual clock.
-// Tokio keeps the clock paused while the journals sync in blocking tasks.
-#[tokio::test(start_paused = true)]
-async fn network_commands_deny_unauthorized_foreign_and_stale_assignments() {
-    const ISSUER: &str = "https://issuer.example.internal";
-    const EXPIRE_ON_RECEIPT: &str = "test-expire-on-receipt";
-    let fixture = Fixture::new().await;
-    fixture
-        .repo
-        .register(
-            &assignment(NODE),
-            &cv_registry::RegistrationRequest {
-                expected_generation: 0,
-                request_id: Uuid::new_v4(),
-                agent: cv_registry::AgentFields {
-                    fabric_address: ADDRESS.into(),
-                    version: "test".into(),
-                },
-                inventory: serde_json::from_slice(&inventory_bytes()).unwrap(),
+async fn registered_compute() -> (Arc<MemStore>, Arc<RegistryRepo<MemStore>>) {
+    let store = Arc::new(MemStore::with_clock(ManualClock::new()));
+    let repo = Arc::new(RegistryRepo::new(store.clone(), REGION).unwrap());
+    for (node, role) in [(CONTROL, Role::Control), (NODE, Role::Compute)] {
+        repo.admit(
+            &assignment(node),
+            OperatorFields {
+                zone: ZONE.into(),
+                roles: vec![role],
+                labels: Default::default(),
+                schedulable: true,
+                underlay: None,
+                drain: DrainState::None,
             },
         )
         .await
         .unwrap();
-    let registry = RegistryClients::from_clients(
-        NODE,
-        vec![(CONTROL.into(), fixture.registry(NODE, CONTROL))],
-    );
+    }
+    repo.register(
+        &assignment(NODE),
+        &cv_registry::RegistrationRequest {
+            expected_generation: 0,
+            request_id: Uuid::new_v4(),
+            agent: cv_registry::AgentFields {
+                fabric_address: ADDRESS.into(),
+                version: "test".into(),
+            },
+            inventory: serde_json::from_slice(&inventory_bytes()).unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    (store, repo)
+}
+
+// Deadline assertions use virtual time while the durable journals sync.
+#[tokio::test(start_paused = true)]
+async fn network_commands_deny_unauthorized_foreign_and_stale_assignments() {
+    const ISSUER: &str = "https://issuer.example.internal";
+    const EXPIRE_ON_RECEIPT: &str = "test-expire-on-receipt";
+    let (store, repo) = registered_compute().await;
+    let server_ca = Ca::new();
     let dir = tempfile::tempdir().unwrap();
     let command_ca = Ca::new();
-    let ca_path = dir.path().join("command-ca.pem");
-    std::fs::write(&ca_path, command_ca.cert.pem()).unwrap();
-    let (authority, roots) = CommandAuthority::load(
-        vec![CommandGrant {
-            node_id: CONTROL.into(),
-            ca_pem: ca_path,
-            methods: vec![
-                CommandMethod::EnsureProjectNetwork,
-                CommandMethod::DescribeProjectNetwork,
-            ],
-        }],
-        &fixture.ca.roots(),
-    )
-    .unwrap();
+    let roots = command_ca.roots();
     let signing = KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
     let signing = Arc::new(Keys(
         SigningKey::from_pkcs8(&signing.serialize_der()).unwrap(),
@@ -262,7 +273,8 @@ async fn network_commands_deny_unauthorized_foreign_and_stale_assignments() {
     let granting = Arc::new(Grant {
         allowed: AtomicBool::new(false),
         revoke_at_commit: AtomicBool::new(false),
-        store: fixture.store.clone(),
+        repo: repo.clone(),
+        store,
     });
     let trust = ServiceTrust::new([ServiceCa {
         region: REGION.into(),
@@ -277,16 +289,22 @@ async fn network_commands_deny_unauthorized_foreign_and_stale_assignments() {
         host,
         dir.path(),
         16,
-        verifier,
         granting.clone(),
         REGION.into(),
         assignment(NODE).assignment_id().to_string(),
     )
     .unwrap();
     let (_generation, active) = watch::channel(Some(1));
-    let service = Commands::new(NODE, authority, registry, active)
-        .with_network(commands)
-        .into_network_rpc();
+    let (_roles, assigned) = watch::channel(vec![Role::Compute]);
+    let service = Commands::new(
+        NODE,
+        REGION,
+        &assignment(NODE).assignment_id().to_string(),
+        verifier,
+        assigned,
+    )
+    .with_network(commands, active)
+    .into_network_rpc();
     let service = tonic::service::interceptor::InterceptedService::new(
         service,
         |mut request: tonic::Request<()>| {
@@ -296,7 +314,7 @@ async fn network_commands_deny_unauthorized_foreign_and_stale_assignments() {
             Ok(request)
         },
     );
-    let tls = transport::server_tls(fixture.ca.leaf(NODE), roots).unwrap();
+    let tls = transport::server_tls(server_ca.leaf(NODE, "node-agent"), roots).unwrap();
     let fabric = Fabric::start(tls, |incoming| {
         tokio::spawn(async move {
             Server::builder()
@@ -325,7 +343,7 @@ async fn network_commands_deny_unauthorized_foreign_and_stale_assignments() {
     let token = mint(ServiceResource::NodeAgent);
     let foreign_token = mint(ServiceResource::Registry);
     let tls = ClientTls::new(
-        fixture.ca.roots(),
+        server_ca.roots(),
         Arc::new(SingleCertAndKey::from(leaf)),
         vec![b"h2".to_vec()],
     );
@@ -475,11 +493,7 @@ async fn network_commands_deny_unauthorized_foreign_and_stale_assignments() {
         before
     );
 
-    fixture
-        .repo
-        .set_roles(CONTROL, vec![Role::Storage])
-        .await
-        .unwrap();
+    repo.set_roles(CONTROL, vec![Role::Storage]).await.unwrap();
     assert_eq!(
         client
             .ensure_project_network(request(
@@ -498,28 +512,11 @@ async fn network_commands_deny_unauthorized_foreign_and_stale_assignments() {
 #[tokio::test]
 async fn registry_command_decision_binds_token_agent_method_and_commit_fences() {
     use cv_iam::{IamRepo, InstanceSpec, Member, SystemBootstrap, SystemControlSeed};
-    use cv_registry::service::{
-        command_fence_digest, rpc::CommandAuthorization, CommandAuthorizationService,
-    };
+    use cv_registry::service::{command_fence_digest, rpc::CommandAuthorization};
 
     const ISSUER: &str = "https://issuer.example.internal";
-    let fixture = Fixture::new().await;
-    fixture
-        .repo
-        .register(
-            &assignment(NODE),
-            &cv_registry::RegistrationRequest {
-                expected_generation: 0,
-                request_id: Uuid::new_v4(),
-                agent: cv_registry::AgentFields {
-                    fabric_address: ADDRESS.into(),
-                    version: "test".into(),
-                },
-                inventory: serde_json::from_slice(&inventory_bytes()).unwrap(),
-            },
-        )
-        .await
-        .unwrap();
+    let (store, repo) = registered_compute().await;
+    let server_ca = Ca::new();
     let command_ca = Ca::new();
     let agent_ca = Ca::new();
     let trust = Arc::new(
@@ -545,7 +542,7 @@ async fn registry_command_decision_binds_token_agent_method_and_commit_fences() 
     let agent_id = trust
         .identify(&agent.cert[0], CredentialKind::Node)
         .unwrap();
-    let iam = IamRepo::from_shared(fixture.store.clone());
+    let iam = IamRepo::from_shared(store.clone());
     iam.bootstrap_system_identity(
         &SystemBootstrap {
             issuer: ISSUER.into(),
@@ -558,6 +555,7 @@ async fn registry_command_decision_binds_token_agent_method_and_commit_fences() 
                 tls_client_auth_san_dns: CONTROL.into(),
                 identity: control.clone(),
                 resources: [ServiceResource::NodeAgent].into(),
+                meta_grants: Vec::new(),
             },
         }],
     )
@@ -568,8 +566,7 @@ async fn registry_command_decision_binds_token_agent_method_and_commit_fences() 
         .await
         .unwrap();
     assert!(
-        fixture
-            .store
+        store
             .txn(plan.compares, plan.ops, vec![])
             .await
             .unwrap()
@@ -590,6 +587,7 @@ async fn registry_command_decision_binds_token_agent_method_and_commit_fences() 
             tls_client_auth_san_dns: NODE.into(),
             identity: agent_id.clone(),
             resources: [ServiceResource::Registry].into(),
+            meta_grants: Vec::new(),
         },
         "cv-system/agent-one",
         &account.uid,
@@ -637,16 +635,10 @@ async fn registry_command_decision_binds_token_agent_method_and_commit_fences() 
     )
     .unwrap();
     let token = cv_token::mint(signing.as_ref(), &claims, TokenType::Access).unwrap();
-    let service = RegistryService::new(CONTROL.into(), fixture.repo.clone())
+    let service = RegistryService::new(CONTROL.into(), repo.clone(), iam.clone(), trust, issuer)
         .unwrap()
-        .with_command_authorization(CommandAuthorizationService::new(
-            iam.clone(),
-            issuer,
-            trust,
-            fixture.repo.clone(),
-        ))
         .into_rpc();
-    let tls = transport::server_tls(fixture.ca.leaf(CONTROL), agent_ca.roots()).unwrap();
+    let tls = transport::server_tls(server_ca.leaf(CONTROL, "registry"), agent_ca.roots()).unwrap();
     let fabric = Fabric::start(tls, |incoming| {
         tokio::spawn(async move {
             Server::builder()
@@ -657,7 +649,7 @@ async fn registry_command_decision_binds_token_agent_method_and_commit_fences() 
         })
     });
     let client_tls = ClientTls::new(
-        fixture.ca.roots(),
+        server_ca.roots(),
         Arc::new(SingleCertAndKey::from(agent)),
         vec![b"h2".to_vec()],
     );
@@ -742,9 +734,7 @@ async fn registry_command_decision_binds_token_agent_method_and_commit_fences() 
         .authorize_command(request(query.clone(), Some(&token)))
         .await
         .unwrap();
-    fixture
-        .repo
-        .set_roles(CONTROL, vec![Role::Control, Role::Storage])
+    repo.set_roles(CONTROL, vec![Role::Control, Role::Storage])
         .await
         .unwrap();
     assert_eq!(
@@ -760,11 +750,7 @@ async fn registry_command_decision_binds_token_agent_method_and_commit_fences() 
         .authorize_command(request(query.clone(), Some(&token)))
         .await
         .unwrap();
-    fixture
-        .repo
-        .set_roles(NODE, vec![Role::Storage])
-        .await
-        .unwrap();
+    repo.set_roles(NODE, vec![Role::Storage]).await.unwrap();
     assert_eq!(
         client
             .authorize_command(request(query, Some(&token)))

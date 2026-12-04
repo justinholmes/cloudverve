@@ -53,6 +53,15 @@ pub struct Kms {
     clock_skew_allowance: Duration,
 }
 
+fn service_error(error: cv_fabric::service::ServiceAuthError) -> ApiError {
+    match error {
+        cv_fabric::service::ServiceAuthError::Unavailable => {
+            ApiError::Unavailable("Internal service authorization unavailable".into())
+        }
+        _ => ApiError::PermissionDenied("Internal service request denied".into()),
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct KeyRecord {
     key: Key,
@@ -69,6 +78,8 @@ struct VersionRecord {
 #[derive(Deserialize, Serialize)]
 struct Staging {
     backing: String,
+    #[serde(default)]
+    key: String,
     phase: StagePhase,
 }
 
@@ -589,13 +600,18 @@ impl Kms {
         algorithm: Algorithm,
         wrapped: Option<&[u8]>,
     ) -> Result<KeyVersion> {
-        let backing = format!("cv-kms-{}", Uuid::new_v4());
+        let backing = format!(
+            "{}{}",
+            cv_iam::resource::kms_staging_prefix(key),
+            Uuid::new_v4()
+        );
         let expires = seconds(self.clock.wall_time())?
             .checked_add(120)
             .ok_or_else(internal)?;
         let staging = deadline(STAGED, expires, &backing);
         let mut record = Staging {
             backing,
+            key: key.into(),
             phase: StagePhase::Pending,
         };
         // Publish the cleanup intent before issuing the one request to Transit.

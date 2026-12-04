@@ -6,7 +6,10 @@ pub(crate) mod lease;
 mod log_store;
 pub(crate) mod network;
 pub(crate) mod node;
+mod origin_scope;
+mod registry_scope;
 mod server;
+pub(crate) mod service_identity;
 #[cfg(all(feature = "sim", tokio_unstable))]
 #[doc(hidden)]
 pub mod sim;

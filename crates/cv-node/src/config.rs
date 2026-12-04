@@ -6,10 +6,7 @@ use std::{
     time::Duration,
 };
 
-use cv_fabric::{
-    transport::{parse_address, FabricEndpoint},
-    valid_node_id,
-};
+use cv_fabric::{transport::parse_address, valid_node_id};
 use cv_iam::resource::{valid_id, valid_uuid};
 use cv_node_inventory::{InventoryConfig, ProbeCommands, Role};
 use cv_node_pki::{AppRoleConfig, NodePkiConfig, OpenBaoConfig, FABRIC_NODE_ROLE};
@@ -19,26 +16,31 @@ use uuid::Uuid;
 
 pub const DEFAULT_RENEW_INTERVAL_MS: u32 = 5_000;
 
-#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum CommandMethod {
-    Ping,
-    Describe,
-    PingStream,
-    EnsureProjectNetwork,
-    AttachVmNetwork,
-    DetachVmNetwork,
-    ApplyProjectFirewall,
-    RemoveProjectNetwork,
-    DescribeProjectNetwork,
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandCa {
+    pub region: String,
+    pub ca_pem: PathBuf,
+    pub methods: BTreeSet<String>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct CommandGrant {
+pub struct RegistryEndpoint {
+    pub address: String,
     pub node_id: String,
-    pub ca_pem: PathBuf,
-    pub methods: Vec<CommandMethod>,
+    pub assignment_id: String,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceIdentity {
+    pub issuer: String,
+    pub issuer_ca: PathBuf,
+    pub token_endpoint: String,
+    pub token_server: Option<cv_fabric::ServerBinding>,
+    pub client_id: String,
+    pub command_cas: Vec<CommandCa>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -49,10 +51,10 @@ pub struct Settings {
     pub zone: String,
     pub listen: Option<SocketAddr>,
     pub fabric_address: String,
-    pub control_endpoints: Vec<FabricEndpoint>,
+    pub control_endpoints: Vec<RegistryEndpoint>,
     pub trust_roots: PathBuf,
     pub roles_hint: Vec<Role>,
-    pub command_grants: Vec<CommandGrant>,
+    pub service_identity: ServiceIdentity,
     pub inventory: InventorySettings,
     pub network: Option<NetworkSettings>,
     pub pki: Pki,
@@ -128,7 +130,7 @@ pub struct Pki {
     timeout_seconds: u64,
     pki_mount: String,
     pki_role: String,
-    assignment_id: String,
+    pub assignment_id: String,
     instance_id: String,
     cert_auth_mount: String,
     approle: Option<AppRole>,
@@ -181,18 +183,28 @@ impl Settings {
         }
         for endpoint in &self.control_endpoints {
             parse_address(&endpoint.address)?;
-            if !valid_node_id(&endpoint.node_id) {
-                return Err("invalid control endpoint node ID".into());
+            if !valid_node_id(&endpoint.node_id) || !valid_uuid(&endpoint.assignment_id) {
+                return Err("invalid registry endpoint identity".into());
             }
         }
-        if self
-            .command_grants
-            .iter()
-            .any(|grant| !valid_node_id(&grant.node_id) || grant.methods.is_empty())
+        let service = &self.service_identity;
+        if !valid_id(&service.client_id)
+            || service.issuer_ca.as_os_str().is_empty()
+            || service.token_server.is_none()
+            || service.command_cas.is_empty()
+            || service.command_cas.iter().any(|ca| {
+                ca.region != self.region
+                    || ca.ca_pem.as_os_str().is_empty()
+                    || ca.methods.is_empty()
+                    || ca
+                        .methods
+                        .iter()
+                        .any(|method| cv_registry::service::command_method(method).is_none())
+            })
+            || Url::parse(&service.issuer).is_err()
+            || Url::parse(&service.token_endpoint).is_err()
         {
-            return Err(
-                "each command grant requires a valid node ID and at least one method".into(),
-            );
+            return Err("service identity requires issuer trust, an exchange endpoint and regional command CAs".into());
         }
         if let Some(network) = &self.network {
             network.underlay.validate()?;
@@ -297,8 +309,8 @@ mod tests {
             roles_hint = ["compute"]
             renew_interval_millis = 500
             control_endpoints = [
-                {{ address = "192.0.2.10:8444", node_id = "control-a" }},
-                {{ address = "[2001:db8::1]:8444", node_id = "control-b" }},
+                {{ address = "192.0.2.10:8444", node_id = "control-a", assignment_id = "9d289dc1-589f-4497-9d9c-1b1042b76795" }},
+                {{ address = "[2001:db8::1]:8444", node_id = "control-b", assignment_id = "9d289dc1-589f-4497-9d9c-1b1042b76796" }},
             ]
 
             [pki]
@@ -311,10 +323,17 @@ mod tests {
             [inventory]
             reserved_block_devices = ["/dev/vdb"]
 
-            [[command_grants]]
-            node_id = "control-a"
+            [service_identity]
+            issuer = "https://issuer.example.internal"
+            issuer_ca = "issuer-ca.pem"
+            token_endpoint = "https://issuer.example.internal:8443/v1/token"
+            client_id = "node-a"
+            token_server = {{ component = "issuer", assignment_id = "9d289dc1-589f-4497-9d9c-1b1042b76795" }}
+
+            [[service_identity.command_cas]]
+            region = "region-a"
             ca_pem = "command-ca.pem"
-            methods = ["ping", "describe"]
+            methods = ["Ping", "Describe"]
         "#
         )
         .unwrap();
@@ -327,6 +346,6 @@ mod tests {
             .inventory
             .reserved_block_devices
             .contains(Path::new("/dev/vdb")));
-        assert_eq!(settings.command_grants.len(), 1);
+        assert_eq!(settings.service_identity.command_cas.len(), 1);
     }
 }

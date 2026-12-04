@@ -185,6 +185,14 @@ impl NodeIdentity {
         self.resolver.clone()
     }
 
+    /// Snapshot the current leaf and key for certificate-bound client credentials.
+    pub fn certified_key(&self) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let identity = self.resolver.current.load();
+        identity
+            .is_current((self.resolver.clock)().as_secs())
+            .then(|| identity.certified.clone())
+    }
+
     /// Resolves the same certified key for outgoing mutual TLS handshakes.
     pub fn client_resolver(&self) -> Arc<dyn ResolvesClientCert> {
         self.resolver.clone()

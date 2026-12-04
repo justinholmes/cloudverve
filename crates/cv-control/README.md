@@ -57,6 +57,10 @@ listen = "192.0.2.10:7443"
 data_dir = "/var/lib/cloudverve/meta"
 cluster_token = "region-a-meta"
 peer_identities = ["meta-a"]
+service_client_ca = "/etc/cloudverve/raft-client/ca.pem"
+
+[meta.raft.peer_assignments]
+meta-a = "9d289dc1-589f-4497-9d9c-1b1042b76796"
 
 [meta.raft.initial_members]
 1 = "meta-a"
@@ -134,6 +138,21 @@ registry_region = "region-one"
 cert = "/etc/cloudverve/tls/services-chain.pem"
 key = "/etc/cloudverve/tls/services-key.pem"
 
+[service_identity.meta_client]
+client_id = "meta-a-client"
+issuer_ca = "/etc/cloudverve/tls/issuer-ca.pem"
+token_endpoint = "https://services.example.internal:8444/v1/token"
+token_server = { component = "issuer", assignment_id = "b56779e7-65d3-47c5-ba11-3b2046fb6c81" }
+
+[service_identity.meta_client.identity]
+cert = "/etc/cloudverve/raft-client/node.pem"
+key = "/etc/cloudverve/raft-client/node.key"
+
+[[service_identity.issuing_cas]]
+region = "region-one"
+component = "meta-client"
+cert = "/etc/cloudverve/raft-client/ca.pem"
+
 [[service_identity.issuing_cas]]
 region = "region-one"
 component = "control"
@@ -158,6 +177,25 @@ component = "control"
 issuer_sha256 = "<base64url SHA-256 of the issuing CA certificate DER, without padding>"
 ```
 
+Seed `meta-a-client` in `[[service_identity.components]]` with the same
+account and instance fields as the control seed and resource
+`urn:cloudverve:meta`. For each cluster member's client, grant direct and relay
+`forward`, `read-index`, and `status` for its cluster digest and Raft sender.
+Specify separate membership mutation grants for operator clients. Set
+`[service_identity.local_clients.registry]` to the Registry instance's own
+MetaStore client settings and seed it with direct and relay `forward` and
+`read-index` grants. Grant only the regional node, registration result, and
+retirement prefixes that Registry uses. Set `[service_identity.local_clients.control]`
+and, when enabled, the corresponding `.kms` and `.secrets` sections to their
+respective service client settings. Seed those instances with
+`urn:cloudverve:control`. Use the same client settings fields as the
+MetaStore client, including the token server's certificate-bound component
+and assignment. Configure the exchange URL to reach the elected leader.
+The service endpoint opens after the required seed is committed and checked.
+For Probe callers that have yet to join, set `meta.raft.probe_members` to the
+Raft ID and node ID pairs and include their certificate assignments in
+`meta.raft.peer_assignments` and node IDs in `meta.raft.peer_identities`.
+
 Provision each instance's key and leaf under the configured issuing CA for its
 region and component. Use the credential kind's CN and DNS SAN profile, TLS client
 authentication, and CA-signed subject attributes `organizationalUnitName`
@@ -165,7 +203,7 @@ for the component, `uid` (OID `0.9.2342.19200300.100.1.1`) for the instance
 UUID, and `serialNumber` for the assignment UUID. Use separate issuing keys
 for different trust domains and component kinds. Keep instance keys and
 their issuance and renewal credentials isolated. The supported component
-kinds are `control`, `node-agent`, `registry`, and `meta-client`.
+kinds are `control`, `node-agent`, `registry`, `meta-client`, `kms`, and `secrets`.
 
 For service token exchange, present the registered leaf and send exactly
 one `client_id` and `resource` with `grant_type=client_credentials`. The endpoint

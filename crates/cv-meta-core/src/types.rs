@@ -28,7 +28,7 @@ pub struct KeyValue {
 }
 
 /// A precondition evaluated against the state before a transaction's writes.
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, Debug, Clone, PartialEq, Eq)]
 pub enum Compare {
     /// The key is present.
     Exists(Vec<u8>),
@@ -40,6 +40,55 @@ pub enum Compare {
     Value(Vec<u8>, Vec<u8>),
     /// The authoritative operation time is strictly before this Unix millisecond.
     BeforeDeadline(u64),
+    /// All of the supplied non-nested preconditions must hold.
+    All(Vec<Compare>),
+}
+
+// Preserve the stored and wire representation while rejecting a nested
+// conjunction before Serde can recurse into it.
+#[derive(serde::Deserialize)]
+#[serde(bound(deserialize = "T: serde::Deserialize<'de>"))]
+enum Comparison<T> {
+    Exists(Vec<u8>),
+    Missing(Vec<u8>),
+    ModRevision(Vec<u8>, Revision),
+    Value(Vec<u8>, Vec<u8>),
+    BeforeDeadline(u64),
+    All(#[serde(deserialize_with = "crate::command::decode_records")] Vec<T>),
+}
+
+#[derive(serde::Deserialize)]
+enum LeafComparison {
+    Exists(Vec<u8>),
+    Missing(Vec<u8>),
+    ModRevision(Vec<u8>, Revision),
+    Value(Vec<u8>, Vec<u8>),
+    BeforeDeadline(u64),
+}
+
+impl From<LeafComparison> for Compare {
+    fn from(value: LeafComparison) -> Self {
+        match value {
+            LeafComparison::Exists(key) => Self::Exists(key),
+            LeafComparison::Missing(key) => Self::Missing(key),
+            LeafComparison::ModRevision(key, revision) => Self::ModRevision(key, revision),
+            LeafComparison::Value(key, value) => Self::Value(key, value),
+            LeafComparison::BeforeDeadline(deadline) => Self::BeforeDeadline(deadline),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Compare {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        Ok(match Comparison::<LeafComparison>::deserialize(decoder)? {
+            Comparison::Exists(key) => Self::Exists(key),
+            Comparison::Missing(key) => Self::Missing(key),
+            Comparison::ModRevision(key, revision) => Self::ModRevision(key, revision),
+            Comparison::Value(key, value) => Self::Value(key, value),
+            Comparison::BeforeDeadline(deadline) => Self::BeforeDeadline(deadline),
+            Comparison::All(children) => Self::All(children.into_iter().map(Self::from).collect()),
+        })
+    }
 }
 
 /// A mutation in a transaction branch.
@@ -140,4 +189,7 @@ pub enum MetaError {
     /// Access was denied. Retrying the same request with the same authority will not help.
     #[error("metadata permission denied: {0}")]
     PermissionDenied(String),
+    /// The current session must register again before it can renew its lease.
+    #[error("re-register required")]
+    ReRegistrationRequired,
 }

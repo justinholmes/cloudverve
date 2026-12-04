@@ -113,6 +113,16 @@ pub(super) fn stamp_time(
     leader: Leader,
     command: &mut Command,
 ) -> Result<(), MetaError> {
+    if let Command::Authorized {
+        command, as_of_ms, ..
+    } = command
+    {
+        *as_of_ms = clock
+            .anchor(leader)
+            .ok_or_else(|| unavailable("leadership changed"))?
+            .now_ms();
+        return stamp_time(state, clock, leader, command);
+    }
     if let Command::TimedTxn { as_of_ms, .. } = command {
         let anchor = clock
             .anchor(leader)

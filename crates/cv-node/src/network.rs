@@ -61,6 +61,7 @@ pub async fn connect_compute(
     tokens: &Arc<cv_fabric::service::ServiceTokenManager>,
     endpoint: cv_fabric::transport::FabricEndpoint,
     roots: rustls::RootCertStore,
+    assignment_id: String,
 ) -> Result<
     cv_fabric::node::compute_network_client::ComputeNetworkClient<
         cv_fabric::service::ServiceChannel,
@@ -73,6 +74,10 @@ pub async fn connect_compute(
             endpoint,
             roots,
             cv_fabric::CredentialKind::Node,
+            cv_fabric::ServerBinding {
+                component: "node-agent".into(),
+                assignment_id,
+            },
         )
         .await?;
     Ok(
@@ -130,7 +135,6 @@ pub trait CommittedNetwork: Send + Sync {
 pub struct NetworkCommands {
     host: Arc<Mutex<HostNetwork>>,
     journal: Idempotency<()>,
-    verifier: ServiceVerifier,
     commit: Arc<dyn CommitAuthority>,
     committed: Option<Arc<dyn CommittedNetwork>>,
     path_health: Option<cv_net::overlay::PathHealth>,
@@ -143,7 +147,6 @@ impl NetworkCommands {
         host: HostNetwork,
         journal_directory: &Path,
         capacity: usize,
-        verifier: ServiceVerifier,
         commit: Arc<dyn CommitAuthority>,
         region: String,
         assignment: String,
@@ -156,7 +159,6 @@ impl NetworkCommands {
         Ok(Self {
             host: Arc::new(Mutex::new(host)),
             journal,
-            verifier,
             commit,
             committed: None,
             path_health,
@@ -181,9 +183,10 @@ impl NetworkCommands {
         peer: &BoundPeer,
         node: &str,
         generation: &watch::Receiver<Option<u64>>,
+        verifier: &ServiceVerifier,
     ) -> Result<Response<T::Reply>, Status> {
         let authority = self
-            .authorize(&request, peer, node, generation, T::METHOD)
+            .authorize(&request, peer, node, generation, verifier, T::METHOD)
             .await?;
         let arguments = request.get_ref().encode_to_vec();
         let (key, target, mutation) = request.into_inner().decode()?;
@@ -290,6 +293,7 @@ impl NetworkCommands {
         peer: &BoundPeer,
         node: &str,
         generation: &watch::Receiver<Option<u64>>,
+        verifier: &ServiceVerifier,
     ) -> Result<Response<pb::ProjectObservation>, Status> {
         let authority = self
             .authorize(
@@ -297,6 +301,7 @@ impl NetworkCommands {
                 peer,
                 node,
                 generation,
+                verifier,
                 NetworkMethod::DescribeProjectNetwork,
             )
             .await?;
@@ -327,6 +332,7 @@ impl NetworkCommands {
         peer: &BoundPeer,
         node: &str,
         generation: &watch::Receiver<Option<u64>>,
+        verifier: &ServiceVerifier,
         method: NetworkMethod,
     ) -> Result<CallAuthority, Status> {
         pb::preflight_message(request.get_ref())?;
@@ -339,12 +345,9 @@ impl NetworkCommands {
             node_id: node,
             assignment_id: &self.assignment,
         }));
-        let authorized = timeout_at(
-            peer.deadline(),
-            self.verifier.authorize(request, method, target),
-        )
-        .await
-        .map_err(|_| expired())??;
+        let authorized = timeout_at(peer.deadline(), verifier.authorize(request, method, target))
+            .await
+            .map_err(|_| expired())??;
         peer.ensure_current()?;
         let caller = authorized.caller();
         let query = CommandQuery::for_call(caller, method, target)?.ok_or_else(unavailable)?;

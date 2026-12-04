@@ -7,7 +7,10 @@ mod raft_store;
 #[cfg(feature = "raft")]
 mod tls;
 #[cfg(feature = "raft")]
-pub use raft::{ClusterMember, ClusterStatus, MemberNode};
+pub use raft::{
+    service_identity::{valid_registry_forward_grant, MetaServiceIdentity},
+    ClusterMember, ClusterStatus, MemberNode,
+};
 #[cfg(feature = "raft")]
 pub use raft_store::{MetaConfig, RaftStore};
 #[cfg(feature = "raft")]

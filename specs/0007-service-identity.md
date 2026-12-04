@@ -40,15 +40,17 @@ A TLS handshake failure ends the connection. Return gRPC `UNAUTHENTICATED` or HT
 
 | Caller | Audience | RPC and required permission | Target and conditions |
 | --- | --- | --- | --- |
-| Registered node agent | `cv:registry` | Register (`system:nodes.register`), renew (`system:nodes.renew`), publish inventory (`system:nodes.publish-inventory`) and report event (`system:nodes.report-event`) | Evaluate at `projects/cv-system`. Match the admitted region and node from TLS and require the current registration generation wherever 0004 requires it. |
+| Registered node agent | `cv:registry` | Observe (`system:nodes.register`), Register (`system:nodes.register`), renew (`system:nodes.renew`), publish inventory (`system:nodes.publish-inventory`) and report event (`system:nodes.report-event`) | Evaluate at `projects/cv-system`. Match the admitted region and node from TLS and require the current registration generation wherever 0004 requires it. |
 | Registered node agent | `cv:registry` | `AuthorizeCommand` (`system:commands.authorize`) | Evaluate at `projects/cv-system`. Limit the query to commands targeting the admitted agent's own region and node from TLS. |
 | Registered control instance | `cv:node-agent` | `Ping` and `PingStream` (`system:commands.ping`), and `Describe` (`system:commands.describe`) | Evaluate at `projects/cv-system`. Require the method-specific command credential and a valid `AuthorizeCommand` decision for the verified caller identity, method and receiving node. Recheck the credentials and the exact `PingStream` decision on every stream message. |
 | Registered control instance | `cv:node-agent` | `NodeStorage/Execute` (`system:commands.execute-storage`), `NodeStorage/ValidateDrbd` (`system:commands.validate-drbd`) | Evaluate at `projects/cv-system`. Require the command credential and a current command decision for the caller, method and receiving node. Execution additionally requires the committed step, recipient boot and tenant delegation. Validation is read-only before admission. |
 | Registered node agent | `cv:control` | `StorageKeys/Release` (`system:storage-keys.release`) | Evaluate at `projects/cv-system`. Require tenant delegation and the exact committed recipient assignment, disk context, purpose and wrapping envelope. |
 | Registered control instance | `cv:node-agent` | Ensure, attach, detach, apply firewall, remove and describe project network. Require the corresponding `system:commands.{ensure-project-network,attach-vm-network,detach-vm-network,apply-project-firewall,remove-project-network,describe-project-network}` permission. | Evaluate at `projects/cv-system`. Require an exact command decision, a live compute target session and the applicable topology, policy and attachment revision fences. |
 | Registered regional registry instance | `cv:meta` | Forward registry writes (`system:registries.write`) and registry lease operations (`system:registries.manage-leases`) | Evaluate at `projects/cv-system`. Restrict keys, ranges and leases to that regional registry's records and enforce applicable assignment and generation checks. |
+| Registered control, KMS or Secrets instance | `cv:control` | IAM `AuthorizeIam` (`system:permissions.authorize`) | Verify the calling component and its system-project grant. Evaluate the initiating principal's authorization on the decoded IAM resource. |
+| Registered Secrets instance | `cv:control` | KMS `CheckCmek` (`system:envelopes.check-cmek`), `NewDek` (`system:envelopes.new-dek`), and `Unwrap` (`system:envelopes.unwrap`) | Verify the Secrets instance and its system-project grant. Apply the envelope resource and key conditions. |
 
-Apply the role binding scopes in 0003, including inheritance from `org`. Keep `org:nodes.*` operator permission checks at `org`. Use `cv:control` for internal control endpoints as their RPCs are specified. [Permissions and roles](0003-naming.md#permissions) · [Fabric and registry](0004-node-agent-and-fabric.md#fabric)
+Apply the role binding scopes in 0003, including inheritance from `org`. Keep `org:nodes.*` operator permission checks at `org`. [Permissions and roles](0003-naming.md#permissions) · [Fabric and registry](0004-node-agent-and-fabric.md#fabric)
 
 ### MetaStore
 
@@ -96,5 +98,7 @@ Apply the role binding scopes in 0003, including inheritance from `org`. Keep `o
 - Verify the TLS connection failure and gRPC and HTTP error mappings for invalid credentials, missing grants and unavailable authoritative state.
 
 ## Revisions
+
+2026-12-02 — Assigned `Observe` the existing `system:nodes.register` grant and its own-node scope.
 
 2026-12-02 — Assigned `PingStream` the existing `system:commands.ping` grant and required an exact `PingStream` registry decision on every stream message.

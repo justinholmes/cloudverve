@@ -24,15 +24,23 @@ is terminal for the request under the current credentials and permissions.
 
 Set `meta.admin_identities` to the certificate node IDs allowed to mutate membership over
 the Admin RPC. The allowlist defaults to empty and should be consistent across potential
-leaders. The RPC also requires a current Raft membership binding. In-process calls on the
-leader's `RaftStore` have operator authority. A follower forwards a mutation using its own
-certificate, which the leader checks against the allowlist. Registry operator permissions
-are checked separately through organization IAM.
+leaders. The RPC also requires a current Raft membership binding and a `cv:meta` token
+on a separate client leaf. Grant Status, AddLearner, Promote, Remove and
+UpdateAddress independently. Registry operator permissions remain at `org`.
 
-Adding a learner or changing an endpoint requires the expected certificate node ID and a
-successful probe of the receiver's Raft ID before the binding can commit.
+Forward and ReadIndex also require the separate client leaf and `cv:meta`
+token, with registration grants scoped to the exact cluster and operation.
+A Forward relay presents an additional issuer-signed delegation for the exact
+command and recipient. The leader verifies the origin and forwarder scopes
+against leader-local state and fences their revisions at commit.
 
-Set the required, non-empty `meta.peer_identities` allowlist on every MetaStore node.
+Adding a learner or changing an endpoint requires a successful Probe. The
+reply identifies the responder's certificate node ID, numeric Raft ID,
+credential kind and signed assignment. Configure the peer allowlist in
+`meta.raft.peer_identities` and the signed assignment for each expected peer
+node ID in `meta.raft.peer_assignments`. Use a separate
+`meta.raft.service_client_ca` trust bundle for token-protected clients.
+
 Use the same `cluster_token` and `initial_members` Raft-ID-to-certificate-ID map
 on every node, including later learners. Choose a distinct token per cluster.
 On first startup, each node persists the map and cluster digest before it

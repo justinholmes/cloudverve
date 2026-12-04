@@ -106,6 +106,11 @@ impl Secrets {
         }
     }
 
+    pub fn with_iam_service(mut self, service: Arc<dyn cv_iam::IamAuthorization>) -> Self {
+        self.iam = Arc::new(self.iam.as_ref().clone().with_service(service));
+        self
+    }
+
     pub async fn create(
         &self,
         caller: &Principal,

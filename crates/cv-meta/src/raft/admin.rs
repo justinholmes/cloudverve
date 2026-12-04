@@ -1,7 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
-use cv_fabric::PeerIdentity;
+use cv_fabric::service::AuthorizedService;
+use cv_iam::MetaAction;
 use openraft::{
+    async_runtime::watch::WatchReceiver,
     errors::{ChangeMembershipError, ClientWriteError, PreconditionFailed, RaftError},
     impls::ChangeMembers,
     membership::{RaftMembership, RaftMembershipEdit},
@@ -14,19 +19,17 @@ use tokio::{
     sync::{Mutex, RwLock},
     time::{timeout_at, Instant},
 };
-use tonic::{Response, Status};
 
 use crate::{MetaError, RaftStore};
 
 use super::{
     network::{
-        decode_request, encode, public_address, redact_meta_error, redact_write_failure,
-        unavailable, Network, PeerAddress, WriteAttempt, WriteFailure, APPEND_OVERHEAD,
-        SNAPSHOT_CHUNK_BYTES,
+        public_address, unavailable, Network, PeerAddress, WriteAttempt, WriteFailure,
+        APPEND_OVERHEAD, SNAPSHOT_CHUNK_BYTES,
     },
     node::{self, MetaRaft},
-    rpc::Payload,
-    MemberNode, TypeConfig,
+    service_identity::MetaCall,
+    MemberNode, RedbStateMachine, TypeConfig,
 };
 
 /// The leader's view of the committed cluster membership and its local Raft progress.
@@ -61,13 +64,35 @@ pub(crate) const fn default_promotion_max_lag() -> u64 {
     64
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) enum AdminRequest {
     AddLearner { id: u64, member: MemberNode },
     Promote(BTreeSet<u64>),
     Remove(u64),
     Status,
     UpdateAddress { id: u64, member: MemberNode },
+}
+
+impl AdminRequest {
+    pub(super) fn action(&self) -> (MetaAction, &'static str) {
+        match self {
+            Self::Status => (MetaAction::Status, "Status"),
+            Self::AddLearner { .. } => (MetaAction::AddLearner, "AddLearner"),
+            Self::Promote(_) => (MetaAction::Promote, "Promote"),
+            Self::Remove(_) => (MetaAction::Remove, "Remove"),
+            Self::UpdateAddress { .. } => (MetaAction::UpdateAddress, "UpdateAddress"),
+        }
+    }
+
+    pub(super) fn covered_by(&self, members: &BTreeSet<u64>) -> bool {
+        match self {
+            Self::Status => true,
+            Self::AddLearner { id, .. } | Self::UpdateAddress { id, .. } | Self::Remove(id) => {
+                members.contains(id)
+            }
+            Self::Promote(ids) => !ids.is_empty() && ids.is_subset(members),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -145,14 +170,62 @@ impl RaftStore {
     async fn admin(&self, request: AdminRequest) -> Result<AdminResponse, MetaError> {
         let request = &request;
         let n = &self.node;
+        if (self.has_component_client() || n.services.requires_service())
+            && self.component_identity().is_none()
+        {
+            return Err(unavailable("metadata service identity is unavailable"));
+        }
         check_size(request, n.max_command_bytes)?;
         let until = Instant::now() + n.rpc_timeout;
         self.route_to_leader(until, "admin request", |id, peer| async move {
             if id == *n.raft.node_id() {
+                let evidence = if let Some(service) = self.component_identity() {
+                    let call = MetaCall::admin(id, request.clone());
+                    match n.local_service_call(&service, &call).await {
+                        Ok(evidence)
+                            if n.admin.permits_network(
+                                request,
+                                &evidence.caller().instance().node_id,
+                            ) =>
+                        {
+                            Some(evidence)
+                        }
+                        Ok(_) => {
+                            return Ok(Err(MetaError::PermissionDenied(
+                                "membership mutation requires operator authorization".into(),
+                            )))
+                        }
+                        Err(error) => return Ok(Err(error)),
+                    }
+                } else if self.has_component_client() || n.services.requires_service() {
+                    return Ok(Err(unavailable("metadata service identity is unavailable")));
+                } else {
+                    None
+                };
+                let deadline = evidence
+                    .as_ref()
+                    .map_or(until, |evidence| until.min(evidence.valid_until()));
+                let authorization = evidence.as_ref().map(|evidence| AdminAuthorization {
+                    machine: &n.state,
+                    evidence,
+                    sender: id,
+                });
                 n.admin
-                    .execute(&n.raft, &n.protocol, n.max_command_bytes, until, request)
+                    .execute(
+                        &n.raft,
+                        &n.protocol,
+                        n.max_command_bytes,
+                        deadline,
+                        request,
+                        authorization,
+                    )
                     .await
             } else {
+                if self.has_component_client() {
+                    return Ok(Err(MetaError::PermissionDenied(
+                        "component client cannot dispatch Admin".into(),
+                    )));
+                }
                 n.network
                     .forward_request(id, &peer, request, until, async |client, request| {
                         client.admin(request).await
@@ -162,6 +235,12 @@ impl RaftStore {
         })
         .await
     }
+}
+
+pub(super) struct AdminAuthorization<'a> {
+    pub machine: &'a RedbStateMachine,
+    pub evidence: &'a AuthorizedService,
+    pub sender: u64,
 }
 
 pub(crate) struct Admin {
@@ -179,53 +258,33 @@ impl Admin {
         }
     }
 
-    pub(super) async fn serve(
-        &self,
-        raft: &MetaRaft,
-        protocol: &RwLock<()>,
-        max_command_bytes: usize,
-        until: Instant,
-        payload: Payload,
-        peer: &PeerIdentity,
-    ) -> Result<Response<Payload>, Status> {
-        let result = if payload.data.len() > max_command_bytes {
-            Ok(Err(MetaError::TooLarge))
-        } else {
-            let request = decode_request(&payload.data)?;
-            if !matches!(request, AdminRequest::Status) && !self.identities.contains(peer.node_id())
-            {
-                return Err(Status::permission_denied(
-                    "membership mutation requires operator authorization",
-                ));
-            }
-            self.execute(raft, protocol, max_command_bytes, until, &request)
-                .await
-                .map(|result| result.map_err(redact_meta_error))
-                .map_err(redact_write_failure)
-        };
-        encode(&result).map(Response::new)
+    pub(super) fn permits_network(&self, request: &AdminRequest, node: &str) -> bool {
+        matches!(request, AdminRequest::Status) || self.identities.contains(node)
     }
 
-    async fn execute(
+    pub(super) async fn execute(
         &self,
         raft: &MetaRaft,
         protocol: &RwLock<()>,
         max_command_bytes: usize,
         until: Instant,
         request: &AdminRequest,
+        authorization: Option<AdminAuthorization<'_>>,
     ) -> WriteAttempt<AdminResponse> {
         let status = matches!(request, AdminRequest::Status);
-        let _mutation = if status {
-            None
+        let leader = node::wait_for_applied_leader(raft, until).await?;
+        let (metrics, _mutation) = if status {
+            (observe(raft, leader, until, false, 0).await?, None)
         } else {
-            Some(timeout_at(until, self.mutation.lock()).await.map_err(|_| {
+            // Wait for inherited recovery before taking the mutation gate.
+            observe(raft, leader, until, true, 0).await?;
+            let guard = timeout_at(until, self.mutation.lock()).await.map_err(|_| {
                 WriteFailure::NotSent(
                     "deadline elapsed waiting for another membership change".into(),
                 )
-            })?)
+            })?;
+            (observe(raft, leader, until, true, 0).await?, Some(guard))
         };
-        let leader = node::wait_for_applied_leader(raft, until).await?;
-        let mut metrics = observe(raft, leader, until, !status, 0).await?;
         if status {
             return Ok(Ok(AdminResponse::Status(status_from(
                 &metrics,
@@ -238,15 +297,8 @@ impl Admin {
             leader,
             until,
             max_membership_bytes: max_command_bytes.min(SNAPSHOT_CHUNK_BYTES - APPEND_OVERHEAD),
+            authorization,
         };
-        if let Some(edit) = finish_joint(metrics.membership_config.membership()) {
-            let applied = match change.submit(&metrics, edit, false).await? {
-                Ok(log_id) => log_id.index,
-                Err(error) => return Ok(Err(error)),
-            };
-            metrics = observe(raft, leader, until, true, applied).await?;
-        }
-
         let edit = match membership_edit(request, &metrics, raft.config().replication_lag_threshold)
         {
             Ok(Some(edit)) => edit,
@@ -265,6 +317,69 @@ impl Admin {
             .submit(&metrics, edit, matches!(request, AdminRequest::Promote(_)))
             .await
             .map(|result| result.map(|_| AdminResponse::Changed))
+    }
+    /// Complete a prior leader's committed joint configuration under Raft's own authority.
+    pub(super) async fn recover_joint(
+        &self,
+        raft: &MetaRaft,
+        protocol: &RwLock<()>,
+        max_command_bytes: usize,
+        budget: Duration,
+    ) {
+        let mut metrics = raft.metrics();
+        loop {
+            let candidate = {
+                let view = metrics.borrow_and_update();
+                let committed = &view.committed_membership_config;
+                node::applied_leader(&view).filter(|leader| {
+                    view.current_leader == Some(*raft.node_id())
+                        && committed.log_id() == view.membership_config.log_id()
+                        && committed
+                            .log_id()
+                            .is_some_and(|log| log.leader_id != *leader)
+                        && finish_joint(committed.membership()).is_some()
+                })
+            };
+            if let Some(leader) = candidate {
+                let until = Instant::now() + budget;
+                let result = async {
+                    let _mutation = timeout_at(until, self.mutation.lock()).await.ok()?;
+                    let view = observe(raft, leader, until, false, 0).await.ok()?;
+                    let committed = &view.committed_membership_config;
+                    if committed.log_id() != view.membership_config.log_id()
+                        || committed.log_id().is_none_or(|log| log.leader_id == leader)
+                    {
+                        return None;
+                    }
+                    let edit = finish_joint(committed.membership())?;
+                    MembershipChange {
+                        raft,
+                        protocol,
+                        leader,
+                        until,
+                        max_membership_bytes: max_command_bytes
+                            .min(SNAPSHOT_CHUNK_BYTES - APPEND_OVERHEAD),
+                        authorization: None,
+                    }
+                    .submit(&view, edit, false)
+                    .await
+                    .ok()?
+                    .ok()
+                }
+                .await;
+                if result.is_some() {
+                    continue;
+                }
+                tokio::select! {
+                    changed = metrics.changed() => {
+                        if changed.is_err() { return; }
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+            } else if metrics.changed().await.is_err() {
+                return;
+            }
+        }
     }
 }
 
@@ -294,7 +409,8 @@ async fn observe(
                         .is_some_and(|log| log.index >= minimum_index)
                         && (!settled
                             || metrics.membership_config.log_id()
-                                == metrics.committed_membership_config.log_id()))
+                                == metrics.committed_membership_config.log_id()
+                                && finish_joint(metrics.membership_config.membership()).is_none()))
             },
             "apply through admin ReadIndex and wait for pending membership",
         )
@@ -321,6 +437,7 @@ struct MembershipChange<'a> {
     leader: CommittedLeaderIdOf<TypeConfig>,
     until: Instant,
     max_membership_bytes: usize,
+    authorization: Option<AdminAuthorization<'a>>,
 }
 
 impl MembershipChange<'_> {
@@ -336,6 +453,7 @@ impl MembershipChange<'_> {
             leader,
             until,
             max_membership_bytes,
+            ref authorization,
         } = *self;
         let effective = metrics.membership_config.membership();
         let target = match edit.clone().apply(effective, false) {
@@ -361,22 +479,49 @@ impl MembershipChange<'_> {
                 last_membership_log_id: *metrics.membership_config.log_id(),
             },
         ];
-        if guard_tip {
-            // Bind the lag check to the log tip of this leader. OpenRaft rebinds the
-            // membership guard and drops this log-tip guard for the uniform step.
-            preconditions.push(Precondition::LastLogId {
-                last_log_id: metrics
-                    .last_log_index
-                    .map(|index| LogIdOf::<TypeConfig>::new(leader, index)),
-            });
-        }
-        let _gate = timeout_at(until, protocol.read()).await.map_err(|_| {
+        let _gate = timeout_at(until, protocol.write()).await.map_err(|_| {
             WriteFailure::NotSent("admin deadline elapsed before submission".into())
         })?;
         if until <= Instant::now() {
             return Err(WriteFailure::NotSent(
                 "admin deadline elapsed before submission".into(),
             ));
+        }
+        if let Some(authorization) = authorization {
+            let tip = authorization
+                .machine
+                .authorization_tip(
+                    authorization.evidence.compares(),
+                    (
+                        authorization.sender,
+                        &authorization.evidence.caller().instance().node_id,
+                    ),
+                )
+                .map_err(WriteFailure::unknown)?;
+            let Some(tip) = tip else {
+                return Ok(Err(MetaError::PermissionDenied(
+                    "service authorization changed".into(),
+                )));
+            };
+            let current_tip = raft
+                .with_raft_state(|state| state.log_ids.last().copied())
+                .await
+                .map_err(WriteFailure::unknown)?;
+            if current_tip != Some(tip) || (guard_tip && metrics.last_log_index != Some(tip.index))
+            {
+                return Err(WriteFailure::NotSent(
+                    "metadata changed during admin authorization".into(),
+                ));
+            }
+            preconditions.push(Precondition::LastLogId {
+                last_log_id: Some(tip),
+            });
+        } else if guard_tip {
+            preconditions.push(Precondition::LastLogId {
+                last_log_id: metrics
+                    .last_log_index
+                    .map(|index| LogIdOf::<TypeConfig>::new(leader, index)),
+            });
         }
         match timeout_at(until, raft.change_membership_if(edit, false, preconditions))
             .await

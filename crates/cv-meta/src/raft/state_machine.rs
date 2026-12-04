@@ -62,6 +62,13 @@ impl StateMeta {
         Ok(read_value(table, STATE)?.unwrap_or_default())
     }
 
+    fn has_member(&self, id: u64, identity: &str) -> bool {
+        self.last_membership
+            .membership()
+            .get_node(&id)
+            .is_some_and(|node| node.node_id == identity)
+    }
+
     pub(super) fn snapshot_meta(&self) -> SnapshotMetaOf<TypeConfig> {
         SnapshotMetaOf::<TypeConfig> {
             last_log_id: self.last_applied,
@@ -186,6 +193,46 @@ impl RedbStateMachine {
             }
         }
         Ok((state.last_applied, due))
+    }
+
+    pub(super) fn authorization_tip(
+        &self,
+        compares: &[crate::Compare],
+        member: (u64, &str),
+    ) -> Result<Option<LogIdOf<TypeConfig>>, MetaError> {
+        use crate::Compare;
+
+        let txn = self.db.begin_read().map_err(storage_error)?;
+        let kv = txn.open_table(KV).map_err(storage_error)?;
+        let state = StateMeta::read(&txn.open_table(META).map_err(storage_error)?)
+            .map_err(storage_error)?;
+        if !state.has_member(member.0, member.1) {
+            return Ok(None);
+        }
+        for compare in compares {
+            let matches = match compare {
+                Compare::Exists(key) => read_value::<_, KeyValue>(&kv, key.as_slice())
+                    .map_err(storage_error)?
+                    .is_some(),
+                Compare::Missing(key) => read_value::<_, KeyValue>(&kv, key.as_slice())
+                    .map_err(storage_error)?
+                    .is_none(),
+                Compare::ModRevision(key, revision) => {
+                    read_value::<_, KeyValue>(&kv, key.as_slice())
+                        .map_err(storage_error)?
+                        .map_or(0, |value| value.mod_revision)
+                        == *revision
+                }
+                Compare::Value(key, expected) => read_value::<_, KeyValue>(&kv, key.as_slice())
+                    .map_err(storage_error)?
+                    .is_some_and(|value| value.value == *expected),
+                _ => false,
+            };
+            if !matches {
+                return Ok(None);
+            }
+        }
+        Ok(state.last_applied)
     }
 
     pub(crate) fn lease(&self, id: LeaseId) -> Result<Option<Lease>, MetaError> {
@@ -646,6 +693,63 @@ struct ApplyTables<'a> {
 impl ApplyTables<'_> {
     fn apply(&mut self, command: Command) -> CommandResult {
         match command {
+            Command::Authorized {
+                command,
+                compares,
+                members,
+                expires_ms,
+                as_of_ms,
+                lease_scopes,
+                lease_owner,
+            } => {
+                let fence = apply::txn(self, compares, vec![], vec![], as_of_ms)?;
+                if as_of_ms >= expires_ms
+                    || !fence.succeeded
+                    || members
+                        .iter()
+                        .any(|(id, node)| !self.state.has_member(*id, node))
+                {
+                    return Err(MetaError::PermissionDenied("authorization changed".into()));
+                }
+                for scope in lease_scopes {
+                    if self.get_lease(scope.id)?.is_none() {
+                        return Err(MetaError::LeaseNotFound(scope.id));
+                    }
+                    if self
+                        .get(&scope.owner)?
+                        .is_none_or(|entry| entry.lease != Some(scope.id))
+                        || self
+                            .leased_keys(&[scope.id].into())?
+                            .iter()
+                            .any(|key| !scope.covers_key(key))
+                    {
+                        return Err(MetaError::PermissionDenied(
+                            "lease is outside the authorized scope".into(),
+                        ));
+                    }
+                }
+                if let Some((id, key)) = lease_owner {
+                    if !matches!(*command, Command::LeaseGrant { id: grant, .. } if grant == id) {
+                        return Err(MetaError::InvalidArgument("invalid lease owner".into()));
+                    }
+                    // The owner marker expires with the lease and is part of its committed scope.
+                    apply::validate_key(&key)?;
+                    let result = self.apply(*command)?;
+                    apply::txn(
+                        self,
+                        vec![],
+                        vec![crate::Op::Put {
+                            key,
+                            value: vec![],
+                            lease: Some(id),
+                        }],
+                        vec![],
+                        0,
+                    )?;
+                    return Ok(result);
+                }
+                self.apply(*command)
+            }
             Command::Txn {
                 compares,
                 success,

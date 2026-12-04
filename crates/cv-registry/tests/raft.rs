@@ -33,6 +33,12 @@ fn config(root: &Path) -> MetaConfig {
     let mut leaf =
         CertificateParams::new(vec![CredentialKind::MetaPeer.san().into(), NODE.into()]).unwrap();
     leaf.distinguished_name.push(DnType::CommonName, NODE);
+    leaf.distinguished_name
+        .push(DnType::OrganizationalUnitName, "meta-peer");
+    leaf.distinguished_name.push(
+        DnType::CustomDnType(vec![2, 5, 4, 5]),
+        raft_config::assignment(NODE),
+    );
     leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     leaf.extended_key_usages = vec![
         ExtendedKeyUsagePurpose::ClientAuth,

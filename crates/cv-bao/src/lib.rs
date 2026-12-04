@@ -508,6 +508,31 @@ pub mod test_support {
         })
     }
 
+    /// Wait for a disposable dev server before sending fixture mutations.
+    pub async fn wait_for_dev_server(client: &BaoClient) -> Result<()> {
+        let transport = &client.inner.transport;
+        let url = transport.url(["sys", "health"])?;
+        tokio::time::timeout(transport.timeout, async {
+            loop {
+                // The health endpoint is public. Do not send the fixture token
+                // or retry a mount creation with an unknown outcome.
+                match transport
+                    .request_buffered(Method::GET, url.clone(), None, None)
+                    .await
+                {
+                    Ok((status, _)) if status.is_success() => return Ok(()),
+                    Ok((status, _)) => return Err(BaoError::Http(status)),
+                    Err(BaoError::Transport) => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        })
+        .await
+        .map_err(|_| BaoError::Timeout)?
+    }
+
     pub async fn enable_transit(client: &BaoClient, mount: &str) -> Result<()> {
         client
             .mount("sys/mounts")?

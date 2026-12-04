@@ -13,7 +13,8 @@ pub use delegation::{
 };
 pub use jwt::{
     certificate_thumbprint, mint, verify, verify_certificate_bound, Audience,
-    CertificateConfirmation, Claims, Expectations, TokenType, SERVICE_TOKEN_LIFETIME_SECONDS,
+    CertificateConfirmation, Claims, Expectations, MetaDelegation, RequestOrigin, TokenType,
+    SERVICE_TOKEN_LIFETIME_SECONDS,
 };
 pub use keys::{FileKeyProvider, SigningKey, SigningKeyProvider, VerificationKey};
 pub use oidc::{advertise_mtls, discovery_document, jwks, oauth_authorization_server_metadata};

@@ -1,6 +1,10 @@
 use std::{collections::BTreeSet, io, net::SocketAddr, sync::Arc, thread, time::Duration};
 
-use cv_fabric::{authorize_peer, CredentialKind, PeerIdentity};
+use cv_fabric::{
+    authorize_peer, peer_certificates,
+    service::{AuthorizedService, ServiceAuthError},
+    CredentialKind, PeerIdentity, ServerBinding,
+};
 use futures::{stream, Stream, StreamExt};
 use openraft::{
     async_runtime::watch::WatchReceiver,
@@ -18,6 +22,11 @@ use openraft::{
     vote::RaftLeaderId,
     Config, LinearizerOption, Membership, Raft, RaftLogReader, RaftMetrics, SnapshotPolicy,
 };
+use rustls::{
+    pki_types::{CertificateDer, UnixTime},
+    server::{danger::ClientCertVerifier, WebPkiClientVerifier},
+};
+use std::collections::BTreeMap;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpListener,
@@ -50,6 +59,7 @@ use super::{
         ProbeRequest, ProbeResponse, ReadIndexRequest, SnapshotFrame, SnapshotReply,
     },
     server::{self, Connection, Connections},
+    service_identity::{ForwardError, MetaCall, MetaServiceIdentity, ServiceSlot},
     snapshot_incoming::{IncomingSnapshots, StageError, Transfer, TransferHeader, TransferKey},
     state_machine::StateMeta,
     watch, Command, MemberNode, RedbLogStore, RedbStateMachine, SnapshotData, TypeConfig,
@@ -67,6 +77,9 @@ pub(crate) struct Node {
     pub(crate) protocol: Arc<RwLock<()>>,
     pub(crate) lease_clock: Arc<lease::LeaderClock>,
     pub(crate) admin: Arc<admin::Admin>,
+    pub(crate) services: Arc<ServiceSlot>,
+    pub(crate) cluster_digest: [u8; 32],
+    pub(crate) assignment_id: String,
     stop: Option<oneshot::Sender<()>>,
     worker: Option<thread::JoinHandle<Result<(), MetaError>>>,
     runtime: Handle,
@@ -75,6 +88,73 @@ pub(crate) struct Node {
 }
 
 impl Node {
+    pub(crate) async fn local_service_call(
+        &self,
+        service: &MetaServiceIdentity,
+        call: &MetaCall,
+    ) -> Result<AuthorizedService, MetaError> {
+        let evidence = service.authorize_local(call).await.map_err(service_error)?;
+        let metrics = self.raft.metrics();
+        let current = metrics.borrow_watched();
+        if current
+            .committed_membership_config
+            .get_node(&call.sender)
+            .is_none_or(|node| node.node_id != evidence.caller().instance().node_id)
+        {
+            return Err(service_error(ServiceAuthError::Denied));
+        }
+        Ok(evidence)
+    }
+
+    pub(crate) async fn local_forward(
+        &self,
+        service: Option<&MetaServiceIdentity>,
+        command: Command,
+        until: Instant,
+    ) -> WriteAttempt {
+        let Some(service) = service else {
+            if self.services.requires_service() {
+                return Ok(Err(unavailable("metadata service identity is unavailable")));
+            }
+            return write(
+                &self.raft,
+                &self.state,
+                &self.protocol,
+                &self.lease_clock,
+                command,
+                until,
+            )
+            .await;
+        };
+        let leader = wait_for_applied_leader(&self.raft, until).await?;
+        let request = match service
+            .local_forward_call(*self.raft.node_id(), command)
+            .await
+        {
+            Ok(request) => request,
+            Err(error) => return Ok(Err(service_error(error))),
+        };
+        let evidence = match self.local_service_call(service, &request).await {
+            Ok(evidence) => evidence,
+            Err(error) => return Ok(Err(error)),
+        };
+        let mut command = match service.fence_forward(&evidence, request).await {
+            Ok(command) => command,
+            Err(ForwardError::Authorization(error)) => return Ok(Err(service_error(error))),
+            Err(ForwardError::ReRegistrationRequired) => {
+                return Ok(Err(MetaError::ReRegistrationRequired));
+            }
+        };
+        if let Err(error) = command.check_size(self.max_command_bytes) {
+            return Ok(Err(error));
+        }
+        write_as_leader(&self.raft, &self.protocol, leader, until, || {
+            lease::stamp_time(&self.state, &self.lease_clock, leader, &mut command)?;
+            Ok(command)
+        })
+        .await
+    }
+
     pub(crate) async fn start(
         config: &MetaConfig,
         listener: TcpListener,
@@ -199,7 +279,7 @@ impl Node {
         let config_for_disk = config.clone();
         let (mut log, mut state, (server_tls, client_tls), staged) = blocking(move || {
             let cfg = config_for_disk;
-            let tls = tls::configs(&cfg.tls)?;
+            let tls = tls::configs_with_clients(&cfg.tls, cfg.service_client_ca.as_deref())?;
             super::create_dir_durable(&cfg.data_dir)?;
             let log = RedbLogStore::open(cfg.data_dir.join("log.redb"))?;
             let state = RedbStateMachine::open(cfg.data_dir.join("state.redb"), cfg.watch_history)?;
@@ -275,6 +355,10 @@ impl Node {
             log.clone(),
             Duration::from_millis(raft_config.install_snapshot_timeout),
         ));
+        let services = Arc::new(ServiceSlot::new(config.service_client_ca.is_some()));
+        let roots = cv_tls::load_roots(&config.tls.ca).map_err(unavailable)?;
+        let peers = PeerCredentials::new(&config).map_err(unavailable)?;
+        let assignment_id = peers.probe.assignment_id.clone();
         let network = Network::new(
             client_tls,
             config.node_id,
@@ -283,7 +367,8 @@ impl Node {
             config.max_rpc_message_bytes,
             cluster.digest,
         )
-        .with_snapshots(&snapshots);
+        .with_snapshots(&snapshots)
+        .with_service_identity(config.peer_assignments.clone(), roots, services.clone());
         let local_log = log.clone();
         let raft = Raft::new(
             config.node_id,
@@ -314,10 +399,12 @@ impl Node {
         let rpc = Rpc {
             authorization: Authorization::new(
                 raft.clone(),
-                cluster,
+                cluster.clone(),
                 config.peer_identities.clone(),
                 had_vote,
+                peers,
             ),
+            services: services.clone(),
             raft: raft.clone(),
             machine: state.clone(),
             rpc_timeout,
@@ -347,6 +434,15 @@ impl Node {
                     .await
             }
         });
+        let membership_recovery = tokio::spawn({
+            let (raft, protocol, admin) = (raft.clone(), protocol.clone(), admin.clone());
+            let limit = config.max_command_bytes;
+            async move {
+                admin
+                    .recover_joint(&raft, &protocol, limit, rpc_timeout)
+                    .await
+            }
+        });
         let _ = ready.send(Self {
             raft: raft.clone(),
             state: state.clone(),
@@ -357,6 +453,9 @@ impl Node {
             protocol,
             lease_clock,
             admin,
+            services,
+            cluster_digest: cluster.digest,
+            assignment_id,
             stop: None,
             worker: None,
             runtime: Handle::current(),
@@ -377,7 +476,9 @@ impl Node {
         // any blocking redb work that was in flight when the tasks were cancelled.
         lease_expiry.abort();
         compaction.abort();
-        let (lease_result, compaction_result) = tokio::join!(lease_expiry, compaction);
+        membership_recovery.abort();
+        let (lease_result, compaction_result, recovery_result) =
+            tokio::join!(lease_expiry, compaction, membership_recovery);
         match server {
             Ok(result) => result,
             Err(error) => {
@@ -385,7 +486,7 @@ impl Node {
                 Err(unavailable(error))
             }
         }?;
-        for result in [lease_result, compaction_result] {
+        for result in [lease_result, compaction_result, recovery_result] {
             if let Err(error) = result {
                 if !error.is_cancelled() {
                     return Err(unavailable(error));
@@ -526,6 +627,13 @@ fn validate_limits(config: &MetaConfig) -> Result<u64, MetaError> {
 impl Drop for Node {
     fn drop(&mut self) {
         self.stop.take();
+    }
+}
+
+pub(super) fn service_error(error: ServiceAuthError) -> MetaError {
+    match error {
+        ServiceAuthError::Unavailable => unavailable("metadata service authorization unavailable"),
+        _ => MetaError::PermissionDenied("fabric request denied".into()),
     }
 }
 
@@ -679,18 +787,97 @@ pub(super) async fn handle_pre_vote(
     raft.pre_vote(vote).await
 }
 
+struct PeerCredentials {
+    authority: Arc<dyn ClientCertVerifier>,
+    bindings: BTreeMap<String, String>,
+    bootstrap_members: BTreeMap<u64, String>,
+    probe_members: BTreeMap<u64, String>,
+    probe: ProbeResponse,
+}
+
+impl PeerCredentials {
+    fn new(config: &MetaConfig) -> io::Result<Self> {
+        let certs = cv_tls::load_cert_chain(&config.tls.cert)?;
+        let peer = PeerIdentity::from_leaf(&certs[0])
+            .filter(|peer| peer.kind() == CredentialKind::MetaPeer)
+            .ok_or_else(|| io::Error::other("invalid local meta-peer certificate"))?;
+        let binding = ServerBinding::from_leaf(&certs[0])
+            .filter(|binding| binding.component == "meta-peer")
+            .ok_or_else(|| {
+                io::Error::other("local meta-peer certificate requires a signed assignment")
+            })?;
+        if config
+            .initial_members
+            .get(&config.node_id)
+            .is_some_and(|node| node != peer.node_id())
+        {
+            return Err(io::Error::other(
+                "local meta-peer node ID does not match configuration",
+            ));
+        }
+        if config.peer_assignments.get(peer.node_id()) != Some(&binding.assignment_id) {
+            return Err(io::Error::other(
+                "local meta-peer assignment does not match configuration",
+            ));
+        }
+        let roots = cv_tls::load_roots(&config.tls.ca)?;
+        let authority = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .build()
+        .map_err(io::Error::other)?;
+        let mut seen = BTreeSet::new();
+        for (id, node) in &config.probe_members {
+            if !seen.insert(node)
+                || !config.peer_identities.contains(node)
+                || !config.peer_assignments.contains_key(node)
+                || config
+                    .initial_members
+                    .get(id)
+                    .is_some_and(|initial| initial != node)
+                || config
+                    .peers
+                    .get(id)
+                    .is_some_and(|peer| peer.node_id != *node)
+            {
+                return Err(io::Error::other("invalid configured Probe peer binding"));
+            }
+        }
+        Ok(Self {
+            authority,
+            bindings: config.peer_assignments.clone(),
+            probe_members: config.probe_members.clone(),
+            bootstrap_members: config
+                .peers
+                .iter()
+                .map(|(&id, member)| (id, member.node_id.clone()))
+                .chain(config.initial_members.clone())
+                .collect(),
+            probe: ProbeResponse {
+                node_id: peer.node_id().into(),
+                raft_id: config.node_id,
+                credential_kind: "meta-peer".into(),
+                assignment_id: binding.assignment_id,
+            },
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Authorization {
     raft: MetaRaft,
     cluster: Arc<ClusterIdentity>,
     peer_identities: Arc<BTreeSet<String>>,
     had_vote: bool,
+    peers: Arc<PeerCredentials>,
 }
 
 #[derive(Clone)]
 struct AuthenticatedSender {
     id: u64,
     peer: PeerIdentity,
+    chain: Arc<Vec<CertificateDer<'static>>>,
 }
 
 enum RaftBinding {
@@ -704,12 +891,14 @@ impl Authorization {
         cluster: Arc<ClusterIdentity>,
         peer_identities: BTreeSet<String>,
         had_vote: bool,
+        peers: PeerCredentials,
     ) -> Self {
         Self {
             raft,
             cluster,
             peer_identities: Arc::new(peer_identities),
             had_vote,
+            peers: Arc::new(peers),
         }
     }
 
@@ -717,47 +906,69 @@ impl Authorization {
     pub(super) fn authenticate<T>(&self, request: &mut Request<T>) -> Result<(), Status> {
         verify_target(request, *self.raft.node_id())?;
         let peer = PeerIdentity::from_request(request)?;
-        peer.require_kind(CredentialKind::MetaPeer)?;
         if !matches_cluster(request, &self.cluster.digest) {
             return Err(Status::permission_denied("Raft cluster digest mismatch"));
         }
         let sender = AuthenticatedSender {
             id: claimed_sender(request)?,
             peer,
+            chain: peer_certificates(request).ok_or(ServiceAuthError::InvalidCredentials)?,
         };
         request.extensions_mut().insert(sender);
         Ok(())
     }
 
-    async fn member<'a, T>(
-        &self,
-        request: &'a Request<T>,
-    ) -> Result<&'a AuthenticatedSender, Status> {
-        let sender = authenticated_sender(request)?;
+    #[allow(clippy::result_large_err)]
+    fn committed_member(&self, sender: &AuthenticatedSender) -> Result<(), Status> {
+        let metrics = self.raft.metrics();
+        let current = metrics.borrow_watched();
+        let committed = &current.committed_membership_config;
+        let node = committed
+            .log_id()
+            .and_then(|_| committed.get_node(&sender.id));
+        authorize_peer(&sender.peer, node.map(|node| node.node_id.as_str()))
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn require_peer(&self, sender: &AuthenticatedSender) -> Result<(), Status> {
+        sender.peer.require_kind(CredentialKind::MetaPeer)?;
+        let [leaf, intermediates @ ..] = sender.chain.as_slice() else {
+            return Err(ServiceAuthError::InvalidCredentials.into());
+        };
+        let binding = ServerBinding::from_leaf(leaf).ok_or(ServiceAuthError::InvalidCredentials)?;
+        if !self.peer_identities.contains(sender.peer.node_id()) {
+            return Err(ServiceAuthError::Denied.into());
+        }
+        if binding.component != "meta-peer"
+            || self.peers.bindings.get(sender.peer.node_id()) != Some(&binding.assignment_id)
+            || self
+                .peers
+                .authority
+                .verify_client_cert(leaf, intermediates, UnixTime::now())
+                .is_err()
         {
-            let metrics = self.raft.metrics();
-            let current = metrics.borrow_watched();
-            let committed = &current.committed_membership_config;
-            if committed.log_id().is_some() {
-                let expected = committed
-                    .get_node(&sender.id)
-                    .map(|node| node.node_id.as_str());
-                authorize_peer(&sender.peer, expected)?;
-                return Ok(sender);
-            }
+            return Err(ServiceAuthError::InvalidCredentials.into());
         }
-        if !self.pristine().await? {
-            return Err(Status::permission_denied(
-                "Raft peer requires a committed membership binding",
-            ));
+        Ok(())
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn require_voter(&self, sender: &AuthenticatedSender) -> Result<(), Status> {
+        let metrics = self.raft.metrics();
+        let current = metrics.borrow_watched();
+        let committed = &current.committed_membership_config;
+        let eligible = if committed.log_id().is_some() {
+            committed.voter_ids().any(|id| id == sender.id)
+        } else {
+            self.cluster
+                .initial_members
+                .get(&sender.id)
+                .is_some_and(|node| node == sender.peer.node_id())
+        };
+        if !eligible {
+            return Err(ServiceAuthError::Denied.into());
         }
-        let expected = self
-            .cluster
-            .initial_members
-            .get(&sender.id)
-            .map(String::as_str);
-        authorize_peer(&sender.peer, expected)?;
-        Ok(sender)
+        Ok(())
     }
 
     async fn raft_sender<'a, T>(
@@ -773,6 +984,7 @@ impl Authorization {
         &self,
         sender: &AuthenticatedSender,
     ) -> Result<RaftBinding, Status> {
+        self.require_peer(sender)?;
         let binding = self.raft_binding(sender)?;
         if matches!(binding, RaftBinding::Unbound) && !self.pristine().await? {
             return Err(Status::permission_denied(
@@ -888,6 +1100,7 @@ fn authenticated_sender<T>(request: &Request<T>) -> Result<&AuthenticatedSender,
 }
 
 pub(super) struct Rpc {
+    services: Arc<ServiceSlot>,
     authorization: Authorization,
     pub(super) raft: MetaRaft,
     pub(super) staged: Arc<IncomingSnapshots>,
@@ -904,6 +1117,35 @@ pub(super) struct Rpc {
 impl Rpc {
     pub(super) fn authorization(&self) -> Authorization {
         self.authorization.clone()
+    }
+    #[allow(clippy::result_large_err)]
+    fn service_sender<T>(&self, request: &Request<T>) -> Result<u64, Status> {
+        let sender = authenticated_sender(request)?;
+        self.authorization.committed_member(sender)?;
+        if sender.peer.kind() != CredentialKind::Node {
+            return Err(ServiceAuthError::InvalidCredentials.into());
+        }
+        let [leaf, issuers @ ..] = sender.chain.as_slice() else {
+            return Err(ServiceAuthError::InvalidCredentials.into());
+        };
+        if self
+            .authorization
+            .peers
+            .authority
+            .verify_client_cert(leaf, issuers, UnixTime::now())
+            .is_ok()
+        {
+            return Err(ServiceAuthError::Denied.into());
+        }
+        Ok(sender.id)
+    }
+
+    async fn service_call(
+        &self,
+        request: &Request<MetaCall>,
+        service: &MetaServiceIdentity,
+    ) -> Result<AuthorizedService, Status> {
+        Ok(service.authorize(request).await?)
     }
 }
 
@@ -1013,6 +1255,7 @@ impl MetaRpc for Rpc {
                 "Raft vote requires a local membership binding",
             ));
         }
+        self.authorization.require_voter(sender)?;
         let vote: VoteRequest<TypeConfig> = decode_request(&req.get_ref().data)?;
         verify_vote_sender(sender, &vote.vote)?;
         let result = handle_vote(&self.raft, vote).await.map_err(raft_status)?;
@@ -1021,6 +1264,7 @@ impl MetaRpc for Rpc {
 
     async fn pre_vote(&self, req: Request<Payload>) -> Result<Response<Payload>, Status> {
         let sender = self.authorization.raft_sender(&req).await?;
+        self.authorization.require_voter(sender)?;
         let vote: VoteRequest<TypeConfig> = decode_request(&req.get_ref().data)?;
         verify_vote_sender(sender, &vote.vote)?;
         let result = handle_pre_vote(&self.raft, vote)
@@ -1030,26 +1274,54 @@ impl MetaRpc for Rpc {
     }
 
     async fn forward(&self, req: Request<Payload>) -> Result<Response<Payload>, Status> {
-        self.authorization.member(&req).await?;
-        let data = req.into_inner().data;
-        if data.len() > self.max_command_bytes {
+        let sender = self.service_sender(&req)?;
+        let service = self.services.get()?;
+        service.check_credentials(&req).await?;
+        if req.get_ref().data.len() > self.max_command_bytes {
             let result: WriteAttempt = Ok(Err(MetaError::TooLarge));
             return encode(&result).map(Response::new);
         }
-        let command = decode_request(&data)?;
+        let data = &req.get_ref().data;
+        let (tag, _) = postcard::take_from_bytes::<u32>(data)
+            .map_err(|_| Status::invalid_argument("invalid Forward command"))?;
+        if tag == crate::command::AUTHORIZED_COMMAND_TAG {
+            let result: WriteAttempt = Ok(Err(MetaError::InvalidArgument(
+                "Authorized is an internal Raft command".into(),
+            )));
+            return encode(&result).map(Response::new);
+        }
+        let command: Command = crate::command::with_forward_decode_budget(|| decode_request(data))?;
+        if let Err(error) = command.validate_client() {
+            let result: WriteAttempt = Ok(Err(error));
+            return encode(&result).map(Response::new);
+        }
+        let delegation = service.delegation(&req).await?;
+        let request = req.map(|_| MetaCall::forward(sender, command, delegation));
         let until = Instant::now() + self.rpc_timeout;
-        encode(
-            &write(
-                &self.raft,
-                &self.machine,
-                &self.protocol,
-                &self.lease_clock,
-                command,
-                until,
-            )
+        let leader = wait_for_applied_leader(&self.raft, until)
             .await
-            .map(|result| result.map_err(redact_meta_error))
-            .map_err(redact_write_failure),
+            .map_err(|_| ServiceAuthError::Unavailable)?;
+        let evidence = self.service_call(&request, &service).await?;
+        let mut command = match service.fence_forward(&evidence, request.into_inner()).await {
+            Ok(command) => command,
+            Err(ForwardError::Authorization(error)) => return Err(error.into()),
+            Err(ForwardError::ReRegistrationRequired) => {
+                let result: WriteAttempt = Ok(Err(MetaError::ReRegistrationRequired));
+                return encode(&result).map(Response::new);
+            }
+        };
+        command
+            .check_size(self.max_command_bytes)
+            .map_err(|_| Status::resource_exhausted("metadata request exceeds its budget"))?;
+        let result = write_as_leader(&self.raft, &self.protocol, leader, until, || {
+            lease::stamp_time(&self.machine, &self.lease_clock, leader, &mut command)?;
+            Ok(command)
+        })
+        .await;
+        encode(
+            &result
+                .map(|value| value.map_err(redact_meta_error))
+                .map_err(redact_write_failure),
         )
         .map(Response::new)
     }
@@ -1058,44 +1330,94 @@ impl MetaRpc for Rpc {
         &self,
         req: Request<ReadIndexRequest>,
     ) -> Result<Response<Payload>, Status> {
-        self.authorization.member(&req).await?;
+        let sender = self.service_sender(&req)?;
+        let service = self.services.get()?;
+        let req = req.map(|_| MetaCall::read_index(sender));
+        self.service_call(&req, &service).await?;
         let result = read_index(&self.raft, self.rpc_timeout)
             .await
             .map_err(|error| redact_meta_error(error.into_meta_error()));
+        self.authorization
+            .committed_member(authenticated_sender(&req)?)?;
         encode(&result).map(Response::new)
     }
 
     async fn admin(&self, req: Request<Payload>) -> Result<Response<Payload>, Status> {
-        let peer = self.authorization.member(&req).await?.peer.clone();
-        self.admin
-            .serve(
+        let sender = self.service_sender(&req)?;
+        let service = self.services.get()?;
+        service.check_credentials(&req).await?;
+        if req.get_ref().data.len() > self.max_command_bytes {
+            return Err(Status::resource_exhausted(
+                "metadata request exceeds its budget",
+            ));
+        }
+        let action: admin::AdminRequest = decode_request(&req.get_ref().data)?;
+        let request = req.map(|_| MetaCall::admin(sender, action));
+        let evidence = self.service_call(&request, &service).await?;
+        let action = request
+            .into_inner()
+            .into_admin()
+            .ok_or(ServiceAuthError::Denied)?;
+        if !self
+            .admin
+            .permits_network(&action, &evidence.caller().instance().node_id)
+        {
+            return Err(Status::permission_denied(
+                "membership mutation requires operator authorization",
+            ));
+        }
+        let until = (Instant::now() + self.rpc_timeout).min(evidence.valid_until());
+        let result = self
+            .admin
+            .execute(
                 &self.raft,
                 &self.protocol,
                 self.max_command_bytes,
-                Instant::now() + self.rpc_timeout,
-                req.into_inner(),
-                &peer,
+                until,
+                &action,
+                Some(admin::AdminAuthorization {
+                    machine: &self.machine,
+                    evidence: &evidence,
+                    sender,
+                }),
             )
-            .await
+            .await;
+        encode(
+            &result
+                .map(|value| value.map_err(redact_meta_error))
+                .map_err(redact_write_failure),
+        )
+        .map(Response::new)
     }
 
     async fn probe(&self, req: Request<ProbeRequest>) -> Result<Response<ProbeResponse>, Status> {
-        // Before the first commit a new learner can prove its endpoint to an
-        // allowlisted enrolling leader that has no binding in local membership yet.
-        if self
-            .raft
-            .metrics()
-            .borrow_watched()
-            .committed_membership_config
-            .log_id()
-            .is_none()
-        {
-            self.authorization.raft_sender(&req).await?;
+        let sender = authenticated_sender(&req)?;
+        self.authorization.require_peer(sender)?;
+        let metrics = self.raft.metrics();
+        let current = metrics.borrow_watched();
+        let committed = &current.committed_membership_config;
+        let known = if committed.log_id().is_some() {
+            committed
+                .get_node(&sender.id)
+                .map(|member| member.node_id.as_str())
+        } else if !self.authorization.initialized(&current) {
+            self.authorization
+                .peers
+                .bootstrap_members
+                .get(&sender.id)
+                .map(String::as_str)
         } else {
-            self.authorization.member(&req).await?;
-        }
-        let node_id = *self.raft.node_id();
-        Ok(Response::new(ProbeResponse { node_id }))
+            None
+        };
+        let known = known.or_else(|| {
+            self.authorization
+                .peers
+                .probe_members
+                .get(&sender.id)
+                .map(String::as_str)
+        });
+        authorize_peer(&sender.peer, known)?;
+        Ok(Response::new(self.authorization.peers.probe.clone()))
     }
 
     type InstallSnapshotStream = futures::stream::BoxStream<'static, Result<SnapshotReply, Status>>;

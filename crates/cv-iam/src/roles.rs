@@ -171,6 +171,20 @@ const DEFINITIONS: &[(&str, &[Scope], &[Rule])] = &[
         ],
     ),
     (
+        "system.iam-client",
+        &[Scope::SystemProject, Scope::Org],
+        &[Grant("system:permissions.authorize")],
+    ),
+    (
+        "system.secrets-envelope",
+        &[Scope::SystemProject, Scope::Org],
+        &[
+            Grant("system:envelopes.check-cmek"),
+            Grant("system:envelopes.new-dek"),
+            Grant("system:envelopes.unwrap"),
+        ],
+    ),
+    (
         "project.owner",
         &[Scope::Project],
         &[
