@@ -805,6 +805,7 @@ fn serve_duplex_with_protocol(
         staged: Arc::new(staged),
         protocol,
         lease_clock: Arc::default(),
+        test_append_delay_ms: Arc::default(),
         admin: Arc::new(crate::raft::admin::Admin::new(
             Network::new(
                 client_tls,

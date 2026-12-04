@@ -326,6 +326,8 @@ impl Node {
             protocol: Arc::clone(&protocol),
             lease_clock: Arc::clone(&lease_clock),
             admin: Arc::clone(&admin),
+            #[cfg(test)]
+            test_append_delay_ms: Arc::clone(&network.test_append_delay_ms),
         };
         let lease_expiry = tokio::spawn(lease::run(
             raft.clone(),
@@ -895,6 +897,8 @@ pub(super) struct Rpc {
     max_command_bytes: usize,
     lease_clock: Arc<lease::LeaderClock>,
     admin: Arc<admin::Admin>,
+    #[cfg(test)]
+    test_append_delay_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Rpc {
@@ -913,6 +917,15 @@ impl MetaRpc for Rpc {
         );
         let append: AppendEntriesRequest<TypeConfig> = decode_request(&req.get_ref().data)?;
         verify_vote_sender(sender, &append.vote)?;
+        #[cfg(test)]
+        {
+            let delay_ms = self
+                .test_append_delay_ms
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+        }
         let leader_has_commit = append.leader_commit.is_some();
         // An empty learner cannot match a committed prefix. Request the snapshot
         // before recording the leader's vote, while the learner is still pristine.
