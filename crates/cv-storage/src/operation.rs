@@ -7,7 +7,7 @@ mod reissue;
 use std::{collections::BTreeMap, sync::Mutex};
 
 use cv_api::{ApiError, MutationPlan, OperationUpdate};
-use cv_iam::{IamRepo, ResourceKind};
+use cv_iam::{IamRepo, Member, Principal, Provenance, ResourceKind};
 use cv_meta::{Compare, LeaseId, MetaStore, Op, Revision};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -338,6 +338,21 @@ pub enum ReservationDelta {
     SettleLimits(Uuid),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SubmitterIdentity {
+    pub member: Member,
+    pub credential_epoch: u64,
+}
+
+impl From<&Principal> for SubmitterIdentity {
+    fn from(principal: &Principal) -> Self {
+        Self {
+            member: principal.member().clone(),
+            credential_epoch: principal.credential_epoch(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Journal {
     pub(crate) kind: MutationKind,
@@ -345,6 +360,8 @@ pub(crate) struct Journal {
     pub(crate) submitter: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) initiator: Option<JournalInitiator>,
+    #[serde(default)]
+    pub(crate) submitter_identity: Option<SubmitterIdentity>,
     pub(crate) disks: BTreeMap<String, Uuid>,
     pub(crate) snapshot: Option<SnapshotIntent>,
     pub(crate) vm: Option<VmRecord>,
@@ -392,6 +409,44 @@ impl WorkerClaim {
 }
 
 impl StorageRepo {
+    /// Read the admitted identity for delegation and verify its current UID and epoch.
+    pub async fn delegation_submitter(
+        &self,
+        operation: &str,
+    ) -> Result<SubmitterIdentity, ApiError> {
+        parse(operation, ResourceKind::Operation)?;
+        let mut draft = Draft::new(&*self.store);
+        let journal = draft.require(&journal_key(operation)).await?;
+        let identity = self.fence_submitter(&mut draft, &journal).await?;
+        if !draft.validate().await? {
+            return Err(conflict());
+        }
+        Ok(identity)
+    }
+
+    pub(crate) async fn fence_submitter(
+        &self,
+        draft: &mut Draft<'_>,
+        journal: &Journal,
+    ) -> Result<SubmitterIdentity, ApiError> {
+        let identity = journal
+            .submitter_identity
+            .clone()
+            .ok_or_else(|| precondition("Storage operation has no original credential binding"))?;
+        let principal = Principal::new(identity.member.clone(), vec![], Provenance::Native)
+            .map_err(|_| precondition("Storage operation has an invalid initiating identity"))?
+            .with_credential_epoch(identity.credential_epoch);
+        if principal.stable_identity() != journal.submitter {
+            return Err(precondition(
+                "Storage operation has a mismatched initiating identity",
+            ));
+        }
+        draft
+            .compares
+            .extend(self.iam.live_principal_preconditions(&principal).await?);
+        Ok(identity)
+    }
+
     /// Recover operations with journal work outstanding after controller restart.
     pub async fn pending_operations(&self) -> Result<Vec<String>, ApiError> {
         let (entries, _) = self.store.range(PENDING.as_bytes(), usize::MAX).await?;
@@ -478,7 +533,26 @@ impl StorageRepo {
     pub async fn commit_step(
         &self,
         claim: &WorkerClaim,
+        advance: StepAdvance,
+    ) -> Result<Revision, ApiError> {
+        self.commit_step_inner(claim, advance, false).await
+    }
+
+    /// The lifecycle worker verifies each receipt against its authorized dispatch
+    /// and records the resulting fence or handoff proof in the step.
+    pub(crate) async fn commit_lifecycle_step(
+        &self,
+        claim: &WorkerClaim,
+        advance: StepAdvance,
+    ) -> Result<Revision, ApiError> {
+        self.commit_step_inner(claim, advance, true).await
+    }
+
+    async fn commit_step_inner(
+        &self,
+        claim: &WorkerClaim,
         mut advance: StepAdvance,
+        lifecycle: bool,
     ) -> Result<Revision, ApiError> {
         validate_step_id(&advance.step_id)?;
         let op = claim.operation_id();
@@ -489,7 +563,20 @@ impl StorageRepo {
         let admitted_revision = revision(draft.entry(&admission_key).await?);
         let resume =
             primary_recovery::next_step(&mut draft, &admitted, &previous, &mut advance).await?;
-        phases::validate_receipts(&previous, claim.id, &advance)?;
+        if !lifecycle {
+            crate::online::effects::require_completion(
+                &mut draft,
+                &previous,
+                &mut advance.receipts,
+                advance.transition.phase == StepPhase::Cleanup,
+            )
+            .await?;
+        } else if matches!(journal.kind, MutationKind::Grow | MutationKind::Performance) {
+            return Err(precondition(
+                "Online changes require journaled node effects",
+            ));
+        }
+        phases::validate_receipts(&previous, claim.id, &advance, lifecycle)?;
         self.fence_receipt_boots(&mut draft, &previous, &advance.receipts)
             .await?;
         self.fence_primary_boots(&mut draft, &previous).await?;
@@ -1325,7 +1412,7 @@ pub(crate) fn stage_admission(
     draft.put(&pending_key(&step.operation_id), &step.operation_id)
 }
 
-fn validate_step_id(step: &str) -> Result<(), ApiError> {
+pub(crate) fn validate_step_id(step: &str) -> Result<(), ApiError> {
     if step.is_empty()
         || step.len() > 128
         || !step

@@ -243,7 +243,11 @@ impl StorageRepo {
             method: "storage.mutate",
         };
         let retry = conflict();
-        for _ in 0..RETRIES {
+        let online = matches!(
+            request.mutation,
+            StorageMutation::Grow { .. } | StorageMutation::Performance { .. }
+        );
+        for attempt in 0..RETRIES {
             self.iam.resolve_live_principal(caller).await?;
             let result = self
                 .idempotency
@@ -283,6 +287,15 @@ impl StorageRepo {
             match result {
                 Ok((operation, _)) => return Ok(operation),
                 Err(error) if error == retry => continue,
+                Err(ApiError::NotFound(_) | ApiError::PermissionDenied(_)) if online => {
+                    // A request that lost a compare has already attempted admission.
+                    // Give absent and forbidden disks the same result on either path.
+                    return Err(if attempt == 0 {
+                        not_found()
+                    } else {
+                        ApiError::PermissionDenied("Storage disk authorization changed".into())
+                    });
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -422,7 +435,7 @@ impl StorageRepo {
                     parse(name, ResourceKind::Disk)?
                 }
             };
-            same_scope(vm, name).map_err(hide_attachment_denial)?;
+            same_scope(vm, name).map_err(hide_disk_denial)?;
             if !names.insert(name.as_str()) {
                 return Err(invalid("A disk can be requested once per VM"));
             }
@@ -435,7 +448,7 @@ impl StorageRepo {
                 .authorize_vm_attachments(caller, vm, true, &existing, &[])
                 .await
                 .map_err(ApiError::from)
-                .map_err(hide_attachment_denial)?,
+                .map_err(hide_disk_denial)?,
         );
         let project = project(vm);
         admission
@@ -487,14 +500,12 @@ impl StorageRepo {
             match request {
                 VmDiskRequest::Existing { name } => {
                     let name = parse(name, ResourceKind::Disk)?;
-                    let (disk, state) = admission
-                        .load_idle(name)
-                        .await
-                        .map_err(hide_attachment_denial)?;
+                    let (disk, state) =
+                        admission.load_idle(name).await.map_err(hide_disk_denial)?;
                     admission
                         .attach(disk, state, &record, compute.clone(), &nodes, false)
                         .await
-                        .map_err(hide_attachment_denial)?;
+                        .map_err(hide_disk_denial)?;
                 }
                 VmDiskRequest::Create { name, disk } => {
                     admission
@@ -578,6 +589,7 @@ impl<'a> Admission<'a> {
             target: self.target,
             submitter: self.caller.stable_identity(),
             initiator: None,
+            submitter_identity: Some(crate::operation::SubmitterIdentity::from(self.caller)),
             disks: self
                 .disks
                 .iter()
@@ -802,14 +814,14 @@ impl<'a> Admission<'a> {
         match mutation {
             StorageMutation::Attach { vm } | StorageMutation::Transfer { destination_vm: vm } => {
                 let dest = parse(vm, ResourceKind::Vm)?;
-                same_scope(name, dest).map_err(hide_attachment_denial)?;
+                same_scope(name, dest).map_err(hide_disk_denial)?;
                 self.draft.compares.extend(
                     self.repo
                         .iam
                         .authorize_vm_attachments(self.caller, dest, false, &[name], &[])
                         .await
                         .map_err(ApiError::from)
-                        .map_err(hide_attachment_denial)?,
+                        .map_err(hide_disk_denial)?,
                 );
             }
             StorageMutation::Grow { .. } | StorageMutation::Performance { .. } => {
@@ -970,10 +982,10 @@ impl<'a> Admission<'a> {
         let attached = disk.attachment.as_ref().ok_or_else(not_found)?;
         let name: String = self.draft.require(&vm_uid_key(attached.vm_uid)).await?;
         let vm_name = parse(&name, ResourceKind::Vm)?;
-        same_scope(disk_name, vm_name).map_err(hide_attachment_denial)?;
+        same_scope(disk_name, vm_name).map_err(hide_disk_denial)?;
         self.authorize(vm_name, "compute:vms.update")
             .await
-            .map_err(hide_attachment_denial)?;
+            .map_err(hide_disk_denial)?;
         let vm: VmRecord = self.draft.require(&vm_key(vm_name.as_str())).await?;
         if vm.uid != attached.vm_uid || vm.name != name {
             return Err(not_found());
@@ -1272,7 +1284,7 @@ fn safe_check_error(error: ApiError, message: &str) -> ApiError {
     }
 }
 
-fn hide_attachment_denial(error: ApiError) -> ApiError {
+fn hide_disk_denial(error: ApiError) -> ApiError {
     match error {
         ApiError::NotFound(_) | ApiError::PermissionDenied(_) => not_found(),
         error => error,

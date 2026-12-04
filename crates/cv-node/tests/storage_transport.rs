@@ -145,6 +145,13 @@ impl StorageHost for Host {
                     binding: command.binding.clone(),
                 }))
             }
+            StorageAction::GrowMapping(grow) if installed.as_ref() == Some(&command.binding) => {
+                Some(StorageObservation::Mapped(cv_storage::fabric::MappedDisk {
+                    device: "/dev/mapper/fixture".into(),
+                    visible_bytes: grow.mapping.visible_bytes,
+                    binding: command.binding.clone(),
+                }))
+            }
             StorageAction::PrepareBacking(spec)
                 if installed
                     .as_ref()
@@ -173,7 +180,7 @@ impl StorageHost for Host {
 
 fn command() -> StorageCommand {
     StorageCommand {
-        operation: "operation".into(),
+        operation: "projects/tenant-one/operations/e682f28d-ecef-4326-80ba-8db1b9570e74".into(),
         step: "limit".into(),
         effect_step_id: None,
         node_effect_id: None,
@@ -190,6 +197,7 @@ fn command() -> StorageCommand {
         deadline_unix_ms: (SystemTime::now().duration_since(UNIX_EPOCH).unwrap()
             + Duration::from_secs(90))
         .as_millis() as u64,
+        worker_claim_id: None,
         action: StorageAction::SetLimits(IoLimits {
             iops: 500,
             mbps: 50,
@@ -354,6 +362,89 @@ async fn stable_node_effect_rebinds_the_receipt_without_repeating_a_persistent_m
         Code::AlreadyExists
     );
     assert_eq!(host.applied.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn completed_grow_mapping_rebinds_only_through_a_new_epoch_attempt_on_same_compute_boot() {
+    use cv_kms::WrappedDek;
+    use cv_storage::fabric::{AttachmentPath, GrowMapping, MapRequest, NvmePaths};
+    use cv_storage_model::{Geometry, SecretRef};
+
+    let mut cmd = command();
+    let uid = cmd.binding.disk_uid;
+    cmd.step = "grow-mapping".into();
+    cmd.action = StorageAction::GrowMapping(GrowMapping {
+        previous_visible_bytes: 4096,
+        path_bytes: 16384,
+        mapping: MapRequest {
+            luks_uuid: Uuid::new_v4(),
+            envelope: WrappedDek {
+                key_version: "fixture".into(),
+                ciphertext: "wrapped".into(),
+            },
+            visible_bytes: 8192,
+            path: AttachmentPath::NvmeTcp(NvmePaths {
+                subsystem_nqn: format!("nqn.2014-08.org.nvmexpress:uuid:{uid}"),
+                namespace_uuid: uid,
+                nsid: 1,
+                geometry: Geometry {
+                    size_bytes: 16384,
+                    logical_block_size: 512,
+                },
+                host_nqn: "nqn.2026-01.internal.example:compute-a".into(),
+                host_id: Uuid::new_v4(),
+                host_secret: SecretRef("fixture".into()),
+                tls_required: false,
+                targets: vec![],
+            }),
+        },
+    });
+    let dir = state_dir();
+    let host = Arc::new(Host::default());
+    let intent = authority(&cmd);
+    let services = Services::new();
+    let caller = verified_context(services.caller.assignment_id).await;
+    let agent = StorageAgent::open(
+        cmd.binding.recipient.clone(),
+        dir.path(),
+        16,
+        intent.clone(),
+        host.clone(),
+        services,
+    )
+    .unwrap();
+
+    agent.execute(caller.clone(), cmd.clone()).await.unwrap();
+    let mut same_attempt = cmd.clone();
+    same_attempt.binding.primary_epoch += 1;
+    *intent.current.lock().unwrap() = same_attempt.clone();
+    assert_eq!(
+        agent
+            .execute(caller.clone(), same_attempt.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    assert_eq!(host.applied.load(Ordering::SeqCst), 1);
+
+    let mut rebound = same_attempt;
+    rebound.effect_step_id = Some(cmd.step.clone());
+    rebound.step = "reissued-grow-mapping".into();
+    *intent.current.lock().unwrap() = rebound.clone();
+    let proof = agent
+        .execute(caller.clone(), rebound.clone())
+        .await
+        .unwrap();
+    assert_eq!(proof.binding, rebound.binding);
+    assert_eq!(proof.binding.recipient, cmd.binding.recipient);
+    agent.execute(caller.clone(), rebound).await.unwrap();
+    assert_eq!(host.applied.load(Ordering::SeqCst), 2);
+    *intent.current.lock().unwrap() = cmd.clone();
+    assert_eq!(
+        agent.execute(caller, cmd).await.unwrap_err().code(),
+        Code::FailedPrecondition
+    );
 }
 
 #[tokio::test]

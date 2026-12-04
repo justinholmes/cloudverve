@@ -9,7 +9,7 @@ use cv_api::{
 };
 use cv_iam::{Binding, IamRepo, Principal, Provenance};
 use cv_kms::KeyRef;
-use cv_meta::{Compare, ManualClock, MemStore};
+use cv_meta::{Compare, ManualClock, MemStore, MetaStore};
 use cv_node_inventory::{
     storage::{
         DataPathProfile, DiskfulMedia, MeasuredIo, MediaKind, PoolQualification, PoolUsage,
@@ -70,17 +70,54 @@ pub fn request(target: &str, mutation: StorageMutation) -> MutationRequest {
 pub struct Fixture {
     pub clock: ManualClock,
     pub meta: Arc<MemStore>,
-    pub repo: StorageRepo,
+    pub repo: FixtureStorage,
     pub iam: IamRepo<MemStore>,
     pub registry: RegistryRepo<MemStore>,
     pub owner: Principal,
+}
+
+pub struct FixtureStorage {
+    repo: StorageRepo,
+    meta: Arc<MemStore>,
+}
+
+impl std::ops::Deref for FixtureStorage {
+    type Target = StorageRepo;
+    fn deref(&self) -> &StorageRepo {
+        &self.repo
+    }
+}
+
+pub trait StepFixture {
+    fn repo(&self) -> &StorageRepo;
+    fn effects_store(&self) -> Option<&MemStore> {
+        None
+    }
+}
+
+impl StepFixture for StorageRepo {
+    fn repo(&self) -> &StorageRepo {
+        self
+    }
+}
+
+impl StepFixture for FixtureStorage {
+    fn repo(&self) -> &StorageRepo {
+        self
+    }
+    fn effects_store(&self) -> Option<&MemStore> {
+        Some(&self.meta)
+    }
 }
 
 impl Fixture {
     pub async fn new() -> Self {
         let clock = ManualClock::new();
         let meta = Arc::new(MemStore::with_clock(clock.clone()));
-        let repo = StorageRepo::new(meta.clone());
+        let repo = FixtureStorage {
+            repo: StorageRepo::new(meta.clone()),
+            meta: meta.clone(),
+        };
         let registry = RegistryRepo::new(meta.clone(), REGION).unwrap();
         let iam = IamRepo::from_shared(meta.clone());
         let owner = identity("owner");
@@ -442,6 +479,34 @@ pub async fn advance(repo: &StorageRepo, op: &str, id: &str, phase: StepPhase) -
 pub fn receipts(claim: &WorkerClaim, step: &CommittedStep) -> Vec<StepReceipt> {
     step.transition.required_evidence.iter().map(|evidence| {
         let proof = match (&evidence.kind, &evidence.binding) {
+            (EvidenceKind::Promoted, EvidenceBinding::Disk(binding)) => {
+                let members = &step.transition.disks.iter().find(|disk| disk.intended.uid == binding.uid).unwrap().placement.members;
+                let diskless = binding.attachment.as_ref().is_some_and(|attachment| {
+                    attachment.method == cv_api::values::AttachMethod::DrbdDiskless
+                });
+                let peers = if diskless {
+                    members.iter().enumerate().map(|(i, member)| json!({
+                        "node_id": i + 1, "connected": true, "primary": false,
+                        "disk_state": if member.record.backing.is_some() { "UpToDate" } else { "Diskless" },
+                    })).collect::<Vec<_>>()
+                } else { vec![] };
+                json!({
+                    "operation": step.operation_id,
+                    "step": step.step_id,
+                    "binding": {
+                        "disk_uid": binding.uid,
+                        "membership_revision": binding.membership_revision,
+                        "attachment_generation": binding.attachment_generation,
+                        "primary_epoch": binding.primary_epoch,
+                        "recipient": evidence.node,
+                    },
+                    "observation": {"drbd": {
+                        "local_node_id": 0, "primary": true, "quorum": true, "io_suspended": false,
+                        "local_disk_state": if diskless { "Diskless" } else { "UpToDate" },
+                        "peers": peers,
+                    }},
+                })
+            }
             (EvidenceKind::Fence, EvidenceBinding::Disk(binding)) => {
                 json!({"durable": true, "access_closed": true, "revoked_through": binding.attachment_generation})
             }
@@ -468,25 +533,295 @@ pub fn receipts(claim: &WorkerClaim, step: &CommittedStep) -> Vec<StepReceipt> {
 }
 
 pub async fn following(
-    repo: &StorageRepo,
+    repo: &impl StepFixture,
     claim: &WorkerClaim,
     id: &str,
     phase: StepPhase,
 ) -> StepAdvance {
     let op = claim.operation_id();
-    let mut next = advance(repo, op, id, phase).await;
-    next.receipts = receipts(claim, &repo.current_step(op).await.unwrap());
+    let mut next = advance(repo.repo(), op, id, phase).await;
+    let current = repo.repo().current_step(op).await.unwrap();
+    next.receipts = receipts(claim, &current);
+    if let Some(meta) = repo.effects_store() {
+        fixture_node_effects(meta, &current, &next.receipts).await;
+    }
     next
 }
 
+// Supply the node side of a transition in journal-specific integration fixtures.
+// The production API only checkpoints observations returned by its transport.
+pub async fn fixture_node_effects(meta: &MemStore, step: &CommittedStep, proofs: &[StepReceipt]) {
+    use cv_storage::fabric::*;
+    use cv_storage_model::*;
+
+    if !matches!(
+        step.transition.phase,
+        StepPhase::Grow | StepPhase::Promote | StepPhase::ApplyLimits
+    ) {
+        return;
+    }
+    let key = format!(
+        "/storage/online-effects/{}/{}",
+        step.operation_id, step.step_id
+    )
+    .into_bytes();
+    if meta.get(&key).await.unwrap().is_some() {
+        return;
+    }
+    let mut commands = Vec::new();
+    let mut completed = Vec::new();
+    for proof in proofs {
+        let EvidenceBinding::Disk(id) = &proof.evidence.binding else {
+            panic!("disk evidence")
+        };
+        let intent = step
+            .transition
+            .disks
+            .iter()
+            .find(|i| i.intended.uid == id.uid)
+            .unwrap();
+        let recipient = &proof.evidence.node;
+        let binding = CommandBinding {
+            disk_uid: id.uid,
+            membership_revision: id.membership_revision,
+            attachment_generation: id.attachment_generation,
+            primary_epoch: id.primary_epoch,
+            recipient: recipient.clone(),
+        };
+        let mut record = |action, observation| {
+            commands.push(StorageCommand {
+                operation: step.operation_id.clone(),
+                step: step.step_id.clone(),
+                effect_step_id: step.reissue.as_ref().map(|r| r.effect_step_id.clone()),
+                node_effect_id: None,
+                binding: binding.clone(),
+                deadline_unix_ms: 0,
+                worker_claim_id: None,
+                action,
+            });
+            completed.push(StorageReceipt {
+                operation: step.operation_id.clone(),
+                step: step.step_id.clone(),
+                binding: binding.clone(),
+                observation,
+            });
+        };
+        let resource =
+            |diskless| {
+                let role = |member: &cv_storage::placement::PlacedReplica| {
+                    if member.record.backing.is_some() {
+                        DrbdRole::Diskful
+                    } else {
+                        DrbdRole::Tiebreaker
+                    }
+                };
+                let local_role = if diskless {
+                    DrbdRole::Consumer
+                } else {
+                    DrbdRole::Diskful
+                };
+                let mut nodes = vec![DrbdNode {
+                    host: recipient.node_id.clone(),
+                    node_id: 0,
+                    address: ([192, 0, 2, 1], 7788).into(),
+                    role: local_role,
+                    backing: Default::default(),
+                }];
+                if diskless {
+                    nodes.extend(intent.placement.members.iter().enumerate().map(|(i, m)| {
+                        DrbdNode {
+                            host: m.boot.node_id.clone(),
+                            node_id: i as u8 + 1,
+                            address: ([192, 0, 2, 2 + i as u8], 7788).into(),
+                            role: role(m),
+                            backing: Default::default(),
+                        }
+                    }));
+                }
+                DrbdResource {
+                    name: format!("cv-{}", id.uid.simple()),
+                    port: 7788,
+                    protocol: Protocol::C,
+                    quorum: Quorum::Majority,
+                    on_no_quorum: OnNoQuorum::IoError,
+                    nodes,
+                    volumes: vec![],
+                    peers: vec![],
+                }
+            };
+        match proof.evidence.kind {
+            EvidenceKind::Promoted => {
+                let kernel: StorageReceipt = serde_json::from_value(proof.proof.clone()).unwrap();
+                let diskless = id
+                    .attachment
+                    .as_ref()
+                    .is_some_and(|a| a.method == cv_api::values::AttachMethod::DrbdDiskless);
+                record(
+                    StorageAction::Promote(resource(diskless)),
+                    kernel.observation,
+                );
+            }
+            EvidenceKind::LimitsApplied(settings) => record(
+                StorageAction::SetLimits(settings.limits),
+                StorageObservation::LimitsApplied(settings.limits),
+            ),
+            EvidenceKind::GeometryApplied(settings) => {
+                let bytes = settings.size_gib * GIB;
+                let path_bytes = bytes + (16 << 20);
+                let geometry = Geometry {
+                    size_bytes: path_bytes,
+                    logical_block_size: 512,
+                };
+                let nqn = format!("nqn.2026-01.test:{}", id.uid);
+                let zonal = intent.placement.layout != cv_api::values::ReplicaLayout::Single;
+                let drbd = zonal.then(|| resource(false));
+                let consumer = id.attachment.as_ref();
+                let nvme =
+                    consumer.is_some_and(|a| a.method == cv_api::values::AttachMethod::NvmeTcp);
+                if intent
+                    .placement
+                    .members
+                    .iter()
+                    .any(|m| m.boot == *recipient && m.record.backing.is_some())
+                {
+                    let grow = BackingGrow {
+                        previous_bytes: GIB,
+                        target: BackingVolume {
+                            volume_group: "vg".into(),
+                            thin_pool: "pool".into(),
+                            size_bytes: path_bytes,
+                        },
+                        drbd: drbd.clone(),
+                    };
+                    record(
+                        StorageAction::CheckGrow(grow.clone()),
+                        StorageObservation::GrowHealthy,
+                    );
+                    record(
+                        StorageAction::GrowBacking(grow),
+                        StorageObservation::OwnedBacking(Some(path_bytes)),
+                    );
+                    if let Some(resource) = drbd.clone() {
+                        record(
+                            StorageAction::ResizeDrbd(DrbdGrow {
+                                resource,
+                                size_bytes: path_bytes,
+                                initiate: true,
+                            }),
+                            StorageObservation::DrbdGeometry(path_bytes),
+                        );
+                    }
+                    if nvme {
+                        let change = TargetChange {
+                            config: NvmetConfig {
+                                ports: vec![],
+                                subsystems: vec![Subsystem {
+                                    nqn: nqn.clone(),
+                                    fence_generation: id.attachment_generation,
+                                    allow_any_host: false,
+                                    hosts: vec![],
+                                    namespaces: vec![Namespace {
+                                        nsid: 1,
+                                        device_path: "/dev/mapper/fixture".into(),
+                                        ana_group: 1,
+                                        enabled: true,
+                                        disk_uid: id.uid,
+                                        geometry,
+                                        backing: NamespaceBacking::Serving,
+                                    }],
+                                }],
+                            },
+                            subsystem_nqn: nqn.clone(),
+                            drbd_resource: drbd.clone(),
+                            serving_device: None,
+                        };
+                        record(
+                            StorageAction::ResizeExport(change),
+                            StorageObservation::Exported {
+                                subsystem_nqn: nqn.clone(),
+                                generation: id.attachment_generation,
+                                evidence: Some(ExportEvidence {
+                                    allowed_hosts: vec![],
+                                    namespace: NamespaceEvidence {
+                                        disk_uid: id.uid,
+                                        nsid: 1,
+                                        geometry,
+                                    },
+                                }),
+                            },
+                        );
+                    }
+                }
+                if let Some(attachment) = consumer.filter(|a| a.compute == *recipient) {
+                    let disk = step
+                        .observed_disks
+                        .iter()
+                        .find(|disk| disk.uid == id.uid)
+                        .unwrap();
+                    let mapping = MapRequest {
+                        luks_uuid: disk.luks_uuid,
+                        envelope: disk.envelope.clone().unwrap(),
+                        visible_bytes: bytes,
+                        path: if nvme {
+                            AttachmentPath::NvmeTcp(NvmePaths {
+                                subsystem_nqn: nqn,
+                                namespace_uuid: id.uid,
+                                nsid: 1,
+                                geometry,
+                                host_nqn: "fixture".into(),
+                                host_id: id.uid,
+                                host_secret: SecretRef("fixture".into()),
+                                tls_required: false,
+                                targets: vec![],
+                            })
+                        } else {
+                            AttachmentPath::DrbdDiskless(resource(true))
+                        },
+                    };
+                    record(
+                        StorageAction::GrowMapping(GrowMapping {
+                            mapping,
+                            previous_visible_bytes: GIB,
+                            path_bytes,
+                        }),
+                        StorageObservation::Mapped(MappedDisk {
+                            device: "/dev/mapper/fixture".into(),
+                            visible_bytes: bytes,
+                            binding: binding.clone(),
+                        }),
+                    );
+                    record(
+                        StorageAction::NotifyResize {
+                            vm_uid: attachment.vm_uid,
+                            visible_bytes: bytes,
+                        },
+                        StorageObservation::GuestGeometry {
+                            vm_uid: attachment.vm_uid,
+                            visible_bytes: bytes,
+                        },
+                    );
+                }
+            }
+            _ => panic!("unexpected effect fixture"),
+        }
+    }
+    meta.put(
+        key,
+        serde_json::to_vec(&json!({"commands": commands, "completed": completed})).unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+}
+
 pub async fn commit_phase(
-    repo: &StorageRepo,
+    repo: &impl StepFixture,
     claim: &WorkerClaim,
     id: &str,
     phase: StepPhase,
 ) -> cv_meta::Revision {
     let next = following(repo, claim, id, phase).await;
-    repo.commit_step(claim, next).await.unwrap()
+    repo.repo().commit_step(claim, next).await.unwrap()
 }
 
 pub async fn mark_ready(repo: &StorageRepo, op: &str) -> DiskRecord {
@@ -608,7 +943,7 @@ pub async fn create_ready(f: &Fixture, name: &str, size: u64) -> DiskRecord {
     mark_ready(&f.repo, &op.name).await
 }
 
-pub async fn promote_step(repo: &StorageRepo, claim: &WorkerClaim, id: &str) -> StepAdvance {
+pub async fn promote_step(repo: &impl StepFixture, claim: &WorkerClaim, id: &str) -> StepAdvance {
     let mut promote = following(repo, claim, id, StepPhase::Promote).await;
     for disk in &mut promote.transition.disks {
         let consumer = disk.intended.attachment.as_ref().unwrap();

@@ -70,6 +70,9 @@ pub struct StorageCommand {
     pub node_effect_id: Option<String>,
     pub binding: CommandBinding,
     pub deadline_unix_ms: u64,
+    /// Present on commands whose authority is a leased journal effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_claim_id: Option<Uuid>,
     pub action: StorageAction,
 }
 
@@ -120,6 +123,10 @@ pub enum StorageAction {
         volume: BackingVolume,
     },
     ResizeBacking(BackingVolume),
+    CheckGrow(BackingGrow),
+    GrowBacking(BackingGrow),
+    ResizeDrbd(DrbdGrow),
+    ResizeExport(TargetChange),
     InitializeDrbd(DrbdResource),
     InspectDrbd(DrbdResource),
     VerifyQuorumLoss(DrbdResource),
@@ -155,6 +162,12 @@ pub enum StorageAction {
     Map(MapRequest),
     Unmap(MapRequest),
     Resize(MapRequest),
+    GrowMapping(GrowMapping),
+    ReconnectGrowNvme(GrowMapping),
+    NotifyResize {
+        vm_uid: Uuid,
+        visible_bytes: u64,
+    },
     SetLimits(IoLimits),
     PresentVm {
         vm_uid: Uuid,
@@ -164,6 +177,7 @@ pub enum StorageAction {
         vm_uid: Uuid,
     },
     Measure,
+    MeasureQos,
     Capture {
         snapshot_uid: Uuid,
         barrier: Uuid,
@@ -193,6 +207,10 @@ impl StorageAction {
             Self::PrepareBacking(_) | Self::PrepareQualifiedBacking { .. } => "prepare-backing",
             Self::RemoveBacking(_) | Self::RemoveQualifiedBacking { .. } => "remove-backing",
             Self::ResizeBacking(_) => "resize-backing",
+            Self::CheckGrow(_) => "check-grow",
+            Self::GrowBacking(_) => "grow-backing",
+            Self::ResizeDrbd(_) => "resize-drbd",
+            Self::ResizeExport(_) => "resize-export",
             Self::InitializeDrbd(_) => "initialize-drbd",
             Self::InspectDrbd(_) => "inspect-drbd",
             Self::VerifyQuorumLoss(_) => "verify-quorum-loss",
@@ -211,10 +229,14 @@ impl StorageAction {
             Self::Map(_) => "map",
             Self::Unmap(_) => "unmap",
             Self::Resize(_) => "resize",
+            Self::GrowMapping(_) => "grow-mapping",
+            Self::ReconnectGrowNvme(_) => "reconnect-grow-nvme",
+            Self::NotifyResize { .. } => "notify-resize",
             Self::SetLimits(_) => "set-limits",
             Self::PresentVm { .. } => "present-vm",
             Self::WithdrawVm { .. } => "withdraw-vm",
             Self::Measure => "measure",
+            Self::MeasureQos => "measure-qos",
             Self::Capture { .. } => "capture",
             Self::Copy { .. } => "copy",
             Self::Exclude { .. } => "exclude",
@@ -227,6 +249,7 @@ impl StorageAction {
         match self {
             Self::Fence(change) => Some((change, binding.attachment_generation, true)),
             Self::Export(change) => Some((change, binding.attachment_generation, false)),
+            Self::ResizeExport(change) => change.generation().map(|gen| (change, gen, false)),
             Self::FencePath { change, generation } => Some((change, *generation, true)),
             Self::ExportPath { change, generation } => Some((change, *generation, false)),
             _ => None,
@@ -253,6 +276,23 @@ pub struct DrbdWriter {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct BackingGrow {
+    pub target: BackingVolume,
+    pub previous_bytes: u64,
+    pub drbd: Option<DrbdResource>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrbdGrow {
+    pub resource: DrbdResource,
+    pub size_bytes: u64,
+    /// Exactly one diskful member initiates the cluster-wide resize.
+    pub initiate: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TargetChange {
     pub config: NvmetConfig,
     /// Explicitly names the subsystem to attest, including after deletion.
@@ -260,6 +300,16 @@ pub struct TargetChange {
     pub drbd_resource: Option<DrbdResource>,
     /// The validated backing to install in the stable device-mapper table.
     pub serving_device: Option<PathBuf>,
+}
+
+impl TargetChange {
+    pub(crate) fn generation(&self) -> Option<u64> {
+        self.config
+            .subsystems
+            .iter()
+            .find(|sub| sub.nqn == self.subsystem_nqn)
+            .map(|sub| sub.fence_generation)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -277,6 +327,14 @@ pub struct MapRequest {
     pub envelope: WrappedDek,
     pub visible_bytes: u64,
     pub path: AttachmentPath,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrowMapping {
+    pub mapping: MapRequest,
+    pub previous_visible_bytes: u64,
+    pub path_bytes: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -319,6 +377,12 @@ pub struct MappedDisk {
 #[serde(rename_all = "kebab-case")]
 pub enum StorageObservation {
     OwnedBacking(Option<u64>),
+    GrowHealthy,
+    DrbdGeometry(u64),
+    GuestGeometry {
+        vm_uid: Uuid,
+        visible_bytes: u64,
+    },
     Drbd(DrbdObservation),
     DrbdAbsent,
     Fenced {
@@ -343,6 +407,7 @@ pub enum StorageObservation {
         vm_uid: Uuid,
     },
     LimitsApplied(IoLimits),
+    QosMeasured(crate::qos::QosMetrics),
     Measured {
         read_bytes: u64,
         write_bytes: u64,
@@ -380,9 +445,11 @@ impl StorageObservation {
             (A::Inspect { .. }, O::OwnedBacking(_))
             | (A::RemoveBacking(_) | A::RemoveQualifiedBacking { .. }, O::OwnedBacking(None))
             | (A::InspectDrbd(_) | A::InitializeDrbd(_) | A::AdjustDrbd(_), O::Drbd(_))
+            | (A::CheckGrow(_), O::GrowHealthy)
             | (A::RemoveDrbd(_), O::DrbdAbsent)
             | (A::Unmap(_), O::Unmapped)
             | (A::Measure, O::Measured { .. })
+            | (A::MeasureQos, O::QosMeasured(_))
             | (A::Retire, O::Retired) => true,
             (
                 A::PrepareBacking(volume)
@@ -390,6 +457,20 @@ impl StorageObservation {
                 | A::ResizeBacking(volume),
                 O::OwnedBacking(Some(bytes)),
             ) => *bytes == volume.size_bytes,
+            (A::GrowBacking(grow), O::OwnedBacking(Some(bytes))) => {
+                *bytes == grow.target.size_bytes
+            }
+            (A::ResizeDrbd(grow), O::DrbdGeometry(bytes)) => grow.size_bytes == *bytes,
+            (
+                A::NotifyResize {
+                    vm_uid,
+                    visible_bytes,
+                },
+                O::GuestGeometry {
+                    vm_uid: observed_vm,
+                    visible_bytes: observed_size,
+                },
+            ) => vm_uid == observed_vm && visible_bytes == observed_size,
             (A::Promote(resource), O::Drbd(state)) => state.primary && state.can_serve(resource),
             (A::SeedDrbd(_), O::Drbd(state)) => state.local_disk_state == "UpToDate",
             (A::VerifyQuorumLoss(_), O::Drbd(state)) => !state.quorum && !state.io_suspended,
@@ -418,7 +499,7 @@ impl StorageObservation {
                     change.subsystem_nqn == *subsystem_nqn && expected == *generation
                 }),
             (
-                A::Export(_) | A::ExportPath { .. },
+                A::Export(_) | A::ExportPath { .. } | A::ResizeExport(_),
                 O::Exported {
                     subsystem_nqn,
                     generation,
@@ -454,6 +535,19 @@ impl StorageObservation {
             }
             (A::Map(request) | A::Resize(request), O::Mapped(disk)) => {
                 disk.binding == command.binding && disk.visible_bytes == request.visible_bytes
+            }
+            (A::GrowMapping(request), O::Mapped(disk)) => {
+                disk.binding == command.binding
+                    && disk.visible_bytes == request.mapping.visible_bytes
+            }
+            (A::ReconnectGrowNvme(request), O::Mapped(disk)) => {
+                matches!(request.mapping.path, AttachmentPath::NvmeTcp(_))
+                    && disk.binding == command.binding
+                    && [
+                        request.previous_visible_bytes,
+                        request.mapping.visible_bytes,
+                    ]
+                    .contains(&disk.visible_bytes)
             }
             (A::SetLimits(expected), O::LimitsApplied(actual)) => expected == actual,
             (A::PresentVm { vm_uid, .. }, O::VmDeviceReady { vm_uid: observed }) => {

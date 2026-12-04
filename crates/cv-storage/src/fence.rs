@@ -27,7 +27,8 @@ use crate::{
     },
     operation::{
         journal_key, stage_admission, CommittedStep, DiskIdentity, DiskIntent, Journal,
-        JournalInitiator, MutationKind, StepPhase, StepTransition, WorkerClaim, ADMITTED_STEP,
+        JournalInitiator, MutationKind, StepPhase, StepTransition, SubmitterIdentity, WorkerClaim,
+        ADMITTED_STEP,
     },
     placement,
     repo::{
@@ -985,6 +986,7 @@ impl FenceCoordinator {
             target: name.as_str().into(),
             submitter: caller.stable_identity(),
             initiator: Some(initiator),
+            submitter_identity: Some(SubmitterIdentity::from(caller)),
             disks: [(name.as_str().into(), uid)].into(),
             snapshot: None,
             vm: None,

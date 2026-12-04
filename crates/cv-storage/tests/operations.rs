@@ -1245,6 +1245,18 @@ async fn reissued_replica_promotion_binds_fresh_epoch_without_publishing_early()
         f.repo.commit_step(&claim, stale).await,
         Err(ApiError::FailedPrecondition(_))
     ));
+    let mut generic = following(&f.repo, &claim, "generic-proof", StepPhase::Map).await;
+    generic.receipts[0].proof = json!({"verified": true});
+    assert!(matches!(
+        f.repo.commit_step(&claim, generic).await,
+        Err(ApiError::FailedPrecondition(_))
+    ));
+    let mut stale_kernel = following(&f.repo, &claim, "stale-kernel", StepPhase::Map).await;
+    stale_kernel.receipts[0].proof["binding"]["primary_epoch"] = json!(primary.epoch);
+    assert!(matches!(
+        f.repo.commit_step(&claim, stale_kernel).await,
+        Err(ApiError::FailedPrecondition(_))
+    ));
     let mut mapped = following(&f.repo, &claim, "map", StepPhase::Map).await;
     let mut disk = reissued.observed_disks[0].clone();
     disk.primary = Some(rebound.clone());
