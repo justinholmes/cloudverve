@@ -28,6 +28,17 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    use cv_node::storage::benchmark::{qualification_worker, WORKER_FLAG};
+    let mut args = std::env::args();
+    if args.nth(1).as_deref() == Some(WORKER_FLAG) {
+        let payload = args
+            .next()
+            .ok_or_else(|| io::Error::other("missing qualification request"))?;
+        if args.next().is_some() {
+            return Err(io::Error::other("invalid qualification request").into());
+        }
+        return Ok(qualification_worker(&payload)?);
+    }
     tracing_subscriber::fmt().with_writer(io::stderr).init();
     let started = async {
         let settings = Settings::load(Args::parse().config.as_deref())?;

@@ -135,6 +135,8 @@ struct Dispatch {
     disk: String,
     disk_revision: Revision,
     deadline: u64,
+    #[serde(default)]
+    online: bool,
     key: Option<DispatchKey>,
 }
 
@@ -154,7 +156,7 @@ struct TargetIntent {
     generation: u64,
 }
 
-fn dispatch_key(operation: &str) -> String {
+pub(crate) fn dispatch_key(operation: &str) -> String {
     format!("/storage/dispatch/{operation}")
 }
 
@@ -166,6 +168,12 @@ fn command_digest(command: &StorageCommand) -> Result<[u8; 32], ApiError> {
 #[async_trait]
 impl IntentAuthority for StorageRepo {
     async fn validate(&self, command: &StorageCommand) -> Result<(), Status> {
+        if command.worker_claim_id.is_some() {
+            return self
+                .authorize_online_effect(command)
+                .await
+                .map_err(crate::online::effects::to_status);
+        }
         self.validate_dispatch(command)
             .await
             .map_err(|error| match error {
@@ -199,7 +207,7 @@ impl StorageRepo {
         Ok(step)
     }
 
-    async fn authorize_dispatch(
+    pub(crate) async fn authorize_dispatch(
         &self,
         claim: &WorkerClaim,
         command: &StorageCommand,
@@ -239,6 +247,7 @@ impl StorageRepo {
                 disk: intent.name.clone(),
                 disk_revision,
                 deadline: command.deadline_unix_ms,
+                online: command.worker_claim_id.is_some(),
                 key: key_grant.map(|(purpose, envelope)| DispatchKey {
                     request: KeyRequest {
                         operation: command.operation.clone(),
@@ -452,8 +461,19 @@ impl KeyAuthority for StorageRepo {
             return Err(denied());
         }
         draft.compares.extend(endpoint.compares);
+        let online_map = dispatch.online
+            && matches!(
+                step.transition.phase,
+                StepPhase::Grow | StepPhase::ApplyLimits
+            );
+        if online_map {
+            let journal = draft.require(&journal_key(&request.operation)).await?;
+            self.fence_submitter(&mut draft, &journal).await?;
+        }
         if request.purpose == KeyPurpose::Format && step.transition.phase != StepPhase::Initialize
-            || request.purpose == KeyPurpose::Attach && step.transition.phase != StepPhase::Map
+            || request.purpose == KeyPurpose::Attach
+                && step.transition.phase != StepPhase::Map
+                && !online_map
             || disk.uid != request.binding.disk_uid
             || !draft.validate().await?
         {
@@ -575,6 +595,7 @@ impl LifecycleWorker {
             node_effect_id: Some(effect.into()),
             binding,
             deadline_unix_ms: unix_ms()?.checked_add(COMMAND_MS).ok_or_else(internal)?,
+            worker_claim_id: None,
             action,
         };
         self.repo.authorize_dispatch(claim, &command).await?;
@@ -727,7 +748,7 @@ impl LifecycleWorker {
             };
         }
         self.repo
-            .commit_step(
+            .commit_lifecycle_step(
                 claim,
                 StepAdvance {
                     step_id: format!("{}-{}", phase_label(next), Uuid::new_v4().simple()),
@@ -754,7 +775,7 @@ impl LifecycleWorker {
         failed: EvidenceRequirement,
     ) -> Result<StepPhase, ApiError> {
         self.repo
-            .commit_step(
+            .commit_lifecycle_step(
                 claim,
                 StepAdvance {
                     step_id: format!("cleanup-{}", Uuid::new_v4().simple()),

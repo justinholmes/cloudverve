@@ -8,7 +8,7 @@ use cv_api::{
 };
 use cv_meta::Compare;
 use cv_node_inventory::{
-    storage::{MeasuredIo, PoolQualification, ReplicationMode, WorkloadMeasurement},
+    storage::{MeasuredIo, PoolQualification, ReplicationMode},
     Inventory,
 };
 use cv_registry::{ApprovedPool, AttachmentCapability, PlacementNode, Role, StorageLink};
@@ -19,6 +19,10 @@ use crate::{
     model::{
         effective_limits, BackingVolume, DiskRecord, DiskSettings, IoLimits, Membership, NodeBoot,
         PerformancePlacement, ReplicaRecord, ReplicaRole, RequestedLimits,
+    },
+    qos::{
+        mixed, physical_headroom, reproducible, within_mixed_envelope,
+        within_qualified_capacity as io_le,
     },
     repo::{capacity, precondition, Draft},
 };
@@ -855,6 +859,16 @@ fn qualified_pool<'a>(
     now: u64,
 ) -> Option<(&'a PoolQualification, &'a ApprovedPool)> {
     let approved = config.pools.get(pool_id)?;
+    let background_mbps: u128 = config
+        .pools
+        .values()
+        .map(|pool| {
+            (u128::from(pool.copy_headroom.mbps) + u128::from(pool.rebuild_headroom.mbps)) * 8
+        })
+        .sum();
+    if background_mbps > u128::from(link.headroom_mbps) {
+        return None;
+    }
     let profile = &approved.profile;
     let replication = if layout == ReplicaLayout::Single {
         ReplicationMode::Local
@@ -908,26 +922,6 @@ fn qualified_pool<'a>(
     Some((pool, approved))
 }
 
-fn reproducible(test: &WorkloadMeasurement) -> bool {
-    test.direct_io
-        && !test.fio_version.is_empty()
-        && !test.io_engine.is_empty()
-        && test.block_size_bytes > 0
-        && test.io_depth > 0
-        && test.jobs > 0
-        && test.working_set_bytes >= test.block_size_bytes
-        && test.duration_seconds > 0
-        && test.read_percent <= 100
-}
-
-fn mixed(test: &WorkloadMeasurement) -> bool {
-    reproducible(test) && (1..100).contains(&test.read_percent)
-}
-
-fn io_le(reserved: MeasuredIo, measured: MeasuredIo) -> bool {
-    reserved.iops <= headroom(measured.iops) && reserved.mbps <= headroom(measured.mbps)
-}
-
 fn io_fits(pool: &PoolQualification, approved: &ApprovedPool, usage: &Usage) -> bool {
     let required = MeasuredIo {
         iops: amount(usage, Metric::Iops)
@@ -939,11 +933,7 @@ fn io_fits(pool: &PoolQualification, approved: &ApprovedPool, usage: &Usage) -> 
     };
     io_le(required, pool.sustained_read)
         && io_le(required, pool.sustained_write)
-        && pool
-            .mixed_workload
-            .iter()
-            .filter(|test| mixed(test))
-            .any(|point| io_le(required, point.read) && io_le(required, point.write))
+        && within_mixed_envelope(required, &pool.mixed_workload)
 }
 
 fn physical_limits(pool: &PoolQualification, approved: &ApprovedPool) -> Usage {
@@ -952,19 +942,11 @@ fn physical_limits(pool: &PoolQualification, approved: &ApprovedPool) -> Usage {
     [
         (
             Metric::Data,
-            pool.thin_pool
-                .data
-                .total_bytes
-                .saturating_sub(pool.thin_pool.data.used_bytes)
-                .saturating_sub(approved.data_headroom_bytes),
+            physical_headroom(pool.thin_pool.data, approved.data_headroom_bytes),
         ),
         (
             Metric::Metadata,
-            pool.thin_pool
-                .metadata
-                .total_bytes
-                .saturating_sub(pool.thin_pool.metadata.used_bytes)
-                .saturating_sub(approved.metadata_headroom_bytes),
+            physical_headroom(pool.thin_pool.metadata, approved.metadata_headroom_bytes),
         ),
     ]
     .into()

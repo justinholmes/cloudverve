@@ -94,6 +94,7 @@ fn command(action: cv_storage::fabric::StorageAction) -> cv_storage::fabric::Sto
             },
         },
         deadline_unix_ms: u64::MAX,
+        worker_claim_id: None,
         action,
     }
 }
@@ -229,5 +230,19 @@ fn export_receipt_binds_the_observed_acl_and_namespace_geometry() {
     assert!(!observes(Some(evidence.clone())));
     evidence.allowed_hosts.pop();
     evidence.namespace.geometry.size_bytes *= 2;
-    assert!(!observes(Some(evidence)));
+    assert!(!observes(Some(evidence.clone())));
+
+    let StorageAction::Export(mut change) = cmd.action else {
+        unreachable!();
+    };
+    change.config.subsystems[0].fence_generation = 12;
+    change.config.subsystems[0].namespaces[0].geometry = evidence.namespace.geometry;
+    let resize = command(StorageAction::ResizeExport(change));
+    let observed = |generation| StorageObservation::Exported {
+        subsystem_nqn: nqn.into(),
+        generation,
+        evidence: Some(evidence.clone()),
+    };
+    assert!(!observed(resize.binding.attachment_generation).matches(&resize));
+    assert!(observed(12).matches(&resize));
 }

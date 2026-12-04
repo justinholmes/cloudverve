@@ -1,12 +1,16 @@
 //! Storage commands executed by the node agent.
 
 mod access;
+pub mod benchmark;
 pub mod commands;
 pub mod crypt;
 pub mod drbd;
 pub mod host;
 pub mod lvm;
+pub mod metrics;
 pub mod nvme;
+pub mod qos;
+pub mod resize;
 
 use std::{
     cell::Cell,
