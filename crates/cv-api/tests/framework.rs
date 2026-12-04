@@ -109,6 +109,15 @@ async fn error_body_shape() {
 }
 
 #[tokio::test]
+async fn hidden_storage_denial_matches_the_missing_resource_response() {
+    let denial = ApiError::hidden_storage_denial().into_response();
+    let missing = ApiError::storage_not_found().into_response();
+    assert_eq!(denial.status(), StatusCode::NOT_FOUND);
+    assert_eq!(denial.status(), missing.status());
+    assert_eq!(response_json(denial).await, response_json(missing).await);
+}
+
+#[tokio::test]
 async fn metadata_permission_denied_returns_generic_403() {
     let error = MetaError::PermissionDenied("internal fabric identity detail".into());
     let expected = ApiError::PermissionDenied("Permission denied".into());

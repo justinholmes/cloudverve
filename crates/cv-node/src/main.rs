@@ -2,7 +2,7 @@ mod agent;
 
 use cv_node::{clients, command, config};
 
-use std::{error::Error, io, path::PathBuf, time::Duration};
+use std::{error::Error, ffi::OsStr, io, path::PathBuf, time::Duration};
 
 use clap::Parser;
 use cv_fabric::{transport, ClientTls};
@@ -28,15 +28,24 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     use cv_node::storage::benchmark::{qualification_worker, WORKER_FLAG};
-    let mut args = std::env::args();
-    if args.nth(1).as_deref() == Some(WORKER_FLAG) {
+    let mut args = std::env::args_os().skip(1);
+    let flag = args.next();
+    if flag.as_deref() == Some(OsStr::new(WORKER_FLAG)) {
         let payload = args
             .next()
             .ok_or_else(|| io::Error::other("missing qualification request"))?;
-        if args.next().is_some() {
+        let payload = payload.to_str().filter(|_| args.next().is_none());
+        let Some(payload) = payload else {
             return Err(io::Error::other("invalid qualification request").into());
-        }
-        return Ok(qualification_worker(&payload)?);
+        };
+        return Ok(qualification_worker(payload)?);
+    }
+    if flag.as_deref() == Some(OsStr::new("--storage-watchdog")) {
+        let path = args
+            .next()
+            .filter(|_| args.next().is_none())
+            .ok_or_else(|| io::Error::other("missing storage watchdog state"))?;
+        return Ok(cv_node::storage::watchdog::run(path.into())?);
     }
     tracing_subscriber::fmt().with_writer(io::stderr).init();
     let started = async {

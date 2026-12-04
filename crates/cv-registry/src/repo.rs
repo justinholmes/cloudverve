@@ -6,7 +6,7 @@ use std::{
 };
 
 use cv_iam::resource::valid_id;
-use cv_meta::{Compare, KeyValue, LeaseId, MetaError, MetaStore, Op};
+use cv_meta::{Compare, KeyValue, LeaseId, MetaError, MetaStore, Op, Revision, WatchStream};
 use cv_node_inventory::Inventory;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -916,6 +916,11 @@ impl<S: MetaStore + ?Sized> RegistryRepo<S> {
                 status,
                 compares: compares.into(),
             }))
+    }
+
+    /// Follow registry records and their leased registration state.
+    pub async fn watch_nodes(store: &S, from: Revision) -> Result<WatchStream, MetaError> {
+        store.watch(NODES.as_bytes(), from).await
     }
 
     pub async fn list(&self) -> Result<Vec<NodeStatus>, RegistryError> {

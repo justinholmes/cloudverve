@@ -199,8 +199,14 @@ impl StorageRepo {
                 "compute:disks.list-snapshots"
             };
             let result = async {
+                self.authorize(&mut draft, caller, disk, permission)
+                    .await
+                    .map_err(|error| match error {
+                        ApiError::PermissionDenied(_) => ApiError::hidden_storage_denial(),
+                        ApiError::NotFound(_) => not_found(),
+                        other => other,
+                    })?;
                 let parent: DiskRecord = draft.require(&disk_key(disk)?).await?;
-                self.authorize(&mut draft, caller, disk, permission).await?;
                 let snapshots: Vec<SnapshotRecord> = if let Some(name) = snapshot {
                     vec![draft.require(&snapshot_key(name)).await?]
                 } else {
@@ -269,6 +275,7 @@ impl StorageRepo {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Draft<'a> {
     store: &'a dyn MetaStore,
     reads: BTreeMap<String, Option<KeyValue>>,
@@ -485,9 +492,16 @@ pub(crate) fn precondition(message: &str) -> ApiError {
 }
 
 pub(crate) fn not_found() -> ApiError {
-    ApiError::NotFound("Storage resource not found".into())
+    ApiError::storage_not_found()
 }
 
 pub(crate) fn exists() -> ApiError {
     ApiError::AlreadyExists("Storage resource already exists".into())
+}
+
+pub(crate) fn hide_resource_denial(error: ApiError) -> ApiError {
+    match error {
+        ApiError::NotFound(_) | ApiError::PermissionDenied(_) => not_found(),
+        other => other,
+    }
 }

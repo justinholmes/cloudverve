@@ -18,7 +18,13 @@ use tonic::{metadata::MetadataValue, Request, Status};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::keys::KeyDeliveryRequest;
+use crate::{
+    keys::KeyDeliveryRequest,
+    model::SnapshotCopy,
+    snapshot::{
+        BarrierObservation, BarrierRequest, CaptureBarrier, CaptureReceipt, SnapshotVolume,
+    },
+};
 
 use crate::model::{DiskUid, IoLimits, NodeBoot};
 
@@ -44,6 +50,7 @@ macro_rules! sensitive_field {
 }
 
 sensitive_field!(wire::ExecuteRequest, command);
+sensitive_field!(wire::ExecuteReply, receipt);
 sensitive_field!(wire::ValidateDrbdRequest, candidate);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -132,6 +139,12 @@ pub enum StorageAction {
     VerifyQuorumLoss(DrbdResource),
     SeedDrbd(DrbdResource),
     AdjustDrbd(DrbdResource),
+    RepairDrbd {
+        resource: DrbdResource,
+        previous: DrbdResource,
+        retired_id: u8,
+        replacement_id: u8,
+    },
     ConfigureDrbdConsumer {
         resource: DrbdResource,
         attachment: crate::model::Attachment,
@@ -178,14 +191,33 @@ pub enum StorageAction {
     },
     Measure,
     MeasureQos,
-    Capture {
-        snapshot_uid: Uuid,
-        barrier: Uuid,
+    InspectBarrier(BarrierRequest),
+    HoldBarrier(BarrierRequest),
+    FinishBarrier {
+        request: BarrierRequest,
+        captures: Vec<CaptureReceipt>,
     },
-    Copy {
-        source_uid: Uuid,
+    AbortBarrier(BarrierRequest),
+    CaptureSnapshot {
+        barrier: CaptureBarrier,
+        volume: SnapshotVolume,
+        length_bytes: u64,
+    },
+    RemoveSnapshot {
+        volume: SnapshotVolume,
+        copy: Option<SnapshotCopy>,
+    },
+    ReadCopy(crate::clone::CopyRead),
+    WriteCopy(crate::clone::CopyWrite),
+    SealCopy {
+        volume: SnapshotVolume,
         bytes: u64,
     },
+    CloseCopySource(crate::clone::CopyRead),
+    CloseClone {
+        luks_uuid: Uuid,
+    },
+
     Exclude {
         peer: NodeBoot,
         endpoint: SocketAddr,
@@ -216,6 +248,7 @@ impl StorageAction {
             Self::VerifyQuorumLoss(_) => "verify-quorum-loss",
             Self::SeedDrbd(_) => "seed-drbd",
             Self::AdjustDrbd(_) => "adjust-drbd",
+            Self::RepairDrbd { .. } => "repair-drbd",
             Self::ConfigureDrbdConsumer { .. } => "configure-drbd-consumer",
             Self::RetireDrbdWriter { .. } => "retire-drbd-writer",
             Self::Promote(_) => "promote",
@@ -237,8 +270,17 @@ impl StorageAction {
             Self::WithdrawVm { .. } => "withdraw-vm",
             Self::Measure => "measure",
             Self::MeasureQos => "measure-qos",
-            Self::Capture { .. } => "capture",
-            Self::Copy { .. } => "copy",
+            Self::InspectBarrier(_) => "inspect-barrier",
+            Self::HoldBarrier(_) => "hold-barrier",
+            Self::FinishBarrier { .. } => "finish-barrier",
+            Self::AbortBarrier(_) => "abort-barrier",
+            Self::CaptureSnapshot { .. } => "capture-snapshot",
+            Self::RemoveSnapshot { .. } => "remove-snapshot",
+            Self::ReadCopy(_) => "read-copy",
+            Self::WriteCopy(_) => "write-copy",
+            Self::SealCopy { .. } => "seal-copy",
+            Self::CloseCopySource(_) => "close-copy-source",
+            Self::CloseClone { .. } => "close-clone",
             Self::Exclude { .. } => "exclude",
             Self::ExcludeDrbd { .. } => "exclude-drbd",
             Self::Retire => "retire",
@@ -414,13 +456,15 @@ pub enum StorageObservation {
         read_ios: u64,
         write_ios: u64,
     },
-    Captured {
-        snapshot_uid: Uuid,
-        barrier: Uuid,
-    },
-    Copied {
-        bytes: u64,
-    },
+    BarrierAbsent,
+    Barrier(BarrierObservation),
+    SnapshotCaptured(CaptureReceipt),
+    SnapshotRemoved(Uuid),
+    CopyRead(crate::clone::CopyChunk),
+    CopyWritten(crate::clone::ChunkProof),
+    CopySealed(SnapshotCopy),
+    CopySourceClosed(Uuid),
+    CloneClosed(Uuid),
     Excluded {
         peer: NodeBoot,
         endpoint: SocketAddr,
@@ -444,7 +488,10 @@ impl StorageObservation {
         match (&command.action, self) {
             (A::Inspect { .. }, O::OwnedBacking(_))
             | (A::RemoveBacking(_) | A::RemoveQualifiedBacking { .. }, O::OwnedBacking(None))
-            | (A::InspectDrbd(_) | A::InitializeDrbd(_) | A::AdjustDrbd(_), O::Drbd(_))
+            | (
+                A::InspectDrbd(_) | A::InitializeDrbd(_) | A::AdjustDrbd(_) | A::RepairDrbd { .. },
+                O::Drbd(_),
+            )
             | (A::CheckGrow(_), O::GrowHealthy)
             | (A::RemoveDrbd(_), O::DrbdAbsent)
             | (A::Unmap(_), O::Unmapped)
@@ -556,17 +603,54 @@ impl StorageObservation {
             (A::WithdrawVm { vm_uid }, O::VmDeviceWithdrawn { vm_uid: observed }) => {
                 vm_uid == observed
             }
+            (A::InspectBarrier(request), O::BarrierAbsent)
+            | (A::InspectBarrier(request) | A::HoldBarrier(request), O::Barrier(_)) => {
+                request.barrier.matches(&command.binding)
+            }
             (
-                A::Capture {
-                    snapshot_uid,
+                A::FinishBarrier { request, captures },
+                O::Barrier(BarrierObservation::Completed { captures: actual }),
+            ) => request.barrier.matches(&command.binding) && captures == actual,
+            (
+                A::AbortBarrier(request) | A::FinishBarrier { request, .. },
+                O::Barrier(BarrierObservation::Aborted),
+            )
+            | (A::AbortBarrier(request), O::Barrier(BarrierObservation::Completed { .. })) => {
+                request.barrier.matches(&command.binding)
+            }
+            (
+                A::CaptureSnapshot {
                     barrier,
+                    volume,
+                    length_bytes,
                 },
-                O::Captured {
-                    snapshot_uid: uid,
-                    barrier: receipt,
-                },
-            ) => snapshot_uid == uid && barrier == receipt,
-            (A::Copy { bytes, .. }, O::Copied { bytes: copied }) => bytes == copied,
+                O::SnapshotCaptured(capture),
+            ) => {
+                capture.binding == command.binding
+                    && barrier.matches(&command.binding)
+                    && capture.barrier == *barrier
+                    && capture.snapshot_uid == volume.snapshot_uid
+                    && volume.disk_uid == command.binding.disk_uid
+                    && volume.barrier_id == barrier.id
+                    && capture.copy.node_id == command.binding.recipient.node_id
+                    && volume.accepts(&capture.copy)
+                    && capture.copy.length_bytes == *length_bytes
+            }
+            (A::RemoveSnapshot { volume, .. }, O::SnapshotRemoved(uid)) => {
+                volume.snapshot_uid == *uid && volume.disk_uid == command.binding.disk_uid
+            }
+            (A::ReadCopy(read), O::CopyRead(chunk)) => read.matches(chunk),
+            (A::WriteCopy(write), O::CopyWritten(proof)) => write.chunk.proof == *proof,
+            (A::SealCopy { volume, bytes }, O::CopySealed(copy)) => {
+                volume.disk_uid == command.binding.disk_uid
+                    && volume.accepts(copy)
+                    && copy.node_id == command.binding.recipient.node_id
+                    && copy.length_bytes == *bytes
+            }
+            (A::CloseCopySource(read), O::CopySourceClosed(uid)) => {
+                read.volume.snapshot_uid == *uid
+            }
+            (A::CloseClone { luks_uuid }, O::CloneClosed(uuid)) => luks_uuid == uuid,
             (
                 A::Exclude { peer, endpoint },
                 O::Excluded {

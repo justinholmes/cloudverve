@@ -880,7 +880,7 @@ fn target_namespace(change: &TargetChange) -> Option<&cv_storage_model::Namespac
         .and_then(|sub| sub.namespaces.first())
 }
 
-fn mapper_name(uid: DiskUid) -> String {
+pub(super) fn mapper_name(uid: DiskUid) -> String {
     format!("cv-nvme-{}", uid.simple())
 }
 
@@ -889,7 +889,7 @@ pub fn mapper_path(uid: DiskUid) -> PathBuf {
 }
 
 #[allow(clippy::result_large_err)]
-fn mapping_table(bytes: u64, source: Option<&Path>) -> Result<String, Status> {
+pub(super) fn mapping_table(bytes: u64, source: Option<&Path>) -> Result<String, Status> {
     if bytes == 0 || !bytes.is_multiple_of(512) {
         return Err(unverified());
     }
@@ -922,7 +922,7 @@ fn owned_mapper(uid: DiskUid) -> Result<bool, Status> {
 }
 
 #[allow(clippy::result_large_err)]
-fn mapper_table(uid: DiskUid) -> Result<String, Status> {
+pub(super) fn mapper_table(uid: DiskUid) -> Result<String, Status> {
     if !owned_mapper(uid)? {
         return Err(unverified());
     }

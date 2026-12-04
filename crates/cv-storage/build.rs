@@ -4,6 +4,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_prost_build::configure()
         .skip_debug([
             ".cloudverve.storage.v1.ExecuteRequest",
+            ".cloudverve.storage.v1.ExecuteReply",
             ".cloudverve.storage.v1.ValidateDrbdRequest",
         ])
         .compile_protos(&["proto/storage.proto"], &["proto"])?;
