@@ -53,8 +53,7 @@ impl NodeKeys for KeyClient {
     }
 }
 
-/// Workload adapters supply the VM limiter, snapshot barrier/copy and peer
-/// exclusion mechanisms. They return an observation after inspecting their
+/// Workload adapters supply the VM device and limiter mechanisms. They return an observation after inspecting their
 /// respective owned objects, including after a process restart.
 #[tonic::async_trait]
 pub trait Workloads: Send + Sync {
@@ -79,12 +78,12 @@ pub struct LinuxStorage {
     inner: Arc<LinuxHost>,
 }
 
-struct LinuxHost {
+pub(super) struct LinuxHost {
     kernel: Mutex<()>,
-    state_dir: PathBuf,
-    volumes: ThinVolumes,
-    drbd: Drbd,
-    target: Target,
+    pub(super) state_dir: PathBuf,
+    pub(super) volumes: ThinVolumes,
+    pub(super) drbd: Drbd,
+    pub(super) target: Target,
     initiator: Initiator,
     crypt: Crypt,
     keys: Arc<dyn NodeKeys>,
@@ -220,11 +219,27 @@ impl StorageHost for LinuxStorage {
                     .run(self.inner.key(command, KeyPurpose::Attach))
                     .await?,
             ),
+            StorageAction::ReadCopy(ref request) if request.luks_uuid.is_some() => Some(
+                deadline
+                    .run(self.inner.key(command, KeyPurpose::CloneSource))
+                    .await?,
+            ),
+            StorageAction::WriteCopy(ref request) if request.destination.is_clone() => Some(
+                deadline
+                    .run(self.inner.key(command, KeyPurpose::CloneDestination))
+                    .await?,
+            ),
             _ => None,
         };
         let owned = command.clone();
         let (result, observed) = self
             .blocking(deadline, move |host| {
+                if let Some(observed) = host.snapshot_effect(&owned)? {
+                    return Ok((Convergence::Node, Some(observed)));
+                }
+                if let Some(observed) = host.copy_effect(&owned, key.as_deref())? {
+                    return Ok((Convergence::Node, Some(observed)));
+                }
                 let result = host.converge(&owned, key.as_deref())?;
                 let observed = if let StorageAction::Map(request) = &owned.action {
                     // Convergence just verified the released key and persisted
@@ -355,6 +370,15 @@ impl LinuxHost {
             InitializeDrbd(resource) | AdjustDrbd(resource) => {
                 self.drbd.configured(resource, uid)?.map(O::Drbd)
             }
+            RepairDrbd {
+                resource,
+                retired_id,
+                replacement_id,
+                ..
+            } => self
+                .drbd
+                .replacement_observed(resource, uid, *retired_id, *replacement_id)?
+                .map(O::Drbd),
             InspectDrbd(resource) => self.drbd.inspect(resource, uid)?.map(O::Drbd),
             VerifyQuorumLoss(resource) => self
                 .drbd
@@ -497,13 +521,22 @@ impl LinuxHost {
                     self.existing_mapping(&cmd.binding)?.ok_or_else(uncertain)?,
                 )))
             }
+            InspectBarrier(_) => self.snapshot_effect(cmd)?,
+            HoldBarrier(_)
+            | FinishBarrier { .. }
+            | AbortBarrier(_)
+            | CaptureSnapshot { .. }
+            | RemoveSnapshot { .. }
+            | ReadCopy(_)
+            | WriteCopy(_)
+            | SealCopy { .. }
+            | CloseCopySource(_)
+            | CloseClone { .. } => None,
             Retire => {
                 self.target.verify_inaccessible(uid)?;
                 Some(O::Retired)
             }
-            Capture { .. } | Copy { .. } | Exclude { .. } | WithdrawVm { .. } => {
-                return Ok(Observation::Workload(None))
-            }
+            Exclude { .. } | WithdrawVm { .. } => return Ok(Observation::Workload(None)),
         };
         Ok(Observation::Node(observed))
     }
@@ -548,6 +581,20 @@ impl LinuxHost {
                 &self.volumes,
                 matches!(cmd.action, InitializeDrbd(_)),
             )?,
+            RepairDrbd {
+                resource,
+                previous,
+                retired_id,
+                replacement_id,
+            } => {
+                self.drbd.replace(
+                    resource,
+                    previous,
+                    uid,
+                    &self.volumes,
+                    (*retired_id, *replacement_id),
+                )?;
+            }
             SeedDrbd(resource) => {
                 self.target.verify_inaccessible(uid)?;
                 access::seed(&self.drbd, resource, uid)?;
@@ -588,7 +635,19 @@ impl LinuxHost {
                 drbd_resource,
             } => {
                 self.verify_format_device(uid, volume, drbd_resource.as_ref())?;
-                self.crypt.format(uid, volume, key.ok_or_else(uncertain)?)?;
+                let pin = if drbd_resource.is_some() {
+                    super::copy::PinnedBlock::identity(&volume.device)?
+                } else {
+                    self.volumes.pin_owned(&volume.device, uid)?
+                };
+                pin.verify_path()?;
+                self.verify_format_device(uid, volume, drbd_resource.as_ref())?;
+                self.crypt.format_on(
+                    uid,
+                    volume,
+                    &pin.descriptor_path(),
+                    key.ok_or_else(uncertain)?,
+                )?;
             }
             Map(request) => {
                 self.check_mapping_change(&cmd.binding, request)?;
@@ -675,10 +734,19 @@ impl LinuxHost {
                     self.existing_mapping(&cmd.binding)?.ok_or_else(uncertain)?,
                 )))
             }
+            InspectBarrier(_)
+            | HoldBarrier(_)
+            | FinishBarrier { .. }
+            | AbortBarrier(_)
+            | CaptureSnapshot { .. }
+            | RemoveSnapshot { .. }
+            | ReadCopy(_)
+            | WriteCopy(_)
+            | SealCopy { .. }
+            | CloseCopySource(_)
+            | CloseClone { .. } => return Err(uncertain()),
             Retire => self.target.verify_inaccessible(uid)?,
-            Capture { .. } | Copy { .. } | Exclude { .. } | WithdrawVm { .. } => {
-                return Ok(Convergence::Workload(None))
-            }
+            Exclude { .. } | WithdrawVm { .. } => return Ok(Convergence::Workload(None)),
         }
         Ok(Convergence::Node)
     }
@@ -788,7 +856,10 @@ impl LinuxHost {
         })
     }
 
-    fn existing_mapping(&self, binding: &CommandBinding) -> Result<Option<MappedDisk>, Status> {
+    pub(super) fn existing_mapping(
+        &self,
+        binding: &CommandBinding,
+    ) -> Result<Option<MappedDisk>, Status> {
         let Some(mapping) = load_json::<Mapping>(&self.mapping_path(binding.disk_uid))? else {
             return Ok(None);
         };
@@ -897,7 +968,7 @@ impl LinuxHost {
         }
     }
 
-    fn verify_format_device(
+    pub(super) fn verify_format_device(
         &self,
         uid: DiskUid,
         volume: &CryptVolume,

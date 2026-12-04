@@ -97,6 +97,7 @@ pub(super) fn sequence(admitted: &CommittedStep) -> Vec<StepPhase> {
         Grow => phases.push(StepPhase::Grow),
         Performance => phases.push(ApplyLimits),
         Delete => phases.extend([Fence, Remove]),
+        Repair => phases.extend([Fence, Initialize, Copy]),
         CreateSnapshot => phases.push(Capture),
         DeleteSnapshot => phases.push(Remove),
     }

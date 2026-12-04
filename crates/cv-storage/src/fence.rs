@@ -180,6 +180,29 @@ impl Replication {
         self.full_member_ignoring(node, state, None)
     }
 
+    pub(crate) fn complete_member(&self, node: &NodeBoot, state: &DrbdObservation) -> bool {
+        let local = self.node_id(node);
+        self.full_member(node, state)
+            && state.peers.len() + 1 == self.resource.nodes.len()
+            && self
+                .resource
+                .nodes
+                .iter()
+                .filter(|member| Some(member.node_id) != local)
+                .all(|member| {
+                    state.peers.iter().any(|peer| {
+                        peer.node_id == member.node_id
+                            && peer.connected
+                            && peer.disk_state
+                                == if member.role == DrbdRole::Diskful {
+                                    "UpToDate"
+                                } else {
+                                    "Diskless"
+                                }
+                    })
+                })
+    }
+
     pub(crate) fn full_member_after_exclusion(
         &self,
         node: &NodeBoot,
@@ -678,7 +701,15 @@ impl FenceCoordinator {
         let endpoint_exclusions =
             exclude(&self.worker, claim, &step, disk, &replication, node).await?;
         if endpoint_exclusions.iter().any(|proof| {
-            !replication.full_member_after_exclusion(&proof.binding.recipient, &proof.state, node)
+            !replication.full_member_after_exclusion(
+                &proof.binding.recipient,
+                &proof.original,
+                node,
+            ) || !replication.full_member_after_exclusion(
+                &proof.binding.recipient,
+                &proof.state,
+                node,
+            )
         }) {
             return Err(precondition(
                 "Member exclusion lost the original storage quorum",

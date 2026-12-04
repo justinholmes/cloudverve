@@ -7,6 +7,8 @@ use cv_meta::MetaError;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+const STORAGE_NOT_FOUND: &str = "Storage resource not found";
+
 /// An API failure with a message suitable for the client.
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -59,10 +61,23 @@ struct ErrorBody {
 }
 
 impl ApiError {
+    pub fn storage_not_found() -> Self {
+        Self::NotFound(STORAGE_NOT_FOUND.into())
+    }
+
+    /// Preserve the denial for trusted callers while returning the same HTTP
+    /// response as an absent storage resource.
+    pub fn hidden_storage_denial() -> Self {
+        Self::PermissionDenied(STORAGE_NOT_FOUND.into())
+    }
+
     fn status(&self) -> (StatusCode, &'static str) {
         match self {
             Self::InvalidArgument(_) => (StatusCode::BAD_REQUEST, "INVALID_ARGUMENT"),
             Self::Unauthenticated(_) => (StatusCode::UNAUTHORIZED, "UNAUTHENTICATED"),
+            Self::PermissionDenied(message) if message == STORAGE_NOT_FOUND => {
+                (StatusCode::NOT_FOUND, "NOT_FOUND")
+            }
             Self::PermissionDenied(_) => (StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
             Self::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
             Self::MethodNotAllowed(_) => (StatusCode::METHOD_NOT_ALLOWED, "UNIMPLEMENTED"),

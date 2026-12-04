@@ -143,7 +143,7 @@ impl DiskGate {
         }
         use StorageAction::*;
         match &command.action {
-            InitializeDrbd(resource) | AdjustDrbd(resource) => {
+            InitializeDrbd(resource) | AdjustDrbd(resource) | RepairDrbd { resource, .. } => {
                 if resource.nodes.iter().any(|node| {
                     self.removed_drbd_endpoints.contains(&node.address)
                         || self
@@ -286,6 +286,7 @@ impl DiskGate {
         let drbd = match &command.action {
             StorageAction::InitializeDrbd(resource)
             | StorageAction::AdjustDrbd(resource)
+            | StorageAction::RepairDrbd { resource, .. }
             | StorageAction::SeedDrbd(resource)
             | StorageAction::Promote(resource)
             | StorageAction::Demote(resource) => Some(resource),
@@ -515,6 +516,17 @@ impl Agent {
             gate.check(&command)?;
         }
 
+        // Copy ranges are replayed from committed, verified offsets. Keep
+        // payloads entirely out of the persistent node receipt journal.
+        if matches!(
+            command.action,
+            StorageAction::ReadCopy(_) | StorageAction::WriteCopy(_)
+        ) {
+            let receipt = self.apply(&command, &caller, &verified, deadline).await?;
+            self.recheck(&caller, &command, &verified, deadline).await?;
+            return Ok(receipt);
+        }
+
         let scope = Scope {
             // The committed node effect is shared across authorized controller
             // failover. IAM is checked by the endpoint on every attempt.
@@ -604,6 +616,14 @@ impl Agent {
                                     | StorageAction::ReconnectGrowNvme(_)
                                     | StorageAction::CheckGrow(_)
                                     | StorageAction::SetLimits(_)
+                                    | StorageAction::HoldBarrier(_)
+                                    | StorageAction::FinishBarrier { .. }
+                                    | StorageAction::AbortBarrier(_)
+                                    | StorageAction::CaptureSnapshot { .. }
+                                    | StorageAction::RemoveSnapshot { .. }
+                                    | StorageAction::SealCopy { .. }
+                                    | StorageAction::CloseCopySource(_)
+                                    | StorageAction::CloseClone { .. }
                             )
                         {
                             return Err(Status::failed_precondition(

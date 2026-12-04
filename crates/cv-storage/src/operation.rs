@@ -43,6 +43,7 @@ pub enum MutationKind {
     Grow,
     Performance,
     Delete,
+    Repair,
     CreateSnapshot,
     DeleteSnapshot,
     Clone,
@@ -558,6 +559,11 @@ impl StorageRepo {
         let op = claim.operation_id();
         let mut draft = Draft::new(&*self.store);
         let (journal, previous) = self.load_claimed_step(&mut draft, claim).await?;
+        if journal.kind == MutationKind::Repair {
+            return Err(precondition(
+                "Repair transitions require committed membership and retained-copy proofs",
+            ));
+        }
         let admission_key = step_key(op, ADMITTED_STEP);
         let admitted: CommittedStep = draft.require(&admission_key).await?;
         let admitted_revision = revision(draft.entry(&admission_key).await?);
@@ -577,9 +583,18 @@ impl StorageRepo {
             ));
         }
         phases::validate_receipts(&previous, claim.id, &advance, lifecycle)?;
-        self.fence_receipt_boots(&mut draft, &previous, &advance.receipts)
-            .await?;
-        self.fence_primary_boots(&mut draft, &previous).await?;
+        let aborted_capture = previous.kind == MutationKind::CreateSnapshot
+            && previous.transition.phase == StepPhase::Capture
+            && advance.transition.phase == StepPhase::Cleanup
+            && advance
+                .receipts
+                .iter()
+                .all(|receipt| receipt.outcome == ReceiptOutcome::Failed);
+        if !aborted_capture {
+            self.fence_receipt_boots(&mut draft, &previous, &advance.receipts)
+                .await?;
+            self.fence_primary_boots(&mut draft, &previous).await?;
+        }
         validate_transition(&journal, previous.vm.as_ref(), &advance.transition, None)?;
         validate_deltas(&journal, &advance)?;
 
@@ -689,7 +704,7 @@ impl StorageRepo {
         Ok((journal, previous))
     }
 
-    async fn persist_step(
+    pub(crate) async fn persist_step(
         &self,
         mut draft: Draft<'_>,
         claim: &WorkerClaim,
@@ -1021,8 +1036,26 @@ impl StorageRepo {
             if !state.pins.contains(op) {
                 return Err(conflict());
             }
+            let progress_key = crate::clone::progress_key(op, before.uid);
+            if previous.transition.phase == StepPhase::Copy
+                && advance.transition.phase == StepPhase::Verify
+            {
+                let progress: crate::clone::CopyProgress = draft.require(&progress_key).await?;
+                if progress.extent_bytes == 0
+                    || progress.verified_bytes != progress.extent_bytes
+                    || !before.copies.contains(&progress.source)
+                    || !advance
+                        .receipts
+                        .iter()
+                        .all(|receipt| receipt.proof["bytes"] == progress.extent_bytes)
+                {
+                    return Err(precondition("Clone copy has not been verified"));
+                }
+            }
             if done {
                 state.pins.remove(op);
+                draft.delete(&progress_key);
+                draft.delete(&crate::clone::source_key(op));
                 draft.put(&state_key, &state)?;
             }
             return Ok(());
@@ -1030,6 +1063,20 @@ impl StorageRepo {
 
         let disk_state_key = disk_state_key(intent.disk_uid);
         let mut disk_state: DiskState = draft.require(&disk_state_key).await?;
+        if journal.kind == MutationKind::CreateSnapshot {
+            let barrier = draft
+                .read(&crate::snapshot::barrier_key(intent.uid))
+                .await?;
+            crate::snapshot::validate_snapshot_transition(
+                previous,
+                advance,
+                &before,
+                barrier.as_ref(),
+            )?;
+            if done {
+                draft.delete(&crate::snapshot::barrier_key(intent.uid));
+            }
+        }
         if advance
             .reservations
             .contains(&ReservationDelta::ReleaseSnapshot(intent.uid))

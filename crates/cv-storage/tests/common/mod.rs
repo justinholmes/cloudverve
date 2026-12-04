@@ -2,7 +2,6 @@
 
 use std::{collections::BTreeMap, net::Ipv4Addr, sync::Arc, time::SystemTime};
 
-use async_trait::async_trait;
 use cv_api::{
     values::{DiskType, PerformanceClass},
     ApiError,
@@ -30,6 +29,7 @@ use cv_storage::{
     repo::ProjectQuota,
     AdmissionChecks, MutationRequest, StorageMutation, StorageRepo,
 };
+use tonic::async_trait;
 use uuid::Uuid;
 
 pub const PROJECT: &str = "tenant-one";
@@ -1017,4 +1017,28 @@ pub async fn attach_disk(f: &Fixture, disk: &str, vm: &str) {
     finish.operation = OperationUpdate::Succeeded(json!(null));
     f.repo.commit_step(&claim, finish).await.unwrap();
     f.repo.release_claim(claim).await.unwrap();
+}
+
+pub async fn reboot_node(f: &Fixture, node_id: &str) -> cv_storage::model::NodeBoot {
+    let status = f.registry.get(node_id).await.unwrap().unwrap();
+    let mut inventory = status.inventory.unwrap();
+    let boot_id = uuid::Uuid::new_v4();
+    inventory.boot_id = Some(boot_id);
+    let old = status.record.agent.unwrap();
+    f.registry
+        .register(
+            &status.record.assignment,
+            &cv_registry::RegistrationRequest {
+                expected_generation: old.generation,
+                request_id: uuid::Uuid::new_v4(),
+                agent: old.fields,
+                inventory,
+            },
+        )
+        .await
+        .unwrap();
+    cv_storage::model::NodeBoot {
+        node_id: node_id.into(),
+        boot_id,
+    }
 }

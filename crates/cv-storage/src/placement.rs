@@ -432,6 +432,7 @@ pub(crate) async fn capture(
                         .settings
                         .size_gib
                         .checked_mul(GIB)
+                        .and_then(|bytes| bytes.checked_add(approved.volume_overhead_bytes))
                         .ok_or_else(capacity)?,
                 ),
                 (Metric::Metadata, approved.volume_metadata_bytes),
@@ -1014,4 +1015,189 @@ fn assemble(
         },
         reservation,
     )
+}
+
+/// Limit background copies to both measured pool headroom and the storage link.
+pub(crate) fn copy_limits(
+    node: &PlacementNode,
+    pool_id: &str,
+    layout: ReplicaLayout,
+    ceiling: IoLimits,
+    repair: bool,
+) -> Result<IoLimits, ApiError> {
+    let (inventory, config, link) = storage(node).ok_or_else(capacity)?;
+    let (pool, approved) = qualified_pool(
+        inventory,
+        config,
+        link,
+        pool_id,
+        layout,
+        crate::repo::unix_ms()?,
+    )
+    .ok_or_else(capacity)?;
+    let (measured, reserved) = if repair {
+        (pool.rebuild, approved.rebuild_headroom)
+    } else {
+        (pool.copy, approved.copy_headroom)
+    };
+    let limits = IoLimits {
+        iops: ceiling.iops.min(measured.iops).min(reserved.iops),
+        mbps: ceiling
+            .mbps
+            .min(measured.mbps)
+            .min(reserved.mbps)
+            .min(link.headroom_mbps / 8),
+    };
+    if limits.iops == 0 || limits.mbps == 0 {
+        return Err(capacity());
+    }
+    Ok(limits)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn replacement(
+    draft: &mut Draft<'_>,
+    disk: &DiskRecord,
+    placement: &Placement,
+    retiring: &PlacedReplica,
+    nodes: &[PlacementNode],
+    now: u64,
+    retained: &[u64],
+    excluded: &BTreeSet<String>,
+) -> Result<(PlacedReplica, Reservation), ApiError> {
+    let demand = DiskDemand {
+        disk_type: disk.disk_type,
+        layout: disk.layout,
+        settings: disk.desired,
+        uid: disk.uid,
+    };
+    for node in nodes {
+        let id = node.status.record.assignment.node_id();
+        if excluded.contains(id)
+            || !node.status.placement_eligible(Role::Storage)
+            || placement
+                .members
+                .iter()
+                .any(|member| member.boot.node_id == id)
+            || placement
+                .consumer
+                .as_ref()
+                .is_some_and(|consumer| consumer.boot.node_id == id)
+        {
+            continue;
+        }
+        let choice = if retiring.record.backing.is_some() {
+            MemberChoice::NewDiskful
+        } else {
+            MemberChoice::Tiebreaker
+        };
+        if let Some(candidate) =
+            eligible(draft, node, demand, now, &Reservation::default(), choice).await?
+        {
+            if candidate.member.record.region != retiring.record.region
+                || candidate.member.record.zone != retiring.record.zone
+            {
+                continue;
+            }
+            if !retained.is_empty() {
+                let mut projected = draft.clone();
+                let previous = Reservation::default();
+                candidate
+                    .reservation
+                    .hold(&previous, &mut projected)
+                    .await?;
+                let can_hold = async {
+                    for bytes in retained {
+                        let reserved = rebuild_copy(
+                            &mut projected,
+                            node,
+                            &candidate.member,
+                            disk.layout,
+                            *bytes,
+                            now,
+                        )
+                        .await?;
+                        reserved.hold(&previous, &mut projected).await?;
+                    }
+                    Ok::<_, ApiError>(())
+                }
+                .await;
+                match can_hold {
+                    Ok(()) => {}
+                    Err(ApiError::InsufficientCapacity(_)) => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            draft.compares.extend(candidate.compares);
+            return Ok((candidate.member, candidate.reservation));
+        }
+    }
+    Err(capacity())
+}
+
+pub(crate) async fn rebuild_copy(
+    draft: &mut Draft<'_>,
+    node: &PlacementNode,
+    member: &PlacedReplica,
+    layout: ReplicaLayout,
+    length_bytes: u64,
+    now: u64,
+) -> Result<Reservation, ApiError> {
+    let (inventory, config, link) = storage(node).ok_or_else(capacity)?;
+    let backing = member.record.backing.as_ref().ok_or_else(capacity)?;
+    let (pool, approved) = qualified_pool(inventory, config, link, &backing.pool_id, layout, now)
+        .ok_or_else(capacity)?;
+    let key = pool_key(node, &pool.pool_id);
+    let mut reservation = Reservation::default();
+    reservation.charge(
+        key.clone(),
+        [
+            (Metric::Data, length_bytes),
+            (Metric::Metadata, approved.volume_metadata_bytes),
+        ]
+        .into(),
+    );
+    check_limits(
+        draft,
+        &reservation,
+        &key,
+        &Reservation::default(),
+        physical_limits(pool, approved),
+    )
+    .await?;
+    draft.compares.extend(node.compares.clone());
+    draft
+        .compares
+        .push(Compare::BeforeDeadline(pool.valid_until_unix_ms));
+    Ok(reservation)
+}
+
+impl Reservation {
+    /// Transfer accounting to a durable retirement record without releasing
+    /// physical capacity, link budget or a target's group on an absent node.
+    pub(crate) fn take_member(&mut self, member: &PlacedReplica) -> Self {
+        let node = format!("{}/{}", member.record.region, member.record.node_id);
+        let pool = format!("/storage/budgets/pools/{node}/");
+        let link = format!("/storage/budgets/links/{node}/");
+        let port = format!("/storage/budgets/ports/{node}/");
+        let io = format!("/storage/budgets/io/{node}");
+        let mut retired = Self::default();
+        self.charges.retain(|key, usage| {
+            if key.starts_with(&pool) || key.starts_with(&link) || key == &io {
+                retired.charges.insert(key.clone(), std::mem::take(usage));
+                false
+            } else {
+                true
+            }
+        });
+        self.ports.retain(|key, group| {
+            if key.starts_with(&port) {
+                retired.ports.insert(key.clone(), *group);
+                false
+            } else {
+                true
+            }
+        });
+        retired
+    }
 }

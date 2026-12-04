@@ -40,6 +40,8 @@ struct Volume {
     lv_uuid: String,
     lv_kernel_major: String,
     lv_kernel_minor: String,
+    origin_uuid: String,
+    lv_attr: String,
 }
 
 #[allow(clippy::result_large_err)]
@@ -77,11 +79,7 @@ impl ThinVolumes {
         spec: &BackingVolume,
         uid: DiskUid,
     ) -> Result<(), Status> {
-        if self.qualified.get(id) != Some(&(spec.volume_group.clone(), spec.thin_pool.clone())) {
-            return Err(Status::permission_denied(
-                "thin pool differs from the qualified reservation",
-            ));
-        }
+        self.verify_pool(id, spec)?;
         if let Some(volume) = self.inspect_assigned(spec, uid)? {
             if size(&volume)? != spec.size_bytes {
                 return Err(Status::failed_precondition(
@@ -90,6 +88,15 @@ impl ThinVolumes {
             }
         }
         Ok(())
+    }
+
+    fn verify_pool(&self, id: &str, spec: &BackingVolume) -> Result<(), Status> {
+        if self.qualified.get(id) != Some(&(spec.volume_group.clone(), spec.thin_pool.clone())) {
+            return Err(Status::permission_denied(
+                "thin pool differs from the qualified reservation",
+            ));
+        }
+        self.assigned(spec)
     }
 
     pub fn name(uid: DiskUid) -> String {
@@ -115,7 +122,7 @@ impl ThinVolumes {
                 "b",
                 "--nosuffix",
                 "-o",
-                "vg_name,lv_name,pool_lv,lv_size,lv_tags,lv_active,vg_uuid,lv_uuid,lv_kernel_major,lv_kernel_minor",
+                "vg_name,lv_name,pool_lv,lv_size,lv_tags,lv_active,vg_uuid,lv_uuid,lv_kernel_major,lv_kernel_minor,origin_uuid,lv_attr",
                 volume_group,
             ]),
             "could not inspect thin volumes",
@@ -349,13 +356,16 @@ impl ThinVolumes {
     }
 
     pub fn remove(&self, spec: &BackingVolume, uid: DiskUid) -> Result<(), Status> {
-        if self.inspect_assigned(spec, uid)?.is_some() {
+        if let Some(lv) = self.inspect_assigned(spec, uid)? {
             host_command(
-                Command::new("lvremove")
-                    .arg("--yes")
-                    .arg(Self::device(&spec.volume_group, uid)),
+                Command::new("lvremove").args(["--yes", "--select", &Self::selector(&lv)?]),
                 "could not remove thin volume",
             )?;
+        }
+        if !self.removed(spec, uid)? {
+            return Err(Status::failed_precondition(
+                "owned thin volume still exists",
+            ));
         }
         Ok(())
     }
@@ -427,4 +437,304 @@ fn size(volume: &Volume) -> Result<u64, Status> {
         .trim()
         .parse()
         .map_err(|_| Status::failed_precondition("invalid logical volume size"))
+}
+
+use cv_storage::{model::SnapshotCopy, snapshot::SnapshotVolume};
+use std::path::Path;
+
+use super::copy::PinnedBlock;
+
+#[allow(clippy::result_large_err)]
+impl ThinVolumes {
+    fn copy_tags(spec: &SnapshotVolume) -> [String; 3] {
+        [
+            Self::name(spec.snapshot_uid),
+            format!("cv-parent-{}", spec.disk_uid.simple()),
+            format!("cv-barrier-{}", spec.barrier_id.simple()),
+        ]
+    }
+
+    fn copy_volume(
+        &self,
+        spec: &SnapshotVolume,
+        expected: Option<&SnapshotCopy>,
+    ) -> Result<Option<Volume>, Status> {
+        if spec.snapshot_uid.is_nil()
+            || spec.disk_uid.is_nil()
+            || spec.barrier_id.is_nil()
+            || spec.disk_uid == spec.snapshot_uid
+        {
+            return Err(Status::invalid_argument("invalid capture identity"));
+        }
+        self.verify_pool(&spec.pool_id, &spec.volume)?;
+        let Some(volume) = self.inspect_assigned(&spec.volume, spec.snapshot_uid)? else {
+            return Ok(None);
+        };
+        let tags: BTreeSet<_> = volume.lv_tags.split(',').collect();
+        if Self::copy_tags(spec)
+            .iter()
+            .any(|tag| !tags.contains(tag.as_str()))
+            || expected.is_some_and(|copy| {
+                Self::copy_id(spec, &volume) != copy.backing.volume_id || !spec.accepts(copy)
+            })
+        {
+            return Err(Status::failed_precondition(
+                "capture LV identity is unverified",
+            ));
+        }
+        Ok(Some(volume))
+    }
+
+    fn copy_id(spec: &SnapshotVolume, lv: &Volume) -> String {
+        format!("{}@{}", Self::name(spec.snapshot_uid), lv.lv_uuid)
+    }
+
+    fn readonly(lv: &Volume) -> bool {
+        lv.lv_attr.as_bytes().get(1) == Some(&b'r')
+    }
+
+    fn selector(lv: &Volume) -> Result<String, Status> {
+        if [&lv.lv_uuid, &lv.vg_uuid]
+            .into_iter()
+            .any(|id| id.len() != 38 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        {
+            return Err(Status::failed_precondition("invalid LVM UUID"));
+        }
+        Ok(format!("lv_uuid={} && vg_uuid={}", lv.lv_uuid, lv.vg_uuid))
+    }
+
+    fn pin_volume(path: &Path, lv: &Volume, writable: bool) -> Result<PinnedBlock, Status> {
+        Self::selector(lv)?;
+        let uuid = format!(
+            "LVM-{}{}",
+            lv.vg_uuid.replace('-', ""),
+            lv.lv_uuid.replace('-', "")
+        );
+        PinnedBlock::dm(path, &uuid, writable)
+    }
+
+    pub(super) fn pin_owned(&self, path: &Path, uid: DiskUid) -> Result<PinnedBlock, Status> {
+        for (vg, _) in &self.pools {
+            if Self::device(vg, uid) == path {
+                let volume = self
+                    .volume(vg, uid)?
+                    .ok_or_else(|| Status::failed_precondition("owned LV is absent"))?;
+                Self::selector(&volume)?;
+                let dm_uuid = format!(
+                    "LVM-{}{}",
+                    volume.vg_uuid.replace('-', ""),
+                    volume.lv_uuid.replace('-', "")
+                );
+                let mut verified = PinnedBlock::identity(path)?;
+                verified.verify_dm_uuid(&dm_uuid)?;
+                return Ok(verified);
+            }
+        }
+        Err(Status::failed_precondition(
+            "LV is outside the assigned pools",
+        ))
+    }
+
+    pub(super) fn pin_backing(
+        &self,
+        spec: &BackingVolume,
+        pool_id: &str,
+        uid: DiskUid,
+    ) -> Result<PinnedBlock, Status> {
+        self.verify_qualified(pool_id, spec, uid)?;
+        let origin = self
+            .inspect_assigned(spec, uid)?
+            .ok_or_else(|| Status::failed_precondition("capture origin is absent"))?;
+        Self::pin_volume(&Self::device(&spec.volume_group, uid), &origin, false)
+    }
+
+    pub(super) fn capture(
+        &self,
+        spec: &SnapshotVolume,
+        node: &str,
+        bytes: u64,
+    ) -> Result<SnapshotCopy, Status> {
+        let origin = self.pin_backing(&spec.volume, &spec.pool_id, spec.disk_uid)?;
+        if bytes == 0 || !bytes.is_multiple_of(512) || bytes > origin.bytes {
+            return Err(Status::failed_precondition("invalid capture extent"));
+        }
+        let origin_lv = self
+            .inspect_assigned(&spec.volume, spec.disk_uid)?
+            .ok_or_else(|| Status::failed_precondition("capture origin is absent"))?;
+        let tags = Self::copy_tags(spec);
+        if self.copy_volume(spec, None)?.is_none() {
+            origin.verify_path()?;
+            host_command(
+                Command::new("lvcreate")
+                    .args([
+                        "--snapshot",
+                        "--permission",
+                        "r",
+                        "--activate",
+                        "y",
+                        "--name",
+                        &tags[0],
+                    ])
+                    .args([
+                        "--addtag", &tags[0], "--addtag", &tags[1], "--addtag", &tags[2],
+                    ])
+                    .arg(Self::device(&spec.volume.volume_group, spec.disk_uid)),
+                "could not create read-only thin capture",
+            )?;
+        }
+        let actual = self
+            .copy_volume(spec, None)?
+            .filter(|lv| lv.origin_uuid == origin_lv.lv_uuid)
+            .ok_or_else(|| Status::failed_precondition("capture origin differs"))?;
+        self.attest_copy(spec, node, bytes, &actual)
+    }
+
+    fn attest_copy(
+        &self,
+        spec: &SnapshotVolume,
+        node: &str,
+        bytes: u64,
+        lv: &Volume,
+    ) -> Result<SnapshotCopy, Status> {
+        if !Self::readonly(lv) {
+            return Err(Status::failed_precondition("capture LV is writable"));
+        }
+        let copy = SnapshotCopy {
+            node_id: node.into(),
+            backing: cv_storage::model::BackingVolume {
+                pool_id: spec.pool_id.clone(),
+                volume_id: Self::copy_id(spec, lv),
+            },
+            offset_bytes: 0,
+            length_bytes: bytes,
+        };
+        self.pin_copy(spec, &copy)?;
+        Ok(copy)
+    }
+
+    pub(super) fn pin_copy(
+        &self,
+        spec: &SnapshotVolume,
+        copy: &SnapshotCopy,
+    ) -> Result<PinnedBlock, Status> {
+        let lv = self
+            .copy_volume(spec, Some(copy))?
+            .ok_or_else(|| Status::not_found("capture LV is absent"))?;
+        if !Self::readonly(&lv) {
+            return Err(Status::failed_precondition("capture LV is not read-only"));
+        }
+        if lv.lv_active != "active" {
+            host_command(
+                Command::new("lvchange").args([
+                    "--activate",
+                    "y",
+                    "--ignoreactivationskip",
+                    "--select",
+                    &Self::selector(&lv)?,
+                ]),
+                "could not activate capture LV",
+            )?;
+        }
+        let file = Self::pin_volume(
+            &Self::device(&spec.volume.volume_group, spec.snapshot_uid),
+            &lv,
+            false,
+        )?;
+        if file.bytes < copy.length_bytes || !file.readonly()? {
+            return Err(Status::failed_precondition("capture extent is unverified"));
+        }
+        Ok(file)
+    }
+
+    pub(super) fn remove_copy(
+        &self,
+        spec: &SnapshotVolume,
+        expected: Option<&SnapshotCopy>,
+    ) -> Result<(), Status> {
+        if let Some(lv) = self.copy_volume(spec, expected)? {
+            host_command(
+                Command::new("lvremove").args(["--yes", "--select", &Self::selector(&lv)?]),
+                "could not remove captured LV",
+            )?;
+        }
+        if self.copy_volume(spec, expected)?.is_some() {
+            return Err(Status::failed_precondition("captured LV still exists"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn rebuild(&self, spec: &SnapshotVolume) -> Result<PinnedBlock, Status> {
+        let tags = Self::copy_tags(spec);
+        if self.copy_volume(spec, None)?.is_none() {
+            let pool = format!("{}/{}", spec.volume.volume_group, spec.volume.thin_pool);
+            host_command(
+                Command::new("lvcreate")
+                    .args(["--yes", "--type", "thin", "--thinpool", &pool])
+                    .args([
+                        "--virtualsize",
+                        &format!("{}b", spec.volume.size_bytes),
+                        "--name",
+                        &tags[0],
+                    ])
+                    .args([
+                        "--addtag", &tags[0], "--addtag", &tags[1], "--addtag", &tags[2],
+                    ]),
+                "could not reserve rebuilt capture LV",
+            )?;
+        }
+        let lv = self
+            .copy_volume(spec, None)?
+            .filter(|lv| lv.origin_uuid.is_empty() && !Self::readonly(lv))
+            .ok_or_else(|| Status::failed_precondition("rebuild LV is absent or sealed"))?;
+        if lv.lv_active != "active" {
+            host_command(
+                Command::new("lvchange").args([
+                    "--activate",
+                    "y",
+                    "--ignoreactivationskip",
+                    "--select",
+                    &Self::selector(&lv)?,
+                ]),
+                "could not activate rebuild LV",
+            )?;
+        }
+        let pinned = Self::pin_volume(
+            &Self::device(&spec.volume.volume_group, spec.snapshot_uid),
+            &lv,
+            true,
+        )?;
+        if pinned.bytes != spec.volume.size_bytes {
+            return Err(Status::failed_precondition("rebuild LV extent changed"));
+        }
+        Ok(pinned)
+    }
+
+    pub(super) fn seal(
+        &self,
+        spec: &SnapshotVolume,
+        node: &str,
+        bytes: u64,
+    ) -> Result<SnapshotCopy, Status> {
+        let lv = self
+            .copy_volume(spec, None)?
+            .filter(|lv| lv.origin_uuid.is_empty())
+            .ok_or_else(|| Status::failed_precondition("rebuild LV is absent"))?;
+        if !Self::readonly(&lv) {
+            self.rebuild(spec)?.sync()?;
+            host_command(
+                Command::new("lvchange").args([
+                    "--permission",
+                    "r",
+                    "--select",
+                    &Self::selector(&lv)?,
+                ]),
+                "could not seal rebuild LV",
+            )?;
+        }
+        let actual = self
+            .copy_volume(spec, None)?
+            .filter(|current| current.lv_uuid == lv.lv_uuid)
+            .ok_or_else(|| Status::failed_precondition("rebuild LV changed identity"))?;
+        self.attest_copy(spec, node, bytes, &actual)
+    }
 }
