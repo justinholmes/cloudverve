@@ -25,6 +25,12 @@ pub enum CommandMethod {
     Ping,
     Describe,
     PingStream,
+    EnsureProjectNetwork,
+    AttachVmNetwork,
+    DetachVmNetwork,
+    ApplyProjectFirewall,
+    RemoveProjectNetwork,
+    DescribeProjectNetwork,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -48,9 +54,18 @@ pub struct Settings {
     pub roles_hint: Vec<Role>,
     pub command_grants: Vec<CommandGrant>,
     pub inventory: InventorySettings,
+    pub network: Option<NetworkSettings>,
     pub pki: Pki,
     #[serde(default)]
     pub renew_interval_millis: Option<u32>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkSettings {
+    pub underlay: cv_net::overlay::Underlay,
+    pub journal_directory: PathBuf,
+    pub journal_capacity: usize,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -178,6 +193,14 @@ impl Settings {
             return Err(
                 "each command grant requires a valid node ID and at least one method".into(),
             );
+        }
+        if let Some(network) = &self.network {
+            network.underlay.validate()?;
+            if !network.journal_directory.is_absolute() || network.journal_capacity == 0 {
+                return Err(
+                    "network journal requires an absolute directory and positive capacity".into(),
+                );
+            }
         }
         if !(1..=30).contains(&self.inventory.poll_interval_seconds)
             || !(1..=30).contains(&self.inventory.command_timeout_seconds)

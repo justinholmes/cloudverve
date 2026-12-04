@@ -521,3 +521,67 @@ async fn registered_node_fences_recovery_on_cordoned_nodes() {
             .succeeded
     );
 }
+
+#[tokio::test]
+async fn compute_readiness_requires_admitted_endpoint_and_current_inventory() {
+    let clock = ManualClock::new();
+    let store = Arc::new(MemStore::with_clock(clock.clone()));
+    let repo = RegistryRepo::new(store.clone(), REGION).unwrap();
+    let assignment = assignment();
+    repo.admit(&assignment, operator()).await.unwrap();
+    let mut report = request(0, 1);
+    report.inventory.network.as_mut().unwrap().endpoint = "192.0.2.99".parse().unwrap();
+    repo.register(&assignment, &report).await.unwrap();
+    assert!(repo
+        .get(NODE)
+        .await
+        .unwrap()
+        .unwrap()
+        .network_endpoint()
+        .is_none());
+    let mut inventory = request(0, 1).inventory;
+    let readiness = inventory.network.as_mut().unwrap();
+    readiness.min_usable_underlay_mtu = 1499;
+    repo.publish_inventory(&assignment, 1, &inventory)
+        .await
+        .unwrap();
+    assert!(!repo
+        .get(NODE)
+        .await
+        .unwrap()
+        .unwrap()
+        .placement_eligible(Role::Compute));
+    let mut inventory = request(0, 1).inventory;
+    inventory.network.as_mut().unwrap().ready = false;
+    repo.publish_inventory(&assignment, 1, &inventory)
+        .await
+        .unwrap();
+    assert!(repo
+        .get(NODE)
+        .await
+        .unwrap()
+        .unwrap()
+        .network_endpoint()
+        .is_none());
+
+    repo.publish_inventory(&assignment, 1, &request(0, 1).inventory)
+        .await
+        .unwrap();
+    let live = repo.get(NODE).await.unwrap().unwrap();
+    assert_eq!(live.network_endpoint(), Some(&underlay()));
+    assert!(live.placement_eligible(Role::Compute));
+    assert!(repo.session_compares(NODE, 2, Role::Compute).await.is_err());
+    assert!(repo.session_compares(NODE, 1, Role::Control).await.is_err());
+    let compares = repo.session_compares(NODE, 1, Role::Compute).await.unwrap();
+    repo.set_roles(NODE, vec![Role::Storage]).await.unwrap();
+    assert!(!store.txn(compares, vec![], vec![]).await.unwrap().succeeded);
+    repo.set_roles(NODE, vec![Role::Compute]).await.unwrap();
+    clock.advance(Duration::from_secs(16));
+    assert!(!repo
+        .get(NODE)
+        .await
+        .unwrap()
+        .unwrap()
+        .placement_eligible(Role::Compute));
+    assert!(repo.session_compares(NODE, 1, Role::Compute).await.is_err());
+}

@@ -2,7 +2,11 @@
 
 pub mod bootstrap;
 pub mod dns;
+pub mod firewall_owner;
+pub mod host;
+mod journal;
 pub mod kernel;
 pub mod metadata;
 pub mod model;
 pub mod nat;
+pub mod overlay;

@@ -50,13 +50,21 @@ fn assignments() -> [NodeAssignment; 3] {
 fn deployment(assignments: &[NodeAssignment; 3]) -> Value {
     let nodes = assignments
         .iter()
-        .zip(["control", "compute", "compute"])
-        .map(|(assignment, role)| {
+        .zip([
+            ("control", "192.0.2.10"),
+            ("compute", "192.0.2.11"),
+            ("compute", "192.0.2.12"),
+        ])
+        .map(|(assignment, (role, endpoint))| {
             json!({
                 "node_id": assignment.node_id(),
                 "assignment_id": assignment.assignment_id().to_string(),
                 "zone": "zone-one",
                 "roles": [role],
+                "underlay": (role == "compute").then(|| json!({
+                    "interface": "fabric0", "endpoint": endpoint,
+                    "ingress_path": "fabric0", "path_mtu": 1500,
+                })),
                 "labels": {"pool": "initial"},
                 "schedulable": true,
             })
@@ -130,7 +138,8 @@ impl Ca {
     }
 }
 
-fn inventory() -> Vec<u8> {
+fn inventory_at(endpoint: Option<&str>) -> Vec<u8> {
+    let endpoint = endpoint.map(|ip| ip.parse::<std::net::Ipv4Addr>().unwrap());
     Inventory {
         boot_id: None,
         cpu: Cpu {
@@ -147,10 +156,28 @@ fn inventory() -> Vec<u8> {
         },
         kernel_version: "test".into(),
         block_devices: vec![],
-        network_interfaces: vec![],
+        network_interfaces: endpoint
+            .into_iter()
+            .map(|ip| cv_node_inventory::NetworkInterface {
+                name: "fabric0".into(),
+                mac: "02:00:00:00:00:01".into(),
+                mtu: 1500,
+                speed_mbps: None,
+                addresses: vec![cv_node_inventory::InterfaceAddress {
+                    address: ip.into(),
+                    prefix_len: 24,
+                }],
+            })
+            .collect(),
         components: [Component::CloudHypervisor, Component::Nftables]
             .map(|component| (component, ComponentStatus::Present { version: None }))
             .into(),
+        network: endpoint.map(|ip| cv_node_inventory::NetworkReadiness {
+            ready: true,
+            interface: "fabric0".into(),
+            endpoint: ip,
+            min_usable_underlay_mtu: 1500,
+        }),
         storage: None,
     }
     .to_json()
@@ -374,7 +401,11 @@ async fn first_control_bootstraps_three_node_lifecycle() {
                 request_id: Uuid::new_v4().to_string(),
                 fabric_address: "192.0.2.11:8443".into(),
                 version: "test".into(),
-                inventory_json: inventory(),
+                inventory_json: inventory_at(Some(match name {
+                    COMPUTE_A => "192.0.2.11",
+                    COMPUTE_B => "192.0.2.12",
+                    _ => unreachable!(),
+                })),
             },
             name,
             CONTROL,

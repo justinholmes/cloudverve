@@ -11,7 +11,7 @@ pub mod service;
 pub use model::{
     AgentFields, AgentRegistration, ApprovedPool, AttachmentCapability, DrainState, NodeAssignment,
     NodeRecord, NodeStatus, NvmePort, OperatorFields, PlacementConfig, PlacementNode,
-    RegistrationRequest, Role, StorageLink,
+    RegistrationRequest, Role, StorageLink, UnderlayConfig,
 };
 pub use repo::{
     AssignmentRevocations, IssuerRetirement, PkiRevocation, RegistryError, RegistryRepo,

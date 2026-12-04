@@ -280,6 +280,8 @@ impl<T: Clone + DeserializeOwned + Serialize + Send + Sync + 'static> Idempotenc
                                 if journal.retry_uncertain {
                                     journal.attempts.remove(&key);
                                 }
+                                drop(journal);
+                                drop(shared);
                                 Err(error)
                             }
                             Execution::Completed(outcome) => spawn_blocking(move || {

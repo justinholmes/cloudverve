@@ -4,6 +4,15 @@ use cv_registry::{
 };
 use uuid::Uuid;
 
+pub fn underlay() -> cv_registry::UnderlayConfig {
+    cv_registry::UnderlayConfig {
+        interface: "fabric0".into(),
+        endpoint: "192.0.2.10".parse().unwrap(),
+        ingress_path: "fabric0".into(),
+        path_mtu: 1500,
+    }
+}
+
 pub const REGION: &str = "region-a";
 pub const NODE: &str = "node-a";
 pub const NODE_KEY: &[u8] = b"nodes/node-a";
@@ -20,6 +29,7 @@ pub fn operator() -> OperatorFields {
         roles: vec![Role::Compute, Role::Storage],
         labels: [("pool".into(), "general".into())].into(),
         schedulable: true,
+        underlay: Some(underlay()),
         drain: DrainState::None,
     }
 }
@@ -47,11 +57,26 @@ pub fn request(expected_generation: u64, id: u128) -> RegistrationRequest {
                 allocatable_bytes: 4096,
             },
             block_devices: vec![],
-            network_interfaces: vec![],
+            network_interfaces: vec![cv_node_inventory::NetworkInterface {
+                name: underlay().interface,
+                mac: "02:00:00:00:00:01".into(),
+                mtu: 1500,
+                speed_mbps: None,
+                addresses: vec![cv_node_inventory::InterfaceAddress {
+                    address: underlay().endpoint.into(),
+                    prefix_len: 24,
+                }],
+            }],
             kernel_version: "first".into(),
             components: [Component::CloudHypervisor, Component::Nftables]
                 .map(|component| (component, ComponentStatus::Present { version: None }))
                 .into(),
+            network: Some(cv_node_inventory::NetworkReadiness {
+                ready: true,
+                interface: underlay().interface,
+                endpoint: underlay().endpoint,
+                min_usable_underlay_mtu: 1500,
+            }),
             storage: None,
         },
     }

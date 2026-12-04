@@ -12,13 +12,14 @@ use std::{
 use cv_fabric::{CredentialKind, PeerIdentity};
 use cv_meta::{MemberNode, MetaConfig, MetaStore, RaftStore, TlsPaths, WatchEvent};
 use cv_node_inventory::MAX_INVENTORY_BYTES;
-use cv_registry::{RegistryError, RegistryRepo, Role};
+use cv_registry::{NodeAssignment, RegistryError, RegistryRepo, Role};
 use futures::StreamExt;
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
 };
 use tokio::time::{sleep_until, timeout, Instant};
+use uuid::Uuid;
 
 use common::*;
 
@@ -246,23 +247,45 @@ async fn raft_registration_uses_the_configured_command_budget() {
     let node = assignment();
     let mut fields = operator();
     fields.labels.insert("long".into(), "x".repeat(4096));
-    repo.admit(&node, fields).await.unwrap();
+    repo.admit(&node, fields.clone()).await.unwrap();
     let before = store.range(b"", usize::MAX).await.unwrap();
     let mut initial = request(0, 1);
     initial.inventory.kernel_version.clear();
     let overhead = initial.inventory.serialized_size().unwrap();
     initial.inventory.kernel_version = "x".repeat(MAX_INVENTORY_BYTES - overhead);
+    assert_eq!(
+        initial.inventory.serialized_size().unwrap(),
+        MAX_INVENTORY_BYTES
+    );
+    let overage = match repo.register(&node, &initial).await {
+        Err(RegistryError::RegistrationTooLarge {
+            bytes,
+            limit: configured,
+        }) if bytes > limit && configured == limit => bytes - limit,
+        other => panic!("expected registration to exceed the configured budget: {other:?}"),
+    };
+    assert_eq!(store.range(b"", usize::MAX).await.unwrap(), before);
+
+    // Adjust the JSON label by the preflight's actual overage. The other
+    // assignments have the same encoded key lengths. Keeping the request
+    // identical also keeps the serialized registration fingerprint the same.
+    let label = fields.labels.get_mut("long").unwrap();
+    let at_limit = label.len().checked_sub(overage).unwrap();
+    label.truncate(at_limit + 1);
+    let one_over = NodeAssignment::new(REGION, "node-b", Uuid::from_u128(101)).unwrap();
+    repo.admit(&one_over, fields.clone()).await.unwrap();
+    let before = store.range(b"", usize::MAX).await.unwrap();
     assert!(matches!(
-        repo.register(&node, &initial).await,
+        repo.register(&one_over, &initial).await,
         Err(RegistryError::RegistrationTooLarge { bytes, limit: configured })
-            if bytes > limit && configured == limit
+            if bytes == limit + 1 && configured == limit
     ));
     assert_eq!(store.range(b"", usize::MAX).await.unwrap(), before);
-    initial
-        .inventory
-        .kernel_version
-        .truncate(MAX_INVENTORY_BYTES - overhead - 1024);
-    assert_eq!(repo.register(&node, &initial).await.unwrap(), 1);
+
+    fields.labels.get_mut("long").unwrap().truncate(at_limit);
+    let exact = NodeAssignment::new(REGION, "node-c", Uuid::from_u128(102)).unwrap();
+    repo.admit(&exact, fields).await.unwrap();
+    assert_eq!(repo.register(&exact, &initial).await.unwrap(), 1);
     drop(repo);
     Arc::into_inner(store).unwrap().shutdown().await.unwrap();
 }

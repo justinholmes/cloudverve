@@ -20,7 +20,10 @@ use axum::{
     Json, Router,
 };
 use cv_fabric::{
-    service::{ServiceAuthError, ServiceCa, ServiceCredential, ServiceTrust, TokenExchange},
+    service::{
+        IssuerKeys, JwksSource, ServiceAuthError, ServiceCa, ServiceCredential, ServiceTrust,
+        TokenExchange,
+    },
     CredentialKind, PeerIdentity,
 };
 use cv_iam::{
@@ -84,13 +87,24 @@ pub struct ServiceTokens {
     endpoint: Url,
     listen: SocketAddr,
     tls: Arc<ServerConfig>,
-    trust: ServiceTrust,
+    trust: Arc<ServiceTrust>,
     bootstrap: SystemBootstrap,
     controls: Vec<SystemControlSeed>,
     repo: IamRepo<dyn MetaStore>,
     registries: BTreeMap<String, RegistryRepo<dyn MetaStore>>,
     registry_region: String,
     keys: Arc<dyn SigningKeyProvider>,
+}
+
+struct IssuerSource(Arc<dyn SigningKeyProvider>);
+
+#[tonic::async_trait]
+impl JwksSource for IssuerSource {
+    async fn fetch(&self) -> Result<Vec<cv_token::VerificationKey>, ServiceAuthError> {
+        self.0
+            .verification_keys()
+            .map_err(|_| ServiceAuthError::Unavailable)
+    }
 }
 
 impl ServiceTokens {
@@ -148,13 +162,31 @@ impl ServiceTokens {
                 issuer,
                 trust: trust.identities().cloned().collect(),
             },
-            trust,
+            trust: Arc::new(trust),
             controls: settings.controls,
             repo: IamRepo::from_shared(store),
             registries,
             registry_region: settings.registry_region,
             keys,
         })
+    }
+
+    pub fn command_authorization(
+        &self,
+        registry: Arc<RegistryRepo<dyn MetaStore>>,
+    ) -> Result<cv_registry::service::CommandAuthorizationService<dyn MetaStore>, ServiceAuthError>
+    {
+        let issuer = Arc::new(IssuerKeys::new(
+            self.bootstrap.issuer.clone(),
+            Arc::new(IssuerSource(self.keys.clone())),
+            Duration::from_secs(30),
+        )?);
+        Ok(cv_registry::service::CommandAuthorizationService::new(
+            self.repo.clone(),
+            issuer,
+            self.trust.clone(),
+            registry,
+        ))
     }
 
     pub fn registry_region(&self) -> &str {

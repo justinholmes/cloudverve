@@ -191,6 +191,7 @@ impl Fixture {
                     roles: vec![role],
                     labels: Default::default(),
                     schedulable: true,
+                    underlay: None,
                     drain: DrainState::None,
                 },
             )
@@ -291,6 +292,7 @@ fn inventory_bytes() -> Vec<u8> {
         network_interfaces: vec![],
         kernel_version: "test".into(),
         components: Default::default(),
+        network: None,
         storage: None,
     }
     .to_json()
@@ -669,3 +671,5 @@ async fn registry_deadline_is_required() {
         Code::InvalidArgument
     );
 }
+
+mod network;

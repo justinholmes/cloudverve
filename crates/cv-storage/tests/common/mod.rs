@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::{collections::BTreeMap, sync::Arc, time::SystemTime};
+use std::{collections::BTreeMap, net::Ipv4Addr, sync::Arc, time::SystemTime};
 
 use async_trait::async_trait;
 use cv_api::{
@@ -15,11 +15,13 @@ use cv_node_inventory::{
         DataPathProfile, DiskfulMedia, MeasuredIo, MediaKind, PoolQualification, PoolUsage,
         ReplicationMode, StorageInventory, ThinPoolUsage, WorkloadMeasurement,
     },
-    Component, ComponentStatus, Cpu, Inventory, Memory, NetworkInterface,
+    Component, ComponentStatus, Cpu, InterfaceAddress, Inventory, Memory, NetworkInterface,
+    NetworkReadiness,
 };
 use cv_registry::{
     AgentFields, ApprovedPool, AttachmentCapability, DrainState, NodeAssignment, NvmePort,
     OperatorFields, PlacementConfig, RegistrationRequest, RegistryRepo, Role, StorageLink,
+    UnderlayConfig,
 };
 use cv_storage::{
     admission::{CreateDisk, QuorumObservation},
@@ -38,6 +40,7 @@ pub const DISK: &str = "projects/tenant-one/zones/zone-one/disks/disk";
 pub const SNAPSHOT: &str = "projects/tenant-one/zones/zone-one/disks/disk/snapshots/capture";
 pub const VM: &str = "projects/tenant-one/zones/zone-one/vms/vm-one";
 pub const GIB: u64 = 1 << 30;
+const UNDERLAY_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 10);
 
 pub fn identity(email: &str) -> Principal {
     Principal::new(
@@ -178,6 +181,12 @@ impl Fixture {
         let mut settings = placement();
         settings.failure_domain = format!("rack-{name}");
         tune(&mut inventory, &mut settings);
+        let underlay = roles.contains(&Role::Compute).then(|| UnderlayConfig {
+            interface: "fabric".into(),
+            endpoint: UNDERLAY_IP,
+            ingress_path: "fabric".into(),
+            path_mtu: 9_000,
+        });
         let assignment = NodeAssignment::new(REGION, name, Uuid::new_v4()).unwrap();
         self.registry
             .admit(
@@ -188,6 +197,7 @@ impl Fixture {
                     labels: BTreeMap::new(),
                     schedulable: true,
                     drain: DrainState::None,
+                    underlay,
                 },
             )
             .await
@@ -326,7 +336,10 @@ fn inventory() -> Inventory {
             mac: String::new(),
             mtu: 9_000,
             speed_mbps: Some(10_000),
-            addresses: vec![],
+            addresses: vec![InterfaceAddress {
+                address: UNDERLAY_IP.into(),
+                prefix_len: 24,
+            }],
         }],
         kernel_version: "test-kernel".into(),
         components: [
@@ -346,6 +359,12 @@ fn inventory() -> Inventory {
             nvme_tcp_tls: true,
             drbd_diskless_consumer: true,
             pools: vec![evidence()],
+        }),
+        network: Some(NetworkReadiness {
+            ready: true,
+            interface: "fabric".into(),
+            endpoint: UNDERLAY_IP,
+            min_usable_underlay_mtu: 9_000,
         }),
     }
 }

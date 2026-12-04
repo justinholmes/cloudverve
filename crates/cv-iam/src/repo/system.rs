@@ -644,6 +644,24 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         Ok((principal, fences))
     }
 
+    /// Resolve the current registration identified by a signed assignment ID.
+    pub async fn system_assignment(&self, assignment_id: &str) -> Result<InstanceRegistration> {
+        if !valid_uuid(assignment_id) {
+            return Err(IamError::Unauthenticated);
+        }
+        let entry = self
+            .store
+            .get(&assignment_key(assignment_id))
+            .await?
+            .ok_or(IamError::Unauthenticated)?;
+        let client_id: String = serde_json::from_slice(&entry.value)?;
+        let (registration, _) = self.read_system_instance(&client_id).await?;
+        if registration.retired || registration.instance.identity.assignment_id != assignment_id {
+            return Err(IamError::Unauthenticated);
+        }
+        Ok(registration)
+    }
+
     async fn check_system_instance(
         &self,
         client_id: &str,

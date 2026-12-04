@@ -89,7 +89,7 @@ impl RegistryClients {
         Ok(Self::from_clients(node_id, clients))
     }
 
-    pub(crate) fn from_clients(node_id: &str, clients: Vec<(String, Client)>) -> Self {
+    pub fn from_clients(node_id: &str, clients: Vec<(String, Client)>) -> Self {
         let selection = Selection {
             last_good: None,
             next: 0,

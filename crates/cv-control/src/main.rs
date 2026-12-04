@@ -133,7 +133,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let issuer_retirement = bootstrap.and_then(|bootstrap| bootstrap.issuer_retirement);
         let fabric = match config.registry {
             Some(settings) => Some(
-                FabricRegistry::bind(settings, store.clone(), issuer_retirement.clone()).await?,
+                FabricRegistry::bind(
+                    settings,
+                    store.clone(),
+                    issuer_retirement.clone(),
+                    service.as_ref().map(|endpoint| endpoint.tokens.as_ref()),
+                )
+                .await?,
             ),
             None => None,
         };
