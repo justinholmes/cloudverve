@@ -7,6 +7,11 @@ set -euo pipefail
 BAO_VERSION=2.7.3
 BAO_SHA256=131df9a21cf3dd2dff47107110b369c9974cbdaa482bcbc723b81b3403c68ecd
 TOKEN=cv-ci-openbao
+# The ignored host smoke test (cv-node-inventory real_host_smoke) shells out to `ip`.
+if ! command -v ip >/dev/null; then
+  apt-get update -qq && apt-get install -y -qq --no-install-recommends iproute2 >/dev/null
+fi
+
 work=$(mktemp -d)
 trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$work"' EXIT
 
