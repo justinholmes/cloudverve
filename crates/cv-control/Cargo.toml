@@ -42,10 +42,12 @@ rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 cv-bao = { path = "../cv-bao", features = ["test-support"] }
+cv-iam = { path = "../cv-iam", features = ["test-support"] }
 cv-node-inventory = { path = "../cv-node-inventory" }
 hyper-util = { version = "0.1", features = ["tokio"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 aws-lc-rs = "1"
 tower = { version = "0.5", features = ["util"] }
 tokio-stream = "0.1"

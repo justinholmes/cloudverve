@@ -158,11 +158,12 @@ impl Node {
     pub(crate) async fn start(
         config: &MetaConfig,
         listener: TcpListener,
+        lease_clock: lease::LeaderClock,
     ) -> Result<Self, MetaError> {
         let address = listener.local_addr().map_err(unavailable)?;
         let listener = listener.into_std().map_err(unavailable)?;
         let handshake_limit = config.max_connections.min(32);
-        Self::start_with_incoming(config, address, move |server_tls, connections, timeout| {
+        let incoming = move |server_tls, connections, timeout| {
             let listener = TcpListener::from_std(listener).map_err(unavailable)?;
             Ok(tcp_incoming(
                 listener,
@@ -171,16 +172,32 @@ impl Node {
                 timeout,
                 handshake_limit,
             ))
-        })
-        .await
+        };
+        Self::start_inner(config, address, incoming, lease_clock).await
     }
 
+    #[cfg(test)]
     async fn start_with_incoming<T, I>(
         config: &MetaConfig,
         address: SocketAddr,
         incoming: impl FnOnce(Arc<rustls::ServerConfig>, Arc<Connections<T>>, Duration) -> Result<I, MetaError>
             + Send
             + 'static,
+    ) -> Result<Self, MetaError>
+    where
+        T: Connected + AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        I: Stream<Item = io::Result<Connection<T>>> + Send + 'static,
+    {
+        Self::start_inner(config, address, incoming, lease::LeaderClock::default()).await
+    }
+
+    async fn start_inner<T, I>(
+        config: &MetaConfig,
+        address: SocketAddr,
+        incoming: impl FnOnce(Arc<rustls::ServerConfig>, Arc<Connections<T>>, Duration) -> Result<I, MetaError>
+            + Send
+            + 'static,
+        lease_clock: lease::LeaderClock,
     ) -> Result<Self, MetaError>
     where
         T: Connected + AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -238,6 +255,7 @@ impl Node {
                     incoming,
                     ready,
                     stopped,
+                    lease_clock,
                 ));
                 drop(runtime);
                 result
@@ -269,6 +287,7 @@ impl Node {
         ) -> Result<I, MetaError>,
         ready: oneshot::Sender<Self>,
         stopped: oneshot::Receiver<()>,
+        lease_clock: lease::LeaderClock,
     ) -> Result<(), MetaError>
     where
         T: Connected + AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -391,7 +410,7 @@ impl Node {
         }
 
         let protocol = Arc::new(RwLock::new(()));
-        let lease_clock = Arc::new(lease::LeaderClock::default());
+        let lease_clock = Arc::new(lease_clock);
         let admin = Arc::new(admin::Admin::new(
             network.clone(),
             config.admin_identities.clone(),

@@ -691,13 +691,16 @@ fn token_endpoint_saturation_429() {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let blocker = tokio::task::spawn_blocking(move || {
             started_tx.send(()).unwrap();
-            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let _ = release_rx.recv();
         });
         started_rx.await.unwrap();
         // Block hash execution, filling both the active slots and the 64 queued slots.
+        let active_slots =
+            std::thread::available_parallelism().map_or(2, |cpus| cpus.get().clamp(2, 8));
+        let capacity = active_slots + 64;
         let mut pending = Vec::new();
         let mut rejected = None;
-        for _ in 0..73 {
+        for _ in 0..=capacity {
             let request = token_request(
                 "cvkaaaaaaaaaaaaaaaaaaaa",
                 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
@@ -715,6 +718,11 @@ fn token_endpoint_saturation_429() {
                 }
             }
         }
+        assert_eq!(
+            pending.len(),
+            capacity,
+            "requests admitted before rejection"
+        );
         drop(pending);
         release_tx.send(()).unwrap();
         blocker.await.unwrap();
@@ -1384,6 +1392,10 @@ async fn project_listing_authorizes_each_candidate() {
 
 #[tokio::test]
 async fn other_principal_cannot_poll_creation_operation() {
+    cv_iam::repo::with_test_hash_admission(check_creation_operation_visibility()).await;
+}
+
+async fn check_creation_operation_visibility() {
     let fixture = Fixture::memory();
     let admin = fixture.admin_token().await;
     fixture

@@ -5,7 +5,15 @@ mod common;
 mod raft_config;
 
 use std::{
-    collections::BTreeMap, fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path, sync::Arc,
+    collections::BTreeMap,
+    fs,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -18,10 +26,12 @@ use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
 };
-use tokio::time::{sleep_until, timeout, Instant};
+use tokio::time::{timeout, Instant};
 use uuid::Uuid;
 
 use common::*;
+
+const LEASE_TTL_S: u32 = 3;
 
 fn config(root: &Path) -> MetaConfig {
     let mut ca_params = CertificateParams::default();
@@ -81,17 +91,29 @@ fn config(root: &Path) -> MetaConfig {
     )
 }
 
-async fn start(config: MetaConfig) -> Arc<RaftStore> {
-    let store = RaftStore::start(config).await.unwrap();
-    // Wait for a linearizable read before starting the test leases.
-    store.get(NODE_KEY).await.unwrap();
-    Arc::new(store)
+async fn start(mut config: MetaConfig) -> (Arc<RaftStore>, Arc<AtomicU64>) {
+    config.rpc_timeout_ms = 30_000;
+    // Lease time advances only after the registration and watch are in place.
+    // Raft runs on a separate runtime from the test, with real RPC timers.
+    let time_ms = Arc::new(AtomicU64::new(0));
+    let clock = time_ms.clone();
+    let start = Instant::now();
+    let store = RaftStore::start_with_lease_clock(config, move || {
+        start + Duration::from_millis(clock.load(Ordering::SeqCst))
+    })
+    .await
+    .unwrap();
+    store
+        .get(NODE_KEY)
+        .await
+        .expect("Raft did not become ready for a linearizable read");
+    (Arc::new(store), time_ms)
 }
 
 #[tokio::test]
 async fn raft_replacement_races_stale_publication_and_renewal() {
     let root = tempfile::tempdir().unwrap();
-    let store = start(config(root.path())).await;
+    let (store, _) = start(config(root.path())).await;
     let repo = RegistryRepo::new(store.clone(), REGION).unwrap();
     let node = assignment();
     repo.admit(&node, operator()).await.unwrap();
@@ -143,10 +165,10 @@ async fn raft_replacement_races_stale_publication_and_renewal() {
 #[tokio::test]
 async fn raft_expiry_removes_both_keys_after_inventory_republish() {
     let root = tempfile::tempdir().unwrap();
-    let store = start(config(root.path())).await;
+    let (store, time_ms) = start(config(root.path())).await;
     let repo = RegistryRepo::new(store.clone(), REGION)
         .unwrap()
-        .with_lease_ttl(3)
+        .with_lease_ttl(LEASE_TTL_S)
         .unwrap();
     let node = assignment();
     repo.admit(&node, operator()).await.unwrap();
@@ -166,7 +188,8 @@ async fn raft_expiry_removes_both_keys_after_inventory_republish() {
         .watch(b"nodes/", inventory.mod_revision + 1)
         .await
         .unwrap();
-    let expiry = timeout(Duration::from_secs(20), watch.next())
+    time_ms.store(u64::from(LEASE_TTL_S) * 1_000, Ordering::SeqCst);
+    let expiry = timeout(Duration::from_secs(30), watch.next())
         .await
         .unwrap()
         .unwrap()
@@ -195,25 +218,24 @@ async fn raft_expiry_removes_both_keys_after_inventory_republish() {
 #[tokio::test]
 async fn raft_takeover_at_expiry_has_consistent_liveness() {
     let root = tempfile::tempdir().unwrap();
-    let store = start(config(root.path())).await;
+    let (store, time_ms) = start(config(root.path())).await;
     let repo = RegistryRepo::new(store.clone(), REGION)
         .unwrap()
-        .with_lease_ttl(3)
+        .with_lease_ttl(LEASE_TTL_S)
         .unwrap();
     let node = assignment();
     repo.admit(&node, operator()).await.unwrap();
-    let started = Instant::now();
     assert_eq!(repo.register(&node, &request(0, 1)).await.unwrap(), 1);
     let old = store.get(ALIVE_KEY).await.unwrap().unwrap();
     let mut watch = store.watch(b"nodes/", old.mod_revision + 1).await.unwrap();
 
-    sleep_until(started + Duration::from_secs(3)).await;
+    time_ms.store(u64::from(LEASE_TTL_S) * 1_000, Ordering::SeqCst);
     assert_eq!(repo.register(&node, &request(1, 2)).await.unwrap(), 2);
     let alive = store.get(ALIVE_KEY).await.unwrap().unwrap();
     let inventory = store.get(INVENTORY_KEY).await.unwrap().unwrap();
     assert_eq!(alive.lease, inventory.lease);
     assert_ne!(alive.lease, old.lease);
-    let first = timeout(Duration::from_secs(10), watch.next())
+    let first = timeout(Duration::from_secs(30), watch.next())
         .await
         .unwrap()
         .unwrap()
@@ -248,7 +270,7 @@ async fn raft_registration_uses_the_configured_command_budget() {
     let mut config = config(root.path());
     let limit = MAX_INVENTORY_BYTES + 4096 + 64;
     config.max_command_bytes = limit;
-    let store = start(config).await;
+    let (store, _) = start(config).await;
     let repo = RegistryRepo::new(store.clone(), REGION).unwrap();
     let node = assignment();
     let mut fields = operator();

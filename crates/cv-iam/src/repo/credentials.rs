@@ -34,10 +34,31 @@ const DUMMY_RECORD: &[u8] = concat!(
 )
 .as_bytes();
 
-static HASH_ADMISSION: LazyLock<HashAdmission> = LazyLock::new(|| {
+static HASH_ADMISSION: LazyLock<Arc<HashAdmission>> = LazyLock::new(|| {
     let max_concurrent_hashes = available_parallelism().map_or(2, |cpus| cpus.get().clamp(2, 8));
-    HashAdmission::new(max_concurrent_hashes, MAX_QUEUED_HASHES)
+    Arc::new(HashAdmission::new(max_concurrent_hashes, MAX_QUEUED_HASHES))
 });
+
+#[cfg(feature = "test-support")]
+tokio::task_local! {
+    static TEST_HASH_ADMISSION: Arc<HashAdmission>;
+}
+
+/// Give in-process requests their own bounded hash queue while exercising real Argon2.
+#[cfg(feature = "test-support")]
+pub async fn with_test_hash_admission<F: std::future::Future>(future: F) -> F::Output {
+    TEST_HASH_ADMISSION
+        .scope(Arc::new(HashAdmission::new(2, MAX_QUEUED_HASHES)), future)
+        .await
+}
+
+fn hash_admission() -> Arc<HashAdmission> {
+    #[cfg(feature = "test-support")]
+    if let Ok(admission) = TEST_HASH_ADMISSION.try_with(Arc::clone) {
+        return admission;
+    }
+    Arc::clone(&HASH_ADMISSION)
+}
 
 struct HashAdmission {
     active: Arc<Semaphore>,
@@ -320,7 +341,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
     /// Creation and verification share a process-wide limit of 2–8 hashing jobs based
     /// on available parallelism. Up to 64 additional jobs can wait for a slot.
     pub async fn verify_access_key(&self, key_id: &str, secret: &str) -> Result<Principal> {
-        let permit = HASH_ADMISSION.acquire().await?;
+        let permit = hash_admission().acquire().await?;
         let valid_id = valid_key_id(key_id);
         let lookup = if valid_id {
             key_id
@@ -687,7 +708,7 @@ fn random_bytes<const N: usize>() -> Result<[u8; N]> {
 }
 
 async fn hash_secret(secret: String, salt: SaltString) -> Result<String> {
-    HASH_ADMISSION
+    hash_admission()
         .run(move || {
             Argon2::default()
                 .hash_password(secret.as_bytes(), &salt)

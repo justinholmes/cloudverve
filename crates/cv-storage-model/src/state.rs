@@ -87,21 +87,85 @@ pub(crate) struct State {
     path: PathBuf,
     pub subsystems: BTreeMap<String, SubsystemRecord>,
     lock: Arc<File>,
-    deadline: Option<Instant>,
+    deadline: Option<Deadline>,
+}
+
+#[derive(Clone)]
+struct Deadline {
+    at: Instant,
+    #[cfg(test)]
+    clock: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
+    #[cfg(test)]
+    before_sync_wait: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FIXED_DEADLINE_TIME: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn deadline_now() -> Instant {
+    FIXED_DEADLINE_TIME.get().unwrap_or_else(Instant::now)
+}
+
+#[cfg(test)]
+pub(crate) fn with_fixed_deadline_time<T>(now: Instant, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Instant>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FIXED_DEADLINE_TIME.set(self.0);
+        }
+    }
+
+    let _restore = Restore(FIXED_DEADLINE_TIME.replace(Some(now)));
+    run()
+}
+
+impl Deadline {
+    fn new(at: Instant) -> Self {
+        Self {
+            at,
+            #[cfg(test)]
+            clock: FIXED_DEADLINE_TIME
+                .get()
+                .map(|now| Arc::new(move || now) as Arc<dyn Fn() -> Instant + Send + Sync>),
+            #[cfg(test)]
+            before_sync_wait: None,
+        }
+    }
+
+    fn remaining(&self) -> io::Result<Duration> {
+        #[cfg(not(test))]
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = self
+            .clock
+            .as_ref()
+            .map_or_else(Instant::now, |clock| clock());
+        self.at
+            .checked_duration_since(now)
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| io::ErrorKind::TimedOut.into())
+    }
 }
 
 impl State {
     pub fn open(dir: &Path, deadline: Option<Instant>) -> Result<Self, StorageError> {
+        let deadline = deadline.map(Deadline::new);
         let state_error = |source| state_error(dir, source);
         let open_lock = || {
-            check_deadline(deadline)?;
-            create_dir_durable(dir, &mut |path| sync_directory_until(path, deadline, None))?;
+            check_deadline(deadline.as_ref())?;
+            create_dir_durable(dir, &mut |path| {
+                sync_directory_until(path, deadline.as_ref(), None)
+            })?;
             if fs::symlink_metadata(dir)?.mode() & 0o022 != 0 {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             let lock_path = dir.join(".lock");
             check_state_file(&lock_path)?;
-            check_deadline(deadline)?;
+            check_deadline(deadline.as_ref())?;
             OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -120,9 +184,9 @@ impl State {
             // Sync visible entries left by interrupted mkdir or rename, up
             // through the root of the configured state's absolute path.
             sync_directory_chain(&dir.canonicalize()?, &mut |path| {
-                sync_directory_until(path, deadline, Some(&lock))
+                sync_directory_until(path, deadline.as_ref(), Some(&lock))
             })?;
-            check_deadline(deadline)?;
+            check_deadline(deadline.as_ref())?;
             let path = dir.join("nvmet-state");
             check_state_file(&path)?;
             let subsystems = match fs::read_to_string(&path) {
@@ -130,7 +194,7 @@ impl State {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
                 Err(err) => return Err(err),
             };
-            check_deadline(deadline)?;
+            check_deadline(deadline.as_ref())?;
             Ok(Self {
                 path,
                 subsystems,
@@ -150,7 +214,8 @@ impl State {
         &self,
         sync: impl FnOnce(&File) -> io::Result<()> + Send + 'static,
     ) -> io::Result<()> {
-        check_deadline(self.deadline)?;
+        let deadline = self.deadline.as_ref();
+        check_deadline(deadline)?;
         #[cfg(test)]
         crate::apply::failpoints::check("persist", &self.path)?;
         let temp = self.path.with_extension("tmp");
@@ -160,7 +225,7 @@ impl State {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
-        check_deadline(self.deadline)?;
+        check_deadline(deadline)?;
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -213,57 +278,63 @@ impl State {
                     .map_or_else(|| "-".into(), |generation| generation.to_string())
             )?;
         }
-        check_deadline(self.deadline)?;
+        check_deadline(deadline)?;
         file.flush()?;
-        sync_before_deadline(self.deadline, Some(&self.lock), move || {
-            sync(file.get_ref())
-        })?;
+        sync_before_deadline(deadline, Some(&self.lock), move || sync(file.get_ref()))?;
         let parent = parent_dir(&self.path);
-        sync_directory_until(parent, self.deadline, Some(&self.lock))?;
-        check_deadline(self.deadline)?;
+        sync_directory_until(parent, deadline, Some(&self.lock))?;
+        check_deadline(deadline)?;
         fs::rename(&temp, &self.path)?;
-        sync_directory_until(parent, self.deadline, Some(&self.lock))
+        sync_directory_until(parent, deadline, Some(&self.lock))
     }
 }
 
-fn check_deadline(deadline: Option<Instant>) -> io::Result<()> {
-    deadline.map_or(Ok(()), |deadline| remaining(deadline).map(|_| ()))
-}
-
-fn remaining(deadline: Instant) -> io::Result<Duration> {
-    deadline
-        .checked_duration_since(Instant::now())
-        .filter(|remaining| !remaining.is_zero())
-        .ok_or_else(|| io::ErrorKind::TimedOut.into())
+fn check_deadline(deadline: Option<&Deadline>) -> io::Result<()> {
+    deadline.map_or(Ok(()), |deadline| deadline.remaining().map(|_| ()))
 }
 
 fn sync_before_deadline(
-    deadline: Option<Instant>,
+    deadline: Option<&Deadline>,
     lock: Option<&Arc<File>>,
     sync: impl FnOnce() -> io::Result<()> + Send + 'static,
 ) -> io::Result<()> {
     let Some(deadline) = deadline else {
         return sync();
     };
-    remaining(deadline)?;
+    deadline.remaining()?;
     let lock = lock.cloned();
+    let worker_deadline = deadline.clone();
     let (send, receive) = mpsc::sync_channel(1);
     thread::Builder::new()
         .name("nvmet-state-sync".into())
         .spawn(move || {
             // If the sync outlives the caller, keep ownership until it settles.
             // The worker can sync the staged file but cannot publish it.
-            let result = remaining(deadline).and_then(|_| sync());
+            let result = worker_deadline.remaining().and_then(|_| sync());
             drop(lock);
             let _ = send.send(result);
         })?;
-    let result = receive
-        .recv_timeout(remaining(deadline)?)
-        .map_err(|error| match error {
-            mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut.into(),
-            mpsc::RecvTimeoutError::Disconnected => io::Error::other("state sync worker stopped"),
-        })?;
-    remaining(deadline)?;
+    #[cfg(test)]
+    if let Some(before_sync_wait) = &deadline.before_sync_wait {
+        before_sync_wait();
+    }
+    let remaining = deadline.remaining()?;
+    #[cfg(not(test))]
+    let result = receive.recv_timeout(remaining);
+    #[cfg(test)]
+    let result = if FIXED_DEADLINE_TIME.get().is_some() {
+        // A fixture with a stopped clock waits for the real sync to finish.
+        receive
+            .recv()
+            .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+    } else {
+        receive.recv_timeout(remaining)
+    };
+    let result = result.map_err(|error| match error {
+        mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut.into(),
+        mpsc::RecvTimeoutError::Disconnected => io::Error::other("state sync worker stopped"),
+    })?;
+    deadline.remaining()?;
     result
 }
 
@@ -451,7 +522,7 @@ fn sync_directory(path: &Path) -> io::Result<()> {
 
 fn sync_directory_until(
     path: &Path,
-    deadline: Option<Instant>,
+    deadline: Option<&Deadline>,
     lock: Option<&Arc<File>>,
 ) -> io::Result<()> {
     let path = path.to_owned();
@@ -460,31 +531,47 @@ fn sync_directory_until(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, OnceLock,
+    };
+
     use super::*;
 
     #[test]
     fn state_sync_that_expires_the_deadline_cannot_publish_the_staged_record() {
         let dir = tempfile::tempdir().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let mut state = State::open(dir.path(), Some(deadline)).unwrap();
+        let mut state = State::open(dir.path(), None).unwrap();
         state.save().unwrap();
         let saved = fs::read(&state.path).unwrap();
         state.subsystems.insert(
             "nqn.2026-01.internal.example:disk-a".into(),
             SubsystemRecord::creating(5, [0; 32]),
         );
-        let (mark_synced, synced) = mpsc::channel();
+        let started = Instant::now();
+        let at = started + Duration::from_secs(120);
+        let synced = Arc::new(AtomicBool::new(false));
+        let completed = synced.clone();
+        state.deadline = Some(Deadline {
+            at,
+            clock: Some(Arc::new(move || {
+                if completed.load(Ordering::Acquire) {
+                    at
+                } else {
+                    started
+                }
+            })),
+            before_sync_wait: None,
+        });
+        let mark_synced = synced.clone();
         let error = state
             .write_atomic(move |file| {
                 file.sync_all()?;
-                mark_synced.send(()).unwrap();
-                thread::sleep(
-                    deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(5),
-                );
+                mark_synced.store(true, Ordering::Release);
                 Ok(())
             })
             .unwrap_err();
-        assert!(synced.try_recv().is_ok());
+        assert!(synced.load(Ordering::Acquire));
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert_eq!(fs::read(&state.path).unwrap(), saved);
         assert!(state
@@ -505,11 +592,25 @@ mod tests {
             SubsystemRecord::creating(5, [0; 32]),
         );
 
+        let wait = Duration::from_secs(60);
         let (sync_started, started) = mpsc::channel();
         let (release_sync, release) = mpsc::channel();
         let (caller_returned, returned) = mpsc::channel();
+        let epoch = Instant::now();
+        let armed_at = Arc::new(OnceLock::<Instant>::new());
+        let arm = armed_at.clone();
+        let started = Mutex::new(started);
+        state.deadline = Some(Deadline {
+            at: epoch + Duration::from_millis(500),
+            clock: Some(Arc::new(move || {
+                epoch + armed_at.get().map_or(Duration::ZERO, Instant::elapsed)
+            })),
+            before_sync_wait: Some(Arc::new(move || {
+                started.lock().unwrap().recv_timeout(wait).unwrap();
+                arm.set(Instant::now()).unwrap();
+            })),
+        });
         let caller = thread::spawn(move || {
-            state.deadline = Some(Instant::now() + Duration::from_millis(500));
             let result = state
                 .write_atomic(move |file| {
                     sync_started.send(()).unwrap();
@@ -521,8 +622,6 @@ mod tests {
             caller_returned.send(result).unwrap();
         });
 
-        let wait = Duration::from_secs(5);
-        started.recv_timeout(wait).unwrap();
         assert!(matches!(
             returned.recv_timeout(wait).unwrap(),
             Err(StorageError::Deadline)
@@ -538,8 +637,10 @@ mod tests {
         release_sync.send(()).unwrap();
         let deadline = Instant::now() + wait;
         let _reopened = loop {
-            match State::open(dir.path(), Some(deadline)) {
-                Err(StorageError::Busy) => thread::sleep(Duration::from_millis(5)),
+            match State::open(dir.path(), None) {
+                Err(StorageError::Busy) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
                 result => break result.unwrap(),
             }
         };
