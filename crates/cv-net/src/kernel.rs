@@ -55,4 +55,11 @@ pub trait ProjectKernel {
             "Verified firewall port bindings are unavailable".into(),
         ))
     }
+
+    /// The gateway writer uses the same project scope and single-writer ownership.
+    fn gateway(&mut self) -> Result<&mut dyn crate::gateway::GatewayKernel, NetError> {
+        Err(NetError::Kernel(
+            "project gateway writer is unavailable".into(),
+        ))
+    }
 }

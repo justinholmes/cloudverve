@@ -5,6 +5,7 @@ pub mod convergence;
 pub mod firewall_routes;
 pub mod ipam;
 pub mod mint;
+pub mod nat;
 pub mod network_routes;
 pub mod recovery;
 mod topology;
