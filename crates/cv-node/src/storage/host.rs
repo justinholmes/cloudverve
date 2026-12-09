@@ -532,6 +532,7 @@ impl LinuxHost {
             | SealCopy { .. }
             | CloseCopySource(_)
             | CloseClone { .. } => None,
+            ObserveOnline(_) => return Err(uncertain()),
             Retire => {
                 self.target.verify_inaccessible(uid)?;
                 Some(O::Retired)
@@ -744,7 +745,8 @@ impl LinuxHost {
             | WriteCopy(_)
             | SealCopy { .. }
             | CloseCopySource(_)
-            | CloseClone { .. } => return Err(uncertain()),
+            | CloseClone { .. }
+            | ObserveOnline(_) => return Err(uncertain()),
             Retire => self.target.verify_inaccessible(uid)?,
             Exclude { .. } | WithdrawVm { .. } => return Ok(Convergence::Workload(None)),
         }

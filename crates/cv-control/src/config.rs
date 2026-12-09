@@ -16,6 +16,7 @@ use cv_control::{
     listener::{Listen, TlsFiles},
     network::NetworkSettings,
     service_tokens::ServiceIdentitySettings,
+    storage::StorageSettings,
 };
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -110,6 +111,7 @@ pub struct Settings {
     service_identity: Option<ServiceIdentitySettings>,
     bootstrap: Option<crate::bootstrap::Settings>,
     network: Option<NetworkSettings>,
+    storage: Option<StorageSettings>,
 }
 
 impl Default for Settings {
@@ -129,6 +131,7 @@ impl Default for Settings {
             service_identity: None,
             bootstrap: None,
             network: None,
+            storage: None,
         }
     }
 }
@@ -147,6 +150,8 @@ pub struct Config {
     pub service_identity: Option<ServiceIdentitySettings>,
     pub bootstrap: Option<crate::bootstrap::Settings>,
     pub network: Option<NetworkSettings>,
+    pub storage: Option<StorageSettings>,
+    pub profile: Profile,
 }
 
 #[derive(Debug, Error)]
@@ -256,6 +261,8 @@ impl TryFrom<Settings> for Config {
             service_identity: settings.service_identity,
             bootstrap: settings.bootstrap,
             network: settings.network,
+            storage: settings.storage,
+            profile: settings.profile,
         })
     }
 }

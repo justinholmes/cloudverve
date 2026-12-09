@@ -6,6 +6,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ".cloudverve.storage.v1.ExecuteRequest",
             ".cloudverve.storage.v1.ExecuteReply",
             ".cloudverve.storage.v1.ValidateDrbdRequest",
+            ".cloudverve.storage.v1.FenceForRecoveryRequest",
+            ".cloudverve.storage.v1.FenceForRecoveryReply",
         ])
         .compile_protos(&["proto/storage.proto"], &["proto"])?;
     Ok(())

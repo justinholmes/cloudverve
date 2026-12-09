@@ -23,7 +23,7 @@ use crate::{
         PrimaryBootFenceProof, ReceiptOutcome, ReservationDelta, StepAdvance, StepPhase,
         WorkerClaim, ADMITTED_STEP,
     },
-    repo::precondition,
+    repo::{precondition, Draft},
     StorageRepo,
 };
 
@@ -187,6 +187,19 @@ impl OnlineWorker {
                         .phase
                 }
                 Verify => {
+                    if let Err(error) = self
+                        .repo
+                        .verify_online_change(claim, &step, self.transport.as_ref())
+                        .await
+                    {
+                        if self.repo.current_step(claim.operation_id()).await?.step_id
+                            != step.step_id
+                            || self.reissue_after_commit(claim, &step, intent).await
+                        {
+                            continue;
+                        }
+                        return Err(error);
+                    }
                     let mut disk = disk.clone();
                     disk.applied = Some(disk.desired);
                     disk.attachment.clone_from(&intent.intended.attachment);
@@ -244,8 +257,14 @@ impl OnlineWorker {
         step: &CommittedStep,
         intent: &DiskIntent,
     ) -> bool {
+        let mut draft = Draft::new(&*self.repo.store);
+        let verify_effect = effects::verify_effect_step(&mut draft, step)
+            .await
+            .ok()
+            .flatten();
+        let effect = verify_effect.as_ref().unwrap_or(step);
         let primary = intent.intended.primary.iter().map(|p| &p.node);
-        for node in primary.chain(step.transition.required_evidence.iter().map(|e| &e.node)) {
+        for node in primary.chain(effect.transition.required_evidence.iter().map(|e| &e.node)) {
             if self
                 .repo
                 .reissue_step(claim, &step.step_id, &node.node_id)

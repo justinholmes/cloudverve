@@ -10,9 +10,9 @@ use cv_storage::{
         AttachmentPath, BackingGrow, BackingVolume, MapRequest, MappedDisk, NvmePaths,
         StorageAction, StorageCommand, StorageObservation, StorageReceipt, TargetChange,
     },
-    model::{DiskRecord, IoLimits, RequestedLimits},
+    model::{DiskRecord, IoLimits, NodeBoot, RequestedLimits},
     online::{GrowPlan, GrowReplica, OnlineHost, OnlineTransport, OnlineWorker},
-    operation::{CommittedStep, DiskIntent, EvidenceRequirement, StepPhase},
+    operation::{CommittedStep, DiskIntent, EvidenceRequirement, StepPhase, WorkerClaim},
     StorageMutation, StorageRepo,
 };
 use cv_storage_model::{
@@ -153,10 +153,10 @@ impl OnlineHost for Host {
 
     async fn restored_mapping(
         &self,
-        _: &DiskIntent,
-        _: &DiskRecord,
+        intent: &DiskIntent,
+        disk: &DiskRecord,
     ) -> Result<MapRequest, cv_api::ApiError> {
-        panic!("the test does not reboot compute");
+        Ok(self.grow_plan(intent, disk).await?.attachment.unwrap())
     }
 }
 
@@ -195,6 +195,8 @@ struct Simulation {
     fail_action: Option<&'static str>,
     fail_occurrence: usize,
     guest_bytes: u64,
+    limits: Option<IoLimits>,
+    missing_observation: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -214,7 +216,14 @@ impl OnlineTransport for Transport {
                 return Err(tonic::Status::unavailable("injected host failure"));
             }
         }
-        let observation = match &command.action {
+        let (action, checking) = match &command.action {
+            A::ObserveOnline(action) => (action.as_ref(), true),
+            action => (action, false),
+        };
+        if checking && host.missing_observation == Some(action.name()) {
+            return Err(tonic::Status::failed_precondition("host state drifted"));
+        }
+        let observation = match action {
             A::CheckGrow(_) => O::GrowHealthy,
             A::GrowBacking(grow) => O::OwnedBacking(Some(grow.target.size_bytes)),
             A::ResizeDrbd(grow) => O::DrbdGeometry(grow.size_bytes),
@@ -248,22 +257,34 @@ impl OnlineTransport for Transport {
                     }),
                 }
             }
-            A::GrowMapping(grow) | A::ReconnectGrowNvme(grow) => O::Mapped(MappedDisk {
-                device: "/dev/mapper/disk".into(),
-                visible_bytes: grow.mapping.visible_bytes,
-                binding: command.binding.clone(),
-            }),
+            A::Map(mapping)
+            | A::GrowMapping(cv_storage::fabric::GrowMapping { mapping, .. })
+            | A::ReconnectGrowNvme(cv_storage::fabric::GrowMapping { mapping, .. }) => {
+                O::Mapped(MappedDisk {
+                    device: "/dev/mapper/disk".into(),
+                    visible_bytes: mapping.visible_bytes,
+                    binding: command.binding.clone(),
+                })
+            }
+            A::PresentVm { vm_uid, .. } => O::VmDeviceReady { vm_uid: *vm_uid },
             A::NotifyResize {
                 vm_uid,
                 visible_bytes,
             } => {
-                host.guest_bytes = *visible_bytes;
+                if !checking {
+                    host.guest_bytes = *visible_bytes;
+                }
                 O::GuestGeometry {
                     vm_uid: *vm_uid,
-                    visible_bytes: *visible_bytes,
+                    visible_bytes: host.guest_bytes,
                 }
             }
-            A::SetLimits(limits) => O::LimitsApplied(*limits),
+            A::SetLimits(limits) => {
+                if !checking {
+                    host.limits = Some(*limits);
+                }
+                O::LimitsApplied(host.limits.unwrap_or(IoLimits { iops: 0, mbps: 0 }))
+            }
             action => panic!("unexpected action {action:?}"),
         };
         Ok(StorageReceipt {
@@ -272,6 +293,44 @@ impl OnlineTransport for Transport {
             step: command.step,
             observation,
         })
+    }
+}
+
+struct RegisteredTransport {
+    registry: cv_registry::RegistryRepo<cv_meta::MemStore>,
+    host: Transport,
+    stale_probe: Mutex<Option<NodeBoot>>,
+}
+
+#[async_trait::async_trait]
+impl OnlineTransport for RegisteredTransport {
+    async fn execute(&self, command: StorageCommand) -> Result<StorageReceipt, tonic::Status> {
+        let recipient = &command.binding.recipient;
+        let current = self
+            .registry
+            .registered_node(&recipient.node_id)
+            .await
+            .unwrap()
+            .unwrap();
+        if current.status.inventory.unwrap().boot_id != Some(recipient.boot_id) {
+            return Err(tonic::Status::permission_denied(
+                "storage node boot changed",
+            ));
+        }
+        let probe = matches!(command.action, StorageAction::ObserveOnline(_));
+        let mut receipt = self.host.execute(command).await?;
+        if probe {
+            if let Some(stale) = self
+                .stale_probe
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|stale| stale.node_id == receipt.binding.recipient.node_id)
+            {
+                receipt.binding.recipient.clone_from(stale);
+            }
+        }
+        Ok(receipt)
     }
 }
 
@@ -313,6 +372,7 @@ async fn online_changes_hold_reservations_until_observed() {
     let claim = f.repo.claim(&grow.name).await.unwrap();
     let transport = Arc::new(Transport(Mutex::new(Simulation {
         guest_bytes: 10 * GIB,
+        limits: Some(initial.desired.limits),
         fail_action: Some("grow-backing"),
         fail_occurrence: 2,
         ..Simulation::default()
@@ -374,6 +434,7 @@ async fn online_changes_hold_reservations_until_observed() {
         .unwrap()
         .commands
         .iter()
+        .filter(|c| !matches!(c.action, StorageAction::ObserveOnline(_)))
         .all(|c| c.step == step.step_id));
     assert!(matches!(
         f.repo
@@ -415,6 +476,23 @@ async fn online_changes_hold_reservations_until_observed() {
     assert_eq!(f.meta.get(budget).await.unwrap().unwrap().value, charged);
     let view = f.repo.get_disk(&f.owner, DISK).await.unwrap();
     assert_ne!(view.applied.unwrap().limits, view.desired.limits);
+    transport.0.lock().unwrap().missing_observation = Some("set-limits");
+    assert!(worker.reconcile(&claim).await.is_err());
+    assert_eq!(
+        f.repo
+            .current_step(&change.name)
+            .await
+            .unwrap()
+            .transition
+            .phase,
+        StepPhase::Verify
+    );
+    assert_eq!(f.meta.get(budget).await.unwrap().unwrap().value, charged);
+    assert_eq!(
+        f.repo.get_disk(&f.owner, DISK).await.unwrap().applied,
+        view.applied
+    );
+    transport.0.lock().unwrap().missing_observation = None;
     worker.reconcile(&claim).await.unwrap();
     let view = f.repo.get_disk(&f.owner, DISK).await.unwrap();
     assert_eq!(
@@ -428,11 +506,11 @@ async fn online_changes_hold_reservations_until_observed() {
 }
 
 #[tokio::test]
-async fn primary_reboot_at_verify_reissues_and_restores_the_export_before_finalizing_grow() {
+async fn stale_online_receipts_block_resume_and_publication_until_host_converges() {
     let f = Fixture::new().await;
     f.storage_nodes().await;
     ready_vm(&f, VM, f.compute().await).await;
-    create_ready(&f, DISK, 10).await;
+    let initial = create_ready(&f, DISK, 10).await;
     attach_disk(&f, DISK, VM).await;
     let grow = f
         .repo
@@ -443,48 +521,134 @@ async fn primary_reboot_at_verify_reissues_and_restores_the_export_before_finali
         )
         .await
         .unwrap();
-    let claim = f.repo.claim(&grow.name).await.unwrap();
-    commit_phase(&f.repo, &claim, "prepare", StepPhase::Prepare).await;
-    commit_phase(&f.repo, &claim, "grow", StepPhase::Grow).await;
-    commit_phase(&f.repo, &claim, "verify", StepPhase::Verify).await;
-    let prior = f.repo.current_step(&grow.name).await.unwrap();
-    let primary = prior.observed_disks[0].primary.as_ref().unwrap();
-    let registered = f
-        .registry
-        .get(&primary.node.node_id)
-        .await
-        .unwrap()
-        .unwrap();
-    let agent = registered.record.agent.unwrap();
-    let mut inventory = registered.inventory.unwrap();
-    let boot = uuid::Uuid::new_v4();
-    inventory.boot_id = Some(boot);
-    f.registry
-        .register(
-            &registered.record.assignment,
-            &cv_registry::RegistrationRequest {
-                expected_generation: agent.generation,
-                request_id: uuid::Uuid::new_v4(),
-                agent: agent.fields,
-                inventory,
-            },
-        )
-        .await
-        .unwrap();
-
-    let transport = Arc::new(Transport::default());
+    let transport = Arc::new(Transport(Mutex::new(Simulation {
+        guest_bytes: 10 * GIB,
+        limits: Some(initial.desired.limits),
+        fail_action: Some("grow-backing"),
+        fail_occurrence: 2,
+        ..Simulation::default()
+    })));
     let worker = OnlineWorker::new(
         Arc::new(StorageRepo::new(f.meta.clone())),
         Arc::new(Host),
         transport.clone(),
     );
+    let claim = f.repo.claim(&grow.name).await.unwrap();
+    assert!(worker.reconcile(&claim).await.is_err());
+    f.repo.release_claim(claim).await.unwrap();
+
+    let claim = f.repo.claim(&grow.name).await.unwrap();
+    transport.0.lock().unwrap().missing_observation = Some("grow-backing");
+    assert!(worker.reconcile(&claim).await.is_err());
+    assert_eq!(
+        f.repo
+            .current_step(&grow.name)
+            .await
+            .unwrap()
+            .transition
+            .phase,
+        StepPhase::Grow
+    );
+    assert_eq!(transport.0.lock().unwrap().guest_bytes, 10 * GIB);
+
+    // Let the grow effects finish, then lose a postcondition before publication.
+    transport.0.lock().unwrap().missing_observation = Some("resize-export");
+    assert!(worker.reconcile(&claim).await.is_err());
+    assert_eq!(
+        f.repo
+            .current_step(&grow.name)
+            .await
+            .unwrap()
+            .transition
+            .phase,
+        StepPhase::Verify
+    );
+    f.repo.release_claim(claim).await.unwrap();
+    let claim = f.repo.claim(&grow.name).await.unwrap();
+    assert!(worker.reconcile(&claim).await.is_err());
+    assert_eq!(
+        f.repo.get_disk(&f.owner, DISK).await.unwrap().applied,
+        initial.applied
+    );
+
+    {
+        let mut host = transport.0.lock().unwrap();
+        host.missing_observation = None;
+        host.limits = Some(IoLimits { iops: 1, mbps: 1 });
+    }
+    assert!(worker.reconcile(&claim).await.is_err());
+    assert_eq!(
+        f.repo.get_disk(&f.owner, DISK).await.unwrap().applied,
+        initial.applied
+    );
+    transport.0.lock().unwrap().limits = Some(initial.desired.limits);
     worker.reconcile(&claim).await.unwrap();
-    let finished = f.repo.current_step(&grow.name).await.unwrap();
+    let view = f.repo.get_disk(&f.owner, DISK).await.unwrap();
+    assert_eq!(view.applied, Some(view.desired));
+}
+
+async fn interrupted_online_change_at_verify(
+    mutation: StorageMutation,
+    blocked_probe: &'static str,
+) -> (Fixture, WorkerClaim, OnlineWorker, Arc<RegisteredTransport>) {
+    let f = Fixture::new().await;
+    f.storage_nodes().await;
+    ready_vm(&f, VM, f.compute().await).await;
+    let initial = create_ready(&f, DISK, 10).await;
+    attach_disk(&f, DISK, VM).await;
+    let operation = f
+        .repo
+        .admit(&f.owner, &request(DISK, mutation), &Checks)
+        .await
+        .unwrap();
+    let claim = f.repo.claim(&operation.name).await.unwrap();
+    let transport = Arc::new(RegisteredTransport {
+        registry: cv_registry::RegistryRepo::new(f.meta.clone(), REGION).unwrap(),
+        host: Transport(Mutex::new(Simulation {
+            guest_bytes: initial.desired.size_gib * GIB,
+            limits: Some(initial.desired.limits),
+            missing_observation: Some(blocked_probe),
+            ..Simulation::default()
+        })),
+        stale_probe: Mutex::new(None),
+    });
+    let worker = OnlineWorker::new(
+        Arc::new(StorageRepo::new(f.meta.clone())),
+        Arc::new(Host),
+        transport.clone(),
+    );
+    assert!(worker.reconcile(&claim).await.is_err());
+    let verify = f.repo.current_step(&operation.name).await.unwrap();
+    assert_eq!(verify.transition.phase, StepPhase::Verify);
+    assert_eq!(verify.observed_disks[0].applied, initial.applied);
+    {
+        let mut host = transport.host.0.lock().unwrap();
+        host.missing_observation = None;
+        host.commands.clear();
+    }
+    (f, claim, worker, transport)
+}
+
+async fn interrupted_grow_at_verify(
+) -> (Fixture, WorkerClaim, OnlineWorker, Arc<RegisteredTransport>) {
+    interrupted_online_change_at_verify(StorageMutation::Grow { size_gib: 20 }, "resize-export")
+        .await
+}
+
+#[tokio::test]
+async fn primary_reboot_at_verify_reissues_and_restores_the_export_before_finalizing_grow() {
+    let (f, claim, worker, transport) = interrupted_grow_at_verify().await;
+    let prior = f.repo.current_step(claim.operation_id()).await.unwrap();
+    let primary = prior.observed_disks[0].primary.as_ref().unwrap();
+    let boot = reboot_node(&f, &primary.node.node_id).await.boot_id;
+
+    worker.reconcile(&claim).await.unwrap();
+    let finished = f.repo.current_step(claim.operation_id()).await.unwrap();
     let accepted = finished.observed_disks[0].primary.as_ref().unwrap();
     assert_eq!(accepted.node.boot_id, boot);
     assert_eq!(accepted.epoch, primary.epoch + 1);
     assert_eq!(finished.observed_disks[0].applied.unwrap().size_gib, 20);
-    let simulated = transport.0.lock().unwrap();
+    let simulated = transport.host.0.lock().unwrap();
     let (promote, export) = simulated
         .commands
         .iter()
@@ -520,6 +684,145 @@ async fn primary_reboot_at_verify_reissues_and_restores_the_export_before_finali
         accepted.epoch
     );
     assert_eq!(simulated.commands[export].binding.recipient.boot_id, boot);
+    assert!(simulated.commands.iter().any(|c| {
+        c.binding.recipient == accepted.node && matches!(c.action, StorageAction::ObserveOnline(_))
+    }));
+}
+
+#[tokio::test]
+async fn secondary_reboot_at_verify_replays_grow_and_probes_the_new_boot() {
+    let (f, claim, worker, transport) = interrupted_grow_at_verify().await;
+    let prior = f.repo.current_step(claim.operation_id()).await.unwrap();
+    let intent = &prior.transition.disks[0];
+    let primary = intent.intended.primary.as_ref().unwrap();
+    let secondary = intent
+        .placement
+        .members
+        .iter()
+        .find(|member| member.record.backing.is_some() && member.boot != primary.node)
+        .unwrap();
+    let boot = reboot_node(&f, &secondary.boot.node_id).await;
+    // A reboot after probing this replica must also block publication.
+    let mut finish = advance(
+        &f.repo,
+        claim.operation_id(),
+        "stale-boot",
+        StepPhase::Finalize,
+    )
+    .await;
+    let mut disk = prior.observed_disks[0].clone();
+    disk.applied = Some(disk.desired);
+    finish.disks.push(disk);
+    finish.operation = cv_api::OperationUpdate::Succeeded(serde_json::Value::Null);
+    assert!(matches!(
+        f.repo.commit_step(&claim, finish).await,
+        Err(cv_api::ApiError::FailedPrecondition(_))
+    ));
+
+    worker.reconcile(&claim).await.unwrap();
+    let finished = f.repo.current_step(claim.operation_id()).await.unwrap();
+    assert_eq!(finished.transition.phase, StepPhase::Finalize);
+    assert_eq!(finished.observed_disks[0].applied.unwrap().size_gib, 20);
+    assert_eq!(finished.observed_disks[0].primary.as_ref(), Some(primary));
+    let host = transport.host.0.lock().unwrap();
+    let replay = host
+        .commands
+        .iter()
+        .find(|c| c.binding.recipient == boot && matches!(c.action, StorageAction::GrowBacking(_)))
+        .unwrap();
+    assert_eq!(replay.effect_step_id(), prior.receipts[0].step_id);
+    assert!(host.commands.iter().any(|c| {
+        c.binding.recipient == boot && matches!(&c.action, StorageAction::ObserveOnline(action) if matches!(**action, StorageAction::GrowBacking(_)))
+    }));
+}
+
+#[tokio::test]
+async fn compute_reboot_at_verify_replays_performance_limits() {
+    let (f, claim, worker, transport) = interrupted_online_change_at_verify(
+        StorageMutation::Performance {
+            class: PerformanceClass::Standard,
+            limits: RequestedLimits {
+                iops: Some(1000),
+                mbps: Some(99),
+            },
+        },
+        "set-limits",
+    )
+    .await;
+    let prior = f.repo.current_step(claim.operation_id()).await.unwrap();
+    let attachment = prior.observed_disks[0].attachment.as_ref().unwrap();
+    let boot = reboot_node(&f, &attachment.compute.node_id).await;
+
+    worker.reconcile(&claim).await.unwrap();
+    let finished = f.repo.current_step(claim.operation_id()).await.unwrap();
+    let disk = &finished.observed_disks[0];
+    assert_eq!(finished.transition.phase, StepPhase::Finalize);
+    assert_eq!(disk.applied, Some(disk.desired));
+    assert_eq!(disk.attachment.as_ref().unwrap().compute, boot);
+    let host = transport.host.0.lock().unwrap();
+    let replay = host
+        .commands
+        .iter()
+        .find(|c| c.binding.recipient == boot && matches!(c.action, StorageAction::SetLimits(_)))
+        .unwrap();
+    assert_eq!(replay.effect_step_id(), prior.receipts[0].step_id);
+}
+
+#[tokio::test]
+async fn compute_reboot_at_verify_replays_grow_and_rejects_a_stale_probe_receipt() {
+    let (f, claim, worker, transport) = interrupted_grow_at_verify().await;
+    let prior = f.repo.current_step(claim.operation_id()).await.unwrap();
+    let attachment = prior.observed_disks[0].attachment.as_ref().unwrap();
+    let boot = reboot_node(&f, &attachment.compute.node_id).await;
+    *transport.stale_probe.lock().unwrap() = Some(attachment.compute.clone());
+
+    assert!(worker.reconcile(&claim).await.is_err());
+    let pending = f.repo.current_step(claim.operation_id()).await.unwrap();
+    assert_eq!(pending.transition.phase, StepPhase::Verify);
+    assert_ne!(pending.step_id, prior.step_id);
+    assert_eq!(
+        pending.observed_disks[0].applied,
+        prior.observed_disks[0].applied
+    );
+    let replay = f
+        .repo
+        .read_intent(claim.operation_id(), &pending.receipts[0].step_id)
+        .await
+        .unwrap();
+    assert_eq!(replay.effect_step_id(), prior.receipts[0].step_id);
+    assert_eq!(
+        replay.transition.disks[0]
+            .intended
+            .attachment
+            .as_ref()
+            .unwrap()
+            .compute,
+        boot
+    );
+
+    *transport.stale_probe.lock().unwrap() = None;
+    worker.reconcile(&claim).await.unwrap();
+    let finished = f.repo.current_step(claim.operation_id()).await.unwrap();
+    assert_eq!(finished.transition.phase, StepPhase::Finalize);
+    assert_eq!(finished.observed_disks[0].applied.unwrap().size_gib, 20);
+    assert_eq!(
+        finished.observed_disks[0]
+            .attachment
+            .as_ref()
+            .unwrap()
+            .compute,
+        boot
+    );
+    let host = transport.host.0.lock().unwrap();
+    let map = host
+        .commands
+        .iter()
+        .position(|c| c.binding.recipient == boot && matches!(c.action, StorageAction::Map(_)))
+        .unwrap();
+    let probe = host.commands.iter().position(|c| {
+        c.binding.recipient == boot && matches!(&c.action, StorageAction::ObserveOnline(action) if matches!(**action, StorageAction::GrowMapping(_)))
+    }).unwrap();
+    assert!(map < probe);
 }
 
 #[tokio::test]

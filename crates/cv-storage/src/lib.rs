@@ -14,6 +14,7 @@ pub mod placement;
 pub mod qos;
 pub mod repair;
 pub mod repo;
+pub mod routes;
 pub mod snapshot;
 pub mod views;
 

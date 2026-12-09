@@ -44,6 +44,45 @@ pub struct Operation {
 }
 
 impl Operation {
+    /// Publish only fields derived from the canonical, committed storage target.
+    pub fn storage_view(self, target: &str) -> Result<Self, ApiError> {
+        let name = ResourceName::parse(&self.name).map_err(|_| not_found())?;
+        let target_name = ResourceName::parse(target).map_err(|_| not_found())?;
+        if name.kind() != ResourceKind::Operation
+            || name.project() != target_name.project()
+            || !matches!(
+                target_name.kind(),
+                ResourceKind::Disk | ResourceKind::DiskSnapshot | ResourceKind::Vm
+            )
+        {
+            return Err(not_found());
+        }
+        let response = (self.is_done() && self.error.is_none() && self.response.is_some())
+            .then(|| serde_json::json!({"target": target}));
+        let error = self.error.map(|error| {
+            let message = "Storage operation failed".into();
+            match error.status.as_str() {
+                "FAILED_PRECONDITION" => ApiError::FailedPrecondition(message),
+                "PERMISSION_DENIED" => ApiError::PermissionDenied(message),
+                "UNAVAILABLE" => ApiError::Unavailable(message),
+                "RESOURCE_EXHAUSTED"
+                    if error.reason == Some(crate::error::ErrorReason::InsufficientCapacity) =>
+                {
+                    ApiError::InsufficientCapacity(message)
+                }
+                _ => ApiError::Internal(message),
+            }
+            .detail()
+        });
+        Ok(Self {
+            name: self.name,
+            state: self.state,
+            error,
+            response,
+            metadata: Some(serde_json::json!({"target": target})),
+        })
+    }
+
     pub fn is_done(&self) -> bool {
         self.state == OperationState::Done
     }

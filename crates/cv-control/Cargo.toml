@@ -20,6 +20,8 @@ cv-meta = { path = "../cv-meta" }
 cv-net = { path = "../cv-net" }
 cv-registry = { path = "../cv-registry" }
 cv-secrets = { path = "../cv-secrets" }
+cv-storage = { path = "../cv-storage" }
+cv-storage-model = { path = "../cv-storage-model" }
 cv-tls = { path = "../cv-tls" }
 cv-token = { path = "../cv-token" }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
@@ -28,6 +30,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 tonic = "0.14"
 tracing = "0.1"

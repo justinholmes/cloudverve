@@ -26,3 +26,17 @@ message ReleaseReply {
   bytes encapsulated_key = 2;
   bytes ciphertext = 3;
 }
+
+// Internal control-to-control calls used by VM lifecycle and recovery.
+service StorageRecovery {
+  rpc FenceForRecovery (FenceForRecoveryRequest) returns (FenceForRecoveryReply);
+  rpc StopAttachment (StopAttachmentRequest) returns (StopAttachmentReply);
+}
+
+message FenceForRecoveryRequest { bytes request = 1; }
+message FenceForRecoveryReply { bytes proof = 1; }
+message StopAttachmentRequest {
+  string disk_uid = 1;
+  string vm_uid = 2;
+}
+message StopAttachmentReply {}
