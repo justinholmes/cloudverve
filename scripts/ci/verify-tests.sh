@@ -17,20 +17,28 @@ echo "${BAO_SHA256}  $work/$archive" | sha256sum --check --quiet
 tar -xzf "$work/$archive" -C "$work" bao
 bao="$work/bao"
 
-wait_for() { for _ in $(seq 1 60); do curl -sk "$1/v1/sys/health" >/dev/null && return 0; sleep 1; done; echo "OpenBao at $1 did not start" >&2; return 1; }
+# wait_for <addr> <log>: on timeout, print the server log so CI shows why it failed.
+wait_for() {
+  for _ in $(seq 1 60); do curl -sk "$1/v1/sys/health" >/dev/null && return 0; sleep 1; done
+  echo "OpenBao at $1 did not start; server log:" >&2
+  tail -n 40 "$2" >&2 || true
+  return 1
+}
 
+# Dev servers also bind a cluster listener on API port + 1, so the HTTPS server
+# must not sit on 8201.
 "$bao" server -dev -dev-listen-address=127.0.0.1:8200 -dev-root-token-id=$TOKEN >"$work/bao-http.log" 2>&1 &
 mkdir -p "$work/tls"
-"$bao" server -dev -dev-tls -dev-tls-cert-dir="$work/tls" -dev-listen-address=127.0.0.1:8201 \
+"$bao" server -dev -dev-tls -dev-tls-cert-dir="$work/tls" -dev-listen-address=127.0.0.1:8300 \
   -dev-root-token-id=$TOKEN >"$work/bao-https.log" 2>&1 &
-wait_for http://127.0.0.1:8200
-wait_for https://127.0.0.1:8201
+wait_for http://127.0.0.1:8200 "$work/bao-http.log"
+wait_for https://127.0.0.1:8300 "$work/bao-https.log"
 test -s "$work/tls/vault-ca.pem"
 
 status=0
 cargo test --workspace --no-fail-fast || status=1
 BAO_ADDR=http://127.0.0.1:8200 BAO_TOKEN=$TOKEN \
   cargo test --workspace --no-fail-fast -- --ignored --skip linux_ --skip kernel_ --skip lab:: --skip openbao_ || status=1
-BAO_ADDR=https://127.0.0.1:8201 BAO_TOKEN=$TOKEN BAO_CACERT="$work/tls/vault-ca.pem" \
+BAO_ADDR=https://127.0.0.1:8300 BAO_TOKEN=$TOKEN BAO_CACERT="$work/tls/vault-ca.pem" \
   cargo test --workspace --no-fail-fast -- --ignored openbao_ --skip linux_ --skip kernel_ --skip lab:: || status=1
 exit $status
