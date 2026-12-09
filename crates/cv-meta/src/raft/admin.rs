@@ -14,7 +14,7 @@ use openraft::{
     type_config::alias::{CommittedLeaderIdOf, LogIdOf},
     Membership, RaftMetrics,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::{
     sync::{Mutex, RwLock},
     time::{timeout_at, Instant},
@@ -64,13 +64,52 @@ pub(crate) const fn default_promotion_max_lag() -> u64 {
     64
 }
 
+const MAX_METASTORE_VOTERS: usize = 5;
+// Allow the union of two voter sets at spec 0001's largest MetaStore layout.
+const MAX_PROMOTE_MEMBER_IDS: usize = 2 * MAX_METASTORE_VOTERS;
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) enum AdminRequest {
     AddLearner { id: u64, member: MemberNode },
-    Promote(BTreeSet<u64>),
+    Promote(#[serde(deserialize_with = "decode_promote_ids")] BTreeSet<u64>),
     Remove(u64),
     Status,
     UpdateAddress { id: u64, member: MemberNode },
+}
+
+fn decode_promote_ids<'de, D: Deserializer<'de>>(decoder: D) -> Result<BTreeSet<u64>, D::Error> {
+    use serde::de::{Error, SeqAccess, Visitor};
+
+    struct PromoteIds;
+
+    impl<'de> Visitor<'de> for PromoteIds {
+        type Value = BTreeSet<u64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "at most {MAX_PROMOTE_MEMBER_IDS} Raft node IDs")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut input: A) -> Result<Self::Value, A::Error> {
+            // Postcard omits the count if it exceeds the number of remaining bytes.
+            let count = input
+                .size_hint()
+                .ok_or_else(|| A::Error::custom("missing or truncated promotion ID list"))?;
+            if count > MAX_PROMOTE_MEMBER_IDS {
+                return Err(A::Error::custom("too many promotion IDs"));
+            }
+
+            let mut ids = BTreeSet::new();
+            for _ in 0..count {
+                let id = input
+                    .next_element()?
+                    .ok_or_else(|| A::Error::custom("truncated promotion ID list"))?;
+                ids.insert(id);
+            }
+            Ok(ids)
+        }
+    }
+
+    decoder.deserialize_seq(PromoteIds)
 }
 
 impl AdminRequest {
@@ -122,11 +161,20 @@ impl RaftStore {
     }
 
     /// Promotes the given learners while retaining the current voters.
+    /// Accepts up to ten distinct node IDs, ignoring duplicates.
     /// Each learner must have matched a leader log index within `MetaConfig::promotion_max_lag`.
     /// The leader completes any interrupted joint configuration before processing a mutation.
     pub async fn promote(&self, ids: impl IntoIterator<Item = u64>) -> Result<(), MetaError> {
-        self.change(AdminRequest::Promote(ids.into_iter().collect()))
-            .await
+        let mut members = BTreeSet::new();
+        for id in ids {
+            members.insert(id);
+            if members.len() > MAX_PROMOTE_MEMBER_IDS {
+                return Err(MetaError::InvalidArgument(format!(
+                    "promotion accepts at most {MAX_PROMOTE_MEMBER_IDS} distinct node IDs"
+                )));
+            }
+        }
+        self.change(AdminRequest::Promote(members)).await
     }
 
     /// Removes a voter or learner, including its address. At least one voter must remain.
@@ -695,6 +743,16 @@ mod tests {
     use openraft::{type_config::alias::StoredMembershipOf, vote::RaftLeaderId};
 
     use super::*;
+
+    #[test]
+    fn promotion_decodes_at_member_limit() {
+        let ids = (1..=10).collect::<BTreeSet<_>>();
+        let data = postcard::to_stdvec(&AdminRequest::Promote(ids.clone())).unwrap();
+        assert!(matches!(
+            super::super::decode(&data),
+            Ok(AdminRequest::Promote(decoded)) if decoded == ids
+        ));
+    }
 
     #[test]
     fn promotion_checks_lag_and_can_finish_the_committed_joint_config() {

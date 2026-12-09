@@ -69,6 +69,69 @@ async fn rpc_to_wrong_node_id_rejected() {
 }
 
 #[tokio::test]
+async fn promotion_wire_count_is_bounded_and_duplicates_are_collapsed() {
+    use serde::Deserialize;
+
+    let (_root, mut cfg, raft, state, _) = rpc_fixture().await;
+    cfg.admin_identities.insert("node-1".into());
+    bootstrap(&raft, &cfg).await;
+    let (mut client, stop, server) =
+        super::service_identity::serve(&cfg, &raft, &state, 1, "node-1").await;
+    let before = raft.metrics().borrow_watched().clone();
+
+    let promote_payload = |count: usize, body: &[u8]| {
+        let mut payload = encode(&AdminRequest::Promote(BTreeSet::new())).unwrap();
+        assert_eq!(payload.data.pop(), Some(0));
+        payload.data.extend(postcard::to_stdvec(&count).unwrap());
+        payload.data.extend_from_slice(body);
+        payload
+    };
+    let too_many = AdminRequest::Promote((1..=11).collect());
+    let huge = promote_payload(usize::MAX, &[1]);
+    let mut decoder = postcard::Deserializer::from_bytes(&huge.data);
+    assert!(matches!(
+        AdminRequest::deserialize(&mut decoder),
+        Err(postcard::Error::SerdeDeCustom)
+    ));
+    // The first ID stays unread, so the decoder never inserts into the set.
+    assert_eq!(decoder.finalize().unwrap(), &[1]);
+
+    for payload in [
+        encode(&too_many).unwrap(),
+        huge,
+        promote_payload(11, &[1; 11]),
+    ] {
+        let error = client
+            .admin(targeted(payload, cfg.node_id, cfg.node_id))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+
+        let after = raft.metrics().borrow_watched().clone();
+        assert_eq!(after.membership_config, before.membership_config);
+        assert_eq!(
+            after.committed_membership_config,
+            before.committed_membership_config
+        );
+        assert_eq!(after.last_log_index, before.last_log_index);
+        assert_eq!(after.last_applied, before.last_applied);
+    }
+
+    let reply = client
+        .admin(targeted(
+            promote_payload(10, &[1; 10]),
+            cfg.node_id,
+            cfg.node_id,
+        ))
+        .await
+        .unwrap();
+    let result: WriteAttempt<AdminResponse> =
+        crate::raft::decode(&reply.into_inner().data).unwrap();
+    assert!(matches!(result, Ok(Ok(AdminResponse::Changed))));
+    finish_server(stop, server).await;
+}
+
+#[tokio::test]
 async fn duplicate_detected_across_case_and_root_dot() {
     let (_root, mut cfg, raft, state, _) = rpc_fixture().await;
     cfg.admin_identities.insert("node-1".into());
@@ -323,7 +386,7 @@ async fn update_address_requires_identity_match() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn add_learner_catch_up_then_promote_to_voter() {
-    let (root, mut configs, service) = new_nodes(3, 4).await;
+    let (root, mut configs, service) = new_nodes(5, 6).await;
     let learner = configs.pop().unwrap();
     let learner_addr = learner.0.listen.to_string();
     let mut nodes = Vec::new();
@@ -351,35 +414,45 @@ async fn add_learner_catch_up_then_promote_to_voter() {
         .await
         .unwrap();
     follower
-        .add_learner(4, &learner_addr, "node-4")
+        .add_learner(6, &learner_addr, "node-6")
         .await
         .unwrap();
     let added = follower.status().await.unwrap();
     assert_eq!(
-        added.members[&4],
+        added.members[&6],
         ClusterMember {
             addr: learner_addr.clone(),
-            node_id: "node-4".into(),
+            node_id: "node-6".into(),
             voter: false
         }
     );
     assert!(added.applied > before.applied);
-    wait_matched(leader, &[4]).await;
-    follower.promote([4]).await.unwrap();
+    assert!(matches!(
+        follower.promote(1..=11).await,
+        Err(MetaError::InvalidArgument(message)) if message.contains("at most 10 distinct")
+    ));
+    assert_eq!(follower.status().await.unwrap(), added);
+
+    wait_matched(leader, &[6]).await;
+    follower.promote(std::iter::repeat_n(6, 11)).await.unwrap();
     assert_eq!(
         learner.get(b"membership").await.unwrap().unwrap().value,
         b"value"
     );
     let promoted = follower.status().await.unwrap();
     assert_eq!(
-        promoted.members[&4],
+        promoted.members[&6],
         ClusterMember {
             addr: learner_addr,
-            node_id: "node-4".into(),
+            node_id: "node-6".into(),
             voter: true
         }
     );
     assert!(promoted.applied > added.applied);
+
+    // Retrying before the old voter is removed may list all six voters.
+    follower.promote(1..=6).await.unwrap();
+    assert_eq!(follower.status().await.unwrap(), promoted);
 
     leader.node().raft.trigger().snapshot().await.unwrap();
     leader
