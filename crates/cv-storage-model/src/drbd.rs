@@ -81,6 +81,11 @@ pub struct DrbdPeer {
 #[serde(transparent)]
 pub struct DrbdPeerSecret(pub String);
 
+impl DrbdPeerSecret {
+    /// The legacy DRBD ABI reserves one byte of its 64-byte field for NUL.
+    pub const MAX_LEN: usize = 63;
+}
+
 impl Drop for DrbdPeerSecret {
     fn drop(&mut self) {
         self.0.zeroize();
@@ -185,7 +190,10 @@ impl DrbdResource {
                 return Err(StorageError::Invalid("invalid or duplicate DRBD peer pair"));
             }
             let secret = &peer.secret.0;
-            if !valid_name(secret, 64) || !secrets.insert(secret) {
+            if secret.len() > DrbdPeerSecret::MAX_LEN {
+                return Err(StorageError::Invalid("invalid DRBD peer credential length"));
+            }
+            if !valid_name(secret, DrbdPeerSecret::MAX_LEN) || !secrets.insert(secret) {
                 return Err(StorageError::Invalid(
                     "invalid or reused DRBD peer credential",
                 ));
@@ -201,6 +209,16 @@ impl DrbdResource {
     /// Renders a resource file. Invalid input yields an empty string. Use
     /// [Self::validate] when the caller needs the reason validation failed.
     pub fn render(&self) -> String {
+        self.render_config(true)
+    }
+
+    /// Renders the topology and disk settings for tools that do not apply
+    /// connection authentication.
+    pub fn render_without_peer_auth(&self) -> String {
+        self.render_config(false)
+    }
+
+    fn render_config(&self, peer_auth: bool) -> String {
         if self.validate().is_err() {
             return String::new();
         }
@@ -253,6 +271,8 @@ impl DrbdResource {
         }
         let mut peers: Vec<_> = self.peers.iter().collect();
         peers.sort_unstable_by_key(|peer| sorted_pair(peer.node_ids));
+        // Reserve the bounded connection section before writing credentials.
+        output.reserve(peers.len() * 384 + 2);
         for peer in peers {
             let [a, b] = sorted_pair(peer.node_ids);
             output.push_str("    connection {\n");
@@ -265,14 +285,16 @@ impl DrbdResource {
                 )
                 .unwrap();
             }
-            output.push_str("        net {\n            cram-hmac-alg sha256;\n");
-            writeln!(
-                output,
-                "            shared-secret {};",
-                quoted(&peer.secret.0)
-            )
-            .unwrap();
-            output.push_str("        }\n    }\n");
+            if peer_auth {
+                // Validation restricts credentials to unescaped ASCII tokens.
+                writeln!(
+                    output,
+                    "        net {{\n            cram-hmac-alg sha256;\n            shared-secret \"{}\";\n        }}",
+                    peer.secret.0,
+                )
+                .unwrap();
+            }
+            output.push_str("    }\n");
         }
         output.push_str("}\n");
         output

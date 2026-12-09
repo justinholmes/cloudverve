@@ -115,6 +115,19 @@ fn res_render_two_diskful_one_diskless() {
 }
 
 #[test]
+fn res_checks_peer_credential_length() {
+    let mut resource = resource();
+    resource.peers[0].secret.0 = "a".repeat(63);
+    resource.validate().unwrap();
+
+    resource.peers[0].secret.0.push('a');
+    assert!(matches!(
+        resource.validate(),
+        Err(StorageError::Invalid("invalid DRBD peer credential length"))
+    ));
+}
+
+#[test]
 fn res_rejects_injection() {
     for ch in [' ', '{', '}', '"', '\n', '\r', '\t', '#', '\\', '\'', ';'] {
         let mut resource = resource();

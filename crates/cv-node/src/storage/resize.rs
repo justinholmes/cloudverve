@@ -1,7 +1,5 @@
 //! Kernel postconditions for finish-forward online growth.
 
-use std::process::Command;
-
 use cv_storage::{
     fabric::{BackingGrow, DrbdGrow},
     model::DiskUid,
@@ -9,7 +7,11 @@ use cv_storage::{
 use cv_storage_model::{DrbdResource, DrbdRole};
 use tonic::Status;
 
-use super::{crypt::block_bytes, drbd::Drbd, host_command, lvm::ThinVolumes};
+use super::{
+    crypt::block_bytes,
+    drbd::{setup, Drbd},
+    lvm::ThinVolumes,
+};
 
 #[allow(clippy::result_large_err)]
 pub(super) fn healthy_backing(
@@ -71,12 +73,14 @@ pub(super) fn grow_drbd(drbd: &Drbd, grow: &DrbdGrow, uid: DiskUid) -> Result<()
         return Err(Status::failed_precondition("invalid DRBD growth geometry"));
     }
     if grow.initiate && size < grow.size_bytes {
-        host_command(
-            Command::new("drbdsetup")
-                .arg("resize")
-                .arg(grow.resource.volumes[0].minor.to_string())
-                .arg("--size")
-                .arg((grow.size_bytes / 512).to_string()),
+        setup(
+            &grow.resource,
+            &[
+                "resize",
+                &grow.resource.volumes[0].minor.to_string(),
+                "--size",
+                &(grow.size_bytes / 512).to_string(),
+            ],
             "could not grow DRBD volume",
         )?;
     }

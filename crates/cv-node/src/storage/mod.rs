@@ -6,6 +6,7 @@ pub mod commands;
 mod copy;
 pub mod crypt;
 pub mod drbd;
+mod drbd_netlink;
 pub mod host;
 pub mod lvm;
 pub mod metrics;
