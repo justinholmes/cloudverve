@@ -10,6 +10,7 @@ use std::{
 };
 
 use cv_fabric::transport::MAX_MESSAGE_BYTES;
+use cv_iam::{ResourceKind, ResourceName};
 use cv_storage::{
     fabric::{
         decode, encode, remaining, wire, AuthorizedCaller, CommandBinding, IntentAuthority,
@@ -142,7 +143,7 @@ impl DiskGate {
         }
         use StorageAction::*;
         match &command.action {
-            InitializeDrbd(resource) | AdjustDrbd(resource) => {
+            InitializeDrbd(resource) | AdjustDrbd(resource) | RepairDrbd { resource, .. } => {
                 if resource.nodes.iter().any(|node| {
                     self.removed_drbd_endpoints.contains(&node.address)
                         || self
@@ -237,9 +238,14 @@ impl DiskGate {
             command.action,
             Promote(_)
                 | Map(_)
+                | Resize(_)
+                | GrowMapping(_)
+                | ReconnectGrowNvme(_)
+                | NotifyResize { .. }
                 | PresentVm { .. }
                 | Export(_)
                 | ExportPath { .. }
+                | ResizeExport(_)
                 | ConfigureDrbdConsumer { .. }
         ) && self.retired_writers.iter().any(|writer| {
             writer.node.node_id == new.recipient.node_id
@@ -262,6 +268,11 @@ impl DiskGate {
                 StorageAction::Promote(_)
                     | StorageAction::Export(_)
                     | StorageAction::ExportPath { .. }
+                    | StorageAction::ResizeExport(_)
+                    | StorageAction::Resize(_)
+                    | StorageAction::GrowMapping(_)
+                    | StorageAction::ReconnectGrowNvme(_)
+                    | StorageAction::NotifyResize { .. }
                     | StorageAction::Format { .. }
                     | StorageAction::Map(_)
                     | StorageAction::PresentVm { .. }
@@ -275,14 +286,21 @@ impl DiskGate {
         let drbd = match &command.action {
             StorageAction::InitializeDrbd(resource)
             | StorageAction::AdjustDrbd(resource)
+            | StorageAction::RepairDrbd { resource, .. }
             | StorageAction::SeedDrbd(resource)
             | StorageAction::Promote(resource)
             | StorageAction::Demote(resource) => Some(resource),
-            StorageAction::Export(change) | StorageAction::ExportPath { change, .. } => {
-                change.drbd_resource.as_ref()
-            }
+            StorageAction::Export(change)
+            | StorageAction::ExportPath { change, .. }
+            | StorageAction::ResizeExport(change) => change.drbd_resource.as_ref(),
+            StorageAction::CheckGrow(grow) | StorageAction::GrowBacking(grow) => grow.drbd.as_ref(),
+            StorageAction::ResizeDrbd(grow) => Some(&grow.resource),
             StorageAction::Format { drbd_resource, .. } => drbd_resource.as_ref(),
-            StorageAction::Map(request) => match &request.path {
+            StorageAction::GrowMapping(grow) => match &grow.mapping.path {
+                cv_storage::fabric::AttachmentPath::DrbdDiskless(resource) => Some(resource),
+                _ => None,
+            },
+            StorageAction::Map(request) | StorageAction::Resize(request) => match &request.path {
                 cv_storage::fabric::AttachmentPath::DrbdDiskless(resource) => Some(resource),
                 _ => None,
             },
@@ -480,20 +498,33 @@ impl Agent {
     ) -> Result<StorageReceipt, Status> {
         let _access = deadline.run(async { Ok(self.access.lock().await) }).await?;
         let verified = self.authorize(&caller, &command, deadline).await?;
-        if !valid_step_id(&command.operation)
-            && !cv_iam::ResourceName::parse(&command.operation)
-                .is_ok_and(|name| name.kind() == cv_iam::ResourceKind::Operation)
-            || !valid_step_id(&command.step)
+        let named_operation = ResourceName::parse(&command.operation)
+            .is_ok_and(|name| name.kind() == ResourceKind::Operation);
+        if !named_operation
+            && (command.worker_claim_id.is_some() || !valid_step_id(&command.operation))
+        {
+            return Err(Status::invalid_argument("invalid storage operation name"));
+        }
+        if !valid_step_id(&command.step)
             || !valid_step_id(command.effect_step_id())
             || !valid_step_id(command.node_effect_id())
         {
-            return Err(Status::invalid_argument(
-                "invalid storage operation or step ID",
-            ));
+            return Err(Status::invalid_argument("invalid storage step ID"));
         }
         let path = self.gate_path(&command);
         if let Some(gate) = load_json::<DiskGate>(&path)? {
             gate.check(&command)?;
+        }
+
+        // Copy ranges are replayed from committed, verified offsets. Keep
+        // payloads entirely out of the persistent node receipt journal.
+        if matches!(
+            command.action,
+            StorageAction::ReadCopy(_) | StorageAction::WriteCopy(_)
+        ) {
+            let receipt = self.apply(&command, &caller, &verified, deadline).await?;
+            self.recheck(&caller, &command, &verified, deadline).await?;
+            return Ok(receipt);
         }
 
         let scope = Scope {
@@ -566,7 +597,34 @@ impl Agent {
                         let boot_reissue = recorded.binding.recipient.boot_id
                             != pending_command.binding.recipient.boot_id
                             && recorded.step != pending_command.step;
-                        if !boot_reissue && !matches!(pending_command.action, StorageAction::Map(_))
+                        let epoch_reissue = pending_command.effect_step_id.is_some()
+                            && recorded.step != pending_command.step
+                            && recorded.binding.disk_uid == pending_command.binding.disk_uid
+                            && recorded.binding.recipient == pending_command.binding.recipient
+                            && recorded.binding.membership_revision
+                                == pending_command.binding.membership_revision
+                            && recorded.binding.attachment_generation
+                                == pending_command.binding.attachment_generation
+                            && recorded.binding.primary_epoch
+                                < pending_command.binding.primary_epoch
+                            && matches!(pending_command.action, StorageAction::GrowMapping(_));
+                        if !boot_reissue
+                            && !epoch_reissue
+                            && !matches!(
+                                pending_command.action,
+                                StorageAction::Map(_)
+                                    | StorageAction::ReconnectGrowNvme(_)
+                                    | StorageAction::CheckGrow(_)
+                                    | StorageAction::SetLimits(_)
+                                    | StorageAction::HoldBarrier(_)
+                                    | StorageAction::FinishBarrier { .. }
+                                    | StorageAction::AbortBarrier(_)
+                                    | StorageAction::CaptureSnapshot { .. }
+                                    | StorageAction::RemoveSnapshot { .. }
+                                    | StorageAction::SealCopy { .. }
+                                    | StorageAction::CloseCopySource(_)
+                                    | StorageAction::CloseClone { .. }
+                            )
                         {
                             return Err(Status::failed_precondition(
                                 "completed storage postcondition is absent",
@@ -711,6 +769,7 @@ impl Agent {
 fn effect_arguments(action: &StorageAction) -> StorageAction {
     let mut effect = action.clone();
     if let StorageAction::Export(change)
+    | StorageAction::ResizeExport(change)
     | StorageAction::Fence(change)
     | StorageAction::ExportPath { change, .. }
     | StorageAction::FencePath { change, .. } = &mut effect
@@ -861,6 +920,7 @@ mod tests {
             node_effect_id: None,
             binding: binding.clone(),
             deadline_unix_ms: u64::MAX,
+            worker_claim_id: None,
             action,
         };
         let exclude = command(StorageAction::ExcludeDrbd {

@@ -149,6 +149,12 @@ const DEFINITIONS: &[(&str, &[Scope], &[Rule])] = &[
             Grant("system:commands.describe"),
             Grant("system:commands.execute-storage"),
             Grant("system:commands.validate-drbd"),
+            Grant("system:commands.ensure-project-network"),
+            Grant("system:commands.attach-vm-network"),
+            Grant("system:commands.detach-vm-network"),
+            Grant("system:commands.apply-project-firewall"),
+            Grant("system:commands.remove-project-network"),
+            Grant("system:commands.describe-project-network"),
         ],
     ),
     (
@@ -162,6 +168,20 @@ const DEFINITIONS: &[(&str, &[Scope], &[Rule])] = &[
         &[
             Grant("system:registries.write"),
             Grant("system:registries.manage-leases"),
+        ],
+    ),
+    (
+        "system.iam-client",
+        &[Scope::SystemProject, Scope::Org],
+        &[Grant("system:permissions.authorize")],
+    ),
+    (
+        "system.secrets-envelope",
+        &[Scope::SystemProject, Scope::Org],
+        &[
+            Grant("system:envelopes.check-cmek"),
+            Grant("system:envelopes.new-dek"),
+            Grant("system:envelopes.unwrap"),
         ],
     ),
     (

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use rustls::{
     client::{
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-        verify_server_cert_signed_by_trust_anchor, ResolvesClientCert,
+        verify_server_cert_signed_by_trust_anchor, verify_server_name, ResolvesClientCert,
     },
     crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms},
     pki_types::{CertificateDer, ServerName, UnixTime},
@@ -13,9 +13,7 @@ use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, Error, RootCertStore, SignatureScheme,
 };
 use tonic::{transport::server::TlsConnectInfo, Request, Status};
-use x509_parser::{
-    oid_registry::OID_X509_SERIALNUMBER, parse_x509_certificate, prelude::GeneralName,
-};
+use x509_parser::{parse_x509_certificate, prelude::GeneralName};
 
 pub mod network;
 pub mod service;
@@ -26,7 +24,7 @@ pub mod node {
     tonic::include_proto!("cloudverve.node.v1");
 }
 
-fn peer_certificates<T>(request: &Request<T>) -> Option<Arc<Vec<CertificateDer<'static>>>> {
+pub fn peer_certificates<T>(request: &Request<T>) -> Option<Arc<Vec<CertificateDer<'static>>>> {
     request.peer_certs().or_else(|| {
         request
             .extensions()
@@ -116,16 +114,7 @@ pub fn authorize_peer(peer: &PeerIdentity, expected: Option<&str>) -> Result<(),
     Ok(())
 }
 
-/// Checks the spec 0003 identifier syntax and the node PKI's reserved labels.
-pub fn valid_node_id(id: &str) -> bool {
-    let alphanumeric = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
-    (1..=63).contains(&id.len())
-        && ![FABRIC_NAME, META_NAME, COMMAND_NAME].contains(&id)
-        && id.as_bytes().first().copied().is_some_and(alphanumeric)
-        && id.as_bytes().last().copied().is_some_and(alphanumeric)
-        && id.bytes().all(|byte| alphanumeric(byte) || byte == b'-')
-        && id.bytes().any(|byte| !byte.is_ascii_digit())
-}
+pub use cv_iam::resource::valid_node_id;
 
 /// Parses the canonical node DNS SAN from a fabric leaf. The caller verifies its TLS provenance.
 pub fn certificate_node_id<'a>(leaf: &'a CertificateDer<'_>) -> Option<&'a str> {
@@ -190,13 +179,30 @@ impl ClientTls {
         self.for_peer(expected, CredentialKind::Node)
     }
 
+    /// Pins the server's node, credential, component and assignment.
+    pub fn for_server(
+        &self,
+        expected: &str,
+        kind: CredentialKind,
+        binding: &ServerBinding,
+    ) -> Result<Arc<ClientConfig>, Error> {
+        if !cv_iam::resource::valid_uuid(&binding.assignment_id) {
+            return Err(Error::General("invalid expected server assignment".into()));
+        }
+        self.for_identity(Some((expected, kind)), Some(binding.clone()))
+    }
+
     /// Pins both the certificate node ID and the service credential kind.
     pub fn for_peer(
         &self,
         expected: &str,
         kind: CredentialKind,
     ) -> Result<Arc<ClientConfig>, Error> {
-        self.for_identity(expected, kind, None)
+        self.for_identity(Some((expected, kind)), None)
+    }
+
+    pub fn for_https_server(&self, binding: &ServerBinding) -> Result<Arc<ClientConfig>, Error> {
+        self.for_identity(None, Some(binding.clone()))
     }
 
     /// Pin the issuer to the control component and its CA-signed assignment.
@@ -219,21 +225,28 @@ impl ClientTls {
         component: &str,
         assignment: &str,
     ) -> Result<Arc<ClientConfig>, Error> {
-        self.for_identity(
+        self.for_server(
             expected,
             CredentialKind::Node,
-            Some((component.to_owned(), assignment.to_owned())),
+            &ServerBinding {
+                component: component.into(),
+                assignment_id: assignment.into(),
+            },
         )
     }
 
     fn for_identity(
         &self,
-        expected: &str,
-        kind: CredentialKind,
-        assignment: Option<(String, String)>,
+        expected: Option<(&str, CredentialKind)>,
+        binding: Option<ServerBinding>,
     ) -> Result<Arc<ClientConfig>, Error> {
-        if !valid_node_id(expected) {
-            return Err(Error::General("invalid expected fabric node ID".into()));
+        if expected.is_some_and(|(node, _)| !valid_node_id(node))
+            || binding.as_ref().is_some_and(|pin| {
+                !cv_iam::resource::valid_uuid(&pin.assignment_id)
+                    || !cv_iam::resource::valid_id(&pin.component)
+            })
+        {
+            return Err(Error::General("invalid expected server identity".into()));
         }
         let mut config = (*self.base).clone();
         let algorithms = config.crypto_provider().signature_verification_algorithms;
@@ -242,11 +255,41 @@ impl ClientTls {
             .set_certificate_verifier(Arc::new(ServerIdentityVerifier {
                 roots: Arc::clone(&self.roots),
                 algorithms,
-                expected: expected.into(),
-                kind,
-                assignment,
+                expected: expected.map(|(node, kind)| (node.into(), kind)),
+                binding,
             }));
         Ok(Arc::new(config))
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerBinding {
+    pub component: String,
+    pub assignment_id: String,
+}
+
+impl ServerBinding {
+    pub fn from_leaf(leaf: &CertificateDer<'_>) -> Option<Self> {
+        use x509_parser::oid_registry::OID_X509_SERIALNUMBER;
+
+        let (_, cert) = parse_x509_certificate(leaf.as_ref()).ok()?;
+        let subject = cert.subject();
+        let mut components = subject.iter_organizational_unit();
+        let component = components.next()?.as_str().ok()?;
+        let mut assignments = subject.iter_by_oid(&OID_X509_SERIALNUMBER);
+        let assignment_id = assignments.next()?.as_str().ok()?;
+        if components.next().is_some()
+            || assignments.next().is_some()
+            || !cv_iam::resource::valid_id(component)
+            || !cv_iam::resource::valid_uuid(assignment_id)
+        {
+            return None;
+        }
+        Some(Self {
+            component: component.into(),
+            assignment_id: assignment_id.into(),
+        })
     }
 }
 
@@ -254,9 +297,8 @@ impl ClientTls {
 struct ServerIdentityVerifier {
     roots: Arc<RootCertStore>,
     algorithms: WebPkiSupportedAlgorithms,
-    expected: String,
-    kind: CredentialKind,
-    assignment: Option<(String, String)>,
+    expected: Option<(String, CredentialKind)>,
+    binding: Option<ServerBinding>,
 }
 
 impl ServerCertVerifier for ServerIdentityVerifier {
@@ -264,24 +306,29 @@ impl ServerCertVerifier for ServerIdentityVerifier {
         &self,
         leaf: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
+        server_name: &ServerName<'_>,
         _: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
+        let parsed = ParsedCertificate::try_from(leaf)?;
         verify_server_cert_signed_by_trust_anchor(
-            &ParsedCertificate::try_from(leaf)?,
+            &parsed,
             &self.roots,
             intermediates,
             now,
             self.algorithms.all,
         )?;
-        if certificate_identity(leaf) != Some((self.expected.as_str(), self.kind))
+        if self.expected.is_none() {
+            verify_server_name(&parsed, server_name)?;
+        }
+        if self
+            .expected
+            .as_ref()
+            .is_some_and(|(node, kind)| certificate_identity(leaf) != Some((node.as_str(), *kind)))
             || self
-                .assignment
+                .binding
                 .as_ref()
-                .is_some_and(|(component, assignment)| {
-                    !matches_assignment(leaf, component, assignment)
-                })
+                .is_some_and(|expected| ServerBinding::from_leaf(leaf).as_ref() != Some(expected))
         {
             return Err(CertificateError::ApplicationVerificationFailure.into());
         }
@@ -309,21 +356,6 @@ impl ServerCertVerifier for ServerIdentityVerifier {
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.algorithms.supported_schemes()
     }
-}
-
-fn matches_assignment(leaf: &CertificateDer<'_>, component: &str, assignment: &str) -> bool {
-    let Ok((_, certificate)) = parse_x509_certificate(leaf.as_ref()) else {
-        return false;
-    };
-    let subject = certificate.subject();
-    subject
-        .iter_organizational_unit()
-        .map(|attr| attr.as_str().ok())
-        .eq([Some(component)])
-        && subject
-            .iter_by_oid(&OID_X509_SERIALNUMBER)
-            .map(|attr| attr.as_str().ok())
-            .eq([Some(assignment)])
 }
 
 #[cfg(test)]

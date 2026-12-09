@@ -1,19 +1,65 @@
 use std::{
     future::Future,
-    io,
+    pin::Pin,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use crate::config::RegistryEndpoint;
 use cv_fabric::{
+    service::{
+        CommandQuery, IssuerKeys, RegistryCommandDecision, ServiceAuthError, ServiceChannel,
+        ServiceCredential, ServiceTokenManager, TokenExchange,
+    },
     transport::{self, FabricEndpoint, MAX_MESSAGE_BYTES, RPC_TIMEOUT},
-    ClientTls,
+    CredentialKind, ServerBinding,
 };
-use cv_registry::service::rpc::registry_client::RegistryClient;
+use cv_iam::ServiceResource;
+use cv_node_pki::NodeIdentity;
+use cv_registry::service::rpc::{registry_client::RegistryClient, CommandAuthorization};
+use rustls::{sign::CertifiedKey, RootCertStore};
 use tokio::time::{timeout, Instant};
-use tonic::{transport::Channel, Code, Request, Response, Status};
+use tonic::{Code, Request, Response, Status};
 
-type Client = RegistryClient<Channel>;
+type Client = RegistryClient<ServiceChannel>;
+pub(crate) type OpenClient =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<Client, Status>> + Send>> + Send + Sync>;
+
+pub struct RegistryIdentity {
+    pub identity: Arc<NodeIdentity>,
+    pub issuer: Arc<IssuerKeys>,
+    pub exchange: Arc<dyn TokenExchange>,
+    pub client_id: String,
+}
+
+struct Tokens {
+    config: RegistryIdentity,
+    current: tokio::sync::Mutex<Option<(Arc<CertifiedKey>, Arc<ServiceTokenManager>)>>,
+}
+
+impl Tokens {
+    async fn manager(&self) -> Result<Arc<ServiceTokenManager>, ServiceAuthError> {
+        let mut current = self.current.lock().await;
+        let key = self
+            .config
+            .identity
+            .certified_key()
+            .ok_or(ServiceAuthError::InvalidCredentials)?;
+        if let Some((previous, manager)) = current.as_ref() {
+            if Arc::ptr_eq(previous, &key) {
+                return Ok(manager.clone());
+            }
+        }
+        let manager = Arc::new(ServiceTokenManager::new(
+            self.config.issuer.clone(),
+            self.config.exchange.clone(),
+            self.config.client_id.clone(),
+            Arc::new(ServiceCredential::new((*key).clone())?),
+        )?);
+        *current = Some((key, manager.clone()));
+        Ok(manager)
+    }
+}
 
 const INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(2);
@@ -22,7 +68,7 @@ const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
 #[derive(Clone)]
 pub struct RegistryClients {
     node_id: Arc<str>,
-    endpoints: Arc<[(String, Client)]>,
+    endpoints: Arc<[(String, OpenClient)]>,
     selection: Arc<Mutex<Selection>>,
 }
 
@@ -76,20 +122,85 @@ impl Drop for Attempt<'_> {
 }
 
 impl RegistryClients {
-    pub fn new(node_id: &str, endpoints: &[FabricEndpoint], tls: &ClientTls) -> io::Result<Self> {
+    pub fn new(
+        node_id: &str,
+        endpoints: Vec<RegistryEndpoint>,
+        roots: RootCertStore,
+        identity: RegistryIdentity,
+    ) -> Self {
+        let tokens = Arc::new(Tokens {
+            config: identity,
+            current: tokio::sync::Mutex::default(),
+        });
         let clients = endpoints
-            .iter()
+            .into_iter()
             .map(|endpoint| {
-                let client = RegistryClient::new(endpoint.channel(tls)?)
-                    .max_encoding_message_size(MAX_MESSAGE_BYTES)
-                    .max_decoding_message_size(MAX_MESSAGE_BYTES);
-                Ok((endpoint.node_id.clone(), client))
+                let tokens = tokens.clone();
+                let roots = roots.clone();
+                let destination = FabricEndpoint {
+                    address: endpoint.address,
+                    node_id: endpoint.node_id.clone(),
+                };
+                let binding = ServerBinding {
+                    component: "registry".into(),
+                    assignment_id: endpoint.assignment_id,
+                };
+                let state = Arc::new(tokio::sync::Mutex::new(
+                    None::<(Arc<ServiceTokenManager>, ServiceChannel)>,
+                ));
+                let open: OpenClient = Arc::new(move || {
+                    let (tokens, roots, destination, binding, state) = (
+                        tokens.clone(),
+                        roots.clone(),
+                        destination.clone(),
+                        binding.clone(),
+                        state.clone(),
+                    );
+                    Box::pin(async move {
+                        let mut state = state.lock().await;
+                        let tokens = tokens.manager().await?;
+                        if let Some((previous, channel)) = state.as_mut() {
+                            if !Arc::ptr_eq(previous, &tokens) {
+                                channel.renew(&tokens).await?;
+                                *previous = tokens;
+                            }
+                            return Ok(registry_client(channel.clone()));
+                        }
+                        let channel = tokens
+                            .bind(
+                                ServiceResource::Registry,
+                                destination,
+                                roots,
+                                CredentialKind::Node,
+                                binding,
+                            )
+                            .await?;
+                        *state = Some((tokens, channel.clone()));
+                        Ok(registry_client(channel))
+                    })
+                });
+                (endpoint.node_id, open)
             })
-            .collect::<io::Result<Vec<_>>>()?;
-        Ok(Self::from_clients(node_id, clients))
+            .collect();
+        Self::from_openers(node_id, clients)
     }
 
+    #[cfg(test)]
     pub(crate) fn from_clients(node_id: &str, clients: Vec<(String, Client)>) -> Self {
+        Self::from_openers(
+            node_id,
+            clients
+                .into_iter()
+                .map(|(target, client)| {
+                    let open: OpenClient =
+                        Arc::new(move || Box::pin(std::future::ready(Ok(client.clone()))));
+                    (target, open)
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn from_openers(node_id: &str, clients: Vec<(String, OpenClient)>) -> Self {
         let selection = Selection {
             last_good: None,
             next: 0,
@@ -151,9 +262,14 @@ impl RegistryClients {
                 break;
             };
             tried[attempt.index] = true;
-            let (target, client) = &self.endpoints[attempt.index];
-            let request = transport::request(body.clone(), &self.node_id, target, budget);
-            match timeout(budget, rpc(client.clone(), request)).await {
+            let (target, open) = &self.endpoints[attempt.index];
+            match timeout(budget, async {
+                let client = open().await?;
+                let request = transport::request(body.clone(), &self.node_id, target, budget);
+                rpc(client, request).await
+            })
+            .await
+            {
                 Ok(Ok(reply)) => {
                     attempt.answered = true;
                     return Ok(reply.into_inner());
@@ -168,6 +284,71 @@ impl RegistryClients {
         }
         Err(last)
     }
+    pub async fn authorize_command(
+        &self,
+        query: &CommandQuery,
+        generation: u64,
+    ) -> Result<RegistryCommandDecision, ServiceAuthError> {
+        self.command_decision(query, generation, Vec::new()).await
+    }
+
+    pub(crate) async fn command_decision(
+        &self,
+        query: &CommandQuery,
+        generation: u64,
+        expected_fences: Vec<u8>,
+    ) -> Result<RegistryCommandDecision, ServiceAuthError> {
+        if query.target_node != self.node_id.as_ref() {
+            return Err(ServiceAuthError::Denied);
+        }
+        let check = CommandAuthorization {
+            caller_assignment_id: query.caller_assignment.clone(),
+            caller_principal: query.principal.clone(),
+            caller_uid: query.uid.clone(),
+            credential_epoch: query.credential_epoch,
+            method: query.method.into(),
+            target_region: query.target_region.clone(),
+            target_node: query.target_node.clone(),
+            target_assignment_id: query.target_assignment.clone(),
+            target_generation: generation,
+            expected_fences,
+        };
+        let started = Instant::now();
+        let decision = self
+            .call(check.clone(), |mut client, request| async move {
+                client.authorize_command(request).await
+            })
+            .await
+            .map_err(|error| match error.code() {
+                Code::PermissionDenied | Code::Unauthenticated => ServiceAuthError::Denied,
+                _ => ServiceAuthError::Unavailable,
+            })?;
+        if !decision.allowed || decision.query.as_ref() != Some(&check) {
+            return Err(ServiceAuthError::Denied);
+        }
+        let reported = UNIX_EPOCH
+            .checked_add(Duration::from_millis(decision.valid_until_unix_ms))
+            .ok_or(ServiceAuthError::Unavailable)?;
+        let remaining = reported
+            .duration_since(SystemTime::now())
+            .map_err(|_| ServiceAuthError::Unavailable)?;
+        let valid_until = (Instant::now() + remaining.min(Duration::from_secs(30)))
+            .min(started + Duration::from_secs(30));
+        Ok(RegistryCommandDecision {
+            query: query.clone(),
+            allowed: true,
+            valid_until,
+            revision: decision.decision_revision,
+            compares: serde_json::from_slice(&decision.comparisons_json)
+                .map_err(|_| ServiceAuthError::Unavailable)?,
+        })
+    }
+}
+
+fn registry_client(channel: ServiceChannel) -> Client {
+    RegistryClient::new(channel)
+        .max_encoding_message_size(MAX_MESSAGE_BYTES)
+        .max_decoding_message_size(MAX_MESSAGE_BYTES)
 }
 
 pub fn retryable(error: &Status) -> bool {
@@ -180,22 +361,24 @@ pub fn retryable(error: &Status) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{Fixture, CONTROL, NODE};
     use std::future::{pending, ready};
-    use tonic::transport::Endpoint;
 
-    fn clients(count: usize) -> RegistryClients {
-        let channel = Endpoint::from_static("http://unused.invalid").connect_lazy();
-        RegistryClients::from_clients(
+    async fn clients(count: usize) -> (Fixture, RegistryClients) {
+        let fixture = Fixture::new().await;
+        let client = fixture.registry(NODE, CONTROL).await;
+        let clients = RegistryClients::from_clients(
             "node-a",
             (0..count)
-                .map(|i| (format!("control-{i}"), Client::new(channel.clone())))
+                .map(|i| (format!("control-{i}"), client.clone()))
                 .collect(),
-        )
+        );
+        (fixture, clients)
     }
 
     #[tokio::test(start_paused = true)]
     async fn separate_callers_find_and_reuse_an_endpoint_beyond_one_rpc_budget() {
-        let registry = clients(4);
+        let (_fixture, registry) = clients(4).await;
         let mut attempted = Vec::new();
         let mut rpc = |_: Client, request: Request<()>| {
             let target = request
@@ -233,7 +416,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn clones_share_endpoint_backoff_after_failure_or_cancellation() {
-        let registry = clients(1);
+        let (_fixture, registry) = clients(1).await;
         tokio::time::timeout(
             Duration::from_millis(10),
             registry

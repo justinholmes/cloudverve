@@ -2,13 +2,22 @@
 
 The regional node agent loads TOML with `CV_NODE__` overrides. Its ordinary node
 identity comes from `cv-node-pki` and registers through the control plane's registry
-service. Each configured control endpoint supplies an address and the expected
-certificate node ID. Registry calls and command checks share the last good control
-endpoint and bounded per-endpoint backoff.
+service. Each control endpoint supplies its address, expected registry node ID
+and signed registry assignment ID. Registry calls and command decisions share
+the last good endpoint and bounded per-endpoint backoff.
 
-Command grants require a leaf with `cloudverve-command` and the node ID as its
-two DNS SANs. The command issuer and grant must authorize the method, and the live
-registry must authorize the caller and target on each call or stream message.
+Configure `service_identity.client_id`, `issuer`, `issuer_ca` and
+`token_endpoint` for the registered agent instance. Set `token_server.component`
+and `token_server.assignment_id` to the issuer's signed certificate identity. The agent exchanges its
+current leaf for a `cv:registry` token and replaces the token and channel as a
+pair when the leaf renews.
+
+Each `service_identity.command_cas` entry supplies `region`, `ca_pem`, and the
+exact RPC names in `methods` (`Ping`, `Describe`, or `PingStream`). Command
+callers present the `cloudverve-command` leaf with a `cv:node-agent` token.
+The node asks the registry to authorize the exact caller, method and target
+on each call and on every streamed message.
+
 MetaStore uses a service-private `meta-peer` credential with the
 `cloudverve-meta` marker. Keep that credential, its private key, and its
 issuance and renewal access with the control-plane service user.

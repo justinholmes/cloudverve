@@ -9,7 +9,7 @@ pub mod storage;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Write},
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
 };
 
@@ -57,6 +57,17 @@ pub struct Inventory {
     pub components: BTreeMap<Component, ComponentStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<storage::StorageInventory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkReadiness>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkReadiness {
+    pub ready: bool,
+    pub interface: String,
+    pub endpoint: Ipv4Addr,
+    pub min_usable_underlay_mtu: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -267,6 +278,7 @@ pub fn collect_with_probes(
         storage: component_probe.storage(roles, root.path(), &kernel_version)?,
         kernel_version,
         components,
+        network: None,
     };
     inventory.validate_size()?;
     Ok(inventory)

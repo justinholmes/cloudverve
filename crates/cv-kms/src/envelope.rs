@@ -162,6 +162,7 @@ impl DekHandle {
 #[derive(Clone)]
 pub struct Envelope {
     kms: Kms,
+    service: Option<cv_fabric::service::InProcessClient>,
     cache: Arc<DekCache>,
 }
 
@@ -169,16 +170,50 @@ impl Envelope {
     pub fn new(kms: Kms) -> Self {
         Self {
             cache: DekCache::new(kms.clock.clone()),
+            service: None,
             kms,
         }
+    }
+
+    pub fn with_service(mut self, service: cv_fabric::service::InProcessClient) -> Self {
+        self.service = Some(service);
+        self
+    }
+
+    async fn authorize(
+        &self,
+        method: &'static str,
+        permission: &'static str,
+        target: String,
+        key: &str,
+    ) -> Result<Vec<Compare>> {
+        let Some(service) = &self.service else {
+            return Ok(Vec::new());
+        };
+        service
+            .authorize(method, permission, &(target, key.to_owned()))
+            .await
+            .and_then(|evidence| evidence.commit_fences())
+            .map_err(service_error)
     }
 
     /// Validates a CMEK selection and returns fences for the resource write.
     pub async fn check_cmek(&self, name: &str, key: &str) -> Result<Vec<Compare>> {
         let resource = EnvelopeResource::new(name, &[])?;
-        CmekResolver::new(self.kms.clone())
-            .check(&service_agent(resource.name)?, key)
-            .await
+        let mut fences = self
+            .authorize(
+                "CheckCmek",
+                "system:envelopes.check-cmek",
+                name.to_owned(),
+                key,
+            )
+            .await?;
+        fences.extend(
+            CmekResolver::new(self.kms.clone())
+                .check(&service_agent(resource.name)?, key)
+                .await?,
+        );
+        Ok(fences)
     }
 
     pub async fn new_dek(
@@ -186,11 +221,24 @@ impl Envelope {
         resource: EnvelopeResource<'_>,
         key: KeyRef,
     ) -> Result<(DekHandle, WrappedDek)> {
+        let key_scope = match &key {
+            KeyRef::PlatformManaged { project } => project,
+            KeyRef::Cmek { key } => key,
+        };
+        let mut service = self
+            .authorize(
+                "NewDek",
+                "system:envelopes.new-dek",
+                resource.name.as_str().to_owned(),
+                key_scope,
+            )
+            .await?;
         let started = self.kms.clock.now();
         let version = match key {
             KeyRef::PlatformManaged { project } if project == resource.project()? => {
                 let version = self.ensure_platform_key(&project).await?;
-                self.kms.commit(vec![version.fence()], vec![]).await?;
+                service.push(version.fence());
+                self.kms.commit(service, vec![]).await?;
                 version
             }
             KeyRef::PlatformManaged { .. } => {
@@ -205,6 +253,7 @@ impl Envelope {
                     .as_deref()
                     .ok_or_else(|| precondition("Key has no primary version"))?;
                 let version = self.kms.enabled(&key, primary).await?;
+                fences.extend(service);
                 fences.extend([record.fence(), version.fence()]);
                 self.kms.commit(fences, vec![]).await?;
                 version
@@ -245,7 +294,14 @@ impl Envelope {
         let aad = resource.aad(&wrapped.key_version);
         let digest = sha256(wrapped.ciphertext.as_bytes());
         let binding = sha256(&aad);
-        let mut fences = Vec::new();
+        let mut fences = self
+            .authorize(
+                "Unwrap",
+                "system:envelopes.unwrap",
+                resource.name.as_str().to_owned(),
+                &wrapped.key_version,
+            )
+            .await?;
         if !platform {
             let (record, grant_fences) = self.cmek(resource, key).await?;
             fences.extend(grant_fences);
@@ -253,6 +309,9 @@ impl Envelope {
         }
         if let Some(dek) = self.cache.get(digest, binding) {
             if platform {
+                if !fences.is_empty() {
+                    self.kms.commit(fences, vec![]).await?;
+                }
                 return Ok(dek);
             }
             drop(dek);

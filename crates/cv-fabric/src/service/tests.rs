@@ -350,6 +350,7 @@ impl Fixture {
             &[SystemControlSeed {
                 account: "controller".into(),
                 instance: InstanceSpec {
+                    meta_grants: vec![],
                     client_id: CLIENT.into(),
                     tls_client_auth_san_dns: NODE.into(),
                     identity: identity.clone(),
@@ -1254,6 +1255,7 @@ async fn own_node_grant_checks_region_node_and_assignment() {
     iam.register_system_instance(
         &admin,
         InstanceSpec {
+            meta_grants: vec![],
             client_id: "agent-one".into(),
             tls_client_auth_san_dns: NODE.into(),
             identity,
@@ -1506,6 +1508,10 @@ impl WireServer {
                 },
                 roots,
                 server_kind: CredentialKind::Node,
+                server_binding: crate::ServerBinding {
+                    component: "control".into(),
+                    assignment_id: ASSIGNMENT.into(),
+                },
             },
             incoming,
             observations: seen,
@@ -1889,4 +1895,26 @@ fn service_errors_have_generic_grpc_and_http_mappings() {
         assert_eq!(tonic::Status::from(error).code(), code);
         assert_eq!(error.http_status(), http);
     }
+}
+
+#[tokio::test]
+async fn service_channel_rejects_same_node_with_wrong_component_or_assignment() {
+    let fixture = Fixture::new().await;
+    let manager = token_manager(
+        &fixture,
+        &token_exchange(&fixture),
+        fixture.credential.clone(),
+    );
+    let mut wire = WireServer::start(&fixture, AUDIENCE);
+    wire.destination.server_binding.component = "registry".into();
+    assert!(wire.try_bind(&manager, AUDIENCE).await.is_err());
+    wire.destination.server_binding.component = "control".into();
+    wire.destination.server_binding.assignment_id = INSTANCE.into();
+    assert!(wire.try_bind(&manager, AUDIENCE).await.is_err());
+    wire.destination.server_binding.assignment_id = ASSIGNMENT.into();
+    NodeClient::new(wire.bind(&manager, AUDIENCE).await)
+        .describe(DescribeRequest {})
+        .await
+        .unwrap();
+    wire.observed().await;
 }

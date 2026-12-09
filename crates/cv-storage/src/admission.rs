@@ -28,10 +28,10 @@ use crate::{
     },
     placement::{self, ComputePlacement, DiskDemand, Metric, Placement, Reservation},
     repo::{
-        conflict, disk_key, disk_state_key, exists, internal, invalid, not_found, parse,
-        precondition, project, project_scope, same_scope, snapshot_key, snapshot_parent,
-        snapshot_state_key, unix_ms, vm_key, vm_uid_key, zone, DiskState, Draft, SnapshotState,
-        StorageRepo, VmRecord, RETRIES,
+        conflict, disk_key, disk_state_key, exists, hide_resource_denial, internal, invalid,
+        not_found, parse, precondition, project, project_scope, same_scope, snapshot_key,
+        snapshot_parent, snapshot_state_key, unix_ms, vm_key, vm_uid_key, zone, DiskState, Draft,
+        SnapshotState, StorageRepo, VmRecord, RETRIES,
     },
 };
 
@@ -243,8 +243,30 @@ impl StorageRepo {
             method: "storage.mutate",
         };
         let retry = conflict();
-        for _ in 0..RETRIES {
+        let online = matches!(
+            request.mutation,
+            StorageMutation::Grow { .. } | StorageMutation::Performance { .. }
+        );
+        for attempt in 0..RETRIES {
             self.iam.resolve_live_principal(caller).await?;
+            // Idempotent replay can return an existing operation without
+            // invoking admission planning. Fence its authorization too.
+            let mut replay_authority = Draft::new(&*self.store);
+            if let StorageMutation::Clone { source, .. } = &request.mutation {
+                let source = parse(source, ResourceKind::DiskSnapshot)?;
+                same_scope(target, source).map_err(hide_resource_denial)?;
+                match self
+                    .authorize_clone(&mut replay_authority, caller, target, source)
+                    .await
+                {
+                    Err(ApiError::Aborted(_)) => continue,
+                    result => result?,
+                }
+                if !replay_authority.validate().await? {
+                    continue;
+                }
+            }
+
             let result = self
                 .idempotency
                 .execute_with_context(
@@ -280,9 +302,23 @@ impl StorageRepo {
                     },
                 )
                 .await;
+            if matches!(request.mutation, StorageMutation::Clone { .. })
+                && !replay_authority.validate().await?
+            {
+                continue;
+            }
             match result {
                 Ok((operation, _)) => return Ok(operation),
                 Err(error) if error == retry => continue,
+                Err(ApiError::NotFound(_) | ApiError::PermissionDenied(_)) if online => {
+                    // A request that lost a compare has already attempted admission.
+                    // Give absent and forbidden disks the same result on either path.
+                    return Err(if attempt == 0 {
+                        not_found()
+                    } else {
+                        ApiError::PermissionDenied("Storage disk authorization changed".into())
+                    });
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -332,6 +368,31 @@ impl StorageRepo {
         .map(Some)
     }
 
+    async fn authorize_clone(
+        &self,
+        draft: &mut Draft<'_>,
+        caller: &Principal,
+        destination: ResourceName<'_>,
+        source: ResourceName<'_>,
+    ) -> Result<(), ApiError> {
+        self.authorize(
+            draft,
+            caller,
+            project_scope(destination),
+            "compute:disks.create",
+        )
+        .await
+        .map_err(hide_resource_denial)?;
+        self.authorize(
+            draft,
+            caller,
+            snapshot_parent(source),
+            "compute:disks.use-snapshot",
+        )
+        .await
+        .map_err(hide_resource_denial)
+    }
+
     async fn plan_mutation(
         &self,
         caller: &Principal,
@@ -364,10 +425,12 @@ impl StorageRepo {
                 disk: input,
             } => {
                 let source = parse(source, ResourceKind::DiskSnapshot)?;
-                same_scope(disk, source)?;
+                same_scope(disk, source).map_err(hide_resource_denial)?;
+                self.authorize_clone(&mut admission.draft, caller, disk, source)
+                    .await?;
                 let snapshot = admission.pin_source(source).await?;
                 admission
-                    .create(disk, input, None, Some(snapshot.size_gib))
+                    .create_authorized(disk, input, None, Some(snapshot.size_gib))
                     .await?;
             }
             StorageMutation::CreateSnapshot | StorageMutation::DeleteSnapshot => {
@@ -422,7 +485,7 @@ impl StorageRepo {
                     parse(name, ResourceKind::Disk)?
                 }
             };
-            same_scope(vm, name).map_err(hide_attachment_denial)?;
+            same_scope(vm, name).map_err(hide_disk_denial)?;
             if !names.insert(name.as_str()) {
                 return Err(invalid("A disk can be requested once per VM"));
             }
@@ -435,7 +498,7 @@ impl StorageRepo {
                 .authorize_vm_attachments(caller, vm, true, &existing, &[])
                 .await
                 .map_err(ApiError::from)
-                .map_err(hide_attachment_denial)?,
+                .map_err(hide_disk_denial)?,
         );
         let project = project(vm);
         admission
@@ -487,14 +550,12 @@ impl StorageRepo {
             match request {
                 VmDiskRequest::Existing { name } => {
                     let name = parse(name, ResourceKind::Disk)?;
-                    let (disk, state) = admission
-                        .load_idle(name)
-                        .await
-                        .map_err(hide_attachment_denial)?;
+                    let (disk, state) =
+                        admission.load_idle(name).await.map_err(hide_disk_denial)?;
                     admission
                         .attach(disk, state, &record, compute.clone(), &nodes, false)
                         .await
-                        .map_err(hide_attachment_denial)?;
+                        .map_err(hide_disk_denial)?;
                 }
                 VmDiskRequest::Create { name, disk } => {
                     admission
@@ -578,6 +639,7 @@ impl<'a> Admission<'a> {
             target: self.target,
             submitter: self.caller.stable_identity(),
             initiator: None,
+            submitter_identity: Some(crate::operation::SubmitterIdentity::from(self.caller)),
             disks: self
                 .disks
                 .iter()
@@ -638,6 +700,16 @@ impl<'a> Admission<'a> {
     ) -> Result<(), ApiError> {
         self.authorize(project_scope(name), "compute:disks.create")
             .await?;
+        self.create_authorized(name, input, vm, minimum_size).await
+    }
+
+    async fn create_authorized(
+        &mut self,
+        name: ResourceName<'_>,
+        input: &CreateDisk,
+        vm: Option<(&VmRecord, &ComputePlacement)>,
+        minimum_size: Option<u64>,
+    ) -> Result<(), ApiError> {
         let layout = resolve_layout(
             input.disk_type,
             input.layout,
@@ -754,10 +826,11 @@ impl<'a> Admission<'a> {
 
     async fn pin_source(&mut self, source: ResourceName<'_>) -> Result<SnapshotRecord, ApiError> {
         let name = snapshot_parent(source);
-        self.authorize(name, "compute:disks.use-snapshot").await?;
         let parent: DiskRecord = self.draft.require(&disk_key(name)?).await?;
         let snapshot: SnapshotRecord = self.draft.require(&snapshot_key(source.as_str())).await?;
-        if snapshot.disk_uid != parent.uid
+        let parent_state: DiskState = self.draft.require(&disk_state_key(parent.uid)).await?;
+        if parent_state.repair_operation.is_some()
+            || snapshot.disk_uid != parent.uid
             || snapshot.lifecycle != SnapshotLifecycle::Ready
             || snapshot.copies.is_empty()
             || parent.lifecycle == DiskLifecycle::Deleting
@@ -802,14 +875,14 @@ impl<'a> Admission<'a> {
         match mutation {
             StorageMutation::Attach { vm } | StorageMutation::Transfer { destination_vm: vm } => {
                 let dest = parse(vm, ResourceKind::Vm)?;
-                same_scope(name, dest).map_err(hide_attachment_denial)?;
+                same_scope(name, dest).map_err(hide_disk_denial)?;
                 self.draft.compares.extend(
                     self.repo
                         .iam
                         .authorize_vm_attachments(self.caller, dest, false, &[name], &[])
                         .await
                         .map_err(ApiError::from)
-                        .map_err(hide_attachment_denial)?,
+                        .map_err(hide_disk_denial)?,
                 );
             }
             StorageMutation::Grow { .. } | StorageMutation::Performance { .. } => {
@@ -970,10 +1043,10 @@ impl<'a> Admission<'a> {
         let attached = disk.attachment.as_ref().ok_or_else(not_found)?;
         let name: String = self.draft.require(&vm_uid_key(attached.vm_uid)).await?;
         let vm_name = parse(&name, ResourceKind::Vm)?;
-        same_scope(disk_name, vm_name).map_err(hide_attachment_denial)?;
+        same_scope(disk_name, vm_name).map_err(hide_disk_denial)?;
         self.authorize(vm_name, "compute:vms.update")
             .await
-            .map_err(hide_attachment_denial)?;
+            .map_err(hide_disk_denial)?;
         let vm: VmRecord = self.draft.require(&vm_key(vm_name.as_str())).await?;
         if vm.uid != attached.vm_uid || vm.name != name {
             return Err(not_found());
@@ -1272,7 +1345,7 @@ fn safe_check_error(error: ApiError, message: &str) -> ApiError {
     }
 }
 
-fn hide_attachment_denial(error: ApiError) -> ApiError {
+fn hide_disk_denial(error: ApiError) -> ApiError {
     match error {
         ApiError::NotFound(_) | ApiError::PermissionDenied(_) => not_found(),
         error => error,

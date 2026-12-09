@@ -9,6 +9,7 @@ service Registry {
   rpc PublishInventory (InventoryReport) returns (Empty);
   rpc ReportEvent (Event) returns (Empty);
   rpc CheckCommand (CommandCheck) returns (CommandTarget);
+  rpc AuthorizeCommand (CommandAuthorization) returns (CommandDecision);
 }
 
 message Empty {}
@@ -43,3 +44,25 @@ message CommandCheck {
   optional string caller_assignment_id = 3;
 }
 message CommandTarget { repeated string roles = 1; }
+
+// The authenticated querying agent must be the exact target of the command.
+message CommandAuthorization {
+  string caller_assignment_id = 1;
+  string caller_principal = 2;
+  string caller_uid = 3;
+  uint64 credential_epoch = 4;
+  string method = 5;
+  string target_region = 6;
+  string target_node = 7;
+  string target_assignment_id = 8;
+  uint64 target_generation = 9;
+  // A recheck is scoped to a digest of the original decision's comparisons.
+  bytes expected_fences = 10;
+}
+message CommandDecision {
+  CommandAuthorization query = 1;
+  bool allowed = 2;
+  uint64 valid_until_unix_ms = 3;
+  uint64 decision_revision = 4;
+  bytes comparisons_json = 5;
+}

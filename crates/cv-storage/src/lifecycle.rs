@@ -40,7 +40,7 @@ use crate::{
     StorageRepo,
 };
 
-const COMMAND_MS: u64 = 12_000;
+pub(crate) const COMMAND_MS: u64 = 12_000;
 
 #[async_trait]
 pub trait LifecycleTransport: Send + Sync {
@@ -121,6 +121,7 @@ pub trait LifecycleConfig: Send + Sync {
     fn pending(&self, operation: &str, phase: StepPhase);
 }
 
+#[derive(Clone)]
 pub struct LifecycleWorker {
     pub(crate) repo: Arc<StorageRepo>,
     pub(crate) transport: Arc<dyn LifecycleTransport>,
@@ -135,7 +136,11 @@ struct Dispatch {
     disk: String,
     disk_revision: Revision,
     deadline: u64,
+    #[serde(default)]
+    online: bool,
     key: Option<DispatchKey>,
+    #[serde(default)]
+    snapshot: Option<(String, Revision)>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -154,11 +159,11 @@ struct TargetIntent {
     generation: u64,
 }
 
-fn dispatch_key(operation: &str) -> String {
+pub(crate) fn dispatch_key(operation: &str) -> String {
     format!("/storage/dispatch/{operation}")
 }
 
-fn command_digest(command: &StorageCommand) -> Result<[u8; 32], ApiError> {
+pub(crate) fn command_digest(command: &StorageCommand) -> Result<[u8; 32], ApiError> {
     let encoded = Zeroizing::new(serde_json::to_vec(command).map_err(|_| internal())?);
     Ok(Sha256::digest(encoded.as_slice()).into())
 }
@@ -166,6 +171,12 @@ fn command_digest(command: &StorageCommand) -> Result<[u8; 32], ApiError> {
 #[async_trait]
 impl IntentAuthority for StorageRepo {
     async fn validate(&self, command: &StorageCommand) -> Result<(), Status> {
+        if command.worker_claim_id.is_some() {
+            return self
+                .authorize_online_effect(command)
+                .await
+                .map_err(crate::online::effects::to_status);
+        }
         self.validate_dispatch(command)
             .await
             .map_err(|error| match error {
@@ -180,6 +191,9 @@ impl IntentAuthority for StorageRepo {
 impl StorageRepo {
     async fn validate_dispatch(&self, command: &StorageCommand) -> Result<(), ApiError> {
         let mut draft = Draft::new(&*self.store);
+        if crate::repair::is_retirement_command(command) {
+            return crate::repair::validate_retirement_dispatch(self, &mut draft, command).await;
+        }
         let dispatch = load_dispatch(&mut draft, &command.operation, &command.step).await?;
         if dispatch.digest != command_digest(command)? || !draft.validate().await? {
             return Err(denied());
@@ -199,7 +213,7 @@ impl StorageRepo {
         Ok(step)
     }
 
-    async fn authorize_dispatch(
+    pub(crate) async fn authorize_dispatch(
         &self,
         claim: &WorkerClaim,
         command: &StorageCommand,
@@ -225,9 +239,86 @@ impl StorageRepo {
             .get(&intent.name)
             .copied()
             .ok_or_else(conflict)?;
+        let mut source = None;
+        let mut source_revision = None;
+        if let StorageAction::ReadCopy(read) | StorageAction::CloseCopySource(read) =
+            &command.action
+        {
+            let snapshot = if step.kind == MutationKind::Repair
+                && matches!(command.action, StorageAction::ReadCopy(_))
+            {
+                crate::repair::validate_repair_read(&mut draft, &step, read).await?
+            } else {
+                crate::clone::validate_source_dispatch(&mut draft, &step, read).await?
+            };
+            if read.copy.node_id != command.binding.recipient.node_id {
+                return Err(denied());
+            }
+            if step.kind == MutationKind::Clone {
+                if matches!(command.action, StorageAction::ReadCopy(_))
+                    && step.transition.phase != StepPhase::Copy
+                {
+                    return Err(denied());
+                }
+                crate::clone::record_source(&mut draft, &step, &command.binding.recipient, read)
+                    .await?;
+            }
+            let region = &intent
+                .placement
+                .members
+                .first()
+                .ok_or_else(denied)?
+                .record
+                .region;
+            let node = RegistryRepo::new(self.store.clone(), region)
+                .map_err(|_| denied())?
+                .registered_node(&read.copy.node_id)
+                .await
+                .map_err(|_| conflict())?
+                .ok_or_else(denied)?;
+            if node
+                .status
+                .inventory
+                .and_then(|inventory| inventory.boot_id)
+                != Some(command.binding.recipient.boot_id)
+            {
+                return Err(denied());
+            }
+            draft.compares.extend(node.compares);
+            let key = crate::repo::snapshot_key(&snapshot.name);
+            source_revision = Some((
+                key.clone(),
+                draft.entry(&key).await?.ok_or_else(denied)?.mod_revision,
+            ));
+            source = Some(snapshot);
+        }
         let key_grant = match &command.action {
             StorageAction::Format { volume, .. } => Some((KeyPurpose::Format, &volume.envelope)),
             StorageAction::Map(mapping) => Some((KeyPurpose::Attach, &mapping.envelope)),
+            StorageAction::WriteCopy(write) => match &write.destination {
+                crate::clone::CopyDestination::Clone { volume, .. } => {
+                    let disk = step
+                        .observed_disks
+                        .iter()
+                        .find(|disk| disk.uid == command.binding.disk_uid)
+                        .ok_or_else(denied)?;
+                    if step.kind != MutationKind::Clone
+                        || step.transition.phase != StepPhase::Copy
+                        || disk.lifecycle != DiskLifecycle::Creating
+                        || disk.luks_uuid != volume.luks_uuid
+                        || disk.envelope.as_ref() != Some(&volume.envelope)
+                        || disk_key_binding(intent, disk)?.formatter != command.binding.recipient
+                    {
+                        return Err(denied());
+                    }
+                    Some((KeyPurpose::CloneDestination, &volume.envelope))
+                }
+                _ => None,
+            },
+            StorageAction::ReadCopy(read) if read.luks_uuid.is_some() => Some((
+                KeyPurpose::CloneSource,
+                &source.as_ref().ok_or_else(denied)?.envelope,
+            )),
             _ => None,
         };
         draft.put(
@@ -239,6 +330,8 @@ impl StorageRepo {
                 disk: intent.name.clone(),
                 disk_revision,
                 deadline: command.deadline_unix_ms,
+                online: command.worker_claim_id.is_some(),
+                snapshot: source_revision,
                 key: key_grant.map(|(purpose, envelope)| DispatchKey {
                     request: KeyRequest {
                         operation: command.operation.clone(),
@@ -278,49 +371,14 @@ impl StorageRepo {
         if current.step_id != step.step_id {
             return Err(conflict());
         }
-        let key = format!(
-            "/storage/target-generations/{}/{}",
-            binding.disk_uid, binding.recipient.node_id
-        );
-        let prior: Option<TargetIntent> = draft.read(&key).await?;
-        if let Some(prior) = &prior {
-            if prior.operation == step.operation_id
-                && prior.effect_step == step.effect_step_id()
-                && prior.mode == mode
-                && prior.attachment_generation == binding.attachment_generation
-                && prior.primary_epoch == binding.primary_epoch
-            {
-                return if draft.validate().await? {
-                    Ok(prior.generation)
-                } else {
-                    Err(conflict())
-                };
-            }
-        }
-        // Ordinal 3 is above every fence from the original worker. An existing
-        // ledger advances independently of attachment generation and epoch.
-        let floor = binding
-            .attachment_generation
-            .checked_add(binding.primary_epoch)
-            .and_then(|sum| sum.checked_mul(4))
-            .and_then(|base| base.checked_add(3))
-            .ok_or_else(internal)?;
-        let generation = prior
-            .map_or(Some(floor), |prior| {
-                prior.generation.checked_add(1).map(|next| next.max(floor))
-            })
-            .ok_or_else(internal)?;
-        draft.put(
-            &key,
-            &TargetIntent {
-                operation: step.operation_id.clone(),
-                effect_step: step.effect_step_id().into(),
-                mode,
-                attachment_generation: binding.attachment_generation,
-                primary_epoch: binding.primary_epoch,
-                generation,
-            },
-        )?;
+        let generation = reserve_target_generation(
+            &mut draft,
+            &step.operation_id,
+            step.effect_step_id(),
+            binding,
+            mode,
+        )
+        .await?;
         let plan = draft.finish(cv_api::MutationPlan {
             compares: vec![],
             ops: vec![],
@@ -346,6 +404,55 @@ impl StorageRepo {
     }
 }
 
+pub(crate) async fn reserve_target_generation(
+    draft: &mut Draft<'_>,
+    operation: &str,
+    effect_step: &str,
+    binding: &CommandBinding,
+    mode: TargetMode,
+) -> Result<u64, ApiError> {
+    let key = format!(
+        "/storage/target-generations/{}/{}",
+        binding.disk_uid, binding.recipient.node_id
+    );
+    let prior: Option<TargetIntent> = draft.read(&key).await?;
+    if let Some(prior) = &prior {
+        if prior.operation == operation
+            && prior.effect_step == effect_step
+            && prior.mode == mode
+            && prior.attachment_generation == binding.attachment_generation
+            && prior.primary_epoch == binding.primary_epoch
+        {
+            return Ok(prior.generation);
+        }
+    }
+    // Ordinal 3 is above every fence from the original worker. An existing
+    // ledger advances independently of attachment generation and epoch.
+    let floor = binding
+        .attachment_generation
+        .checked_add(binding.primary_epoch)
+        .and_then(|sum| sum.checked_mul(4))
+        .and_then(|base| base.checked_add(3))
+        .ok_or_else(internal)?;
+    let generation = prior
+        .map_or(Some(floor), |prior| {
+            prior.generation.checked_add(1).map(|next| next.max(floor))
+        })
+        .ok_or_else(internal)?;
+    draft.put(
+        &key,
+        &TargetIntent {
+            operation: operation.into(),
+            effect_step: effect_step.into(),
+            mode,
+            attachment_generation: binding.attachment_generation,
+            primary_epoch: binding.primary_epoch,
+            generation,
+        },
+    )?;
+    Ok(generation)
+}
+
 async fn load_dispatch(
     draft: &mut Draft<'_>,
     operation: &str,
@@ -363,6 +470,15 @@ async fn load_dispatch(
             .is_none_or(|entry| entry.mod_revision != dispatch.disk_revision)
     {
         return Err(denied());
+    }
+    if let Some((key, revision)) = &dispatch.snapshot {
+        if draft
+            .entry(key)
+            .await?
+            .is_none_or(|entry| entry.mod_revision != *revision)
+        {
+            return Err(denied());
+        }
     }
     draft.compares.push(Compare::Value(
         lock_key(operation),
@@ -431,8 +547,52 @@ impl KeyAuthority for StorageRepo {
         let disk: DiskRecord = draft
             .require(&disk_key(parse(&intent.name, ResourceKind::Disk)?)?)
             .await?;
-        let envelope = disk.envelope.clone().ok_or_else(denied)?;
-        let identity = disk_key_binding(intent, &disk)?;
+        let (identity, envelope) = if request.purpose == KeyPurpose::CloneSource {
+            let intent = step.snapshot.as_ref().ok_or_else(denied)?;
+            let key = crate::repo::snapshot_key(&intent.name);
+            let snapshot: crate::model::SnapshotRecord = draft.require(&key).await?;
+            let state: crate::repo::SnapshotState = draft
+                .require(&crate::repo::snapshot_state_key(snapshot.uid))
+                .await?;
+            let parent =
+                crate::repo::snapshot_parent(parse(&snapshot.name, ResourceKind::DiskSnapshot)?);
+            if dispatch
+                .snapshot
+                .as_ref()
+                .is_none_or(|(record, _)| *record != key)
+                || snapshot.uid != intent.uid
+                || snapshot.disk_uid != intent.disk_uid
+                || snapshot.lifecycle != crate::model::SnapshotLifecycle::Ready
+                || !state.pins.contains(&step.operation_id)
+                || !snapshot
+                    .copies
+                    .iter()
+                    .any(|copy| copy.node_id == request.binding.recipient.node_id)
+                || !step.observed_snapshot.as_ref().is_some_and(|captured| {
+                    captured.uid == snapshot.uid
+                        && captured.envelope == snapshot.envelope
+                        && captured.luks_uuid == snapshot.luks_uuid
+                })
+            {
+                return Err(denied());
+            }
+            let key = recorded_key(parent.as_str(), &snapshot.envelope)?;
+            (
+                DiskKeyBinding {
+                    disk_name: parent.as_str().into(),
+                    disk_uid: snapshot.disk_uid,
+                    luks_uuid: snapshot.luks_uuid,
+                    key,
+                    formatter: request.binding.recipient.clone(),
+                },
+                snapshot.envelope,
+            )
+        } else {
+            (
+                disk_key_binding(intent, &disk)?,
+                disk.envelope.clone().ok_or_else(denied)?,
+            )
+        };
         let region = &disk.membership.replicas.first().ok_or_else(denied)?.region;
         let endpoint = RegistryRepo::new(self.store.clone(), region)
             .map_err(|_| denied())?
@@ -452,8 +612,23 @@ impl KeyAuthority for StorageRepo {
             return Err(denied());
         }
         draft.compares.extend(endpoint.compares);
+        let online_map = dispatch.online
+            && matches!(
+                step.transition.phase,
+                StepPhase::Grow | StepPhase::ApplyLimits
+            );
+        if online_map {
+            let journal = draft.require(&journal_key(&request.operation)).await?;
+            self.fence_submitter(&mut draft, &journal).await?;
+        }
         if request.purpose == KeyPurpose::Format && step.transition.phase != StepPhase::Initialize
-            || request.purpose == KeyPurpose::Attach && step.transition.phase != StepPhase::Map
+            || request.purpose == KeyPurpose::Attach
+                && step.transition.phase != StepPhase::Map
+                && !online_map
+            || matches!(
+                request.purpose,
+                KeyPurpose::CloneSource | KeyPurpose::CloneDestination
+            ) && (step.kind != MutationKind::Clone || step.transition.phase != StepPhase::Copy)
             || disk.uid != request.binding.disk_uid
             || !draft.validate().await?
         {
@@ -478,18 +653,7 @@ fn disk_key_binding(intent: &DiskIntent, disk: &DiskRecord) -> Result<DiskKeyBin
         .find(|member| member.record.role == ReplicaRole::Diskful)
         .ok_or_else(internal)?;
     let key = if intent.old.is_some() {
-        let version = disk
-            .envelope
-            .as_ref()
-            .ok_or_else(denied)?
-            .key_version
-            .as_str();
-        let (key, _) = version.rsplit_once("/versions/").ok_or_else(denied)?;
-        match intent.key_ref()? {
-            cv_kms::KeyRef::PlatformManaged { project }
-                if key == format!("projects/{project}/regions/global/kms/key-rings/platform-managed/keys/envelope") => cv_kms::KeyRef::PlatformManaged { project },
-            _ => cv_kms::KeyRef::Cmek { key: key.to_owned() },
-        }
+        recorded_key(&disk.name, disk.envelope.as_ref().ok_or_else(denied)?)?
     } else {
         intent.key_ref()?
     };
@@ -500,6 +664,28 @@ fn disk_key_binding(intent: &DiskIntent, disk: &DiskRecord) -> Result<DiskKeyBin
         key,
         formatter: formatter.boot.clone(),
     })
+}
+
+fn recorded_key(name: &str, envelope: &cv_kms::WrappedDek) -> Result<cv_kms::KeyRef, ApiError> {
+    let (key, _) = envelope
+        .key_version
+        .rsplit_once("/versions/")
+        .ok_or_else(denied)?;
+    let name = parse(name, ResourceKind::Disk)?;
+    let project = crate::repo::project(name);
+    Ok(
+        if key
+            == format!(
+                "projects/{project}/regions/global/kms/key-rings/platform-managed/keys/envelope"
+            )
+        {
+            cv_kms::KeyRef::PlatformManaged {
+                project: project.into(),
+            }
+        } else {
+            cv_kms::KeyRef::Cmek { key: key.into() }
+        },
+    )
 }
 
 impl LifecycleWorker {
@@ -575,6 +761,7 @@ impl LifecycleWorker {
             node_effect_id: Some(effect.into()),
             binding,
             deadline_unix_ms: unix_ms()?.checked_add(COMMAND_MS).ok_or_else(internal)?,
+            worker_claim_id: None,
             action,
         };
         self.repo.authorize_dispatch(claim, &command).await?;
@@ -600,6 +787,62 @@ impl LifecycleWorker {
         Ok(receipt.observation)
     }
 
+    pub(crate) async fn clone_destination(
+        &self,
+        claim: &WorkerClaim,
+        step: &CommittedStep,
+    ) -> Result<(NodeBoot, crate::clone::CopyDestination), ApiError> {
+        let mut record = step.observed_disks.first().cloned().ok_or_else(internal)?;
+        let intent = step.transition.disks.first().ok_or_else(internal)?;
+        let effect = DiskWork {
+            worker: self,
+            claim,
+            step,
+            intent,
+            record: &mut record,
+        };
+        let formatter = effect.formatter()?;
+        let (volume, drbd) = effect.formatted_path().await?;
+        let local_pool = if drbd.is_none() {
+            Some((
+                formatter
+                    .record
+                    .backing
+                    .as_ref()
+                    .ok_or_else(internal)?
+                    .pool_id
+                    .clone(),
+                effect.backing(formatter).await?,
+            ))
+        } else {
+            None
+        };
+        Ok((
+            formatter.boot.clone(),
+            crate::clone::CopyDestination::Clone {
+                volume,
+                drbd,
+                local_pool,
+            },
+        ))
+    }
+
+    pub(crate) async fn snapshot_volume(
+        &self,
+        intent: &DiskIntent,
+        member: &PlacedReplica,
+        snapshot: &crate::model::SnapshotRecord,
+    ) -> Result<crate::snapshot::SnapshotVolume, ApiError> {
+        let reserved = member.record.backing.as_ref().ok_or_else(internal)?;
+        Ok(crate::snapshot::SnapshotVolume {
+            snapshot_uid: snapshot.uid,
+            disk_uid: snapshot.disk_uid,
+            barrier_id: snapshot.barrier_id,
+            pool_id: reserved.pool_id.clone(),
+            volume: self.config.backing(intent, member).await?,
+        })
+    }
+
     pub(crate) async fn advance(
         &self,
         claim: &WorkerClaim,
@@ -608,6 +851,7 @@ impl LifecycleWorker {
         if !matches!(
             step.kind,
             MutationKind::Create
+                | MutationKind::Clone
                 | MutationKind::Attach
                 | MutationKind::Detach
                 | MutationKind::Transfer
@@ -697,7 +941,9 @@ impl LifecycleWorker {
             }
             if next == StepPhase::Finalize {
                 match step.kind {
-                    MutationKind::Delete => {
+                    MutationKind::Delete | MutationKind::Clone
+                        if step.kind == MutationKind::Delete || phase == StepPhase::Cleanup =>
+                    {
                         reservations.push(ReservationDelta::ReleaseDisk(record.uid))
                     }
                     _ => {
@@ -727,7 +973,7 @@ impl LifecycleWorker {
             };
         }
         self.repo
-            .commit_step(
+            .commit_lifecycle_step(
                 claim,
                 StepAdvance {
                     step_id: format!("{}-{}", phase_label(next), Uuid::new_v4().simple()),
@@ -747,14 +993,14 @@ impl LifecycleWorker {
         Ok(next)
     }
 
-    async fn start_cleanup(
+    pub(crate) async fn start_cleanup(
         &self,
         claim: &WorkerClaim,
         step: &CommittedStep,
         failed: EvidenceRequirement,
     ) -> Result<StepPhase, ApiError> {
         self.repo
-            .commit_step(
+            .commit_lifecycle_step(
                 claim,
                 StepAdvance {
                     step_id: format!("cleanup-{}", Uuid::new_v4().simple()),
@@ -1039,6 +1285,29 @@ impl DiskWork<'_> {
                 }
             }
             Remove => self.remove(receipts).await?,
+            Cleanup if self.step.kind == MutationKind::Clone => {
+                let formatter = self.formatter()?;
+                self.send(
+                    new,
+                    &formatter.boot,
+                    StorageAction::CloseClone {
+                        luks_uuid: self.record.luks_uuid,
+                    },
+                    "cleanup-clone-close",
+                )
+                .await?;
+                if self.replicated() {
+                    let replication = self.replication(None).await?;
+                    self.send(
+                        new,
+                        &formatter.boot,
+                        StorageAction::Demote(replication.resource),
+                        "cleanup-clone-demote",
+                    )
+                    .await?;
+                }
+                self.remove(receipts).await?;
+            }
             Cleanup => {
                 self.fence_targets(new, None, TargetMode::Fence, None)
                     .await?;
@@ -1202,7 +1471,9 @@ impl DiskWork<'_> {
         Ok(())
     }
 
-    async fn format_new(&self) -> Result<(), ApiError> {
+    async fn formatted_path(
+        &self,
+    ) -> Result<(CryptVolume, Option<cv_storage_model::DrbdResource>), ApiError> {
         let new = &self.intent.intended;
         let formatter = self.formatter()?;
         let (resource, device) = if self.replicated() {
@@ -1253,12 +1524,17 @@ impl DiskWork<'_> {
             luks_uuid: self.record.luks_uuid,
             envelope: self.record.envelope.clone().ok_or_else(internal)?,
         };
+        Ok((volume, resource))
+    }
+
+    async fn format_new(&self) -> Result<(), ApiError> {
+        let (volume, drbd_resource) = self.formatted_path().await?;
         self.send(
-            new,
-            &formatter.boot,
+            &self.intent.intended,
+            &self.formatter()?.boot,
             StorageAction::Format {
                 volume,
-                drbd_resource: resource.clone(),
+                drbd_resource,
             },
             "initialize-luks",
         )

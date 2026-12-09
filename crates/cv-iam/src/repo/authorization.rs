@@ -202,12 +202,24 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         wanted: &[&str],
         context: AuthorizationContext<'_>,
     ) -> Result<(BTreeSet<String>, Vec<Compare>)> {
+        let mut fences = self.authorize_service(target, wanted).await?;
         let epoch = self.iam_epoch().await?;
         let policies = self.authorization_policies(target).await?;
         let grants = policies.grants(principal, wanted, context);
-        self.live_principal_preconditions(principal).await?;
+        fences.extend(self.live_principal_preconditions(principal).await?);
         self.check_iam_epoch(epoch).await?;
-        let mut fences = policies.disk_fences;
+        if matches!(context, AuthorizationContext::None) && !grants.is_empty() {
+            crate::forward::record_forward_grant(
+                principal,
+                crate::ForwardGrant {
+                    resource: target.as_str().into(),
+                    permissions: grants.iter().cloned().collect(),
+                    direct_role: None,
+                    iam_epoch: epoch.compare(),
+                },
+            );
+        }
+        fences.extend(policies.disk_fences);
         fences.push(epoch.compare());
         Ok((grants, fences))
     }
@@ -221,6 +233,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         role_name: &str,
     ) -> Result<(bool, Vec<Compare>)> {
         let role = role(role_name).ok_or_else(|| invalid_argument("unknown role"))?;
+        let mut service = self.authorize_service(target, &[role_name]).await?;
         let epoch = self.iam_epoch().await?;
         let policies = self.authorization_policies(target).await?;
         let granted = policies.policies.iter().any(|(scope, policy)| {
@@ -239,7 +252,19 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         self.check_iam_epoch(epoch).await?;
         fences.extend(policies.disk_fences);
         fences.push(epoch.compare());
-        Ok((granted, fences))
+        if granted {
+            crate::forward::record_forward_grant(
+                principal,
+                crate::ForwardGrant {
+                    resource: target.as_str().into(),
+                    permissions: Vec::new(),
+                    direct_role: Some(role_name.into()),
+                    iam_epoch: epoch.compare(),
+                },
+            );
+        }
+        service.extend(fences);
+        Ok((granted, service))
     }
 
     /// Authorize the VM mutation and each attached resource, pinning the grant revisions.
@@ -290,11 +315,21 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
                     .map(|network| (*network, "compute:networks.use")),
             )
         {
+            fences.extend(self.authorize_service(resource, &[permission]).await?);
             let policies = self.authorization_policies(resource).await?;
             let grants = policies.grants(principal, &[permission], AuthorizationContext::None);
             if grants.is_empty() {
                 return Err(denied());
             }
+            crate::forward::record_forward_grant(
+                principal,
+                crate::ForwardGrant {
+                    resource: resource.as_str().into(),
+                    permissions: vec![permission.into()],
+                    direct_role: None,
+                    iam_epoch: epoch.compare(),
+                },
+            );
             fences.extend(policies.disk_fences);
         }
         for &network in networks {
@@ -343,6 +378,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         } else {
             target
         };
+        let service = self.authorize_service(target, &[set]).await?;
         let write_policies = self.authorization_policies(write_scope).await?;
         self.live_principal_preconditions(principal).await?;
         let ctx = AuthorizationContext::None;
@@ -447,6 +483,21 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         }
         plan.fence_authorization(&policies.disk_fences)?;
         self.check_iam_epoch(epoch).await?;
+        plan.fence_authorization(&service)?;
+        let system = target.project() == Some(SYSTEM_PROJECT);
+        crate::forward::record_forward_grant(
+            principal,
+            crate::ForwardGrant {
+                resource: if system {
+                    ORGANIZATION_ROOT.into()
+                } else {
+                    write_scope.as_str().into()
+                },
+                permissions: if system { Vec::new() } else { vec![set.into()] },
+                direct_role: system.then(|| ORGANIZATION_ADMIN.into()),
+                iam_epoch: epoch.compare(),
+            },
+        );
         Ok(plan)
     }
 

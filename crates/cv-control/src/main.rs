@@ -109,6 +109,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Arc::new(FileKeyProvider::open(&config.signing_key_dir)?),
     )?;
     let kms = config.kms.map(|kms| kms.connect()).transpose()?;
+    let mut service_settings = config.service_identity;
+    let meta_client = service_settings
+        .as_mut()
+        .and_then(|settings| settings.meta_client.take());
+    if config
+        .meta
+        .as_ref()
+        .is_some_and(|meta| meta.service_client_ca.is_some())
+        != meta_client.is_some()
+    {
+        return Err("MetaStore service_client_ca and service_identity.meta_client must be configured together".into());
+    }
+    let meta_sender = config.meta.as_ref().map(|meta| meta.node_id);
     let raft = match config.meta {
         Some(config) => Some(Arc::new(RaftStore::start(config).await?)),
         None => None,
@@ -122,19 +135,65 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
     let result = async {
         let service = prepare_service(
-            config.service_identity,
+            service_settings,
             &mut tokens,
-            local,
+            local.clone(),
             raft.as_deref(),
             bootstrap.as_ref(),
         )
         .await?;
+        initialize_admin(&args, local.clone()).await?;
+        let meta_identity =
+            if let (Some(raft), Some(client), Some(service)) = (&raft, meta_client, &service) {
+                let manager = service.tokens.client_tokens(&client)?;
+                service.tokens.verify_meta_client(
+                    &client.client_id,
+                    manager.credential(),
+                    raft,
+                    meta_sender.expect("configured MetaStore sender"),
+                    true,
+                )?;
+                let identity = raft.prepare_service_identity(
+                    service.tokens.registry_region().into(),
+                    service.tokens.trust(),
+                    service.tokens.issuer_keys()?,
+                    manager,
+                );
+                identity.watch_client_files(client.identity.cert, client.identity.key)?;
+                identity.configure_delegation_signer(service.tokens.delegation_signer())?;
+                Some(identity)
+            } else {
+                None
+            };
         let http = BoundListener::bind(config.listen, config.tls).await?;
         let issuer_retirement = bootstrap.and_then(|bootstrap| bootstrap.issuer_retirement);
         let fabric = match config.registry {
-            Some(settings) => Some(
-                FabricRegistry::bind(settings, store.clone(), issuer_retirement.clone()).await?,
-            ),
+            Some(settings) => {
+                let service = &service
+                    .as_ref()
+                    .ok_or("registry requires service identity")?
+                    .tokens;
+                let registry_store: Arc<dyn MetaStore> = match (&raft, &meta_identity, meta_sender)
+                {
+                    (Some(raft), Some(identity), Some(sender)) => {
+                        Arc::new(service.registry_meta_client(raft, identity, sender)?)
+                    }
+                    (None, _, _) => store.clone(),
+                    _ => {
+                        return Err("Raft-backed registry requires validated service clients".into())
+                    }
+                };
+                Some(
+                    FabricRegistry::bind(
+                        settings,
+                        store.clone(),
+                        registry_store,
+                        issuer_retirement.clone(),
+                        service,
+                    )
+                    .await?,
+                )
+            }
             None => None,
         };
         let registry = match (&fabric, service_region) {
@@ -150,17 +209,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 fabric,
                 service,
                 network: config.network,
+                meta: raft.as_deref().zip(meta_identity),
             },
             store,
             Arc::new(tokens),
             kms,
             config.secrets,
             registry,
-            &args,
         )
         .await
     }
     .await;
+    drop(local);
     if let Some(raft) = raft.and_then(Arc::into_inner) {
         let shutdown = raft.shutdown().await;
         result?;
@@ -171,7 +231,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-struct Endpoints {
+struct Endpoints<'a> {
+    meta: Option<(&'a RaftStore, Arc<cv_meta::MetaServiceIdentity>)>,
     http: BoundListener,
     fabric: Option<FabricRegistry>,
     service: Option<ServiceEndpoint>,
@@ -214,28 +275,8 @@ async fn shutdown() {
     }
 }
 
-async fn serve(
-    endpoints: Endpoints,
-    store: Arc<dyn MetaStore>,
-    tokens: Arc<Tokens>,
-    kms: Option<KmsBackend>,
-    secrets: Option<SecretsSettings>,
-    registry: Option<RegionalRegistry>,
-    args: &Args,
-) -> Result<(), Box<dyn Error>> {
-    let repo = Arc::new(IamRepo::from_shared(store.clone()));
-    let kms = kms.map(|backend| {
-        cv_kms::Kms::new(store.clone(), repo.clone(), backend.transit)
-            .with_clock_skew_allowance(backend.clock_skew_allowance)
-    });
-    let secrets = secrets
-        .map(|settings| {
-            let kms = kms.clone().ok_or(config::ConfigError::Invalid(
-                "Secrets requires KMS Transit configuration",
-            ))?;
-            settings.connect(store.clone(), cv_kms::Envelope::new(kms))
-        })
-        .transpose()?;
+async fn initialize_admin(args: &Args, store: Arc<dyn MetaStore>) -> Result<(), Box<dyn Error>> {
+    let repo = IamRepo::from_shared(store.clone());
     if args.init_admin {
         let mut stdout = io::stdout();
         let destination = match &args.secret_file {
@@ -254,63 +295,133 @@ async fn serve(
         )
         .await?;
     }
+    Ok(())
+}
+
+async fn serve(
+    endpoints: Endpoints<'_>,
+    store: Arc<dyn MetaStore>,
+    tokens: Arc<Tokens>,
+    kms: Option<KmsBackend>,
+    secrets: Option<SecretsSettings>,
+    registry: Option<RegionalRegistry>,
+) -> Result<(), Box<dyn Error>> {
+    let local_client = |component| {
+        endpoints
+            .service
+            .as_ref()
+            .map(|service| service.tokens.local_client(component, store.clone()))
+            .transpose()
+    };
+    let repository = |component| -> io::Result<_> {
+        let mut repo = IamRepo::from_shared(store.clone());
+        if let Some(client) = local_client(component)? {
+            repo = repo.with_service(Arc::new(client));
+        }
+        Ok(Arc::new(repo))
+    };
+    let repo = repository(cv_iam::ComponentKind::Control)?;
+    let kms = kms
+        .map(|backend| -> io::Result<_> {
+            Ok(cv_kms::Kms::new(
+                store.clone(),
+                repository(cv_iam::ComponentKind::Kms)?,
+                backend.transit,
+            )
+            .with_clock_skew_allowance(backend.clock_skew_allowance))
+        })
+        .transpose()?;
+    let secrets = secrets
+        .map(|settings| -> Result<_, Box<dyn Error>> {
+            let kms = kms.clone().ok_or(config::ConfigError::Invalid(
+                "Secrets requires KMS Transit configuration",
+            ))?;
+            let mut envelope = cv_kms::Envelope::new(kms);
+            let client = local_client(cv_iam::ComponentKind::Secrets)?;
+            if let Some(client) = &client {
+                envelope = envelope.with_service(client.clone());
+            }
+            let mut secrets = settings.connect(store.clone(), envelope)?;
+            if let Some(client) = client {
+                secrets = secrets.with_iam_service(Arc::new(client));
+            }
+            Ok(secrets)
+        })
+        .transpose()?;
     let Endpoints {
         http,
         fabric,
         service,
         network,
+        meta,
     } = endpoints;
-    let network = if let Some(settings) = network {
-        if registry
-            .as_ref()
-            .is_some_and(|registry| registry.region() != settings.region)
-        {
-            return Err(ApiError::InvalidArgument(
-                "Network and registry regions must match".into(),
-            )
-            .into());
-        }
-        let network = Arc::new(NetworkRepo::new(store.clone(), settings).await?);
-        let auth = Arc::new(IamAuth {
-            repo: repo.clone(),
-            tokens: tokens.clone(),
-        });
-        Some(network_routes(network, auth.clone(), auth))
-    } else {
-        None
-    };
-    let mut app = app(
-        store.clone(),
-        repo.clone(),
-        tokens,
-        kms.clone(),
-        secrets.clone(),
-        registry,
-        service.is_some(),
-    );
-    if let Some(network) = network {
-        app = app.merge(network);
+    if let Some((raft, identity)) = &meta {
+        raft.enable_service_identity(identity)?;
     }
+    let system_management = service.is_some();
+    let (app_store, app_repo, app_kms, app_secrets) =
+        (store.clone(), repo.clone(), kms.clone(), secrets.clone());
+    let application = async {
+        let network = if let Some(settings) = network {
+            if registry
+                .as_ref()
+                .is_some_and(|registry| registry.region() != settings.region)
+            {
+                return Err(ApiError::InvalidArgument(
+                    "Network and registry regions must match".into(),
+                )
+                .into());
+            }
+            let repo = Arc::new(NetworkRepo::new(app_store.clone(), settings).await?);
+            let auth = Arc::new(IamAuth {
+                repo: app_repo.clone(),
+                tokens: tokens.clone(),
+            });
+            Some(network_routes(repo, auth.clone(), auth))
+        } else {
+            None
+        };
+        let mut app = app(
+            app_store,
+            app_repo,
+            tokens,
+            app_kms,
+            app_secrets,
+            registry,
+            system_management,
+        );
+        if let Some(network) = network {
+            app = app.merge(network);
+        }
+        http.serve(app, shutdown()).await?;
+        Ok::<(), Box<dyn Error>>(())
+    };
     let kms_worker = kms.map(|worker| tokio::spawn(async move { worker.run_worker().await }));
     let maintenance = tokio::spawn(run_maintenance(store, repo, secrets));
     let http = async {
         match service {
-            Some(service) => tokio::try_join!(
-                http.serve(app, shutdown()),
-                service.listener.serve(service.tokens.router(), shutdown()),
-            )
+            Some(service) => tokio::try_join!(application, async {
+                service
+                    .listener
+                    .serve(service.tokens.router(), shutdown())
+                    .await?;
+                Ok(())
+            })
             .map(|_| ()),
-            None => http.serve(app, shutdown()).await,
+            None => application.await,
         }
     };
     let result: Result<(), Box<dyn Error>> = if let Some(fabric) = fabric {
         tokio::select! {
-            result = http => result.map_err(Into::into),
+            result = http => result,
             result = fabric.serve() => result.map_err(Into::into),
         }
     } else {
-        http.await.map_err(Into::into)
+        http.await
     };
+    if let Some((raft, _)) = meta {
+        raft.disable_service_identity();
+    }
     if let Some(worker) = kms_worker {
         worker.abort();
         let _ = worker.await;

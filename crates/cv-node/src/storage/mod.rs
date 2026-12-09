@@ -1,18 +1,26 @@
 //! Storage commands executed by the node agent.
 
 mod access;
+pub mod benchmark;
 pub mod commands;
+mod copy;
 pub mod crypt;
 pub mod drbd;
 pub mod host;
 pub mod lvm;
+pub mod metrics;
 pub mod nvme;
+pub mod qos;
+pub mod resize;
+mod snapshot;
+#[doc(hidden)]
+pub mod watchdog;
 
 use std::{
     cell::Cell,
     fs::{self, File},
     future::Future,
-    io::{self, Read},
+    io::{self, BufWriter, Read, Write},
     path::Path,
     process::{Command, ExitStatus, Output, Stdio},
     time::Duration,
@@ -33,6 +41,10 @@ thread_local! {
 impl HostDeadline {
     pub(super) fn new(budget: Duration, rpc: Instant) -> Self {
         Self(rpc.min(Instant::now().checked_add(budget).unwrap_or(rpc)))
+    }
+
+    pub fn from_budget(budget: Duration) -> Self {
+        Self(Instant::now() + budget)
     }
 
     pub fn remaining(self) -> Result<Duration, Status> {
@@ -133,7 +145,11 @@ fn persist_json(path: &Path, value: &impl serde::Serialize) -> Result<(), Status
             .ok_or_else(|| io::Error::other("state has no parent"))?;
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
         check_sync_deadline()?;
-        serde_json::to_writer(staged.as_file_mut(), value)?;
+        {
+            let mut writer = BufWriter::new(staged.as_file_mut());
+            serde_json::to_writer(&mut writer, value)?;
+            writer.flush()?;
+        }
         check_sync_deadline()?;
         staged.as_file().sync_all()?;
         check_sync_deadline()?;

@@ -20,6 +20,7 @@ use crate::{
         admin::default_promotion_max_lag,
         network::{public_address, unavailable, PeerAddress, WriteAttempt, WriteFailure},
         node::{self, Node},
+        service_identity::MetaCall,
         Command, CommandResponse, CommandResult, MemberNode,
     },
     tls::TlsPaths,
@@ -51,6 +52,15 @@ pub struct MetaConfig {
     /// Remove a departed voter's identity on every node to revoke its Raft authority.
     #[serde(deserialize_with = "deserialize_peer_identities")]
     pub peer_identities: BTreeSet<String>,
+    /// CA-signed assignments expected for each configured peer endpoint.
+    #[serde(default)]
+    pub peer_assignments: BTreeMap<String, String>,
+    /// Explicit Raft ID bindings for allowlisted peers that may probe before joining.
+    #[serde(default, with = "peer_ids")]
+    pub probe_members: BTreeMap<u64, String>,
+    /// Client CA bundle for token-protected MetaStore routes.
+    #[serde(default)]
+    pub service_client_ca: Option<PathBuf>,
     /// Certificate node IDs authorized to mutate membership over Admin RPCs.
     /// Defaults to empty. List every control node that may relay operator commands
     /// and configure the same allowlist on every potential leader.
@@ -75,10 +85,15 @@ pub struct MetaConfig {
     /// Upper bound of the randomized election timeout, in milliseconds. Defaults to 2,000.
     #[serde(default = "election_timeout_max_ms")]
     pub election_timeout_max_ms: u64,
-    /// Heartbeat interval in milliseconds. Defaults to 250.
+    /// Heartbeat interval in milliseconds. Defaults to 250. Heartbeat RPCs use
+    /// OpenRaft's interval-derived deadline, capped by `rpc_timeout_ms`.
     #[serde(default = "heartbeat_interval_ms")]
     pub heartbeat_interval_ms: u64,
     /// Timeout in milliseconds for peer RPCs and client operations. Defaults to 5,000.
+    /// AppendEntries used for log replication get this budget, including empty
+    /// log probes. Snapshot installs get the larger of this budget and
+    /// `snapshot_transfer_ttl_ms`.
+    /// Heartbeats and election RPCs may use shorter OpenRaft deadlines.
     #[serde(default = "rpc_timeout_ms")]
     pub rpc_timeout_ms: u64,
     /// Maximum encoded protobuf message size, capped at the default of 4 MiB.
@@ -235,7 +250,10 @@ mod peer_ids {
 pub struct RaftStore {
     pub(crate) node: Arc<Node>,
     leader_only: bool,
+    component_client: Option<Arc<crate::MetaServiceIdentity>>,
     node_id: u64,
+    #[cfg(test)]
+    pub(crate) fixture_service_identity: Option<Arc<crate::MetaServiceIdentity>>,
 }
 
 impl RaftStore {
@@ -280,7 +298,106 @@ impl RaftStore {
             node_id: *node.raft.node_id(),
             node: Arc::new(node),
             leader_only: false,
+            component_client: None,
+            #[cfg(test)]
+            fixture_service_identity: None,
         }
+    }
+
+    /// Attach identity after Raft startup, before enabling service traffic.
+    pub fn configure_service_identity(
+        &self,
+        region: String,
+        trust: Arc<cv_fabric::service::ServiceTrust>,
+        issuer: Arc<cv_fabric::service::IssuerKeys>,
+        client: Arc<cv_fabric::service::ServiceTokenManager>,
+    ) -> Result<Arc<crate::MetaServiceIdentity>, cv_fabric::service::ServiceAuthError> {
+        let identity = self.prepare_service_identity(region, trust, issuer, client);
+        self.enable_service_identity(&identity)?;
+        Ok(identity)
+    }
+
+    /// Prepare all clients and listeners before publishing the RPC identity.
+    pub fn prepare_service_identity(
+        &self,
+        region: String,
+        trust: Arc<cv_fabric::service::ServiceTrust>,
+        issuer: Arc<cv_fabric::service::IssuerKeys>,
+        client: Arc<cv_fabric::service::ServiceTokenManager>,
+    ) -> Arc<crate::MetaServiceIdentity> {
+        Arc::new(crate::MetaServiceIdentity::new(
+            Arc::new(self.leader_local()),
+            self.node.cluster_digest,
+            self.node.assignment_id.clone(),
+            region,
+            trust,
+            issuer,
+            client,
+        ))
+    }
+
+    pub fn enable_service_identity(
+        &self,
+        identity: &Arc<crate::MetaServiceIdentity>,
+    ) -> Result<(), cv_fabric::service::ServiceAuthError> {
+        identity.verify_destination(self.node.cluster_digest, &self.node.assignment_id)?;
+        self.node.services.set(identity)
+    }
+
+    /// Close service admission even if in-flight requests still hold the verifier.
+    pub fn disable_service_identity(&self) {
+        self.node.services.close();
+    }
+
+    pub fn verify_client_member(&self, node_id: &str) -> Result<(), MetaError> {
+        let metrics = self.node.raft.metrics();
+        if metrics
+            .borrow_watched()
+            .committed_membership_config
+            .get_node(&self.node_id)
+            .is_some_and(|member| member.node_id == node_id)
+        {
+            Ok(())
+        } else {
+            Err(MetaError::PermissionDenied(
+                "service client does not match its committed Raft member".into(),
+            ))
+        }
+    }
+
+    /// Give a colocated component its own MetaStore identity and token cache.
+    pub fn component_client(
+        &self,
+        service: &crate::MetaServiceIdentity,
+        client: Arc<cv_fabric::service::ServiceTokenManager>,
+        certificate: PathBuf,
+        key: PathBuf,
+    ) -> Result<Self, cv_fabric::service::ServiceAuthError> {
+        service.verify_destination(self.node.cluster_digest, &self.node.assignment_id)?;
+        let identity = service.with_client(client)?;
+        identity.watch_client_files(certificate, key)?;
+        Ok(Self {
+            node: self.node.clone(),
+            leader_only: false,
+            component_client: Some(Arc::new(identity)),
+            node_id: self.node_id,
+            #[cfg(test)]
+            fixture_service_identity: None,
+        })
+    }
+
+    pub(crate) fn has_component_client(&self) -> bool {
+        self.component_client.is_some()
+    }
+
+    pub(crate) fn component_identity(&self) -> Option<Arc<crate::MetaServiceIdentity>> {
+        let service = self.node.services.get().ok()?;
+        Some(self.component_client.clone().unwrap_or(service))
+    }
+
+    /// Identifies the cluster in IAM registration grants and Forward delegations.
+    pub fn cluster_digest(&self) -> [u8; 32] {
+        self.node.cluster_digest
     }
 
     /// Creates an authoritative view that uses the local leader and replication quorum only.
@@ -290,6 +407,9 @@ impl RaftStore {
             node: self.node.clone(),
             node_id: self.node_id,
             leader_only: true,
+            component_client: None,
+            #[cfg(test)]
+            fixture_service_identity: None,
         }
     }
 
@@ -322,6 +442,8 @@ impl RaftStore {
 
     /// Stops the Raft node and releases its storage. Drop local views first.
     pub async fn shutdown(self) -> Result<(), MetaError> {
+        #[cfg(test)]
+        drop(self.fixture_service_identity);
         Arc::try_unwrap(self.node)
             .map_err(|_| unavailable("local Raft views are still active"))?
             .shutdown()
@@ -337,6 +459,12 @@ impl RaftStore {
         command.validate_client()?;
         command.check_size(self.max_command_bytes())?;
         if self.leader_only {
+            #[cfg(not(test))]
+            if self.node.services.configured() {
+                return Err(MetaError::PermissionDenied(
+                    "the authoritative view is read-only after service cutover".into(),
+                ));
+            }
             return node::write(
                 &self.node.raft,
                 &self.node.state,
@@ -348,22 +476,53 @@ impl RaftStore {
             .await
             .map_err(WriteFailure::into_meta_error)?;
         }
+        if (self.has_component_client() || self.node.services.requires_service())
+            && self.component_identity().is_none()
+        {
+            return Err(unavailable("metadata service identity is unavailable"));
+        }
         let command = &command;
         self.route_to_leader(until, "write", |id, peer| async move {
             if id == self.node_id {
-                node::write(
-                    &self.node.raft,
-                    &self.node.state,
-                    &self.node.protocol,
-                    &self.node.lease_clock,
-                    command.clone(),
-                    until,
-                )
-                .await
+                self.node
+                    .local_forward(self.component_identity().as_deref(), command.clone(), until)
+                    .await
             } else {
-                self.node.network.forward(id, &peer, command, until).await
+                self.node
+                    .network
+                    .forward(
+                        self.component_identity().as_deref(),
+                        id,
+                        &peer,
+                        command,
+                        until,
+                    )
+                    .await
             }
         })
+        .await
+    }
+
+    /// Submit a relayed command with issuer-signed authority for its exact recipient.
+    pub async fn forward_delegated(
+        &self,
+        command: Command,
+        delegation: &str,
+    ) -> Result<CommandResponse, MetaError> {
+        command.validate_client()?;
+        command.check_size(self.node.max_command_bytes)?;
+        let command = &command;
+        let until = Instant::now() + self.node.rpc_timeout;
+        self.route_to_leader(
+            until,
+            "forward delegated operation",
+            |id, peer| async move {
+                self.node
+                    .network
+                    .forward_delegated(id, &peer, command, delegation, until)
+                    .await
+            },
+        )
         .await
     }
 
@@ -467,6 +626,11 @@ impl RaftStore {
                 .map_err(WriteFailure::into_meta_error)?;
             return Ok(());
         }
+        if (self.has_component_client() || node.services.requires_service())
+            && self.component_identity().is_none()
+        {
+            return Err(unavailable("metadata service identity is unavailable"));
+        }
         let mut metrics = node.raft.metrics();
         let mut last_error = unavailable("waiting for the read barrier");
         let result = timeout_at(until, async {
@@ -474,7 +638,15 @@ impl RaftStore {
                 metrics.borrow_and_update();
                 let remaining = || until.saturating_duration_since(Instant::now());
                 let result = match node::read_index(&node.raft, remaining()).await {
-                    Ok(_) => return Ok(()),
+                    Ok(_) => {
+                        if let Some(service) = self.component_identity() {
+                            node.local_service_call(&service, &MetaCall::read_index(self.node_id))
+                                .await?;
+                        } else if self.has_component_client() || node.services.requires_service() {
+                            return Err(unavailable("metadata service identity is unavailable"));
+                        }
+                        return Ok(());
+                    }
                     Err(WriteFailure::Rejected(forward)) => {
                         let target = forward.leader_id.and_then(|id| {
                             metrics
@@ -484,9 +656,14 @@ impl RaftStore {
                                 .map(|peer| (id, peer.clone()))
                         });
                         match target {
-                            Some((id, peer)) => {
-                                node.network.read_index(id, &peer, remaining()).await
-                            }
+                            Some((id, peer)) => match &self.component_client {
+                                Some(client) => {
+                                    node.network
+                                        .read_index_with(client, id, &peer, remaining())
+                                        .await
+                                }
+                                None => node.network.read_index(id, &peer, remaining()).await,
+                            },
                             None => Err(MetaError::NotLeader { leader: None }),
                         }
                     }

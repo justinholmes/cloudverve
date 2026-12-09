@@ -200,6 +200,19 @@ impl TryFrom<Settings> for Config {
         {
             return Err(Invalid("production node services require bootstrap assignments and the issuer retirement verifier"));
         }
+        if matches!(settings.profile, Profile::Production)
+            && (meta
+                .as_ref()
+                .is_none_or(|meta| meta.service_client_ca.is_none())
+                || settings
+                    .service_identity
+                    .as_ref()
+                    .is_none_or(|service| service.meta_client.is_none()))
+        {
+            return Err(Invalid(
+                "production MetaStore requires a distinct service client identity and issuing CA",
+            ));
+        }
         let address = settings.listen.ok_or(Invalid("listen is required"))?;
         let listen = if let Ok(address) = address.parse::<SocketAddr>() {
             if settings.tls.is_none() && !address.ip().is_loopback() {

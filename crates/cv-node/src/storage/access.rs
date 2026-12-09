@@ -219,6 +219,54 @@ pub(super) fn excluded(
 }
 
 #[allow(clippy::result_large_err)]
+pub(super) fn has_excluded_peer(drbd: &Drbd, uid: DiskUid, peer_id: u8) -> Result<bool, Status> {
+    let current_boot = boot_id()?;
+    Ok(load_json::<RemovedPeers>(&excluded_path(drbd, uid))?
+        .is_some_and(|removed| removed.boot == current_boot && removed.nodes.contains(&peer_id)))
+}
+
+/// Re-establish a permanent member exclusion from its durable proof.
+#[allow(clippy::result_large_err)]
+pub(super) fn rebind_exclusion(
+    drbd: &Drbd,
+    previous: &DrbdResource,
+    uid: DiskUid,
+    peer_id: u8,
+    state: Option<&DrbdObservation>,
+) -> Result<(), Status> {
+    let boot = boot_id()?;
+    let path = excluded_path(drbd, uid);
+    let removed = load_json::<RemovedPeers>(&path)?
+        .filter(|removed| removed.boot != boot && removed.nodes.contains(&peer_id))
+        .ok_or_else(unverified)?;
+    let proof = removed
+        .proofs
+        .into_iter()
+        .find_map(|(id, proof)| {
+            (id == peer_id
+                && proof.writer.attachment.is_none()
+                && proof
+                    .state
+                    .peers
+                    .iter()
+                    .any(|peer| peer.node_id == peer_id && !peer.connected))
+            .then_some(proof)
+        })
+        .ok_or_else(unverified)?;
+    if state.is_some_and(|state| state.peers.iter().any(|peer| peer.node_id == peer_id)) {
+        return exclude(drbd, previous, uid, peer_id, &proof.writer);
+    }
+    persist_json(
+        &path,
+        &RemovedPeers {
+            boot,
+            nodes: BTreeSet::from([peer_id]),
+            proofs: BTreeMap::from([(peer_id, proof)]),
+        },
+    )
+}
+
+#[allow(clippy::result_large_err)]
 pub(super) fn exclude(
     drbd: &Drbd,
     resource: &DrbdResource,
@@ -252,6 +300,21 @@ pub(super) fn exclude(
                 .any(|seen| seen.node_id == peer_id && seen.connected))
     {
         return Err(unverified());
+    }
+    if let Some(recorded) = removed.proofs.get_mut(&peer_id) {
+        if recorded.writer.node == writer.node
+            && recorded.writer.membership_revision == writer.membership_revision
+            && recorded.writer.attachment.is_none()
+            && writer.attachment.is_none()
+            && recorded.writer.primary_epoch < writer.primary_epoch
+            && before
+                .peers
+                .iter()
+                .all(|endpoint| endpoint.node_id != peer_id)
+        {
+            recorded.writer = writer.clone();
+            persist_json(&marker, &removed)?;
+        }
     }
     if !removed
         .proofs

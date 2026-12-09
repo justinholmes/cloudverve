@@ -768,7 +768,31 @@ impl<S: MetaStore + ?Sized> NetworkRepo<S> {
             })?
             .ok_or_else(unavailable)?;
         let agent = status.record.agent.as_ref().ok_or_else(unavailable)?;
-        if endpoint.path_mtu < self.settings.minimum_underlay_mtu
+        // Existing attachments need a path to reconcile even while the project
+        // dataplane is quarantined. New placements require full readiness.
+        let required_mtu = status
+            .record
+            .operator
+            .underlay
+            .as_ref()
+            .map_or(self.settings.minimum_underlay_mtu, |config| config.path_mtu);
+        let profile_matches = match &status.record.operator.underlay {
+            Some(admitted) => {
+                admitted.interface == endpoint.interface
+                    && admitted.endpoint == endpoint.address
+                    && admitted.path_mtu == endpoint.path_mtu
+                    && endpoint
+                        .ingress_paths
+                        .values()
+                        .all(|path| path == &admitted.ingress_path)
+            }
+            None => status
+                .inventory
+                .as_ref()
+                .is_some_and(|inventory| inventory.network.is_none()),
+        };
+        if !profile_matches
+            || endpoint.path_mtu < self.settings.minimum_underlay_mtu
             || !status.alive
             || !status.record.operator.roles.contains(&Role::Compute)
             || zone.is_some_and(|zone| {
@@ -777,7 +801,7 @@ impl<S: MetaStore + ?Sized> NetworkRepo<S> {
             || !status.inventory.as_ref().is_some_and(|inventory| {
                 inventory.network_interfaces.iter().any(|interface| {
                     interface.name == endpoint.interface
-                        && interface.mtu >= self.settings.minimum_underlay_mtu
+                        && interface.mtu >= required_mtu
                         && interface
                             .addresses
                             .iter()

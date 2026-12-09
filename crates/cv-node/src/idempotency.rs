@@ -3,7 +3,7 @@ use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions, TryLockError},
     future::Future,
-    io,
+    io::{self, BufReader, BufWriter, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -162,7 +162,7 @@ impl<T: Clone + DeserializeOwned + Serialize + Send + Sync + 'static> Idempotenc
         check_file(&path)?;
         let records = match File::open(&path) {
             Ok(file) => {
-                let entries: Vec<(Key, Record<T>)> = serde_json::from_reader(file)?;
+                let entries: Vec<(Key, Record<T>)> = serde_json::from_reader(BufReader::new(file))?;
                 let len = entries.len();
                 let records = entries.into_iter().collect::<BTreeMap<_, _>>();
                 if records.len() != len {
@@ -280,6 +280,8 @@ impl<T: Clone + DeserializeOwned + Serialize + Send + Sync + 'static> Idempotenc
                                 if journal.retry_uncertain {
                                     journal.attempts.remove(&key);
                                 }
+                                drop(journal);
+                                drop(shared);
                                 Err(error)
                             }
                             Execution::Completed(outcome) => spawn_blocking(move || {
@@ -394,7 +396,11 @@ impl<T: Clone + Serialize> Journal<T> {
             let mut staged = tempfile::NamedTempFile::new_in(
                 self.path.parent().expect("absolute journal path"),
             )?;
-            serde_json::to_writer(staged.as_file_mut(), &entries)?;
+            {
+                let mut writer = BufWriter::new(staged.as_file_mut());
+                serde_json::to_writer(&mut writer, &entries)?;
+                writer.flush()?;
+            }
             staged.as_file().sync_all()?;
             staged.persist(&self.path).map_err(|error| error.error)?;
             self.parent.sync_all()

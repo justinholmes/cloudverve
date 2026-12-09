@@ -26,6 +26,30 @@ const ASSIGNMENT: &str = "d2db141e-95c2-42ba-9bc2-aca90970166b";
 const FORM: &str =
     "grant_type=client_credentials&client_id=controller-one&resource=urn%3Acloudverve%3Anode-agent";
 
+#[test]
+fn registry_cutover_rejects_retirement_grant_spanning_regions() {
+    let mut grant = cv_iam::MetaGrant {
+        action: cv_iam::MetaAction::Forward,
+        cluster: [0; 32],
+        sender: 1,
+        members: Default::default(),
+        key_prefixes: [
+            "nodes/",
+            "node-registrations/",
+            "node-assignments-retired/region-one/",
+        ]
+        .map(String::from)
+        .into(),
+        manage_leases: true,
+        relay: false,
+    };
+    assert!(registry_forward_ready(&grant, "region-one"));
+    grant
+        .key_prefixes
+        .insert("node-assignments-retired/".into());
+    assert!(!registry_forward_ready(&grant, "region-one"));
+}
+
 type SignHook = Box<dyn FnOnce() + Send>;
 
 struct Keys(SigningKey, std::sync::Mutex<Option<SignHook>>);
@@ -75,6 +99,7 @@ impl Fixture {
             issue_ca(dir.path(), "compute", ComponentKind::Compute);
         let region = control_trust.region.clone();
         let instance = InstanceSpec {
+            meta_grants: vec![],
             client_id: CLIENT.into(),
             tls_client_auth_san_dns: NODE.into(),
             identity: InstanceIdentity {
@@ -102,6 +127,9 @@ impl Fixture {
         let service = Arc::new(
             ServiceTokens::new(
                 ServiceIdentitySettings {
+                    meta_client: None,
+                    components: vec![],
+                    local_clients: Default::default(),
                     listen: "127.0.0.1:0".parse().unwrap(),
                     endpoint: format!("https://{SERVER}/v1/token"),
                     registry_region: region.clone(),
@@ -657,6 +685,7 @@ fn control_operator() -> cv_registry::OperatorFields {
         roles: vec![cv_registry::Role::Control],
         labels: BTreeMap::new(),
         schedulable: false,
+        underlay: None,
         drain: cv_registry::DrainState::None,
     }
 }

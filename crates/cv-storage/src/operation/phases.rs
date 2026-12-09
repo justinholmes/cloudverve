@@ -97,6 +97,7 @@ pub(super) fn sequence(admitted: &CommittedStep) -> Vec<StepPhase> {
         Grow => phases.push(StepPhase::Grow),
         Performance => phases.push(ApplyLimits),
         Delete => phases.extend([Fence, Remove]),
+        Repair => phases.extend([Fence, Initialize, Copy]),
         CreateSnapshot => phases.push(Capture),
         DeleteSnapshot => phases.push(Remove),
     }
@@ -404,6 +405,7 @@ pub(super) fn validate_receipts(
     previous: &CommittedStep,
     claim_id: Uuid,
     advance: &StepAdvance,
+    lifecycle: bool,
 ) -> Result<(), ApiError> {
     let required = &previous.transition.required_evidence;
     let aborting = advance.transition.phase == StepPhase::Cleanup;
@@ -417,7 +419,7 @@ pub(super) fn validate_receipts(
             || receipts[..index]
                 .iter()
                 .any(|other| other.evidence == receipt.evidence)
-            || !receipt_valid(receipt, aborting)
+            || !receipt_valid(previous, receipt, aborting, lifecycle)
         {
             return Err(precondition("Receipt does not match the committed step"));
         }
@@ -437,11 +439,17 @@ pub(super) fn validate_receipts(
     Ok(())
 }
 
-fn receipt_valid(receipt: &StepReceipt, aborting: bool) -> bool {
+fn receipt_valid(
+    previous: &CommittedStep,
+    receipt: &StepReceipt,
+    aborting: bool,
+    lifecycle: bool,
+) -> bool {
     if receipt.outcome == ReceiptOutcome::Failed {
         return aborting;
     }
     match receipt.evidence.kind {
+        EvidenceKind::Promoted if !lifecycle => promotion_valid(previous, receipt),
         EvidenceKind::Fence => {
             let EvidenceBinding::Disk(binding) = &receipt.evidence.binding else {
                 return false;
@@ -491,6 +499,75 @@ fn receipt_valid(receipt: &StepReceipt, aborting: bool) -> bool {
                 == Some(true)
         }
     }
+}
+
+fn promotion_valid(step: &CommittedStep, receipt: &StepReceipt) -> bool {
+    use crate::fabric::{StorageObservation, StorageReceipt};
+
+    let EvidenceBinding::Disk(identity) = &receipt.evidence.binding else {
+        return false;
+    };
+    let Some(primary) = &identity.primary else {
+        return false;
+    };
+    let Ok(kernel) = serde_json::from_value::<StorageReceipt>(receipt.proof.clone()) else {
+        return false;
+    };
+    if kernel.operation != receipt.operation_id
+        || kernel.step != receipt.step_id
+        || kernel.binding.disk_uid != identity.uid
+        || kernel.binding.membership_revision != identity.membership_revision
+        || kernel.binding.attachment_generation != identity.attachment_generation
+        || kernel.binding.primary_epoch != primary.epoch
+        || identity.primary_epoch != primary.epoch
+        || kernel.binding.recipient != primary.node
+        || receipt.evidence.node != primary.node
+    {
+        return false;
+    }
+    let StorageObservation::Drbd(state) = kernel.observation else {
+        return false;
+    };
+    if !state.primary
+        || !state.quorum
+        || state.io_suspended
+        || state.local_node_id.is_none()
+        || state.peers.iter().any(|peer| peer.primary)
+    {
+        return false;
+    }
+    if identity.diskless_primary().is_none() {
+        return state.local_disk_state == "UpToDate";
+    }
+    let Some(intent) = step
+        .transition
+        .disks
+        .iter()
+        .find(|disk| disk.intended.uid == identity.uid)
+    else {
+        return false;
+    };
+    let peers: std::collections::BTreeSet<_> =
+        state.peers.iter().map(|peer| peer.node_id).collect();
+    let diskful = intent
+        .placement
+        .members
+        .iter()
+        .filter(|entry| entry.record.backing.is_some())
+        .count();
+    state.local_disk_state == "Diskless"
+        && !state.local_node_id.is_some_and(|id| peers.contains(&id))
+        && peers.len() == state.peers.len()
+        && state.peers.len() == intent.placement.members.len()
+        && state.peers.iter().all(|peer| {
+            peer.connected && matches!(peer.disk_state.as_str(), "UpToDate" | "Diskless")
+        })
+        && state
+            .peers
+            .iter()
+            .filter(|peer| peer.disk_state == "UpToDate")
+            .count()
+            == diskful
 }
 
 #[cfg(test)]

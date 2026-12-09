@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -5,7 +7,6 @@ use std::{
 };
 
 use crate::common::*;
-use async_trait::async_trait;
 use cv_api::ApiError;
 use cv_kms::{KeyRef, WrappedDek};
 use cv_storage::{
@@ -17,9 +18,10 @@ use cv_storage::{
     fence::{IsolatedWriter, Replication, WriterFenceScope},
     keys::DiskKeyBinding,
     lifecycle::{LifecycleConfig, LifecycleTransport, LifecycleWorker, TargetMode},
-    model::{Attachment, DiskRecord, ReplicaRole},
+    model::{Attachment, DiskRecord, ReplicaRole, SnapshotCopy},
     operation::{DiskIntent, StepPhase},
     placement::PlacedReplica,
+    snapshot::{BarrierObservation, CaptureReceipt},
     StorageRepo,
 };
 use cv_storage_model::{
@@ -27,7 +29,7 @@ use cv_storage_model::{
     DrbdVolume, ExportEvidence, Geometry, HostNqn, Namespace, NamespaceBacking, NamespaceEvidence,
     NvmetConfig, OnNoQuorum, Port, Protocol, Quorum, SecretRef, Subsystem, TrType,
 };
-use tonic::Status;
+use tonic::{async_trait, Status};
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -49,6 +51,15 @@ pub(crate) struct Host {
     pub(crate) independent_isolation: bool,
     pub(crate) diskless_qualified: bool,
     consumer_resources: BTreeMap<Uuid, DrbdResource>,
+    pub(crate) barriers: BTreeMap<Uuid, BarrierObservation>,
+    pub(crate) timeout_capture: bool,
+    pub(crate) bad_capture: bool,
+    pub(crate) unavailable_remove: bool,
+    pub(crate) copy_write_failure: Option<u64>,
+    pub(crate) unavailable_copy_sources: BTreeSet<String>,
+    pub(crate) range_timeout_sources: BTreeSet<String>,
+    pub(crate) corrupt_copy: bool,
+    pub(crate) copy_offsets: Vec<u64>,
 }
 
 pub(crate) struct Transport {
@@ -247,10 +258,136 @@ impl LifecycleTransport for Transport {
             A::Unmap(_) => O::Unmapped,
             A::RemoveDrbd(_) => O::DrbdAbsent,
             A::RemoveBacking(_) | A::RemoveQualifiedBacking { .. } => O::OwnedBacking(None),
+            A::InspectBarrier(request) => host
+                .barriers
+                .get(&request.barrier.id)
+                .cloned()
+                .map_or(O::BarrierAbsent, O::Barrier),
+            A::HoldBarrier(request) => {
+                let state = BarrierObservation::Held {
+                    length_bytes: request.visible_bytes + (16 << 20),
+                };
+                host.barriers.insert(request.barrier.id, state.clone());
+                O::Barrier(state)
+            }
+            A::FinishBarrier { request, captures } => {
+                let result = if host.timeout_capture {
+                    BarrierObservation::Aborted
+                } else {
+                    BarrierObservation::Completed {
+                        captures: captures.clone(),
+                    }
+                };
+                host.barriers.insert(request.barrier.id, result.clone());
+                O::Barrier(result)
+            }
+            A::AbortBarrier(request) => {
+                host.barriers
+                    .insert(request.barrier.id, BarrierObservation::Aborted);
+                O::Barrier(BarrierObservation::Aborted)
+            }
+            A::CaptureSnapshot {
+                barrier,
+                volume,
+                length_bytes,
+            } => {
+                let mut capture = CaptureReceipt {
+                    barrier: barrier.clone(),
+                    snapshot_uid: volume.snapshot_uid,
+                    binding: command.binding.clone(),
+                    copy: SnapshotCopy {
+                        node_id: command.binding.recipient.node_id.clone(),
+                        backing: cv_storage::model::BackingVolume {
+                            pool_id: volume.pool_id.clone(),
+                            volume_id: format!(
+                                "cv-{}@012345-6789-0123-4567-8901-2345-678901",
+                                volume.snapshot_uid.simple()
+                            ),
+                        },
+                        offset_bytes: 0,
+                        length_bytes: *length_bytes,
+                    },
+                };
+                if host.bad_capture {
+                    capture.barrier.id = Uuid::new_v4();
+                }
+                O::SnapshotCaptured(capture)
+            }
+            A::RemoveSnapshot { volume, .. } => {
+                if host.unavailable_remove {
+                    return Err(Status::unavailable("capture removal uncertain"));
+                }
+                O::SnapshotRemoved(volume.snapshot_uid)
+            }
+            A::ReadCopy(read) => {
+                if host
+                    .unavailable_copy_sources
+                    .contains(&command.binding.recipient.node_id)
+                {
+                    return Err(Status::unavailable(
+                        "snapshot source has stopped responding",
+                    ));
+                }
+                if read.bytes != 0
+                    && host
+                        .range_timeout_sources
+                        .contains(&command.binding.recipient.node_id)
+                {
+                    return Err(Status::deadline_exceeded("snapshot range read timed out"));
+                }
+                let mut chunk = cv_storage::clone::CopyChunk::new(
+                    read.volume.snapshot_uid,
+                    read.offset,
+                    read.extent_bytes,
+                    vec![7; read.bytes as usize],
+                );
+                if host.corrupt_copy {
+                    chunk.proof.digest[0] ^= 1;
+                }
+                O::CopyRead(chunk)
+            }
+            A::WriteCopy(write) => {
+                let offset = write.chunk.proof.offset;
+                if host
+                    .copy_write_failure
+                    .is_some_and(|failure| offset >= failure)
+                {
+                    return Err(Status::unavailable("injected lost copy response"));
+                }
+                host.copy_offsets.push(offset);
+                O::CopyWritten(write.chunk.proof.clone())
+            }
+            A::SealCopy { volume, bytes } => O::CopySealed(SnapshotCopy {
+                node_id: command.binding.recipient.node_id.clone(),
+                backing: cv_storage::model::BackingVolume {
+                    pool_id: volume.pool_id.clone(),
+                    volume_id: format!(
+                        "cv-{}@012345-6789-0123-4567-8901-2345-678901",
+                        volume.snapshot_uid.simple()
+                    ),
+                },
+                offset_bytes: 0,
+                length_bytes: *bytes,
+            }),
+            A::CloseCopySource(read) => {
+                if host
+                    .unavailable_copy_sources
+                    .contains(&command.binding.recipient.node_id)
+                {
+                    return Err(Status::unavailable(
+                        "snapshot source has stopped responding",
+                    ));
+                }
+                O::CopySourceClosed(read.volume.snapshot_uid)
+            }
+            A::CloseClone { luks_uuid } => O::CloneClosed(*luks_uuid),
+            A::RepairDrbd { resource, .. } => O::Drbd(state(resource, &command, &host)),
             A::Retire => O::Retired,
             _ => panic!("unexpected effect {}", command.action.name()),
         };
-        host.actions.push(command.clone());
+        if !matches!(command.action, A::WriteCopy(_)) {
+            host.actions.push(command.clone());
+        }
         Ok(StorageReceipt {
             operation: command.operation,
             step: command.step,
@@ -267,7 +404,7 @@ impl LifecycleTransport for Transport {
     }
 }
 
-struct Config(Arc<Transport>);
+pub(crate) struct Config(pub(crate) Arc<Transport>);
 
 fn nqn(uid: Uuid) -> String {
     format!("nqn.2014-08.org.nvmexpress:uuid:{uid}")
@@ -285,6 +422,7 @@ fn octet(node: &str) -> u8 {
         "store-a" => 1,
         "store-b" => 2,
         "store-c" => 3,
+        "store-d" => 5,
         _ => 4,
     }
 }
@@ -357,7 +495,11 @@ impl LifecycleConfig for Config {
             .flat_map(|(index, left)| {
                 nodes[index + 1..].iter().map(move |right| DrbdPeer {
                     node_ids: [left.node_id, right.node_id],
-                    secret: DrbdPeerSecret(format!("test-peer-{}-{}", left.node_id, right.node_id)),
+                    secret: DrbdPeerSecret(format!(
+                        "test-peer-{}-{}",
+                        left.node_id.min(right.node_id),
+                        left.node_id.max(right.node_id)
+                    )),
                 })
             })
             .collect();
@@ -505,7 +647,7 @@ impl LifecycleConfig for Config {
                 project: PROJECT.into()
             }
         );
-        Ok(WrappedDek { key_version: format!("projects/{PROJECT}/regions/global/kms/key-rings/platform-managed/keys/envelope/versions/1"), ciphertext: "wrapped".into() })
+        Ok(WrappedDek { key_version: format!("projects/{PROJECT}/regions/global/kms/key-rings/platform-managed/keys/envelope/versions/1"), ciphertext: format!("wrapped-{}", binding.disk_uid) })
     }
 
     fn diskless_fence_qualified(&self, scope: &WriterFenceScope, _: &Replication) -> bool {
@@ -581,6 +723,7 @@ pub(crate) async fn controller(f: &Fixture) -> cv_iam::Principal {
             &[SystemControlSeed {
                 account: client.into(),
                 instance: InstanceSpec {
+                    meta_grants: Vec::new(),
                     client_id: client.into(),
                     tls_client_auth_san_dns: identity.node_id.clone(),
                     identity: identity.clone(),

@@ -40,6 +40,7 @@ struct NodeSeed {
     assignment_id: String,
     zone: String,
     roles: Vec<Role>,
+    underlay: Option<cv_registry::UnderlayConfig>,
     #[serde(default)]
     labels: BTreeMap<String, String>,
     schedulable: bool,
@@ -87,6 +88,7 @@ impl Settings {
                         labels: seed.labels,
                         schedulable: seed.schedulable,
                         drain: DrainState::None,
+                        underlay: seed.underlay,
                     },
                 ),
             );
@@ -175,10 +177,15 @@ pub async fn init_system(
                 )?,
                 _ => true,
             };
-            return Ok(
-                system_bootstrap_applied(bootstrap, |key| raft.applied_entry(key))?
-                    && nodes_applied,
-            );
+            if !system_bootstrap_applied(bootstrap, |key| raft.applied_entry(key))?
+                || !nodes_applied
+            {
+                return Ok(false);
+            }
+            if let Some((settings, seeds)) = bootstrap {
+                cv_iam::system_seed_applied(settings, seeds, |key| raft.applied_entry(key))?;
+            }
+            return Ok(true);
         }
         match service {
             Some(service) => {
@@ -195,6 +202,9 @@ pub async fn init_system(
         if raft.is_some() {
             // The leader must observe the committed seed behind a current-term barrier.
             repo.authorization_precondition().await?;
+            if let (Some(raft), Some((settings, seeds))) = (raft, bootstrap) {
+                cv_iam::system_seed_applied(settings, seeds, |key| raft.applied_entry(key))?;
+            }
         }
         Ok(true)
     };

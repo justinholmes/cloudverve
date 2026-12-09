@@ -220,6 +220,19 @@ impl<'a> ResourceName<'a> {
     }
 }
 
+/// Prefix for backend keys staged by one KMS key. Its scope lets MetaStore
+/// check cleanup intents without trusting a caller-supplied backend key name.
+pub fn kms_staging_prefix(key: &str) -> String {
+    use std::fmt::Write;
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, key.as_bytes());
+    let mut prefix = String::from("cv-kms-");
+    for byte in &digest.as_ref()[..16] {
+        write!(prefix, "{byte:02x}").expect("writing to a string");
+    }
+    prefix.push('-');
+    prefix
+}
+
 /// Metadata key for the live network record. Its JSON object carries the canonical `name`.
 pub fn network_key(network: ResourceName<'_>) -> Result<Vec<u8>, InvalidResource> {
     if network.kind() != ResourceKind::Network {
@@ -237,6 +250,16 @@ pub fn valid_id(value: &str) -> bool {
             .as_bytes()
             .iter()
             .all(|byte| boundary(byte) || *byte == b'-')
+}
+
+/// Checks canonical node labels and reserves the fabric credential markers.
+pub fn valid_node_id(id: &str) -> bool {
+    valid_id(id)
+        && !matches!(
+            id,
+            "cloudverve-fabric" | "cloudverve-meta" | "cloudverve-command"
+        )
+        && id.bytes().any(|byte| !byte.is_ascii_digit())
 }
 
 pub fn valid_project_id(value: &str) -> bool {

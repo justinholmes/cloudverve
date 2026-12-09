@@ -72,16 +72,14 @@ impl Agent {
             active.send_replace(Some(generation));
 
             // Inventory corrections and slow inventory RPCs must not delay renewal.
-            let expiry = tokio::select! {
+            let next_registration = tokio::select! {
                 result = self.renew(generation, &roles) => result,
                 () = publish(&self.clients, generation, &roles, inventory.clone(), snapshot) => {
                     Err(Status::internal("inventory reporter stopped"))
                 }
             };
             active.send_replace(None);
-            // A committed expiry permits a fresh registration against our own
-            // generation. A takeover by another process returns Aborted.
-            observation = expiry?;
+            observation = next_registration?;
         }
     }
 
@@ -161,10 +159,9 @@ impl Agent {
                     backoff = Backoff::default();
                 }
                 Err(error) if error.code() == Code::FailedPrecondition => {
-                    // Refresh assignment fields, while retaining the generation as
-                    // the takeover precondition if another boot registers meanwhile.
-                    let reply = self.observe_expired(generation).await?;
-                    return Ok(reply);
+                    // An expired or legacy lease needs a fresh registration. Keep
+                    // our generation as the precondition for that registration.
+                    return self.observe_for_registration(generation).await;
                 }
                 Err(error) if retryable(&error) => {
                     tracing::warn!(%error, "Retrying node lease renewal");
@@ -175,7 +172,7 @@ impl Agent {
         }
     }
 
-    async fn observe_expired(&self, generation: u64) -> Result<Observation, Status> {
+    async fn observe_for_registration(&self, generation: u64) -> Result<Observation, Status> {
         let mut backoff = Backoff::default();
         loop {
             match self
@@ -199,13 +196,21 @@ pub async fn sample_inventory(
     period: Duration,
     mut roles: watch::Receiver<Vec<Role>>,
     output: watch::Sender<Option<Snapshot>>,
+    underlay: Option<(cv_net::overlay::Underlay, cv_net::overlay::PathHealth)>,
 ) -> Result<(), Status> {
     loop {
         let started = Instant::now();
         let config = config.clone();
         let collected_roles = roles.borrow_and_update().clone();
+        let underlay = underlay.clone();
         let inventory = spawn_blocking(move || {
-            let bytes = config.collect(&collected_roles)?.to_json()?;
+            let mut inventory = config.collect(&collected_roles)?;
+            if collected_roles.contains(&Role::Compute) {
+                inventory.network = underlay
+                    .as_ref()
+                    .map(|(profile, health)| crate::network::probe_readiness(profile, health));
+            }
+            let bytes = inventory.to_json()?;
             Ok::<_, cv_node_inventory::Error>(Snapshot {
                 roles: collected_roles,
                 bytes,

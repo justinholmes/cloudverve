@@ -40,9 +40,9 @@ async fn commit(raft: &MetaRaft, command: Command) -> CommandResponse {
 #[tokio::test]
 async fn forward_rejects_scheduler_commands() {
     let (_root, config, raft, state, _network) = rpc_fixture().await;
-    let (io, stop, server) = super::serve_duplex(&config, &raft, &state);
-    let mut client = super::connect_duplex(io, &config).await;
     bootstrap(&raft, &config).await;
+    let (mut client, stop, server) =
+        super::service_identity::serve(&config, &raft, &state, 1, "node-1").await;
     let before = raft
         .with_raft_state(|state| state.log_ids.last().copied())
         .await
@@ -86,15 +86,24 @@ async fn forward_rejects_scheduler_commands() {
 #[tokio::test]
 async fn forward_stamps_grant_and_keepalive_deadlines() {
     let (_root, config, raft, state, _network) = rpc_fixture().await;
-    let (io, stop, server) = super::serve_duplex(&config, &raft, &state);
-    let mut client = super::connect_duplex(io, &config).await;
     bootstrap(&raft, &config).await;
+    let (mut client, stop, server) =
+        super::service_identity::serve(&config, &raft, &state, 1, "node-1").await;
     commit(
         &raft,
         Command::LeaseGrant {
             id: 2,
             ttl_s: 60,
             deadline: 0,
+        },
+    )
+    .await;
+    commit(
+        &raft,
+        Command::Put {
+            key: b"/meta/lease-owners/d2db141e-95c2-42ba-9bc2-aca90970166b/2".to_vec(),
+            value: vec![],
+            lease: Some(2),
         },
     )
     .await;
@@ -139,15 +148,24 @@ async fn forward_stamps_grant_and_keepalive_deadlines() {
 #[tokio::test]
 async fn forward_stamps_conditional_keepalive_and_checks_the_comparison() {
     let (_root, config, raft, state, _network) = rpc_fixture().await;
-    let (io, stop, server) = super::serve_duplex(&config, &raft, &state);
-    let mut client = super::connect_duplex(io, &config).await;
     bootstrap(&raft, &config).await;
+    let (mut client, stop, server) =
+        super::service_identity::serve(&config, &raft, &state, 1, "node-1").await;
     commit(
         &raft,
         Command::LeaseGrant {
             id: 1,
             ttl_s: 60,
             deadline: 0,
+        },
+    )
+    .await;
+    commit(
+        &raft,
+        Command::Put {
+            key: b"/meta/lease-owners/d2db141e-95c2-42ba-9bc2-aca90970166b/1".to_vec(),
+            value: vec![],
+            lease: Some(1),
         },
     )
     .await;
@@ -193,6 +211,50 @@ async fn forward_stamps_conditional_keepalive_and_checks_the_comparison() {
     super::finish_server(stop, server).await;
 }
 
+#[tokio::test]
+async fn forward_rejects_attachment_to_another_assignments_lease() {
+    let (_root, config, raft, state, _network) = rpc_fixture().await;
+    bootstrap(&raft, &config).await;
+    let (mut client, stop, server) =
+        super::service_identity::serve(&config, &raft, &state, 1, "node-1").await;
+    commit(
+        &raft,
+        Command::LeaseGrant {
+            id: 1,
+            ttl_s: 60,
+            deadline: lease::lease_deadline(60),
+        },
+    )
+    .await;
+    let other_assignment = super::raft_config::assignment("another-client");
+    commit(
+        &raft,
+        Command::Put {
+            key: format!("/meta/lease-owners/{other_assignment}/1").into_bytes(),
+            value: vec![],
+            lease: Some(1),
+        },
+    )
+    .await;
+
+    let key = b"leased".to_vec();
+    let request = super::encode(&Command::Put {
+        key: key.clone(),
+        value: vec![],
+        lease: Some(1),
+    })
+    .unwrap();
+    let reply = client
+        .forward(super::targeted(request, config.node_id, config.node_id))
+        .await
+        .unwrap()
+        .into_inner();
+    let result: crate::raft::network::WriteAttempt = crate::raft::decode(&reply.data).unwrap();
+    assert!(matches!(result, Ok(Err(MetaError::PermissionDenied(_)))));
+    assert_eq!(state.get(&key), Ok(None));
+    super::finish_server(stop, server).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn lease_expires_after_ttl_on_leader_commit() {
     let cluster = Cluster::start(3).await;
@@ -227,7 +289,7 @@ async fn keepalive_extends() {
     let leader_index = cluster.leader().await;
     let leader = &cluster.nodes[leader_index];
     let follower = &cluster.nodes[(leader_index + 1) % 3];
-    let lease = leader.lease_grant(20).await.unwrap();
+    let lease = follower.lease_grant(20).await.unwrap();
     let original = applied_lease(&leader.node().state, lease).deadline;
 
     // Aim for 16 seconds remaining to allow for scheduling and forwarding delays.
@@ -239,7 +301,7 @@ async fn keepalive_extends() {
     let renewed = applied_lease(&leader.node().state, lease).deadline;
     assert!(renewed > original);
 
-    let revision = leader
+    let revision = follower
         .put(b"leased".to_vec(), vec![], Some(lease))
         .await
         .unwrap();
@@ -286,7 +348,7 @@ async fn leader_change_does_not_expire_live_leases() {
             CommandResponse::LeaseGranted(lease)
         );
     }
-    commit(
+    let CommandResponse::Txn(seeded) = commit(
         raft,
         Command::Txn {
             compares: vec![],
@@ -297,7 +359,10 @@ async fn leader_change_does_not_expire_live_leases() {
             failure: vec![],
         },
     )
-    .await;
+    .await
+    else {
+        panic!("expected the lease setup transaction result");
+    };
     for delta in 1..=16 {
         assert_eq!(
             commit(
@@ -324,7 +389,7 @@ async fn leader_change_does_not_expire_live_leases() {
     })
     .await;
     assert_eq!(state.range(b"leased/", 10).unwrap().0.len(), 2);
-    let mut watch = leader.watch(b"leased/", 2).await.unwrap();
+    let mut watch = leader.watch(b"leased/", seeded.revision + 1).await.unwrap();
     let expired = watch_batch(id(leader), "expire the reset short lease", &mut watch).await;
     assert!(lease::lease_deadline(0) >= renewed);
     assert!(
@@ -341,8 +406,8 @@ async fn revoke_deletes_attached_keys_atomically() {
     let leader_index = cluster.leader().await;
     let leader = &cluster.nodes[leader_index];
     let follower = &cluster.nodes[(leader_index + 1) % 3];
-    let lease = leader.lease_grant(120).await.unwrap();
-    let revision = leader
+    let lease = follower.lease_grant(120).await.unwrap();
+    let revision = follower
         .txn(
             vec![],
             vec![
@@ -358,7 +423,10 @@ async fn revoke_deletes_attached_keys_atomically() {
     let mut watch = follower.watch(b"", revision + 1).await.unwrap();
 
     follower.lease_revoke(lease).await.unwrap();
-    let deleted = watch_batch(id(follower), "apply the committed revocation", &mut watch).await;
+    let mut deleted = watch_batch(id(follower), "apply the committed revocation", &mut watch).await;
+    deleted.events.retain(|event| {
+        !matches!(event, WatchEvent::Delete { key, .. } if key.starts_with(b"/meta/lease-owners/"))
+    });
     assert_eq!(deleted.revision, revision + 1);
     assert_eq!(
         deleted.events,
@@ -367,7 +435,8 @@ async fn revoke_deletes_attached_keys_atomically() {
             mod_revision: revision + 1,
         })
     );
-    let (keys, current) = follower.range(b"", 10).await.unwrap();
+    let (mut keys, current) = follower.range(b"", usize::MAX).await.unwrap();
+    keys.retain(|entry| !entry.key.starts_with(b"/iam/"));
     assert_eq!(current, revision + 1);
     assert!(matches!(keys.as_slice(), [entry] if entry.key == b"c"));
     assert_eq!(

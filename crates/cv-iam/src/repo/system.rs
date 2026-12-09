@@ -19,6 +19,8 @@ pub enum ComponentKind {
     Registry,
     MetaClient,
     Compute,
+    Kms,
+    Secrets,
 }
 
 /// A regional trust domain and its component-specific issuing CA.
@@ -83,6 +85,37 @@ impl ServiceResource {
     }
 }
 
+/// One decoded MetaStore action authorized for this registration.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MetaAction {
+    Forward,
+    ReadIndex,
+    Status,
+    AddLearner,
+    Promote,
+    Remove,
+    UpdateAddress,
+}
+
+/// Authority for a particular cluster, sender and decoded action.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetaGrant {
+    pub cluster: [u8; 32],
+    pub sender: u64,
+    pub action: MetaAction,
+    #[serde(default)]
+    pub members: BTreeSet<u64>,
+    #[serde(default)]
+    pub key_prefixes: BTreeSet<String>,
+    #[serde(default)]
+    pub manage_leases: bool,
+    /// Require issuer-signed proof of distinct originating authority.
+    #[serde(default)]
+    pub relay: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstanceSpec {
@@ -90,6 +123,8 @@ pub struct InstanceSpec {
     pub tls_client_auth_san_dns: String,
     pub identity: InstanceIdentity,
     pub resources: BTreeSet<ServiceResource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub meta_grants: Vec<MetaGrant>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -129,6 +164,31 @@ struct ControlSeedDigest {
     full: [u8; 32],
 }
 
+fn seed_roles(instance: &InstanceSpec) -> Vec<&'static str> {
+    let mut roles = Vec::new();
+    let component = instance.identity.trust.component;
+    if component == ComponentKind::Control
+        && (instance.resources.contains(&ServiceResource::NodeAgent)
+            || instance.resources.contains(&ServiceResource::Control))
+    {
+        roles.push(CONTROL_ROLE);
+    }
+    if matches!(
+        component,
+        ComponentKind::Control | ComponentKind::Kms | ComponentKind::Secrets
+    ) && instance.resources.contains(&ServiceResource::Control)
+    {
+        roles.push("system.iam-client");
+        if component == ComponentKind::Secrets {
+            roles.push("system.secrets-envelope");
+        }
+    }
+    if component == ComponentKind::Registry && instance.resources.contains(&ServiceResource::Meta) {
+        roles.push("system.registry");
+    }
+    roles
+}
+
 impl ControlSeedDigest {
     fn new(settings: &SystemBootstrap, controls: &[SystemControlSeed]) -> Result<Self> {
         let mut controls: Vec<_> = controls.iter().collect();
@@ -145,12 +205,24 @@ impl ControlSeedDigest {
                 .map(|seed| &seed.account)
                 .collect::<Vec<_>>(),
         )?;
-        let members = controls
+        let roles: BTreeSet<_> = controls
             .iter()
-            .map(|seed| &seed.account)
-            .collect::<BTreeSet<_>>();
-        let role = crate::role(CONTROL_ROLE).expect("predefined control role");
-        let grants = digest(&(SYSTEM_PROJECT_RESOURCE, role.name, &role.grants, members))?;
+            .flat_map(|seed| {
+                seed_roles(&seed.instance)
+                    .into_iter()
+                    .map(|role| (role, &seed.account))
+            })
+            .collect();
+        let grants = digest(&(
+            SYSTEM_PROJECT_RESOURCE,
+            roles
+                .iter()
+                .map(|(name, account)| {
+                    let role = crate::role(name).expect("predefined system role");
+                    (role.name, &role.grants, account)
+                })
+                .collect::<Vec<_>>(),
+        ))?;
         let full = digest(&(settings, registrations, accounts, grants))?;
         Ok(Self {
             registrations,
@@ -203,6 +275,69 @@ fn check_bootstrap_record(
         "{} differ from the original seed",
         fields.join(", ")
     )))
+}
+
+/// Check the committed registration and its live account and policy bindings.
+pub fn system_seed_applied(
+    bootstrap: &SystemBootstrap,
+    seeds: &[SystemControlSeed],
+    get: impl Fn(&[u8]) -> std::result::Result<Option<KeyValue>, MetaError>,
+) -> Result<()> {
+    let policy = get(&policy_key(SYSTEM_PROJECT_RESOURCE))?
+        .map(|entry| serde_json::from_slice::<Policy>(&entry.value))
+        .transpose()?;
+    for seed in seeds {
+        let resource = format!("{SYSTEM_PROJECT}/{}", seed.account);
+        let account = get(&account_key(&resource))?
+            .ok_or_else(|| seed_conflict(format!("required account {resource} is absent")))?;
+        let account: AccountRecord = serde_json::from_slice(&account.value)?;
+        let expected = registration(seed.instance.clone(), &account);
+        if account.account.disabled
+            || !account.key_ids.is_empty()
+            || expected.account != resource
+            || get(format!(
+                "node-assignments-retired/{}/{}",
+                seed.instance.identity.trust.region, seed.instance.identity.assignment_id
+            )
+            .as_bytes())?
+            .is_some()
+        {
+            return Err(seed_conflict(format!(
+                "required account or assignment for {resource} is inactive"
+            )));
+        }
+        validate_instance(bootstrap, &seed.instance)?;
+        let (_, expected) = plan_registration(&expected)?;
+        for write in expected {
+            let Op::Put { key, value, .. } = write else {
+                unreachable!("registration only writes records")
+            };
+            if get(&key)?.is_none_or(|entry| entry.value != value) {
+                return Err(seed_conflict(format!(
+                    "required registration {} differs from its seed",
+                    seed.instance.client_id
+                )));
+            }
+        }
+        let member = Member::ServiceAccount {
+            account: resource,
+            uid: Some(account.account.uid),
+        };
+        for role in seed_roles(&seed.instance) {
+            if policy.as_ref().is_none_or(|policy| {
+                !policy.bindings.iter().any(|binding| {
+                    binding.role == role
+                        && binding.import_pair.is_none()
+                        && binding.members.contains(&member)
+                })
+            }) {
+                return Err(seed_conflict(format!(
+                    "required {role} binding for {member} is absent"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Startup readiness on a Raft replica. Only committed, locally applied metadata
@@ -370,11 +505,17 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         ops.push(put(BOOTSTRAP.to_vec(), bootstrap)?);
         let mut accounts = BTreeMap::new();
         let mut unique = HashSet::new();
+        let mut roles = BTreeMap::<_, BTreeSet<_>>::new();
         for seed in controls {
-            if seed.instance.identity.trust.component != ComponentKind::Control {
-                return Err(invalid_argument(
-                    "bootstrap instances must be control credentials",
-                ));
+            if !matches!(
+                seed.instance.identity.trust.component,
+                ComponentKind::Control
+                    | ComponentKind::Kms
+                    | ComponentKind::Secrets
+                    | ComponentKind::Registry
+                    | ComponentKind::MetaClient
+            ) {
+                return Err(invalid_argument("unsupported bootstrap system component"));
             }
             validate_instance(&bootstrap.settings, &seed.instance)?;
             let record = match accounts.entry(&seed.account) {
@@ -394,13 +535,15 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             }
             self.seed_registration(&registration, &mut compares, &mut ops)
                 .await?;
+            for role in seed_roles(&seed.instance) {
+                roles
+                    .entry(role)
+                    .or_default()
+                    .insert((&seed.account, record.account.uid.clone()));
+            }
         }
-        if !accounts.is_empty() {
-            let members = accounts.values().map(|record| Member::ServiceAccount {
-                account: record.account.id(),
-                uid: Some(record.account.uid.clone()),
-            });
-            self.seed_control_policy(members, &mut compares, &mut ops)
+        if !roles.is_empty() {
+            self.seed_component_policy(roles, &mut compares, &mut ops)
                 .await?;
         }
         Ok((compares, ops))
@@ -467,9 +610,9 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         Ok(())
     }
 
-    async fn seed_control_policy(
+    async fn seed_component_policy(
         &self,
-        members: impl IntoIterator<Item = Member>,
+        roles: BTreeMap<&str, BTreeSet<(&String, String)>>,
         compares: &mut Vec<Compare>,
         ops: &mut Vec<Op>,
     ) -> Result<()> {
@@ -490,35 +633,41 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         policy.validate_at(target).map_err(|error| {
             seed_conflict(format!("invalid cv-system project policy ({error})"))
         })?;
-        let current = policy
-            .bindings
-            .iter()
-            .filter(|binding| binding.role == CONTROL_ROLE)
-            .flat_map(|binding| &binding.members)
-            .collect::<Vec<_>>();
-        let mut missing = Vec::new();
-        for member in members {
-            let Member::ServiceAccount { account, .. } = &member else {
-                unreachable!("control seeds are service accounts");
-            };
-            if current.iter().any(|existing| {
-                matches!(existing, Member::ServiceAccount { account: name, .. } if name == account)
-                    && **existing != member
-            }) {
-                return Err(seed_conflict(format!(
-                    "system.control binding for {account} has a different UID"
-                )));
+        let mut changed = false;
+        for (role, accounts) in roles {
+            let current = policy
+                .bindings
+                .iter()
+                .filter(|binding| binding.role == role)
+                .flat_map(|binding| &binding.members)
+                .collect::<Vec<_>>();
+            let mut missing = Vec::new();
+            for (name, uid) in accounts {
+                let account = format!("{SYSTEM_PROJECT}/{name}");
+                let member = Member::ServiceAccount {
+                    account: account.clone(),
+                    uid: Some(uid),
+                };
+                if current.iter().any(|existing| {
+                    matches!(existing, Member::ServiceAccount { account: name, .. } if name == &account)
+                        && **existing != member
+                }) {
+                    return Err(seed_conflict(format!("{role} binding for {account} has a different UID")));
+                }
+                if !current.contains(&&member) {
+                    missing.push(member);
+                }
             }
-            if !current.contains(&&member) {
-                missing.push(member);
+            if !missing.is_empty() {
+                policy.bindings.push(Binding {
+                    role: role.into(),
+                    members: missing,
+                    import_pair: None,
+                });
+                changed = true;
             }
         }
-        if !missing.is_empty() {
-            policy.bindings.push(Binding {
-                role: CONTROL_ROLE.into(),
-                members: missing,
-                import_pair: None,
-            });
+        if changed {
             policy.etag.clear();
             ops.push(put(key, &policy)?);
         }
@@ -644,6 +793,24 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         Ok((principal, fences))
     }
 
+    /// Resolve the current registration identified by a signed assignment ID.
+    pub async fn system_assignment(&self, assignment_id: &str) -> Result<InstanceRegistration> {
+        if !valid_uuid(assignment_id) {
+            return Err(IamError::Unauthenticated);
+        }
+        let entry = self
+            .store
+            .get(&assignment_key(assignment_id))
+            .await?
+            .ok_or(IamError::Unauthenticated)?;
+        let client_id: String = serde_json::from_slice(&entry.value)?;
+        let (registration, _) = self.read_system_instance(&client_id).await?;
+        if registration.retired || registration.instance.identity.assignment_id != assignment_id {
+            return Err(IamError::Unauthenticated);
+        }
+        Ok(registration)
+    }
+
     async fn check_system_instance(
         &self,
         client_id: &str,
@@ -750,6 +917,29 @@ fn validate_instance(bootstrap: &SystemBootstrap, spec: &InstanceSpec) -> Result
         || !valid_uuid(&identity.assignment_id)
         || spec.resources.is_empty()
         || !bootstrap.trust.contains(&identity.trust)
+        || spec.meta_grants.iter().any(|grant| {
+            !spec.resources.contains(&ServiceResource::Meta)
+                || !matches!(
+                    identity.trust.component,
+                    ComponentKind::MetaClient | ComponentKind::Registry
+                )
+                || (grant.relay && grant.action != MetaAction::Forward)
+                || (identity.trust.component == ComponentKind::Registry
+                    && match grant.action {
+                        MetaAction::ReadIndex => {
+                            grant.relay || grant.manage_leases || !grant.key_prefixes.is_empty()
+                        }
+                        MetaAction::Forward => {
+                            grant.key_prefixes.is_empty()
+                                || grant.key_prefixes.iter().any(|prefix| {
+                                    !["nodes/", "node-registrations/", "node-assignments-retired/"]
+                                        .iter()
+                                        .any(|allowed| prefix.starts_with(allowed))
+                                })
+                        }
+                        _ => true,
+                    })
+        })
     {
         return Err(invalid_argument("invalid system instance registration"));
     }

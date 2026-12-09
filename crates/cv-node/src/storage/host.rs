@@ -9,8 +9,8 @@ use std::{
 use cv_kms::WrappedDek;
 use cv_storage::{
     fabric::{
-        remaining, AttachmentPath, CommandBinding, CryptVolume, MapRequest, MappedDisk,
-        StorageAction, StorageCommand, StorageObservation, TargetChange,
+        remaining, AttachmentPath, CommandBinding, CryptVolume, GrowMapping, MapRequest,
+        MappedDisk, StorageAction, StorageCommand, StorageObservation, TargetChange,
     },
     keys::{KeyClient, KeyPurpose, KeyRequest},
     model::{DiskUid, IoLimits},
@@ -25,12 +25,12 @@ use zeroize::Zeroizing;
 use super::{
     access,
     commands::StorageHost,
-    crypt::{block_number, Crypt},
+    crypt::{block_bytes, block_number, Crypt},
     drbd::Drbd,
     load_json,
     lvm::ThinVolumes,
     nvme::{Initiator, Target},
-    persist_json, HostDeadline,
+    persist_json, resize, HostDeadline,
 };
 
 #[tonic::async_trait]
@@ -53,8 +53,7 @@ impl NodeKeys for KeyClient {
     }
 }
 
-/// Workload adapters supply the VM limiter, snapshot barrier/copy and peer
-/// exclusion mechanisms. They return an observation after inspecting their
+/// Workload adapters supply the VM device and limiter mechanisms. They return an observation after inspecting their
 /// respective owned objects, including after a process restart.
 #[tonic::async_trait]
 pub trait Workloads: Send + Sync {
@@ -79,12 +78,12 @@ pub struct LinuxStorage {
     inner: Arc<LinuxHost>,
 }
 
-struct LinuxHost {
+pub(super) struct LinuxHost {
     kernel: Mutex<()>,
-    state_dir: PathBuf,
-    volumes: ThinVolumes,
-    drbd: Drbd,
-    target: Target,
+    pub(super) state_dir: PathBuf,
+    pub(super) volumes: ThinVolumes,
+    pub(super) drbd: Drbd,
+    pub(super) target: Target,
     initiator: Initiator,
     crypt: Crypt,
     keys: Arc<dyn NodeKeys>,
@@ -220,11 +219,27 @@ impl StorageHost for LinuxStorage {
                     .run(self.inner.key(command, KeyPurpose::Attach))
                     .await?,
             ),
+            StorageAction::ReadCopy(ref request) if request.luks_uuid.is_some() => Some(
+                deadline
+                    .run(self.inner.key(command, KeyPurpose::CloneSource))
+                    .await?,
+            ),
+            StorageAction::WriteCopy(ref request) if request.destination.is_clone() => Some(
+                deadline
+                    .run(self.inner.key(command, KeyPurpose::CloneDestination))
+                    .await?,
+            ),
             _ => None,
         };
         let owned = command.clone();
         let (result, observed) = self
             .blocking(deadline, move |host| {
+                if let Some(observed) = host.snapshot_effect(&owned)? {
+                    return Ok((Convergence::Node, Some(observed)));
+                }
+                if let Some(observed) = host.copy_effect(&owned, key.as_deref())? {
+                    return Ok((Convergence::Node, Some(observed)));
+                }
                 let result = host.converge(&owned, key.as_deref())?;
                 let observed = if let StorageAction::Map(request) = &owned.action {
                     // Convergence just verified the released key and persisted
@@ -240,6 +255,16 @@ impl StorageHost for LinuxStorage {
         if let Convergence::Workload(disk) = result {
             self.verify_presentation_limits(command, disk.as_ref(), deadline)
                 .await?;
+            if let StorageAction::NotifyResize { visible_bytes, .. } = command.action {
+                if disk
+                    .as_ref()
+                    .is_none_or(|mapped| mapped.visible_bytes != visible_bytes)
+                {
+                    return Err(Status::failed_precondition(
+                        "LUKS geometry has not converged",
+                    ));
+                }
+            }
             deadline
                 .run(self.inner.workloads.apply(command, disk.as_ref(), deadline))
                 .await?;
@@ -329,6 +354,15 @@ impl LinuxHost {
                     .removed(volume, uid)?
                     .then_some(O::OwnedBacking(None))
             }
+            GrowBacking(grow) => self
+                .volumes
+                .prepared(&grow.target, uid)?
+                .then_some(O::OwnedBacking(Some(grow.target.size_bytes))),
+            CheckGrow(grow) => resize::healthy_backing(&self.volumes, &self.drbd, grow, uid)?
+                .then_some(O::GrowHealthy),
+            ResizeDrbd(grow) => resize::drbd_size(&self.drbd, grow, uid)?
+                .filter(|size| *size == grow.size_bytes)
+                .map(O::DrbdGeometry),
             RemoveBacking(spec) => self
                 .volumes
                 .removed(spec, uid)?
@@ -336,6 +370,15 @@ impl LinuxHost {
             InitializeDrbd(resource) | AdjustDrbd(resource) => {
                 self.drbd.configured(resource, uid)?.map(O::Drbd)
             }
+            RepairDrbd {
+                resource,
+                retired_id,
+                replacement_id,
+                ..
+            } => self
+                .drbd
+                .replacement_observed(resource, uid, *retired_id, *replacement_id)?
+                .map(O::Drbd),
             InspectDrbd(resource) => self.drbd.inspect(resource, uid)?.map(O::Drbd),
             VerifyQuorumLoss(resource) => self
                 .drbd
@@ -405,12 +448,15 @@ impl LinuxHost {
                 .inspect(resource, uid)?
                 .is_none()
                 .then_some(O::DrbdAbsent),
-            Fence(_) | Export(_) | FencePath { .. } | ExportPath { .. } => {
+            Fence(_) | Export(_) | FencePath { .. } | ExportPath { .. } | ResizeExport(_) => {
                 let (change, generation, fence) =
                     cmd.action.target(&cmd.binding).ok_or_else(uncertain)?;
                 let mut binding = cmd.binding.clone();
                 binding.attachment_generation = generation;
                 self.verify_target_source(change, uid, fence)?;
+                if matches!(cmd.action, ResizeExport(_)) {
+                    self.target.verify_resize(change, &binding)?;
+                }
                 self.target.observed(change, &binding, fence)?
             }
             Format {
@@ -436,6 +482,23 @@ impl LinuxHost {
             Resize(request) => self
                 .mapped(&cmd.binding, request, |_| Ok(()))?
                 .map(O::Mapped),
+            ReconnectGrowNvme(grow) => {
+                let paths = self.checked_grow_nvme(&cmd.binding, grow)?;
+                self.initiator
+                    .inspect(paths, uid)?
+                    .map(|path| self.reconnected(&cmd.binding, grow, &path))
+                    .transpose()?
+                    .flatten()
+                    .map(O::Mapped)
+            }
+            GrowMapping(grow) => {
+                if self.grow_source(&cmd.binding, grow)?.is_some() {
+                    self.mapped(&cmd.binding, &grow.mapping, |_| Ok(()))?
+                        .map(O::Mapped)
+                } else {
+                    None
+                }
+            }
             Unmap(request) => {
                 let disconnected = match &request.path {
                     AttachmentPath::NvmeTcp(paths) => self.initiator.disconnected(paths, uid)?,
@@ -447,18 +510,33 @@ impl LinuxHost {
                 let disk = self.existing_mapping(&cmd.binding)?.ok_or_else(uncertain)?;
                 Some(measure(&disk.device)?)
             }
-            PresentVm { .. } | SetLimits(_) => {
+            SetLimits(_) => {
+                return Ok(match self.existing_mapping(&cmd.binding)? {
+                    Some(disk) => Observation::Workload(Some(disk)),
+                    None => Observation::Node(None),
+                });
+            }
+            PresentVm { .. } | NotifyResize { .. } | MeasureQos => {
                 return Ok(Observation::Workload(Some(
                     self.existing_mapping(&cmd.binding)?.ok_or_else(uncertain)?,
                 )))
             }
+            InspectBarrier(_) => self.snapshot_effect(cmd)?,
+            HoldBarrier(_)
+            | FinishBarrier { .. }
+            | AbortBarrier(_)
+            | CaptureSnapshot { .. }
+            | RemoveSnapshot { .. }
+            | ReadCopy(_)
+            | WriteCopy(_)
+            | SealCopy { .. }
+            | CloseCopySource(_)
+            | CloseClone { .. } => None,
             Retire => {
                 self.target.verify_inaccessible(uid)?;
                 Some(O::Retired)
             }
-            Capture { .. } | Copy { .. } | Exclude { .. } | WithdrawVm { .. } => {
-                return Ok(Observation::Workload(None))
-            }
+            Exclude { .. } | WithdrawVm { .. } => return Ok(Observation::Workload(None)),
         };
         Ok(Observation::Node(observed))
     }
@@ -475,7 +553,9 @@ impl LinuxHost {
             | InspectDrbd(_)
             | VerifyQuorumLoss(_)
             | RetireDrbdWriter { .. }
+            | CheckGrow(_)
             | Measure => {}
+            ResizeDrbd(grow) => resize::grow_drbd(&self.drbd, grow, uid)?,
             PrepareBacking(spec) => self.volumes.prepare(spec, uid)?,
             RemoveBacking(spec) => self.volumes.remove(spec, uid)?,
             PrepareQualifiedBacking { pool_id, volume } => {
@@ -487,12 +567,34 @@ impl LinuxHost {
                 self.volumes.remove(volume, uid)?;
             }
             ResizeBacking(spec) => self.volumes.grow(spec, uid)?,
+            GrowBacking(grow) => {
+                if !resize::healthy_backing(&self.volumes, &self.drbd, grow, uid)? {
+                    return Err(Status::failed_precondition(
+                        "Storage replicas must be healthy before growth",
+                    ));
+                }
+                self.volumes.grow(&grow.target, uid)?;
+            }
             InitializeDrbd(resource) | AdjustDrbd(resource) => self.drbd.adjust(
                 resource,
                 uid,
                 &self.volumes,
                 matches!(cmd.action, InitializeDrbd(_)),
             )?,
+            RepairDrbd {
+                resource,
+                previous,
+                retired_id,
+                replacement_id,
+            } => {
+                self.drbd.replace(
+                    resource,
+                    previous,
+                    uid,
+                    &self.volumes,
+                    (*retired_id, *replacement_id),
+                )?;
+            }
             SeedDrbd(resource) => {
                 self.target.verify_inaccessible(uid)?;
                 access::seed(&self.drbd, resource, uid)?;
@@ -515,11 +617,14 @@ impl LinuxHost {
                 self.drbd.demote(resource, uid)?;
             }
             RemoveDrbd(resource) => self.drbd.remove(resource, uid)?,
-            Fence(_) | Export(_) | FencePath { .. } | ExportPath { .. } => {
+            Fence(_) | Export(_) | FencePath { .. } | ExportPath { .. } | ResizeExport(_) => {
                 let (change, generation, fence) =
                     cmd.action.target(&cmd.binding).ok_or_else(uncertain)?;
                 let mut binding = cmd.binding.clone();
                 binding.attachment_generation = generation;
+                if matches!(cmd.action, ResizeExport(_)) {
+                    self.target.verify_resize(change, &binding)?;
+                }
                 self.verify_target_source(change, uid, fence)?;
                 self.target.apply(change, &binding, fence, || {
                     self.verify_target_source(change, uid, fence)
@@ -530,7 +635,19 @@ impl LinuxHost {
                 drbd_resource,
             } => {
                 self.verify_format_device(uid, volume, drbd_resource.as_ref())?;
-                self.crypt.format(uid, volume, key.ok_or_else(uncertain)?)?;
+                let pin = if drbd_resource.is_some() {
+                    super::copy::PinnedBlock::identity(&volume.device)?
+                } else {
+                    self.volumes.pin_owned(&volume.device, uid)?
+                };
+                pin.verify_path()?;
+                self.verify_format_device(uid, volume, drbd_resource.as_ref())?;
+                self.crypt.format_on(
+                    uid,
+                    volume,
+                    &pin.descriptor_path(),
+                    key.ok_or_else(uncertain)?,
+                )?;
             }
             Map(request) => {
                 self.check_mapping_change(&cmd.binding, request)?;
@@ -591,20 +708,158 @@ impl LinuxHost {
                 Crypt::grow(uid, &device, request.luks_uuid, request.visible_bytes)?;
                 self.record_mapping(&cmd.binding, request, device)?;
             }
-            PresentVm { .. } | SetLimits(_) => {
+            ReconnectGrowNvme(grow) => {
+                let paths = self.checked_grow_nvme(&cmd.binding, grow)?;
+                self.initiator.connect_checked(paths, uid, |path| {
+                    self.reconnected(&cmd.binding, grow, path)?
+                        .ok_or_else(uncertain)
+                        .map(|_| ())
+                })?;
+            }
+            GrowMapping(grow) => {
+                let request = &grow.mapping;
+                let device = self
+                    .grow_source(&cmd.binding, grow)?
+                    .ok_or_else(uncertain)?;
+                Crypt::grow(uid, &device, request.luks_uuid, request.visible_bytes)?;
+                self.record_mapping(&cmd.binding, request, device)?;
+            }
+            SetLimits(_) => {
+                return Ok(Convergence::Workload(Some(
+                    self.rebind_qos_mapping(&cmd.binding)?,
+                )));
+            }
+            PresentVm { .. } | NotifyResize { .. } | MeasureQos => {
                 return Ok(Convergence::Workload(Some(
                     self.existing_mapping(&cmd.binding)?.ok_or_else(uncertain)?,
                 )))
             }
+            InspectBarrier(_)
+            | HoldBarrier(_)
+            | FinishBarrier { .. }
+            | AbortBarrier(_)
+            | CaptureSnapshot { .. }
+            | RemoveSnapshot { .. }
+            | ReadCopy(_)
+            | WriteCopy(_)
+            | SealCopy { .. }
+            | CloseCopySource(_)
+            | CloseClone { .. } => return Err(uncertain()),
             Retire => self.target.verify_inaccessible(uid)?,
-            Capture { .. } | Copy { .. } | Exclude { .. } | WithdrawVm { .. } => {
-                return Ok(Convergence::Workload(None))
-            }
+            Exclude { .. } | WithdrawVm { .. } => return Ok(Convergence::Workload(None)),
         }
         Ok(Convergence::Node)
     }
 
-    fn existing_mapping(&self, binding: &CommandBinding) -> Result<Option<MappedDisk>, Status> {
+    fn checked_grow_nvme<'a>(
+        &self,
+        binding: &CommandBinding,
+        grow: &'a GrowMapping,
+    ) -> Result<&'a cv_storage::fabric::NvmePaths, Status> {
+        self.checked_grow_record(binding, grow)?;
+        match &grow.mapping.path {
+            AttachmentPath::NvmeTcp(paths) if paths.geometry.size_bytes == grow.path_bytes => {
+                Ok(paths)
+            }
+            _ => Err(uncertain()),
+        }
+    }
+
+    fn reconnected(
+        &self,
+        binding: &CommandBinding,
+        grow: &GrowMapping,
+        path: &Path,
+    ) -> Result<Option<MappedDisk>, Status> {
+        if block_bytes(path)? != grow.path_bytes || grow.path_bytes <= grow.mapping.visible_bytes {
+            return Ok(None);
+        }
+        Ok(
+            Crypt::inspect(binding.disk_uid, path, grow.mapping.luks_uuid)?
+                .filter(|(_, bytes)| {
+                    [grow.previous_visible_bytes, grow.mapping.visible_bytes].contains(bytes)
+                })
+                .map(|(device, visible_bytes)| MappedDisk {
+                    device,
+                    visible_bytes,
+                    binding: binding.clone(),
+                }),
+        )
+    }
+
+    fn grow_source(
+        &self,
+        binding: &CommandBinding,
+        grow: &GrowMapping,
+    ) -> Result<Option<PathBuf>, Status> {
+        self.checked_grow_record(binding, grow)?;
+        let Some(path) = self.data_path(binding.disk_uid, &grow.mapping.path, false)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .reconnected(binding, grow, &path)?
+            .is_some()
+            .then_some(path))
+    }
+
+    fn checked_grow_record(
+        &self,
+        binding: &CommandBinding,
+        grow: &GrowMapping,
+    ) -> Result<(), Status> {
+        let request = &grow.mapping;
+        let uid = binding.disk_uid;
+        let record = load_json::<Mapping>(&self.mapping_path(uid))?.ok_or_else(uncertain)?;
+        self.check_mapping_change(binding, request)?;
+        if record.binding.disk_uid != uid
+            || record.binding.recipient != binding.recipient
+            || record.binding.membership_revision != binding.membership_revision
+            || record.binding.attachment_generation != binding.attachment_generation
+            || record.binding.primary_epoch > binding.primary_epoch
+            || record.host_nqn.as_deref()
+                != match &request.path {
+                    AttachmentPath::NvmeTcp(paths) => Some(paths.host_nqn.as_str()),
+                    AttachmentPath::DrbdDiskless(_) => None,
+                }
+            || grow.previous_visible_bytes == 0
+            || grow.previous_visible_bytes >= request.visible_bytes
+            || ![grow.previous_visible_bytes, request.visible_bytes].contains(&record.visible_bytes)
+        {
+            return Err(uncertain());
+        }
+        Ok(())
+    }
+
+    fn rebind_qos_mapping(&self, binding: &CommandBinding) -> Result<MappedDisk, Status> {
+        let uid = binding.disk_uid;
+        let path = self.mapping_path(uid);
+        let mut record = load_json::<Mapping>(&path)?.ok_or_else(uncertain)?;
+        if record.binding.disk_uid != uid
+            || record.binding.recipient != binding.recipient
+            || record.binding.membership_revision != binding.membership_revision
+            || record.binding.attachment_generation != binding.attachment_generation
+            || record.binding.primary_epoch > binding.primary_epoch
+        {
+            return Err(uncertain());
+        }
+        let (device, visible_bytes) = Crypt::inspect(uid, &record.path, record.luks_uuid)?
+            .filter(|(_, visible)| *visible == record.visible_bytes)
+            .ok_or_else(uncertain)?;
+        if record.binding.primary_epoch != binding.primary_epoch {
+            record.binding.clone_from(binding);
+            persist_json(&path, &record)?;
+        }
+        Ok(MappedDisk {
+            device,
+            visible_bytes,
+            binding: binding.clone(),
+        })
+    }
+
+    pub(super) fn existing_mapping(
+        &self,
+        binding: &CommandBinding,
+    ) -> Result<Option<MappedDisk>, Status> {
         let Some(mapping) = load_json::<Mapping>(&self.mapping_path(binding.disk_uid))? else {
             return Ok(None);
         };
@@ -713,7 +968,7 @@ impl LinuxHost {
         }
     }
 
-    fn verify_format_device(
+    pub(super) fn verify_format_device(
         &self,
         uid: DiskUid,
         volume: &CryptVolume,
@@ -939,7 +1194,7 @@ mod tests {
 
     fn command(action: StorageAction) -> StorageCommand {
         StorageCommand {
-            operation: "operation".into(),
+            operation: "projects/tenant-one/operations/e682f28d-ecef-4326-80ba-8db1b9570e74".into(),
             step: "step".into(),
             effect_step_id: None,
             node_effect_id: None,
@@ -954,6 +1209,7 @@ mod tests {
                 },
             },
             deadline_unix_ms: u64::MAX,
+            worker_claim_id: None,
             action,
         }
     }

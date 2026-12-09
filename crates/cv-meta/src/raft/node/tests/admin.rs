@@ -64,7 +64,7 @@ async fn rpc_to_wrong_node_id_rejected() {
         .probe(targeted(ProbeRequest {}, cfg.node_id, cfg.node_id))
         .await
         .unwrap();
-    assert_eq!(reply.into_inner().node_id, cfg.node_id);
+    assert_eq!(reply.into_inner().raft_id, cfg.node_id);
     finish_server(stop, server).await;
 }
 
@@ -72,9 +72,9 @@ async fn rpc_to_wrong_node_id_rejected() {
 async fn duplicate_detected_across_case_and_root_dot() {
     let (_root, mut cfg, raft, state, _) = rpc_fixture().await;
     cfg.admin_identities.insert("node-1".into());
-    let (io, stop, server) = serve_duplex(&cfg, &raft, &state);
-    let mut client = connect_duplex(io, &cfg).await;
     bootstrap(&raft, &cfg).await;
+    let (mut client, stop, server) =
+        super::service_identity::serve(&cfg, &raft, &state, 1, "node-1").await;
     let request = AdminRequest::AddLearner {
         id: 2,
         member: member(2, "https://LOCALHOST.:01234"),
@@ -92,10 +92,10 @@ async fn address_with_userinfo_rejected() {
     cfg.peers
         .insert(1, member(1, "legacy:secret@LOCALHOST.:01234"));
     cfg.admin_identities.insert("node-1".into());
-    let (io, stop, server) = serve_duplex(&cfg, &raft, &state);
-    let mut client = connect_duplex(io, &cfg).await;
     // Bootstrap through OpenRaft directly to simulate membership persisted by an older release.
     bootstrap(&raft, &cfg).await;
+    let (mut client, stop, server) =
+        super::service_identity::serve(&cfg, &raft, &state, 1, "node-1").await;
     let address = "https://new:secret@peer.invalid:443";
     for request in [
         AdminRequest::AddLearner {
@@ -121,7 +121,7 @@ async fn address_with_userinfo_rejected() {
 }
 
 async fn send_admin(
-    client: &mut Client,
+    client: &mut crate::raft::network::ServiceClient,
     id: u64,
     request: &AdminRequest,
 ) -> WriteAttempt<AdminResponse> {
@@ -132,16 +132,39 @@ async fn send_admin(
     crate::raft::decode(&reply.into_inner().data).unwrap()
 }
 
-async fn new_nodes(voters: u64, count: u64) -> (TempDir, Vec<(MetaConfig, TcpListener)>) {
-    let (root, mut nodes) = cluster_configs(voters, count).await;
+async fn new_nodes(
+    voters: u64,
+    count: u64,
+) -> (
+    TempDir,
+    Vec<(MetaConfig, TcpListener)>,
+    super::service_identity::TcpClients,
+) {
+    let (root, mut nodes, service) = cluster_configs(voters, count).await;
     for (cfg, _) in &mut nodes {
         cfg.promotion_max_lag = 0;
     }
-    (root, nodes)
+    (root, nodes, service)
 }
 
 async fn start((cfg, listener): (MetaConfig, TcpListener)) -> RaftStore {
     RaftStore::start_with_listener(cfg, listener).await.unwrap()
+}
+
+async fn wait_for_fixture_leader(leader: &RaftStore) {
+    leader
+        .node()
+        .raft
+        .wait(Some(WAIT))
+        .metrics(
+            |metrics| {
+                metrics.current_leader == Some(id(leader))
+                    && super::applied_leader(metrics).is_some()
+            },
+            "fixture leader applied",
+        )
+        .await
+        .unwrap();
 }
 
 async fn wait_matched(leader: &RaftStore, ids: &[u64]) {
@@ -168,11 +191,13 @@ async fn wait_matched(leader: &RaftStore, ids: &[u64]) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_membership_changes_serialized() {
-    let (_root, configs) = new_nodes(1, 3).await;
+    let (_root, configs, service) = new_nodes(1, 3).await;
     let mut nodes = Vec::new();
     for cfg in configs {
         nodes.push(start(cfg).await);
     }
+    wait_for_fixture_leader(&nodes[0]).await;
+    service.enable_all(&mut nodes, 0).await;
     let leader = &nodes[0];
     for learner in &nodes[1..] {
         leader
@@ -226,7 +251,7 @@ async fn concurrent_membership_changes_serialized() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn update_address_requires_identity_match() {
-    let (root, mut configs) = new_nodes(3, 4).await;
+    let (root, mut configs, service) = new_nodes(3, 4).await;
     let outsider = start(configs.pop().unwrap()).await;
     let restart: Vec<_> = configs.iter().map(|(cfg, _)| cfg.clone()).collect();
     let mut nodes = Vec::new();
@@ -235,6 +260,11 @@ async fn update_address_requires_identity_match() {
     }
     let mut cluster = Cluster { nodes, _root: root };
     let leader = cluster.leader().await;
+    let managers = service.register(&cluster.nodes[leader]).await;
+    for node in &mut cluster.nodes {
+        let manager = managers[&id(node)].clone();
+        service.enable(node, manager);
+    }
     let moved = (leader + 1) % cluster.nodes.len();
     let target = id(&cluster.nodes[moved]);
     let old_address = cluster.nodes[moved].local_addr().to_string();
@@ -259,7 +289,9 @@ async fn update_address_requires_identity_match() {
     cfg.peers.clear();
     let new_address = cfg.listen.to_string();
     cluster.nodes.remove(moved).shutdown().await.unwrap();
-    cluster.nodes.insert(moved, start((cfg, listener)).await);
+    let mut moved_node = start((cfg, listener)).await;
+    service.enable(&mut moved_node, managers[&target].clone());
+    cluster.nodes.insert(moved, moved_node);
     cluster.nodes[leader]
         .update_address(
             target,
@@ -289,22 +321,29 @@ async fn update_address_requires_identity_match() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn add_learner_catch_up_then_promote_to_voter() {
-    let (root, mut configs) = new_nodes(3, 4).await;
+    let (root, mut configs, service) = new_nodes(3, 4).await;
     let learner = configs.pop().unwrap();
     let learner_addr = learner.0.listen.to_string();
     let mut nodes = Vec::new();
     for cfg in configs {
         nodes.push(start(cfg).await);
     }
-    let cluster = Cluster { nodes, _root: root };
+    let mut cluster = Cluster { nodes, _root: root };
     let leader = cluster.leader().await;
+    let managers = service.register(&cluster.nodes[leader]).await;
+    for node in &mut cluster.nodes {
+        let manager = managers[&id(node)].clone();
+        service.enable(node, manager);
+    }
     let follower = &cluster.nodes[(leader + 1) % cluster.nodes.len()];
     let leader = &cluster.nodes[leader];
     let before = follower.status().await.unwrap();
     assert_eq!(before.leader, Some(id(leader)));
     assert!(before.term > 0);
 
-    let learner = start(learner).await;
+    let mut learner = start(learner).await;
+    let learner_manager = managers[&id(&learner)].clone();
+    service.enable(&mut learner, learner_manager);
     leader
         .put(b"membership".to_vec(), b"value".to_vec(), None)
         .await
@@ -390,9 +429,11 @@ async fn remove_voter_cluster_keeps_quorum() {
     cluster.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn restart_during_membership_change_recovers() {
-    let (_root, configs) = new_nodes(1, 3).await;
+    use openraft::RaftMetrics;
+
+    let (_root, configs, service) = new_nodes(1, 3).await;
     let admin_identities: BTreeSet<_> = configs
         .iter()
         .map(|(cfg, _)| format!("node-{}", cfg.node_id))
@@ -404,9 +445,16 @@ async fn restart_during_membership_change_recovers() {
         cfg.admin_identities = admin_identities.clone();
         let mut reopened = cfg.clone();
         reopened.peers.clear();
+        // OpenRaft derives the AppendEntries deadline from the heartbeat interval.
+        reopened.heartbeat_interval_ms = 1_000;
+        reopened.rpc_timeout_ms = u64::try_from(WAIT.as_millis()).unwrap();
         restart.push(reopened);
         nodes.push(start((cfg, listener)).await);
     }
+    wait_for_fixture_leader(&nodes[0]).await;
+    timeout(WAIT, service.enable_all(&mut nodes, 0))
+        .await
+        .expect("enable service identity before creating joint membership");
     let leader = &nodes[0];
     for learner in &nodes[1..] {
         leader
@@ -422,7 +470,7 @@ async fn restart_during_membership_change_recovers() {
 
     // Block joint apply so OpenRaft cannot submit the uniform entry before the caller is interrupted.
     let blocked = leader.node().state.begin_test_write().unwrap();
-    {
+    let joint = {
         let promote = leader.promote([2, 3]);
         tokio::pin!(promote);
         let waiter = leader.node().raft.wait(Some(WAIT));
@@ -439,35 +487,61 @@ async fn restart_during_membership_change_recovers() {
         );
         tokio::select! {
             result = &mut promote => panic!("promotion completed before joint apply: {result:?}"),
-            joint = wait => { joint.unwrap(); }
+            joint = wait => *joint.unwrap().membership_config.log_id(),
         }
     }
+    .expect("appended joint membership has a log ID");
     drop(blocked);
+    let joint_applied = |metrics: &RaftMetrics<TypeConfig>| {
+        metrics.committed_membership_config.log_id() == &Some(joint)
+            && metrics.last_applied >= Some(joint)
+    };
     for node in &nodes {
+        node.node()
+            .raft
+            .wait(Some(WAIT))
+            .metrics(joint_applied, "joint configuration persisted and applied")
+            .await
+            .unwrap();
+    }
+    for node in nodes {
+        timeout(WAIT, node.shutdown()).await.unwrap().unwrap();
+    }
+
+    // Reopen together so the previous leader's startup campaign can reach its peers.
+    let nodes = timeout(
+        WAIT,
+        futures::future::try_join_all(restart.into_iter().map(RaftStore::start)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut cluster = Cluster { nodes, _root };
+    for node in &cluster.nodes {
         node.node()
             .raft
             .wait(Some(WAIT))
             .metrics(
                 |metrics| {
-                    let joint = &metrics.committed_membership_config;
-                    joint.membership().get_joint_config().len() == 2
-                        && metrics.last_applied.as_ref() >= joint.log_id().as_ref()
+                    metrics.committed_membership_config.log_id() >= &Some(joint)
+                        && metrics.last_applied >= Some(joint)
                 },
-                "joint configuration persisted and applied",
+                "reopened node applied through the joint entry",
             )
             .await
             .unwrap();
     }
-    for node in nodes {
-        node.shutdown().await.unwrap();
-    }
-
-    let mut nodes = Vec::new();
-    for cfg in restart {
-        nodes.push(RaftStore::start(cfg).await.unwrap());
-    }
-    let cluster = Cluster { nodes, _root };
     let leader = cluster.leader().await;
+    let followers: Vec<_> = cluster
+        .nodes
+        .iter()
+        .map(id)
+        .filter(|&peer| peer != id(&cluster.nodes[leader]))
+        .collect();
+    wait_matched(&cluster.nodes[leader], &followers).await;
+    timeout(WAIT, service.enable_all(&mut cluster.nodes, leader))
+        .await
+        .expect("restore service identity before checking recovered membership");
     let follower = &cluster.nodes[(leader + 1) % cluster.nodes.len()];
     let status = follower.status().await.unwrap();
     for node in &cluster.nodes {
@@ -513,9 +587,13 @@ async fn restart_during_membership_change_recovers() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn promote_lagging_learner_rejected() {
-    let (_root, mut configs) = new_nodes(1, 2).await;
+    let (_root, mut configs, service) = new_nodes(1, 2).await;
     let learner = start(configs.pop().unwrap()).await;
-    let leader = start(configs.pop().unwrap()).await;
+    let mut leader = start(configs.pop().unwrap()).await;
+    wait_for_fixture_leader(&leader).await;
+    let managers = service.register(&leader).await;
+    let manager = managers[&id(&leader)].clone();
+    service.enable(&mut leader, manager);
     leader
         .add_learner(2, learner.local_addr().to_string(), "node-2")
         .await
@@ -540,9 +618,9 @@ async fn promote_lagging_learner_rejected() {
 async fn admin_grpc_checks_membership_and_last_voter_without_tcp() {
     let (_root, mut cfg, raft, state, _) = rpc_fixture().await;
     cfg.admin_identities.insert("node-1".into());
-    let (io, stop, server) = serve_duplex(&cfg, &raft, &state);
-    let mut client = connect_duplex(io, &cfg).await;
     bootstrap(&raft, &cfg).await;
+    let (mut client, stop, server) =
+        super::service_identity::serve(&cfg, &raft, &state, 1, "node-1").await;
 
     let reply = client
         .admin(targeted(
@@ -601,6 +679,35 @@ async fn admin_grpc_checks_membership_and_last_voter_without_tcp() {
 }
 
 #[tokio::test]
+async fn admin_commits_learner_removal_with_a_live_system_account() {
+    use openraft::impls::ChangeMembers;
+
+    let (_root, mut cfg, raft, state, _) = rpc_fixture().await;
+    cfg.admin_identities.insert("node-1".into());
+    bootstrap(&raft, &cfg).await;
+    raft.change_membership(
+        ChangeMembers::AddNodes(BTreeMap::from([(2, member(2, "learner.invalid:443"))])),
+        false,
+    )
+    .await
+    .unwrap();
+
+    let (mut client, stop, server) =
+        super::service_identity::serve(&cfg, &raft, &state, 1, "node-1").await;
+    let result = send_admin(&mut client, cfg.node_id, &AdminRequest::Remove(2)).await;
+    assert!(matches!(result.unwrap().unwrap(), AdminResponse::Changed));
+    raft.wait(Some(WAIT))
+        .metrics(
+            |metrics| metrics.committed_membership_config.get_node(&2).is_none(),
+            "commit the authorized learner removal",
+        )
+        .await
+        .unwrap();
+
+    finish_server(stop, server).await;
+}
+
+#[tokio::test]
 async fn member_without_admin_identity_cannot_mutate_membership() {
     use openraft::impls::ChangeMembers;
 
@@ -608,7 +715,6 @@ async fn member_without_admin_identity_cannot_mutate_membership() {
     let certs = Certificates::new(root.path(), "cluster-ca");
     let cfg = local_config(root.path(), &certs, 1);
     assert!(cfg.admin_identities.is_empty());
-    let member_cert = certs.meta_peer(root.path(), "node-2");
     let (_, client_tls) = tls::configs(&cfg.tls).unwrap();
     let network = Network::new(
         client_tls,
@@ -634,8 +740,8 @@ async fn member_without_admin_identity_cannot_mutate_membership() {
         )
         .await
         .unwrap();
-    let (io, stop, server) = serve_duplex(&cfg, &raft, &state);
-    let mut client = connect_duplex_as(io, &cfg, &member_cert).await;
+    let (mut client, stop, server) =
+        super::service_identity::serve(&cfg, &raft, &state, 2, "node-2").await;
     assert!(matches!(
         crate::raft::decode::<WriteAttempt<AdminResponse>>(
             &client
@@ -680,14 +786,19 @@ async fn member_without_admin_identity_cannot_mutate_membership() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn configured_admin_identity_can_add_learner() {
-    let (root, mut configs) = new_nodes(2, 3).await;
+    let (root, mut configs, service) = new_nodes(2, 3).await;
     let learner = start(configs.pop().unwrap()).await;
     let mut nodes = Vec::new();
     for cfg in configs {
         nodes.push(start(cfg).await);
     }
-    let cluster = Cluster { nodes, _root: root };
+    let mut cluster = Cluster { nodes, _root: root };
     let leader = cluster.leader().await;
+    let managers = service.register(&cluster.nodes[leader]).await;
+    for node in &mut cluster.nodes {
+        let manager = managers[&id(node)].clone();
+        service.enable(node, manager);
+    }
     let operator = &cluster.nodes[1 - leader];
     let addr = learner.local_addr().to_string();
     let learner_id = id(&learner);
@@ -729,11 +840,15 @@ async fn forwarded_admin_from_unlisted_relay_rejected() {
 async fn new_learner_catches_up_from_leader() {
     use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
 
-    let (_root, mut configs) = new_nodes(1, 2).await;
+    let (_root, mut configs, service) = new_nodes(1, 2).await;
     let (mut learner_cfg, listener) = configs.pop().unwrap();
     learner_cfg.peers.clear();
-    let learner = start((learner_cfg, listener)).await;
-    let leader = start(configs.pop().unwrap()).await;
+    let mut learner = start((learner_cfg, listener)).await;
+    let mut leader = start(configs.pop().unwrap()).await;
+    wait_for_initial_leader(&leader.node().raft, id(&leader)).await;
+    let managers = service.register(&leader).await;
+    service.enable(&mut learner, managers[&2].clone());
+    service.enable(&mut leader, managers[&1].clone());
     for index in 0..8 {
         leader.put(vec![index], vec![index], None).await.unwrap();
     }

@@ -1,13 +1,32 @@
 use thiserror::Error;
 
-use crate::model::SnapshotDigest;
+use crate::{
+    firewall::FirewallPorts,
+    model::{ProjectSnapshot, SnapshotDigest},
+};
 
 #[derive(Debug, Error)]
 pub enum NetError {
     #[error("{0}")]
     InvalidArgument(String),
+    #[error("{0}")]
+    Stale(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("{0}")]
+    Pending(String),
+    #[error("network forwarding quarantined: {0}")]
+    Quarantined(String),
+    #[error("network journal: {0}")]
+    Journal(String),
     #[error("network kernel operation failed: {0}")]
     Kernel(String),
+}
+
+impl NetError {
+    pub(crate) fn journal(error: impl std::fmt::Display) -> Self {
+        Self::Journal(error.to_string())
+    }
 }
 
 /// Ordered commands for one atomic nftables transaction.
@@ -28,4 +47,12 @@ pub trait ProjectKernel {
     fn commit(&mut self, batch: KernelBatch) -> Result<(), NetError>;
     fn active_policy(&self) -> Result<Option<(u64, SnapshotDigest)>, NetError>;
     fn conntrack_zone(&self) -> Result<u16, NetError>;
+
+    /// Verify live link ownership, attachment identity and interface indices
+    /// against this project snapshot. Backends must provide this to apply policy.
+    fn firewall_ports(&self, _topology: &ProjectSnapshot) -> Result<FirewallPorts, NetError> {
+        Err(NetError::Kernel(
+            "Verified firewall port bindings are unavailable".into(),
+        ))
+    }
 }

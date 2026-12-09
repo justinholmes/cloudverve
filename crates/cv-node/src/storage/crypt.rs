@@ -42,6 +42,16 @@ impl Crypt {
         volume: &CryptVolume,
         key: &[u8; 32],
     ) -> Result<bool, Status> {
+        self.formatted_on(uid, volume, &volume.device, key)
+    }
+
+    fn formatted_on(
+        &self,
+        uid: DiskUid,
+        volume: &CryptVolume,
+        device: &Path,
+        key: &[u8; 32],
+    ) -> Result<bool, Status> {
         let path = self.record(uid);
         let Some(mut record) = load_json::<FormatRecord>(&path)? else {
             return Ok(false);
@@ -54,10 +64,10 @@ impl Crypt {
                 "unexpected storage format intent",
             ));
         }
-        match header(&volume.device)? {
+        match header(device)? {
             Header::Blank => Ok(false),
             Header::Luks2 => {
-                match verify_key(&volume.device, volume.luks_uuid, key) {
+                match verify_key(device, volume.luks_uuid, key) {
                     Ok(true) => return Ok(true),
                     Ok(false) => {}
                     Err(error) if error.code() == tonic::Code::FailedPrecondition => {}
@@ -76,12 +86,22 @@ impl Crypt {
     }
 
     pub fn format(&self, uid: DiskUid, volume: &CryptVolume, key: &[u8; 32]) -> Result<(), Status> {
+        self.format_on(uid, volume, &volume.device, key)
+    }
+
+    pub(super) fn format_on(
+        &self,
+        uid: DiskUid,
+        volume: &CryptVolume,
+        device: &Path,
+        key: &[u8; 32],
+    ) -> Result<(), Status> {
         let path = self.record(uid);
         if load_json::<FormatRecord>(&path)?.is_none() {
             if volume.luks_uuid.is_nil() {
                 return Err(Status::invalid_argument("invalid LUKS UUID"));
             }
-            let quarantined = !matches!(header(&volume.device)?, Header::Blank);
+            let quarantined = !matches!(header(device)?, Header::Blank);
             persist_json(
                 &path,
                 &FormatRecord {
@@ -90,7 +110,7 @@ impl Crypt {
                 },
             )?;
         }
-        if !self.formatted(uid, volume, key)? {
+        if !self.formatted_on(uid, volume, device, key)? {
             key_command(
                 Command::new("cryptsetup")
                     .args([
@@ -105,11 +125,11 @@ impl Crypt {
                         "--keyfile-size",
                         "32",
                     ])
-                    .arg(&volume.device),
+                    .arg(device),
                 key,
             )?;
         }
-        if !self.formatted(uid, volume, key)? {
+        if !self.formatted_on(uid, volume, device, key)? {
             return Err(Status::failed_precondition("LUKS2 format is unverified"));
         }
         Ok(())
@@ -149,6 +169,79 @@ impl Crypt {
         Self::inspect(uid, device, uuid)?
             .map(|(path, _)| path)
             .ok_or_else(|| Status::failed_precondition("LUKS mapping is unverified"))
+    }
+
+    pub(super) fn data_offset(device: &Path, uuid: Uuid) -> Result<u64, Status> {
+        if !matches_uuid(device, uuid)? {
+            return Err(quarantined());
+        }
+        let output = host_command(
+            Command::new("cryptsetup")
+                .args(["luksDump", "--dump-json-metadata"])
+                .arg(device),
+            "could not verify LUKS payload extent",
+        )?;
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&output.stdout).map_err(|_| quarantined())?;
+        let segments = metadata["segments"]
+            .as_object()
+            .filter(|segments| segments.len() == 1)
+            .ok_or_else(quarantined)?;
+        let segment = segments.get("0").ok_or_else(quarantined)?;
+        if segment["type"] != "crypt" || segment["size"] != "dynamic" {
+            return Err(quarantined());
+        }
+        segment["offset"]
+            .as_str()
+            .and_then(|offset| offset.parse::<u64>().ok())
+            .filter(|offset| *offset != 0 && offset.is_multiple_of(4096))
+            .ok_or_else(quarantined)
+    }
+
+    pub(super) fn open_copy(
+        uid: DiskUid,
+        device: &Path,
+        uuid: Uuid,
+        key: &[u8; 32],
+        readonly: bool,
+    ) -> Result<PathBuf, Status> {
+        if let Some((path, _)) = Self::inspect(uid, device, uuid)? {
+            return Ok(path);
+        }
+        if !matches_uuid(device, uuid)? {
+            return Err(quarantined());
+        }
+        let name = Self::name(uid);
+        let mut command = Command::new("cryptsetup");
+        command.args([
+            "open",
+            "--type",
+            "luks2",
+            "--key-file",
+            "-",
+            "--keyfile-size",
+            "32",
+        ]);
+        if readonly {
+            command.arg("--readonly");
+        }
+        key_command(command.arg(device).arg(name), key)?;
+        Self::inspect(uid, device, uuid)?
+            .map(|(path, _)| path)
+            .ok_or_else(missing)
+    }
+
+    pub(super) fn close_source(uid: DiskUid, device: &Path) -> Result<(), Status> {
+        let name = Self::name(uid);
+        let path = PathBuf::from("/dev/mapper").join(&name);
+        if fs::symlink_metadata(&path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+            return Ok(());
+        }
+        let uuid = read_luks_uuid(device)?;
+        if Self::inspect(uid, device, uuid)?.is_none() {
+            return Err(missing());
+        }
+        Self::close(uid, uuid)
     }
 
     pub(super) fn verify_released_key(
@@ -280,14 +373,20 @@ fn verify_key(device: &Path, uuid: Uuid, key: &[u8; 32]) -> Result<bool, Status>
 
 #[allow(clippy::result_large_err)]
 fn matches_uuid(device: &Path, uuid: Uuid) -> Result<bool, Status> {
+    Ok(read_luks_uuid(device)? == uuid)
+}
+
+#[allow(clippy::result_large_err)]
+fn read_luks_uuid(device: &Path) -> Result<Uuid, Status> {
     let output = host_command(
         Command::new("cryptsetup").arg("luksUUID").arg(device),
-        "could not inspect LUKS header",
+        "could not verify LUKS identity",
     )?;
-    Ok(std::str::from_utf8(&output.stdout)
-        .ok()
-        .and_then(|value| Uuid::parse_str(value.trim()).ok())
-        == Some(uuid))
+    std::str::from_utf8(&output.stdout)
+        .map_err(|_| missing())?
+        .trim()
+        .parse()
+        .map_err(|_| missing())
 }
 
 #[allow(clippy::result_large_err)]

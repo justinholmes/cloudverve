@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 
 use cv_iam::resource::valid_id;
 use cv_meta::Compare;
@@ -122,6 +123,38 @@ pub struct OperatorFields {
     pub labels: BTreeMap<String, String>,
     pub schedulable: bool,
     pub drain: DrainState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underlay: Option<UnderlayConfig>,
+}
+
+/// Operator-authorized underlay identity and path profile.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnderlayConfig {
+    pub interface: String,
+    pub endpoint: Ipv4Addr,
+    pub ingress_path: String,
+    pub path_mtu: u32,
+}
+
+impl UnderlayConfig {
+    pub fn valid(&self) -> bool {
+        fn interface(name: &str) -> bool {
+            !name.is_empty()
+                && name.len() < 16
+                && !matches!(name, "." | "..")
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+        }
+        interface(&self.interface)
+            && interface(&self.ingress_path)
+            && !self.endpoint.is_unspecified()
+            && !self.endpoint.is_loopback()
+            && !self.endpoint.is_multicast()
+            && !self.endpoint.is_broadcast()
+            && (626..=65535).contains(&self.path_mtu)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -163,10 +196,38 @@ pub struct NodeStatus {
 }
 
 impl NodeStatus {
+    pub fn network_endpoint(&self) -> Option<&UnderlayConfig> {
+        let config = self.record.operator.underlay.as_ref()?;
+        let inventory = self.inventory.as_ref()?;
+        let readiness = inventory.network.as_ref()?;
+        (self.alive
+            && self.record.operator.roles.contains(&Role::Compute)
+            && self
+                .record
+                .agent
+                .as_ref()
+                .is_some_and(|agent| agent.generation != 0)
+            && config.valid()
+            && readiness.ready
+            && readiness.interface == config.interface
+            && readiness.endpoint == config.endpoint
+            && readiness.min_usable_underlay_mtu >= config.path_mtu
+            && inventory.network_interfaces.iter().any(|interface| {
+                interface.name == config.interface
+                    && interface.mtu >= readiness.min_usable_underlay_mtu
+                    && interface
+                        .addresses
+                        .iter()
+                        .any(|address| address.address == config.endpoint)
+            }))
+        .then_some(config)
+    }
+
     pub fn placement_eligible(&self, role: Role) -> bool {
         self.alive
             && self.record.operator.schedulable
             && self.record.operator.drain == DrainState::None
+            && (role != Role::Compute || self.network_endpoint().is_some())
             && self.record.operator.roles.contains(&role)
             && self
                 .inventory

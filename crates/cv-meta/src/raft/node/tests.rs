@@ -57,6 +57,7 @@ mod fabric;
 mod lease;
 #[path = "../../../test-support/raft_config.rs"]
 mod raft_config;
+mod service_identity;
 mod watch;
 
 const WAIT: Duration = Duration::from_secs(45);
@@ -100,6 +101,18 @@ impl Certificates {
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, name);
+        params.distinguished_name.push(
+            rcgen::DnType::OrganizationalUnitName,
+            if kind == cv_fabric::CredentialKind::MetaPeer {
+                "meta-peer"
+            } else {
+                "node-agent"
+            },
+        );
+        params.distinguished_name.push(
+            rcgen::DnType::CustomDnType(vec![2, 5, 4, 5]),
+            raft_config::assignment(name),
+        );
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![
             ExtendedKeyUsagePurpose::ServerAuth,
@@ -206,10 +219,18 @@ fn id(store: &RaftStore) -> u64 {
     *store.node().raft.node_id()
 }
 
-async fn cluster_configs(voters: u64, count: u64) -> (TempDir, Vec<(MetaConfig, TcpListener)>) {
+async fn cluster_configs(
+    voters: u64,
+    count: u64,
+) -> (
+    TempDir,
+    Vec<(MetaConfig, TcpListener)>,
+    service_identity::TcpClients,
+) {
     assert!((1..=count).contains(&voters));
     let root = tempfile::tempdir().expect("create tempdir for cluster nodes");
     let certs = Certificates::new(root.path(), "cluster-ca");
+    let service = service_identity::TcpClients::new(root.path(), count);
     let mut listeners = Vec::new();
     let mut peers = BTreeMap::new();
     for node_id in 1..=count {
@@ -230,12 +251,13 @@ async fn cluster_configs(voters: u64, count: u64) -> (TempDir, Vec<(MetaConfig, 
         .into_iter()
         .map(|(node_id, address, listener)| {
             let mut cfg = config(root.path(), &certs, node_id, address, &peers);
+            cfg.service_client_ca = Some(service.ca.clone());
             cfg.peer_identities = peer_identities.clone();
             cfg.admin_identities = admin_identities.clone();
             (cfg, listener)
         })
         .collect();
-    (root, nodes)
+    (root, nodes, service)
 }
 
 struct Cluster {
@@ -249,7 +271,7 @@ impl Cluster {
     }
 
     async fn start_with(count: u64, configure: impl Fn(&mut MetaConfig)) -> Self {
-        let (root, configs) = cluster_configs(count, count).await;
+        let (root, configs, service) = cluster_configs(count, count).await;
         let mut nodes = Vec::new();
         for (mut cfg, listener) in configs {
             configure(&mut cfg);
@@ -259,7 +281,10 @@ impl Cluster {
                 RaftStore::start_with_listener(cfg, listener).await,
             ));
         }
-        Self { nodes, _root: root }
+        let mut cluster = Self { nodes, _root: root };
+        let leader = cluster.leader().await;
+        service.enable_all(&mut cluster.nodes, leader).await;
+        cluster
     }
 
     async fn leader(&self) -> usize {
@@ -469,11 +494,12 @@ async fn txn_vs_lease_expiry_serializable() {
 
     for store in &cluster.nodes {
         let node = id(store);
-        let (entries, revision) = check(
+        let (mut entries, revision) = check(
             node,
             "range after CAS/expiry race",
-            store.range(b"", 10).await,
+            store.range(b"", usize::MAX).await,
         );
+        entries.retain(|entry| !entry.key.starts_with(b"/iam/"));
         assert_eq!(
             revision,
             initial + 2,
@@ -699,6 +725,9 @@ async fn write_waits_for_initial_election_and_applies_once() {
     );
     let (raft, state) = raft_without_listener(&root.path().join("data"), 1, network.clone()).await;
     let store = RaftStore::from_node(super::Node {
+        services: Arc::default(),
+        assignment_id: raft_config::assignment("node-1"),
+        cluster_digest: [0; 32],
         raft,
         state,
         admin: Arc::new(crate::raft::admin::Admin::new(
@@ -783,6 +812,16 @@ fn serve_duplex_with_protocol(
     state: &RedbStateMachine,
     protocol: Arc<RwLock<()>>,
 ) -> (DuplexStream, oneshot::Sender<()>, ServerTask) {
+    serve_duplex_impl(cfg, raft, state, protocol, None)
+}
+
+fn serve_duplex_impl(
+    cfg: &MetaConfig,
+    raft: &MetaRaft,
+    state: &RedbStateMachine,
+    protocol: Arc<RwLock<()>>,
+    service: Option<(Arc<super::MetaServiceIdentity>, Arc<rustls::ServerConfig>)>,
+) -> (DuplexStream, oneshot::Sender<()>, ServerTask) {
     let staged = IncomingSnapshots::open(
         &cfg.data_dir,
         cfg.max_snapshot_bytes,
@@ -791,12 +830,19 @@ fn serve_duplex_with_protocol(
     )
     .unwrap();
     let (server_tls, client_tls) = tls::configs(&cfg.tls).unwrap();
+    let services = Arc::new(super::ServiceSlot::default());
+    let server_tls = service.as_ref().map_or(server_tls, |(identity, tls)| {
+        services.set(identity).unwrap();
+        tls.clone()
+    });
     let rpc = Rpc {
+        services,
         authorization: super::Authorization::new(
             raft.clone(),
             Arc::new(test_cluster(cfg)),
             cfg.peer_identities.clone(),
             false,
+            super::PeerCredentials::new(cfg).unwrap(),
         ),
         raft: raft.clone(),
         machine: state.clone(),
@@ -805,6 +851,7 @@ fn serve_duplex_with_protocol(
         staged: Arc::new(staged),
         protocol,
         lease_clock: Arc::default(),
+        test_append_delay_ms: Arc::default(),
         admin: Arc::new(crate::raft::admin::Admin::new(
             Network::new(
                 client_tls,
@@ -821,14 +868,12 @@ fn serve_duplex_with_protocol(
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     let incoming = duplex_incoming(server_io, server_tls, connections.clone());
     let (stop, stopped) = oneshot::channel();
-    let server = tokio::spawn(server::run(
-        cfg.clone(),
-        rpc,
-        state.clone(),
-        connections,
-        incoming,
-        stopped,
-    ));
+    let config = cfg.clone();
+    let state = state.clone();
+    let server = tokio::spawn(async move {
+        let _service = service;
+        server::run(config, rpc, state, connections, incoming, stopped).await
+    });
     (client_io, stop, server)
 }
 
@@ -938,7 +983,7 @@ async fn oversized_rpc_frame_rejected_without_allocation() {
     let cluster = tonic::metadata::MetadataValue::from_bytes(&test_cluster(&cfg).digest);
     let connection = tokio::spawn(connection);
     let request = || {
-        http::Request::post("http://test.invalid/cloudverve.meta.v1.MetaRpc/Forward")
+        http::Request::post("http://test.invalid/cloudverve.meta.v1.MetaRpc/AppendEntries")
             .header("content-type", "application/grpc")
             .header("target-node-id", cfg.node_id.to_string())
             .header("sender-node-id", cfg.node_id.to_string())
@@ -986,9 +1031,10 @@ async fn grpc_status(mut response: http::Response<h2::RecvStream>) -> String {
 #[tokio::test]
 async fn oversized_command_rejected_before_append() {
     let (_root, cfg, raft, state, network) = rpc_fixture().await;
-    let (io, stop, server) = serve_duplex(&cfg, &raft, &state);
-    let mut client = connect_duplex(io, &cfg).await;
     bootstrap(&raft, &cfg).await;
+    let (mut client, stop, server) =
+        service_identity::serve(&cfg, &raft, &state, 1, "node-1").await;
+    let (_, revision) = state.range(b"", 1).unwrap();
     let baseline = raft
         .with_raft_state(|state| state.log_ids.last().copied())
         .await
@@ -996,6 +1042,9 @@ async fn oversized_command_rejected_before_append() {
     let value = vec![1; 1024 * 1024];
     let ops = vec![put(b"a", &value, None), put(b"b", &value, None)];
     let store = RaftStore::from_node(super::Node {
+        services: Arc::default(),
+        assignment_id: raft_config::assignment("node-1"),
+        cluster_digest: test_cluster(&cfg).digest,
         raft: raft.clone(),
         state: state.clone(),
         admin: Arc::new(crate::raft::admin::Admin::new(
@@ -1039,7 +1088,10 @@ async fn oversized_command_rejected_before_append() {
             .unwrap(),
         baseline
     );
-    assert_eq!(store.put(b"a".to_vec(), value, None).await.unwrap(), 1);
+    assert_eq!(
+        store.put(b"a".to_vec(), value, None).await.unwrap(),
+        revision + 1
+    );
     finish_server(stop, server).await;
 }
 
@@ -1219,8 +1271,8 @@ async fn shutdown_releases_storage_for_reopen() {
             .await
             .unwrap();
         client
-            .read_index(targeted(
-                crate::raft::rpc::ReadIndexRequest {},
+            .probe(targeted(
+                crate::raft::rpc::ProbeRequest {},
                 cfg.node_id,
                 cfg.node_id,
             ))
@@ -1520,16 +1572,15 @@ async fn snapshot_resume_roundtrip() {
     let (client_io, stop, server) = serve_duplex(&cfg, &target, &target_state);
     let mut client = connect_duplex_as(client_io, &cfg, &source_tls).await;
     let mut watch = target_state.watch(key, 1).await.unwrap();
-    let response = client
-        .forward(targeted(
-            encode(&Command::Delete { key: key.to_vec() }).unwrap(),
-            1,
-            cfg.node_id,
-        ))
-        .await
-        .unwrap()
-        .into_inner();
-    let result: crate::raft::network::WriteAttempt = crate::raft::decode(&response.data).unwrap();
+    let result = super::write(
+        &target,
+        &target_state,
+        &RwLock::new(()),
+        &Default::default(),
+        Command::Delete { key: key.to_vec() },
+        Instant::now() + WAIT,
+    )
+    .await;
     assert!(
         matches!(result, Err(super::WriteFailure::Rejected(forward)) if forward.leader_id.is_none())
     );

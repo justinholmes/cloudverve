@@ -1,3 +1,6 @@
+#[path = "common/storage_peer.rs"]
+mod storage_peer;
+
 use std::{
     io,
     sync::{
@@ -24,8 +27,8 @@ use cv_storage::{
 };
 use cv_storage_model::DrbdResource;
 use hyper_util::rt::TokioIo;
-use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
-use rustls::{pki_types::CertificateDer, sign::SingleCertAndKey, RootCertStore};
+use rustls::sign::SingleCertAndKey;
+use storage_peer::Pki;
 use tokio::{
     io::{duplex, DuplexStream},
     sync::mpsc,
@@ -33,64 +36,11 @@ use tokio::{
 use tokio_rustls::{server::TlsStream, TlsAcceptor, TlsConnector};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{
-    transport::{server::Connected, Channel, Endpoint, Server},
+    transport::{Channel, Endpoint, Server},
     Code, Status,
 };
 use tower::service_fn;
 use uuid::Uuid;
-
-struct Pki {
-    issuer: Issuer<'static, KeyPair>,
-    roots: RootCertStore,
-}
-
-impl Pki {
-    fn new() -> Self {
-        let mut params = CertificateParams::default();
-        params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let key = KeyPair::generate().unwrap();
-        let mut roots = RootCertStore::empty();
-        roots
-            .add(params.self_signed(&key).unwrap().der().clone())
-            .unwrap();
-        Self {
-            issuer: Issuer::new(params, key),
-            roots,
-        }
-    }
-
-    fn leaf(
-        &self,
-        id: &str,
-        kind: CredentialKind,
-        assignment: Uuid,
-    ) -> (CertificateDer<'static>, Arc<SingleCertAndKey>) {
-        let mut params = CertificateParams::new(vec![id.into(), kind.san().into()]).unwrap();
-        params.distinguished_name.push(DnType::CommonName, id);
-        params
-            .distinguished_name
-            .push(DnType::OrganizationalUnitName, "node-agent");
-        params.distinguished_name.push(
-            DnType::CustomDnType(vec![2, 5, 4, 5]),
-            assignment.to_string(),
-        );
-        params.extended_key_usages = vec![
-            ExtendedKeyUsagePurpose::ServerAuth,
-            ExtendedKeyUsagePurpose::ClientAuth,
-        ];
-        let key = KeyPair::generate().unwrap();
-        let cert = params.signed_by(&key, &self.issuer).unwrap();
-        let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(
-            &key.serialize_der().try_into().unwrap(),
-        )
-        .unwrap();
-        let der = cert.der().clone();
-        (
-            der.clone(),
-            Arc::new(rustls::sign::CertifiedKey::new(vec![der], key).into()),
-        )
-    }
-}
 
 struct Intent {
     current: Mutex<StorageCommand>,
@@ -145,6 +95,13 @@ impl StorageHost for Host {
                     binding: command.binding.clone(),
                 }))
             }
+            StorageAction::GrowMapping(grow) if installed.as_ref() == Some(&command.binding) => {
+                Some(StorageObservation::Mapped(cv_storage::fabric::MappedDisk {
+                    device: "/dev/mapper/fixture".into(),
+                    visible_bytes: grow.mapping.visible_bytes,
+                    binding: command.binding.clone(),
+                }))
+            }
             StorageAction::PrepareBacking(spec)
                 if installed
                     .as_ref()
@@ -173,7 +130,7 @@ impl StorageHost for Host {
 
 fn command() -> StorageCommand {
     StorageCommand {
-        operation: "operation".into(),
+        operation: "projects/tenant-one/operations/e682f28d-ecef-4326-80ba-8db1b9570e74".into(),
         step: "limit".into(),
         effect_step_id: None,
         node_effect_id: None,
@@ -190,6 +147,7 @@ fn command() -> StorageCommand {
         deadline_unix_ms: (SystemTime::now().duration_since(UNIX_EPOCH).unwrap()
             + Duration::from_secs(90))
         .as_millis() as u64,
+        worker_claim_id: None,
         action: StorageAction::SetLimits(IoLimits {
             iops: 500,
             mbps: 50,
@@ -211,7 +169,45 @@ fn state_dir() -> tempfile::TempDir {
     dir
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
+async fn storage_command_buffers_disk_gate_writes() {
+    fn thread_writes() -> u64 {
+        std::fs::read_to_string("/proc/thread-self/io")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("syscw: "))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    let cmd = command();
+    let dir = state_dir();
+    let host = Arc::new(Host::default());
+    let services = Services::new();
+    let caller = verified_context(services.caller.assignment_id).await;
+    let agent = StorageAgent::open(
+        cmd.binding.recipient.clone(),
+        dir.path(),
+        1,
+        authority(&cmd),
+        host.clone(),
+        services,
+    )
+    .unwrap();
+
+    // The agent runs on this test's runtime thread. Journal I/O already runs
+    // on blocking workers, so this measures the disk gate's write calls.
+    let before = thread_writes();
+    let receipt = agent.execute(caller, cmd.clone()).await.unwrap();
+    let writes = thread_writes() - before;
+    assert!(receipt.matches(&cmd));
+    assert_eq!(host.applied.load(Ordering::SeqCst), 1);
+    assert!(writes <= 2, "persisting the gate took {writes} write calls");
+}
+
+#[tokio::test(start_paused = true)]
 async fn node_replay_checks_all_bindings_before_touching_access() {
     let cmd = command();
     let dir = state_dir();
@@ -305,7 +301,7 @@ async fn node_replay_checks_all_bindings_before_touching_access() {
     assert_eq!(host.applied.load(Ordering::SeqCst), 2);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn stable_node_effect_rebinds_the_receipt_without_repeating_a_persistent_mutation() {
     let mut cmd = command();
     cmd.action = StorageAction::PrepareBacking(cv_storage::fabric::BackingVolume {
@@ -356,7 +352,90 @@ async fn stable_node_effect_rebinds_the_receipt_without_repeating_a_persistent_m
     assert_eq!(host.applied.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
+async fn completed_grow_mapping_rebinds_only_through_a_new_epoch_attempt_on_same_compute_boot() {
+    use cv_kms::WrappedDek;
+    use cv_storage::fabric::{AttachmentPath, GrowMapping, MapRequest, NvmePaths};
+    use cv_storage_model::{Geometry, SecretRef};
+
+    let mut cmd = command();
+    let uid = cmd.binding.disk_uid;
+    cmd.step = "grow-mapping".into();
+    cmd.action = StorageAction::GrowMapping(GrowMapping {
+        previous_visible_bytes: 4096,
+        path_bytes: 16384,
+        mapping: MapRequest {
+            luks_uuid: Uuid::new_v4(),
+            envelope: WrappedDek {
+                key_version: "fixture".into(),
+                ciphertext: "wrapped".into(),
+            },
+            visible_bytes: 8192,
+            path: AttachmentPath::NvmeTcp(NvmePaths {
+                subsystem_nqn: format!("nqn.2014-08.org.nvmexpress:uuid:{uid}"),
+                namespace_uuid: uid,
+                nsid: 1,
+                geometry: Geometry {
+                    size_bytes: 16384,
+                    logical_block_size: 512,
+                },
+                host_nqn: "nqn.2026-01.internal.example:compute-a".into(),
+                host_id: Uuid::new_v4(),
+                host_secret: SecretRef("fixture".into()),
+                tls_required: false,
+                targets: vec![],
+            }),
+        },
+    });
+    let dir = state_dir();
+    let host = Arc::new(Host::default());
+    let intent = authority(&cmd);
+    let services = Services::new();
+    let caller = verified_context(services.caller.assignment_id).await;
+    let agent = StorageAgent::open(
+        cmd.binding.recipient.clone(),
+        dir.path(),
+        16,
+        intent.clone(),
+        host.clone(),
+        services,
+    )
+    .unwrap();
+
+    agent.execute(caller.clone(), cmd.clone()).await.unwrap();
+    let mut same_attempt = cmd.clone();
+    same_attempt.binding.primary_epoch += 1;
+    *intent.current.lock().unwrap() = same_attempt.clone();
+    assert_eq!(
+        agent
+            .execute(caller.clone(), same_attempt.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    assert_eq!(host.applied.load(Ordering::SeqCst), 1);
+
+    let mut rebound = same_attempt;
+    rebound.effect_step_id = Some(cmd.step.clone());
+    rebound.step = "reissued-grow-mapping".into();
+    *intent.current.lock().unwrap() = rebound.clone();
+    let proof = agent
+        .execute(caller.clone(), rebound.clone())
+        .await
+        .unwrap();
+    assert_eq!(proof.binding, rebound.binding);
+    assert_eq!(proof.binding.recipient, cmd.binding.recipient);
+    agent.execute(caller.clone(), rebound).await.unwrap();
+    assert_eq!(host.applied.load(Ordering::SeqCst), 2);
+    *intent.current.lock().unwrap() = cmd.clone();
+    assert_eq!(
+        agent.execute(caller, cmd).await.unwrap_err().code(),
+        Code::FailedPrecondition
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn effects_in_one_step_have_distinct_disk_action_and_effect_keys() {
     use cv_storage::fabric::BackingVolume;
 
@@ -404,7 +483,7 @@ async fn effects_in_one_step_have_distinct_disk_action_and_effect_keys() {
     assert_eq!(journal.len(), 5);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn completed_map_reconnects_after_confirmed_path_loss_under_fresh_authorization() {
     use cv_kms::WrappedDek;
     use cv_storage::fabric::{AttachmentPath, MapRequest, NvmePaths};
@@ -521,25 +600,7 @@ async fn verified_context_with_budget(
     assignment: Uuid,
     budget: Duration,
 ) -> Arc<VerifiedCallerContext> {
-    let pki = Pki::new();
-    let server = pki.leaf("node-a", CredentialKind::Node, Uuid::new_v4()).1;
-    let client = pki.leaf("control-a", CredentialKind::Command, assignment).1;
-    let server = TlsAcceptor::from(transport::server_tls(server, pki.roots.clone()).unwrap());
-    let client = TlsConnector::from(
-        ClientTls::new(pki.roots, client, vec![b"h2".to_vec()])
-            .for_node("node-a")
-            .unwrap(),
-    );
-    let (client_io, server_io) = duplex(16 * 1024);
-    let (_, server) = tokio::try_join!(
-        client.connect("node-a".try_into().unwrap(), client_io),
-        server.accept(server_io),
-    )
-    .unwrap();
-    let mut request = request(&command(), "control-a", "node-a", "bound-token");
-    request.set_timeout(budget);
-    request.extensions_mut().insert(server.connect_info());
-    Arc::new(VerifiedCallerContext::from_request(&request, "node-a").unwrap())
+    storage_peer::verified_context("node-a", assignment, budget).await
 }
 
 #[tonic::async_trait]
@@ -632,7 +693,7 @@ fn request(
     request
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fabric_rejects_unauthorized_storage_commands_on_open_channel() {
     let cmd = command();
     let pki = Pki::new();

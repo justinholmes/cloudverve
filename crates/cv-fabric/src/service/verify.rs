@@ -101,7 +101,9 @@ impl<'a> RpcTarget<'a> {
             }
             (ServiceGrant::MetaRegistration, Self::MetaCluster(_))
                 if method.audience == ServiceResource::Meta
-                    && instance.trust.component == ComponentKind::MetaClient =>
+                    && (instance.trust.component == ComponentKind::MetaClient
+                        || (instance.trust.component == ComponentKind::Registry
+                            && matches!(method.rpc, "Forward" | "ReadIndex"))) =>
             {
                 return Ok(());
             }
@@ -110,6 +112,23 @@ impl<'a> RpcTarget<'a> {
         if permission.as_str().starts_with("system:")
             && (resource.kind() != ResourceKind::Project
                 || resource.project() != Some(SYSTEM_PROJECT))
+        {
+            return Err(Denied);
+        }
+        if method.audience == ServiceResource::Control
+            && !matches!(
+                (instance.trust.component, method.rpc, permission.as_str()),
+                (
+                    ComponentKind::Control | ComponentKind::Kms | ComponentKind::Secrets,
+                    "AuthorizeIam",
+                    "system:permissions.authorize"
+                ) | (
+                    ComponentKind::Secrets,
+                    "CheckCmek",
+                    "system:envelopes.check-cmek"
+                ) | (ComponentKind::Secrets, "NewDek", "system:envelopes.new-dek")
+                    | (ComponentKind::Secrets, "Unwrap", "system:envelopes.unwrap")
+            )
         {
             return Err(Denied);
         }
@@ -247,6 +266,14 @@ pub trait RegistryCommandAuthorizer: Send + Sync {
 /// Attach the registry decision for agent commands with `with_registry_command`.
 #[async_trait]
 pub trait ServiceAuthorizer: Send + Sync {
+    /// Re-evaluates a verified request origin against current IAM state.
+    async fn authorize_meta_origin(
+        &self,
+        _: &VerifiedMetaDelegation,
+    ) -> Result<Vec<Compare>, ServiceAuthError> {
+        Err(Denied)
+    }
+
     async fn authorize(
         &self,
         caller: &ServiceCaller,
@@ -437,6 +464,185 @@ impl<S: MetaStore + ?Sized> IamServiceAuthorizer<S> {
 
 #[async_trait]
 impl<S: MetaStore + ?Sized> ServiceAuthorizer for IamServiceAuthorizer<S> {
+    async fn authorize_meta_origin(
+        &self,
+        proof: &VerifiedMetaDelegation,
+    ) -> Result<Vec<Compare>, ServiceAuthError> {
+        let claims = proof.claims();
+        let request = claims.request_origin.as_ref().ok_or(Denied)?;
+        let principal = claims.origin_principal().ok_or(Denied)?;
+        let epoch = self
+            .iam
+            .authorization_precondition()
+            .await
+            .map_err(iam_error)?;
+        let mut compares = vec![epoch.clone()];
+        for grant in &request.grants {
+            if grant.iam_epoch != epoch {
+                return Err(Denied);
+            }
+            let target = ResourceName::parse(&grant.resource).map_err(|_| Denied)?;
+            let (allowed, fences) = if let Some(role) = &grant.direct_role {
+                if !grant.permissions.is_empty() {
+                    return Err(Denied);
+                }
+                self.iam
+                    .authorize_direct_role(&principal, target, role)
+                    .await
+                    .map_err(iam_error)?
+            } else {
+                let wanted = grant
+                    .permissions
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                let (granted, fences) = self
+                    .iam
+                    .authorize(&principal, target, &wanted, AuthorizationContext::None)
+                    .await
+                    .map_err(iam_error)?;
+                (
+                    !wanted.is_empty()
+                        && wanted
+                            .iter()
+                            .all(|permission| granted.contains(*permission)),
+                    fences,
+                )
+            };
+            if !allowed || !fences.contains(&epoch) {
+                return Err(Denied);
+            }
+            for fence in fences {
+                if !compares.contains(&fence) {
+                    compares.push(fence);
+                }
+            }
+        }
+        for service in &request.services {
+            let (rpc, permission) = match (service.rpc.as_str(), service.permission.as_str()) {
+                ("AuthorizeIam", "system:permissions.authorize") => {
+                    ("AuthorizeIam", "system:permissions.authorize")
+                }
+                ("CheckCmek", "system:envelopes.check-cmek") => {
+                    ("CheckCmek", "system:envelopes.check-cmek")
+                }
+                ("NewDek", "system:envelopes.new-dek") => ("NewDek", "system:envelopes.new-dek"),
+                ("Unwrap", "system:envelopes.unwrap") => ("Unwrap", "system:envelopes.unwrap"),
+                _ => return Err(Denied),
+            };
+            let method = ServiceMethod {
+                rpc,
+                component: service.instance.trust.component,
+                credential: CredentialKind::Node,
+                audience: ServiceResource::Control,
+                grant: ServiceGrant::Iam(permission.parse().map_err(|_| Denied)?),
+            };
+            let target = RpcTarget::system(None);
+            target.check(method, &service.instance)?;
+            let (principal, mut fences) = self
+                .iam
+                .authenticate_system_assignment(
+                    &service.instance,
+                    ServiceResource::Control,
+                    &claims.issuer,
+                )
+                .await
+                .map_err(iam_error)?;
+            let (grants, policy) = self
+                .iam
+                .authorize(
+                    &principal,
+                    ResourceName::parse("projects/cv-system").expect("valid system project"),
+                    &[permission],
+                    AuthorizationContext::None,
+                )
+                .await
+                .map_err(iam_error)?;
+            if !grants.contains(permission) || !fences.contains(&epoch) || !policy.contains(&epoch)
+            {
+                return Err(Denied);
+            }
+            let envelope_permission = match rpc {
+                "CheckCmek" => Some("secrets:secrets.create"),
+                "NewDek" => Some("secrets:versions.add"),
+                "Unwrap" => Some("secrets:versions.access"),
+                _ => None,
+            };
+            match (&service.envelope, envelope_permission) {
+                (Some((resource, key)), Some(required)) => {
+                    let resource = ResourceName::parse(resource).map_err(|_| Denied)?;
+                    let project = resource.project().ok_or(Denied)?;
+                    if !matches!(
+                        resource.kind(),
+                        ResourceKind::Secret | ResourceKind::SecretVersion
+                    ) || !request.grants.iter().any(|grant| {
+                        grant
+                            .permissions
+                            .iter()
+                            .any(|permission| permission == required)
+                            && (resource.as_str() == grant.resource
+                                || resource
+                                    .as_str()
+                                    .strip_prefix(&grant.resource)
+                                    .is_some_and(|suffix| suffix.starts_with('/')))
+                    }) {
+                        return Err(Denied);
+                    }
+                    let target = ResourceName::parse(key).ok().filter(|key| {
+                        matches!(key.kind(), ResourceKind::Key | ResourceKind::KeyVersion)
+                    });
+                    if let Some(target) = target {
+                        let key = if target.kind() == ResourceKind::KeyVersion {
+                            target.as_str().rsplit_once("/versions/").ok_or(Denied)?.0
+                        } else {
+                            target.as_str()
+                        };
+                        let key = ResourceName::parse(key).map_err(|_| Denied)?;
+                        let platform = format!("projects/{project}/regions/global/kms/key-rings/platform-managed/keys/envelope");
+                        if key.as_str() != platform {
+                            let agent = Principal::new(
+                                Member::ServiceAgent {
+                                    project: project.into(),
+                                    service: "secrets".into(),
+                                },
+                                vec![],
+                                Provenance::Native,
+                            )
+                            .map_err(|_| Denied)?;
+                            let (allowed, key_fences) = self
+                                .iam
+                                .authorize_direct_role(&agent, key, "kms.key-user")
+                                .await
+                                .map_err(iam_error)?;
+                            if !allowed || !key_fences.contains(&epoch) {
+                                return Err(Denied);
+                            }
+                            fences.extend(key_fences);
+                        }
+                    } else if rpc != "NewDek" || key != project {
+                        return Err(Denied);
+                    }
+                }
+                (None, None) => {}
+                _ => return Err(Denied),
+            }
+            fences.extend(policy);
+            fences.push(Compare::Missing(
+                format!(
+                    "node-assignments-retired/{}/{}",
+                    service.instance.trust.region, service.instance.assignment_id
+                )
+                .into_bytes(),
+            ));
+            for fence in fences {
+                if !compares.contains(&fence) {
+                    compares.push(fence);
+                }
+            }
+        }
+        Ok(compares)
+    }
+
     async fn authorize(
         &self,
         caller: &ServiceCaller,
@@ -575,6 +781,15 @@ pub struct AuthorizedService {
 }
 
 impl AuthorizedService {
+    pub fn intersect(&mut self, other: Self) {
+        self.valid_until = self.valid_until.min(other.valid_until);
+        for compare in other.compares {
+            if !self.compares.contains(&compare) {
+                self.compares.push(compare);
+            }
+        }
+    }
+
     pub fn caller(&self) -> &ServiceCaller {
         &self.caller
     }
@@ -589,6 +804,29 @@ impl AuthorizedService {
 
     pub fn compares(&self) -> &[Compare] {
         &self.compares
+    }
+
+    /// Fence an in-process mutation against the expiry of its service evidence.
+    pub fn commit_fences(&self) -> Result<Vec<Compare>, ServiceAuthError> {
+        let remaining = self
+            .valid_until
+            .checked_duration_since(Instant::now())
+            .ok_or(Unavailable)?;
+        let mut fences = self.compares.clone();
+        fences.push(Compare::BeforeDeadline(cv_meta_core::epoch_millis(
+            std::time::SystemTime::now() + remaining,
+        )));
+        Ok(fences)
+    }
+}
+
+/// An issuer-authenticated Forward delegation. The recipient must check the
+/// caller assignment, recipient, cluster and decoded command digest.
+pub struct VerifiedMetaDelegation(cv_token::MetaDelegation);
+
+impl VerifiedMetaDelegation {
+    pub fn claims(&self) -> &cv_token::MetaDelegation {
+        &self.0
     }
 }
 
@@ -614,6 +852,97 @@ impl ServiceVerifier {
         }
     }
 
+    pub async fn verify_meta_delegation(
+        &self,
+        token: &str,
+    ) -> Result<VerifiedMetaDelegation, ServiceAuthError> {
+        self.issuer
+            .verify_meta_delegation(token)
+            .await
+            .map(VerifiedMetaDelegation)
+    }
+
+    pub async fn authorize_meta_origin(
+        &self,
+        proof: &VerifiedMetaDelegation,
+    ) -> Result<Vec<Compare>, ServiceAuthError> {
+        if proof.claims().issuer != self.issuer.issuer() {
+            return Err(InvalidCredentials);
+        }
+        self.authorizer.authorize_meta_origin(proof).await
+    }
+
+    pub async fn authorize_meta_component<T: Any + Sync>(
+        &self,
+        proof: &VerifiedMetaDelegation,
+        instance: &InstanceIdentity,
+        method: ServiceMethod,
+        target: RpcTarget<'_>,
+        decoded: &T,
+    ) -> Result<Vec<Compare>, ServiceAuthError> {
+        let claims = proof.claims();
+        if claims.request_origin.is_some()
+            || claims.origin_assignment != instance.assignment_id
+            || claims.issuer != self.issuer.issuer()
+            || method.component != instance.trust.component
+            || method.audience != ServiceResource::Meta
+            || method.rpc != "Forward"
+        {
+            return Err(Denied);
+        }
+        let caller = ServiceCaller {
+            instance: instance.clone(),
+            principal: claims.origin_principal().ok_or(Denied)?,
+            issuer: claims.issuer.clone(),
+        };
+        target.check(method, instance)?;
+        let decision = self
+            .authorizer
+            .authorize(&caller, method, target, decoded)
+            .await?;
+        if decision.valid_until <= Instant::now() {
+            return Err(Unavailable);
+        }
+        Ok(decision.compares)
+    }
+
+    pub fn identify_credential(
+        &self,
+        credential: &super::ServiceCredential,
+        kind: CredentialKind,
+    ) -> Result<InstanceIdentity, ServiceAuthError> {
+        self.trust
+            .identify(credential.leaf(), kind)
+            .ok_or(InvalidCredentials)
+    }
+
+    pub fn identify_peer<T>(
+        &self,
+        request: &Request<T>,
+        kind: CredentialKind,
+    ) -> Result<InstanceIdentity, ServiceAuthError> {
+        let chain = peer_certificates(request).ok_or(InvalidCredentials)?;
+        self.trust
+            .identify(chain.first().ok_or(InvalidCredentials)?, kind)
+            .ok_or(InvalidCredentials)
+    }
+
+    /// Verify the transport identity and access token before decoding an application payload.
+    pub async fn verify_credentials<T>(
+        &self,
+        request: &Request<T>,
+        kind: CredentialKind,
+        audience: ServiceResource,
+    ) -> Result<(), ServiceAuthError> {
+        let chain = peer_certificates(request).ok_or(InvalidCredentials)?;
+        let leaf = chain.first().ok_or(InvalidCredentials)?;
+        let instance = self.trust.identify(leaf, kind).ok_or(InvalidCredentials)?;
+        self.issuer
+            .verify(bearer(request)?, audience, &instance.node_id, leaf)
+            .await?;
+        Ok(())
+    }
+
     pub async fn authorize<T: Any + Sync>(
         &self,
         request: &Request<T>,
@@ -622,6 +951,37 @@ impl ServiceVerifier {
     ) -> Result<AuthorizedService, ServiceAuthError> {
         let chain = peer_certificates(request).ok_or(InvalidCredentials)?;
         let leaf = chain.first().ok_or(InvalidCredentials)?;
+        self.authorize_leaf(leaf, bearer(request)?, method, target, request.get_ref())
+            .await
+    }
+
+    /// Authorize an in-process call using the same pinned key and token as a
+    /// fabric client. A request cannot supply its own local credential context.
+    pub async fn authorize_in_process<T: Any + Sync>(
+        &self,
+        tokens: &super::ServiceTokenManager,
+        method: ServiceMethod,
+        target: RpcTarget<'_>,
+        decoded: &T,
+    ) -> Result<AuthorizedService, ServiceAuthError> {
+        let (credential, value) = tokens.local_credentials(method.audience).await?;
+        let token = value
+            .to_str()
+            .map_err(|_| InvalidCredentials)?
+            .strip_prefix("Bearer ")
+            .ok_or(InvalidCredentials)?;
+        self.authorize_leaf(credential.leaf(), token, method, target, decoded)
+            .await
+    }
+
+    async fn authorize_leaf<T: Any + Sync>(
+        &self,
+        leaf: &rustls::pki_types::CertificateDer<'_>,
+        token: &str,
+        method: ServiceMethod,
+        target: RpcTarget<'_>,
+        decoded: &T,
+    ) -> Result<AuthorizedService, ServiceAuthError> {
         let instance = self
             .trust
             .identify(leaf, method.credential)
@@ -629,7 +989,6 @@ impl ServiceVerifier {
         if instance.trust.component != method.component {
             return Err(InvalidCredentials);
         }
-        let token = bearer(request)?;
         let claims = self
             .issuer
             .verify(token, method.audience, &instance.node_id, leaf)
@@ -649,7 +1008,7 @@ impl ServiceVerifier {
         target.check(method, caller.instance())?;
         let mut decision = self
             .authorizer
-            .authorize(&caller, method, target, request.get_ref())
+            .authorize(&caller, method, target, decoded)
             .await?;
         // Async state reads may outlive the credentials. Recheck both wall-clock
         // validity and signing-key freshness before passing the call onward.
@@ -678,6 +1037,82 @@ impl ServiceVerifier {
             compares: decision.compares,
             command_revision,
         })
+    }
+}
+
+/// The registered component identity presented to an internal control handler.
+#[derive(Clone)]
+pub struct InProcessClient {
+    verifier: ServiceVerifier,
+    tokens: std::sync::Arc<super::RotatingServiceTokens>,
+    component: ComponentKind,
+}
+
+impl InProcessClient {
+    pub fn new(
+        verifier: ServiceVerifier,
+        tokens: super::RotatingServiceTokens,
+        component: ComponentKind,
+    ) -> Self {
+        Self {
+            verifier,
+            tokens: Arc::new(tokens),
+            component,
+        }
+    }
+
+    pub async fn authorize<T: Any + Sync>(
+        &self,
+        rpc: &'static str,
+        permission: &'static str,
+        decoded: &T,
+    ) -> Result<AuthorizedService, ServiceAuthError> {
+        let tokens = self.tokens.current().await?;
+        let evidence = self
+            .verifier
+            .authorize_in_process(
+                &tokens,
+                ServiceMethod {
+                    rpc,
+                    audience: ServiceResource::Control,
+                    credential: CredentialKind::Node,
+                    component: self.component,
+                    grant: ServiceGrant::Iam(permission.parse().map_err(|_| Denied)?),
+                },
+                RpcTarget::system(None),
+                decoded,
+            )
+            .await?;
+        cv_iam::record_forward_service(cv_iam::ForwardServiceGrant {
+            instance: evidence.caller().instance().clone(),
+            rpc: rpc.into(),
+            permission: permission.into(),
+            envelope: match rpc {
+                "CheckCmek" | "NewDek" | "Unwrap" => (decoded as &dyn Any)
+                    .downcast_ref::<(String, String)>()
+                    .cloned(),
+                _ => None,
+            },
+        });
+        Ok(evidence)
+    }
+}
+
+#[async_trait]
+impl cv_iam::IamAuthorization for InProcessClient {
+    async fn authorize(&self, resource: &str, actions: &[&str]) -> Result<Vec<Compare>, IamError> {
+        let decoded = (
+            resource.to_owned(),
+            actions.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        );
+        let evidence = self
+            .authorize("AuthorizeIam", "system:permissions.authorize", &decoded)
+            .await
+            .map_err(|error| match error {
+                Unavailable => IamError::Unavailable,
+                _ => IamError::PermissionDenied("Internal IAM request denied".into()),
+            })?;
+        evidence.commit_fences().map_err(|_| IamError::Unavailable)
     }
 }
 

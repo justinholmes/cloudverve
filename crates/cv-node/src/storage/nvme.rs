@@ -101,34 +101,73 @@ impl Initiator {
     }
 
     pub fn connect(&self, paths: &NvmePaths, uid: DiskUid) -> Result<PathBuf, Status> {
+        self.connect_checked(paths, uid, |_| Ok(()))
+    }
+
+    pub(super) fn connect_checked(
+        &self,
+        paths: &NvmePaths,
+        uid: DiskUid,
+        verify: impl FnOnce(&Path) -> Result<(), Status>,
+    ) -> Result<PathBuf, Status> {
         Self::validate(paths, uid)?;
         if read(Path::new("/sys/module/nvme_core/parameters/multipath"))? != "Y" {
             return Err(Status::failed_precondition(
                 "native NVMe multipath is required",
             ));
         }
-        // A failed/stale controller must be discarded before an explicit,
-        // fully authenticated reconnect is attempted.
+        self.connect_paths(
+            paths,
+            uid,
+            verify,
+            |options| {
+                let fabrics = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open("/dev/nvme-fabrics")
+                    .map_err(|_| Status::unavailable("NVMe fabric device is unavailable"))?;
+                Self::create_controller(options, fabrics, Path::new("/sys/class/nvme"))
+            },
+            || self.controllers(paths),
+        )
+    }
+
+    fn connect_paths<F>(
+        &self,
+        paths: &NvmePaths,
+        uid: DiskUid,
+        verify: impl FnOnce(&Path) -> Result<(), Status>,
+        connect: impl FnMut(&str) -> Result<(PathBuf, F), Status>,
+        scan: impl FnMut() -> Result<BTreeMap<SocketAddr, Controller>, Status>,
+    ) -> Result<PathBuf, Status> {
         let mut installed = Vec::new();
-        let result = self.connect_all(paths, uid, &mut installed);
+        let result = self
+            .connect_all(paths, uid, &mut installed, connect, scan)
+            .and_then(|path| {
+                verify(&path)?;
+                Ok(path)
+            });
         if result.is_err() {
-            for controller in installed {
-                if before_mutation().is_ok() {
-                    let _ = fs::write(controller.join("delete_controller"), b"1");
-                }
+            // Each descriptor names a controller installed by this attempt.
+            // It cannot be redirected by controller-number reuse, and cleanup
+            // only withdraws the new sessions even if the request has expired.
+            for mut delete in installed {
+                let _ = delete.write_all(b"1");
             }
         }
         result
     }
 
-    fn connect_all(
+    fn connect_all<F>(
         &self,
         paths: &NvmePaths,
         uid: DiskUid,
-        installed: &mut Vec<PathBuf>,
+        installed: &mut Vec<fs::File>,
+        mut connect: impl FnMut(&str) -> Result<(PathBuf, F), Status>,
+        mut scan: impl FnMut() -> Result<BTreeMap<SocketAddr, Controller>, Status>,
     ) -> Result<PathBuf, Status> {
         let host_secret = self.secret(&paths.host_secret)?;
-        let known = self.controllers(paths)?;
+        let known = scan()?;
         for path in &paths.targets {
             if let Some(existing) = known.get(&path.endpoint) {
                 if self.reuse_controller(paths, path, existing)? {
@@ -152,32 +191,22 @@ impl Initiator {
                     .ok_or_else(unverified)?;
                 options.push_str(&format!(",tls,tls_key={serial}"));
             }
-            let mut fabrics = OpenOptions::new()
-                .read(true)
+            let (sys, fabrics) = connect(&options)?;
+            // The fabrics file holds a controller reference, preventing reuse
+            // of its instance until the verified delete handle is pinned.
+            let delete = OpenOptions::new()
                 .write(true)
-                .open("/dev/nvme-fabrics")
-                .map_err(|_| Status::unavailable("NVMe fabric device is unavailable"))?;
-            before_mutation()?;
-            if fabrics
-                .write(options.as_bytes())
-                .map_err(|_| unverified())?
-                != options.len()
-            {
+                .open(sys.join("delete_controller"))
+                .map_err(|_| unverified())?;
+            Self::verify_controller_identity(paths, path, &sys).map_err(|_| {
+                Status::failed_precondition("new NVMe controller identity could not be verified")
+            })?;
+            installed.push(delete);
+            drop(fabrics);
+            let candidate = scan()?.remove(&path.endpoint).ok_or_else(unverified)?;
+            if candidate.sys != sys {
                 return Err(unverified());
             }
-            let mut response = String::new();
-            fabrics
-                .take(1024)
-                .read_to_string(&mut response)
-                .map_err(|_| unverified())?;
-            let instance = response
-                .trim()
-                .split(',')
-                .find_map(|field| field.strip_prefix("instance="))
-                .and_then(|instance| instance.parse::<u32>().ok())
-                .ok_or_else(unverified)?;
-            let sys = PathBuf::from(format!("/sys/class/nvme/nvme{instance}"));
-            installed.push(sys.clone());
             self.verify_controller(
                 paths,
                 path,
@@ -188,6 +217,33 @@ impl Initiator {
             )?;
         }
         self.inspect(paths, uid)?.ok_or_else(unverified)
+    }
+
+    fn create_controller<F: Read + Write>(
+        options: &str,
+        mut fabrics: F,
+        sys: &Path,
+    ) -> Result<(PathBuf, F), Status> {
+        before_mutation()?;
+        if fabrics
+            .write(options.as_bytes())
+            .map_err(|_| unverified())?
+            != options.len()
+        {
+            return Err(unverified());
+        }
+        let mut response = String::new();
+        (&mut fabrics)
+            .take(1024)
+            .read_to_string(&mut response)
+            .map_err(|_| unverified())?;
+        let instance = response
+            .trim()
+            .split(',')
+            .find_map(|field| field.strip_prefix("instance="))
+            .and_then(|instance| instance.parse::<u32>().ok())
+            .ok_or_else(unverified)?;
+        Ok((sys.join(format!("nvme{instance}")), fabrics))
     }
 
     fn secret(&self, reference: &SecretRef) -> Result<Zeroizing<String>, Status> {
@@ -249,6 +305,22 @@ impl Initiator {
         Ok(false)
     }
 
+    fn verify_controller_identity(
+        expected: &NvmePaths,
+        target: &NvmeTarget,
+        sys: &Path,
+    ) -> Result<(), Status> {
+        if controller_endpoint(sys)? != target.endpoint
+            || read(&sys.join("subsysnqn"))? != expected.subsystem_nqn
+            || read(&sys.join("transport"))? != "tcp"
+            || read(&sys.join("hostnqn"))? != expected.host_nqn
+            || Uuid::parse_str(&read(&sys.join("hostid"))?).ok() != Some(expected.host_id)
+        {
+            return Err(unverified());
+        }
+        Ok(())
+    }
+
     fn verify_controller(
         &self,
         expected: &NvmePaths,
@@ -256,15 +328,11 @@ impl Initiator {
         controller: &Controller,
     ) -> Result<bool, Status> {
         let sys = &controller.sys;
-        if controller.endpoint != target.endpoint
-            || controller_endpoint(sys)? != target.endpoint
-            || read(&sys.join("subsysnqn"))? != expected.subsystem_nqn
-            || read(&sys.join("transport"))? != "tcp"
-            || read(&sys.join("hostnqn"))? != expected.host_nqn
-            || Uuid::parse_str(&read(&sys.join("hostid"))?).ok() != Some(expected.host_id)
-            || read(&sys.join("state"))? != "live"
-            || read(&sys.join("ctrl_loss_tmo"))? != "0"
-        {
+        if controller.endpoint != target.endpoint {
+            return Err(unverified());
+        }
+        Self::verify_controller_identity(expected, target, sys)?;
+        if read(&sys.join("state"))? != "live" || read(&sys.join("ctrl_loss_tmo"))? != "0" {
             return Err(unverified());
         }
         let host = self.secret(&expected.host_secret)?;
@@ -519,6 +587,38 @@ impl Target {
             }
         }
         Ok(current)
+    }
+
+    /// Online growth preserves the complete export, including ANA and ACL.
+    pub(super) fn verify_resize(
+        &self,
+        change: &TargetChange,
+        binding: &CommandBinding,
+    ) -> Result<(), Status> {
+        let current = self.validate(change, binding, false)?;
+        let mut expected = current.config;
+        let previous = expected
+            .subsystems
+            .iter_mut()
+            .find(|sub| sub.nqn == change.subsystem_nqn)
+            .and_then(|sub| sub.namespaces.first_mut())
+            .ok_or_else(unverified)?;
+        let next = target_namespace(change).ok_or_else(unverified)?;
+        if !previous.enabled || next.geometry.size_bytes < previous.geometry.size_bytes {
+            return Err(unverified());
+        }
+        previous.geometry.size_bytes = next.geometry.size_bytes;
+        let enable = self
+            .root
+            .join("subsystems")
+            .join(&change.subsystem_nqn)
+            .join("namespaces")
+            .join(next.nsid.to_string())
+            .join("enable");
+        if expected != change.config || read(&enable)? != "1" || !owned_mapper(binding.disk_uid)? {
+            return Err(unverified());
+        }
+        Ok(())
     }
 
     pub fn apply(
@@ -780,7 +880,7 @@ fn target_namespace(change: &TargetChange) -> Option<&cv_storage_model::Namespac
         .and_then(|sub| sub.namespaces.first())
 }
 
-fn mapper_name(uid: DiskUid) -> String {
+pub(super) fn mapper_name(uid: DiskUid) -> String {
     format!("cv-nvme-{}", uid.simple())
 }
 
@@ -789,7 +889,7 @@ pub fn mapper_path(uid: DiskUid) -> PathBuf {
 }
 
 #[allow(clippy::result_large_err)]
-fn mapping_table(bytes: u64, source: Option<&Path>) -> Result<String, Status> {
+pub(super) fn mapping_table(bytes: u64, source: Option<&Path>) -> Result<String, Status> {
     if bytes == 0 || !bytes.is_multiple_of(512) {
         return Err(unverified());
     }
@@ -822,7 +922,7 @@ fn owned_mapper(uid: DiskUid) -> Result<bool, Status> {
 }
 
 #[allow(clippy::result_large_err)]
-fn mapper_table(uid: DiskUid) -> Result<String, Status> {
+pub(super) fn mapper_table(uid: DiskUid) -> Result<String, Status> {
     if !owned_mapper(uid)? {
         return Err(unverified());
     }
@@ -1017,6 +1117,185 @@ mod tests {
         fn mutually_authenticated(&self, _: &Path, _: &NvmePaths, _: &NvmeTarget) -> bool {
             true
         }
+    }
+
+    fn test_paths(uid: DiskUid) -> NvmePaths {
+        NvmePaths {
+            subsystem_nqn: subsystem_nqn(uid),
+            namespace_uuid: uid,
+            nsid: 1,
+            geometry: Geometry {
+                size_bytes: 4096,
+                logical_block_size: 512,
+            },
+            host_nqn: "nqn.2026-01.example.internal:compute-a".into(),
+            host_id: Uuid::new_v4(),
+            host_secret: SecretRef("host".into()),
+            tls_required: false,
+            targets: vec![NvmeTarget {
+                endpoint: "192.0.2.10:4420".parse().unwrap(),
+                controller_secret: SecretRef("controller".into()),
+                tls_psk: None,
+            }],
+        }
+    }
+
+    fn write_controller_identity(sys: &Path, paths: &NvmePaths) {
+        fs::write(sys.join("subsysnqn"), &paths.subsystem_nqn).unwrap();
+        fs::write(sys.join("transport"), "tcp").unwrap();
+        fs::write(sys.join("hostnqn"), &paths.host_nqn).unwrap();
+        fs::write(sys.join("hostid"), paths.host_id.to_string()).unwrap();
+        let endpoint = paths.targets[0].endpoint;
+        fs::write(
+            sys.join("address"),
+            format!("traddr={},trsvcid={}", endpoint.ip(), endpoint.port()),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn reconnect_rolls_back_new_controller_when_the_post_connect_scan_fails() {
+        let sys = tempfile::tempdir().unwrap();
+        let delete = sys.path().join("delete_controller");
+        let uid = Uuid::new_v4();
+        let paths = test_paths(uid);
+        let initiator = Initiator::new(Arc::new(TestCredentials));
+        let error = initiator
+            .connect_paths(
+                &paths,
+                uid,
+                |_| panic!("a failed scan must prevent mapping verification"),
+                |_| {
+                    write_controller_identity(sys.path(), &paths);
+                    fs::write(&delete, b"0").unwrap();
+                    Ok((sys.path().into(), ()))
+                },
+                || {
+                    if delete.exists() {
+                        Err(Status::failed_precondition(
+                            "injected controller scan failure",
+                        ))
+                    } else {
+                        Ok(BTreeMap::new())
+                    }
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.message(), "injected controller scan failure");
+        assert_eq!(fs::read(&delete).unwrap(), b"1");
+    }
+
+    struct FakeFabrics<F: FnMut()> {
+        response: &'static [u8],
+        on_close: F,
+    }
+
+    impl<F: FnMut()> Read for FakeFabrics<F> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.response.read(buf)
+        }
+    }
+
+    impl<F: FnMut()> Write for FakeFabrics<F> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<F: FnMut()> Drop for FakeFabrics<F> {
+        fn drop(&mut self) {
+            (self.on_close)();
+        }
+    }
+
+    #[test]
+    fn reconnect_pins_verified_delete_handle_before_instance_can_be_reused() {
+        let sys = tempfile::tempdir().unwrap();
+        let instance = sys.path().join("nvme7");
+        let original = sys.path().join("original");
+        let replacement = sys.path().join("replacement");
+        let uid = Uuid::new_v4();
+        let paths = test_paths(uid);
+        fs::create_dir(&replacement).unwrap();
+        write_controller_identity(&replacement, &test_paths(Uuid::new_v4()));
+        fs::write(replacement.join("delete_controller"), b"0").unwrap();
+
+        let initiator = Initiator::new(Arc::new(TestCredentials));
+        let error = initiator
+            .connect_paths(
+                &paths,
+                uid,
+                |_| panic!("a failed scan must prevent mapping verification"),
+                |options| {
+                    fs::create_dir(&instance).unwrap();
+                    write_controller_identity(&instance, &paths);
+                    fs::write(instance.join("delete_controller"), b"0").unwrap();
+                    let fabrics = FakeFabrics {
+                        response: b"instance=7,cntlid=1\n",
+                        on_close: || {
+                            fs::rename(&instance, &original).unwrap();
+                            fs::rename(&replacement, &instance).unwrap();
+                        },
+                    };
+                    Initiator::create_controller(options, fabrics, sys.path())
+                },
+                || {
+                    if instance.exists() {
+                        assert!(original.exists(), "fabrics must close before the scan");
+                        Err(Status::failed_precondition("instance was recycled"))
+                    } else {
+                        Ok(BTreeMap::new())
+                    }
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.message(), "instance was recycled");
+        assert_eq!(fs::read(original.join("delete_controller")).unwrap(), b"1");
+        assert_eq!(fs::read(instance.join("delete_controller")).unwrap(), b"0");
+    }
+
+    #[test]
+    fn reconnect_does_not_register_a_delete_handle_for_a_mismatched_controller() {
+        let sys = tempfile::tempdir().unwrap();
+        let instance = sys.path().join("nvme7");
+        let uid = Uuid::new_v4();
+        let paths = test_paths(uid);
+
+        let initiator = Initiator::new(Arc::new(TestCredentials));
+        let error = initiator
+            .connect_paths(
+                &paths,
+                uid,
+                |_| panic!("an identity mismatch must prevent mapping verification"),
+                |options| {
+                    fs::create_dir(&instance).unwrap();
+                    write_controller_identity(&instance, &paths);
+                    fs::write(instance.join("address"), "traddr=192.0.2.11,trsvcid=4420").unwrap();
+                    fs::write(instance.join("delete_controller"), b"0").unwrap();
+                    let fabrics = FakeFabrics {
+                        response: b"instance=7,cntlid=1\n",
+                        on_close: || {},
+                    };
+                    Initiator::create_controller(options, fabrics, sys.path())
+                },
+                || {
+                    assert!(
+                        !instance.exists(),
+                        "an identity mismatch must prevent scanning"
+                    );
+                    Ok(BTreeMap::new())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.message(),
+            "new NVMe controller identity could not be verified"
+        );
+        assert_eq!(fs::read(instance.join("delete_controller")).unwrap(), b"0");
     }
 
     #[test]

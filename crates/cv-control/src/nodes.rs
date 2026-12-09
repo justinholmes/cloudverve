@@ -13,9 +13,9 @@ use axum::{
 use cv_api::{
     auth::authenticate, authorize, ApiError, AuthenticatedPrincipal, PolicySource, TokenVerifier,
 };
-use cv_control::listener::TlsFiles;
+use cv_control::{listener::TlsFiles, service_tokens::ServiceTokens};
 use cv_fabric::transport;
-use cv_iam::{resource::valid_uuid, ORGANIZATION_ROOT};
+use cv_iam::{resource::valid_uuid, IamRepo, ORGANIZATION_ROOT};
 use cv_meta::MetaStore;
 use cv_registry::{
     service::RegistryService, IssuerRetirement, NodeStatus, RegistryError, RegistryRepo,
@@ -80,14 +80,26 @@ impl FabricRegistry {
     pub async fn bind(
         settings: Settings,
         store: Arc<dyn MetaStore>,
+        registry_store: Arc<dyn MetaStore>,
         issuer_retirement: Option<Arc<dyn IssuerRetirement>>,
+        tokens: &ServiceTokens,
     ) -> Result<Self, Box<dyn Error>> {
-        let repo = Arc::new(
-            RegistryRepo::new(store, settings.region)?
-                .with_lease_ttl(settings.lease_ttl_seconds)?
-                .with_issuer_retirement(issuer_retirement),
-        );
-        let service = RegistryService::new(settings.node_id, repo.clone())?;
+        let make_repo = |store| -> Result<_, RegistryError> {
+            Ok(Arc::new(
+                RegistryRepo::new(store, settings.region.clone())?
+                    .with_lease_ttl(settings.lease_ttl_seconds)?
+                    .with_issuer_retirement(issuer_retirement.clone()),
+            ))
+        };
+        let repo = make_repo(store.clone())?;
+        let service = RegistryService::new(
+            settings.node_id,
+            repo.clone(),
+            IamRepo::from_shared(store),
+            tokens.trust(),
+            tokens.issuer_keys()?,
+        )?
+        .with_mutation_repo(make_repo(registry_store)?);
         let roots = cv_tls::load_roots(&settings.trust_roots)?;
         let identity = cv_tls::load_cert_resolver(&settings.identity.cert, &settings.identity.key)?;
         let tls = transport::server_tls(identity, roots)?;

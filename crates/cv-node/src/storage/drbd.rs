@@ -211,6 +211,123 @@ impl Drbd {
         volumes: &ThinVolumes,
         initialize: bool,
     ) -> Result<(), Status> {
+        self.adjust_inner(resource, uid, volumes, initialize, false)
+    }
+
+    pub(super) fn replacement_observed(
+        &self,
+        resource: &DrbdResource,
+        uid: DiskUid,
+        retired: u8,
+        replacement: u8,
+    ) -> Result<Option<DrbdObservation>, Status> {
+        let local = self.local(resource)?;
+        if local.node_id != replacement
+            && (!super::access::has_excluded_peer(self, uid, retired)?
+                || local.role == DrbdRole::Diskful
+                    && load_json::<bool>(&self.forgot_peer_path(uid, retired))? != Some(true))
+        {
+            return Ok(None);
+        }
+        self.configured(resource, uid)
+    }
+
+    fn forgot_peer_path(&self, uid: DiskUid, peer: u8) -> PathBuf {
+        self.state_dir
+            .join(format!("drbd-forgot-{uid}-{peer}.json"))
+    }
+
+    pub(super) fn replace(
+        &self,
+        resource: &DrbdResource,
+        previous: &DrbdResource,
+        uid: DiskUid,
+        volumes: &ThinVolumes,
+        (retired, replacement): (u8, u8),
+    ) -> Result<(), Status> {
+        self.owned(resource, uid)?;
+        let local = self.local(resource)?;
+        if previous.name != resource.name
+            || previous.volumes != resource.volumes
+            || retired == replacement
+            || resource.nodes.iter().any(|node| node.node_id == retired)
+            || previous
+                .nodes
+                .iter()
+                .any(|node| node.node_id == replacement)
+            || !previous.nodes.iter().any(|node| node.node_id == retired)
+            || resource.nodes.len() != previous.nodes.len()
+            || previous
+                .nodes
+                .iter()
+                .filter(|node| node.node_id != retired)
+                .any(|node| !resource.nodes.contains(node))
+            || previous
+                .peers
+                .iter()
+                .filter(|peer| !peer.node_ids.contains(&retired))
+                .any(|peer| !resource.peers.contains(peer))
+        {
+            return Err(invalid_observation());
+        }
+        if local.node_id != replacement {
+            self.owned(previous, uid)?;
+            let state = self.inspect(resource, uid)?;
+            if state.is_none() {
+                // Only restore existing metadata after host reboot. The
+                // durable exclusion and the new topology keep the retired
+                // peer absent, and adjust does not promote the local device.
+                if !super::access::has_excluded_peer(self, uid, retired)? {
+                    super::access::rebind_exclusion(self, previous, uid, retired, None)?;
+                }
+                self.adjust_inner(resource, uid, volumes, false, true)?;
+            }
+            if !super::access::has_excluded_peer(self, uid, retired)? {
+                super::access::rebind_exclusion(self, previous, uid, retired, state.as_ref())?;
+            }
+            let verified = self
+                .inspect(resource, uid)?
+                .ok_or_else(invalid_observation)?;
+            // Reconnecting the replacement can take time after a reboot.
+            // Only the controller can certify quorum and current data.
+            if verified.io_suspended
+                || state.is_some() && !verified.quorum
+                || verified.peers.iter().any(|peer| peer.node_id == retired)
+            {
+                return Err(Status::failed_precondition(
+                    "Retiring member exclusion is unverified",
+                ));
+            }
+            if local.role == DrbdRole::Diskful {
+                // The old peer is durably excluded and disconnected. Free
+                // its on-disk bitmap before assigning a different peer ID.
+                let marker = self.forgot_peer_path(uid, retired);
+                if load_json::<bool>(&marker)?.is_none() {
+                    let backing = volumes.pin_owned(&local.backing[&0].data, uid)?;
+                    backing.verify_path()?;
+                    host_command(
+                        Command::new("drbdsetup").args([
+                            "forget-peer",
+                            &resource.name,
+                            &retired.to_string(),
+                        ]),
+                        "could not retire the excluded DRBD bitmap",
+                    )?;
+                    persist_json(&marker, &true)?;
+                }
+            }
+        }
+        self.adjust_inner(resource, uid, volumes, local.node_id == replacement, true)
+    }
+
+    fn adjust_inner(
+        &self,
+        resource: &DrbdResource,
+        uid: DiskUid,
+        volumes: &ThinVolumes,
+        initialize: bool,
+        repair: bool,
+    ) -> Result<(), Status> {
         self.owned(resource, uid)?;
         self.validate(resource)?;
         let local = self.local(resource)?;
@@ -237,7 +354,7 @@ impl Drbd {
         if changes_peers
             && !previous
                 .as_ref()
-                .is_some_and(|status| status.quorum && !status.primary)
+                .is_some_and(|status| status.quorum && (!status.primary || repair))
         {
             return Err(Status::failed_precondition(
                 "DRBD peer changes require Secondary with quorum",
@@ -247,7 +364,9 @@ impl Drbd {
             let marker = self.state_dir.join(format!("drbd-md-{uid}.json"));
             if load_json::<bool>(&marker)?.is_none() {
                 let backing = &local.backing[&0].data;
+                let pinned = volumes.pin_owned(backing, uid)?;
                 require_blank(backing)?;
+                pinned.verify_path()?;
                 // Once an attempt has started, accept only a readable metadata
                 // dump. Never reinitialize an ambiguous or torn superblock.
                 persist_json(&marker, &true)?;

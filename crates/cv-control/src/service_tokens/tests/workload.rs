@@ -339,6 +339,7 @@ fn registration(previous: u64) -> RegistrationRequest {
             kernel_version: "test".into(),
             components: BTreeMap::new(),
             storage: None,
+            network: None,
         },
     }
 }

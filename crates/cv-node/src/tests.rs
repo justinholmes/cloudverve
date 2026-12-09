@@ -1,9 +1,25 @@
-use std::{future::Future, io, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    io,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use cv_fabric::{
     node::{node_client::NodeClient, DescribeRequest, PingRequest},
+    service::{
+        certificate_thumbprint, IssuerKeys, PublishedKeys, ServiceAuthError, ServiceCa,
+        ServiceChannel, ServiceCredential, ServiceTokenManager, ServiceTrust, ServiceVerifier,
+        TokenExchange,
+    },
     transport::{self, MAX_MESSAGE_BYTES, RPC_TIMEOUT},
-    ClientTls,
+    ClientTls, CredentialKind, ServerBinding,
+};
+use cv_iam::{
+    Binding, ComponentKind, IamRepo, InstanceSpec, Principal, ServiceResource, SystemBootstrap,
 };
 use cv_meta::{ManualClock, MemStore, MetaStore};
 use cv_node_inventory::{Cpu, Inventory, Memory, MAX_INVENTORY_BYTES};
@@ -17,11 +33,16 @@ use cv_registry::{
     },
     AssignmentRevocations, DrainState, NodeAssignment, OperatorFields, RegistryRepo, Role,
 };
+use cv_token::{Claims, SigningKey, SigningKeyProvider, TokenType, VerificationKey};
 use hyper_util::rt::TokioIo;
 use rcgen::{
     Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
 };
-use rustls::{pki_types::ServerName, sign::SingleCertAndKey, RootCertStore};
+use rustls::{
+    pki_types::ServerName,
+    sign::{CertifiedKey, SingleCertAndKey},
+    RootCertStore,
+};
 use tokio::{
     io::{duplex, DuplexStream},
     sync::{mpsc, watch},
@@ -34,21 +55,23 @@ use tonic::{
     transport::{Channel, Endpoint, Server},
     Code,
 };
-use tower::service_fn;
+use tower::{service_fn, Service};
 use uuid::Uuid;
 
 use crate::{
     agent::{Agent, Snapshot},
-    clients::RegistryClients,
-    command::{CommandAuthority, Commands},
-    config::{CommandGrant, CommandMethod},
+    clients::{OpenClient, RegistryClients},
+    command::{CommandAuthorizer, Commands},
 };
 
-const CONTROL: &str = "control-a";
-const NODE: &str = "node-a";
+pub(crate) const CONTROL: &str = "control-a";
+pub(crate) const NODE: &str = "node-a";
 const REGION: &str = "region-a";
 const ZONE: &str = "zone-a";
 const ADDRESS: &str = "127.0.0.1:8443";
+const ISSUER: &str = "https://issuer.example.internal";
+const DESCRIBER: &str = "control-describe";
+const DENIED: &str = "control-denied";
 const MAX_WAIT: Duration = Duration::from_secs(3);
 
 struct Ca {
@@ -74,27 +97,38 @@ impl Ca {
         roots
     }
 
-    fn leaf(&self, node: &str) -> Arc<SingleCertAndKey> {
-        self.credential(node, cv_fabric::CredentialKind::Node)
+    fn leaf(&self, node: &str, component: &str) -> Arc<SingleCertAndKey> {
+        Arc::new(
+            self.credential(
+                node,
+                CredentialKind::Node,
+                component,
+                assignment(node).assignment_id(),
+            )
+            .into(),
+        )
     }
 
-    fn credential(&self, node: &str, kind: cv_fabric::CredentialKind) -> Arc<SingleCertAndKey> {
-        self.credential_for_assignment(node, kind, None)
-    }
-
-    fn credential_for_assignment(
+    fn credential(
         &self,
         node: &str,
-        kind: cv_fabric::CredentialKind,
-        assignment_id: Option<Uuid>,
-    ) -> Arc<SingleCertAndKey> {
+        kind: CredentialKind,
+        component: &str,
+        assignment_id: Uuid,
+    ) -> CertifiedKey {
         let mut params = CertificateParams::new(vec![node.into(), kind.san().into()]).unwrap();
         params.distinguished_name.push(DnType::CommonName, node);
-        if let Some(id) = assignment_id {
-            params
-                .distinguished_name
-                .push(DnType::CustomDnType(vec![2, 5, 4, 5]), id.to_string());
-        }
+        params
+            .distinguished_name
+            .push(DnType::OrganizationalUnitName, component);
+        params.distinguished_name.push(
+            DnType::CustomDnType(vec![2, 5, 4, 5]),
+            assignment_id.to_string(),
+        );
+        params.distinguished_name.push(
+            DnType::CustomDnType(vec![0, 9, 2342, 19200300, 100, 1, 1]),
+            Uuid::new_v4().to_string(),
+        );
         params.extended_key_usages = vec![
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
@@ -105,7 +139,19 @@ impl Ca {
             &key.serialize_der().try_into().unwrap(),
         )
         .unwrap();
-        Arc::new(rustls::sign::CertifiedKey::new(vec![cert.der().clone()], key).into())
+        CertifiedKey::new(vec![cert.der().clone()], key)
+    }
+
+    fn trust(&self, component: ComponentKind) -> ServiceCa {
+        ServiceCa {
+            region: REGION.into(),
+            component,
+            certificate: self.cert.der().clone(),
+        }
+    }
+
+    fn thumbprint(&self) -> String {
+        certificate_thumbprint(self.cert.der().as_ref())
     }
 }
 
@@ -161,6 +207,45 @@ impl Fabric {
             },
         ))
     }
+    async fn service_channel(
+        &self,
+        manager: &Arc<ServiceTokenManager>,
+        resource: ServiceResource,
+        ca: &Ca,
+        node: &str,
+        component: &str,
+    ) -> Result<ServiceChannel, ServiceAuthError> {
+        let acceptor = self.tls.clone();
+        let connections = self.connections.clone();
+        manager
+            .bind_with_connector(
+                resource,
+                transport::FabricEndpoint {
+                    address: ADDRESS.into(),
+                    node_id: node.into(),
+                },
+                ca.roots(),
+                CredentialKind::Node,
+                ServerBinding {
+                    component: component.into(),
+                    assignment_id: assignment(node).assignment_id().to_string(),
+                },
+                move || {
+                    let acceptor = acceptor.clone();
+                    let connections = connections.clone();
+                    async move {
+                        let (client, server) = duplex(64 * 1024);
+                        tokio::spawn(async move {
+                            if let Ok(server) = acceptor.accept(server).await {
+                                let _ = connections.send(Ok(server)).await;
+                            }
+                        });
+                        Ok(client)
+                    }
+                },
+            )
+            .await
+    }
 }
 
 impl Drop for Fabric {
@@ -169,21 +254,99 @@ impl Drop for Fabric {
     }
 }
 
-struct Fixture {
+struct TestKey(SigningKey);
+
+impl SigningKeyProvider for TestKey {
+    fn current(&self) -> cv_token::Result<SigningKey> {
+        Ok(self.0.clone())
+    }
+    fn verification_keys(&self) -> cv_token::Result<Vec<VerificationKey>> {
+        Ok(vec![self.0.verification_key().clone()])
+    }
+}
+
+struct Exchange {
+    iam: IamRepo<MemStore>,
+    trust: Arc<ServiceTrust>,
+    signing: Arc<TestKey>,
+}
+
+#[tonic::async_trait]
+impl TokenExchange for Exchange {
+    async fn exchange(
+        &self,
+        client: &str,
+        resource: ServiceResource,
+        credential: &ServiceCredential,
+    ) -> Result<String, ServiceAuthError> {
+        let leaf = credential.leaf();
+        let peer =
+            cv_fabric::PeerIdentity::from_leaf(leaf).ok_or(ServiceAuthError::InvalidCredentials)?;
+        let identity = self
+            .trust
+            .identify(leaf, peer.kind())
+            .ok_or(ServiceAuthError::InvalidCredentials)?;
+        let principal = self
+            .iam
+            .authenticate_system_instance(client, &identity, resource, ISSUER)
+            .await
+            .map_err(|_| ServiceAuthError::InvalidCredentials)?;
+        let claims = Claims::certificate_bound(
+            ISSUER,
+            &principal,
+            resource,
+            &identity.node_id,
+            leaf.as_ref(),
+        )
+        .map_err(|_| ServiceAuthError::Unavailable)?;
+        cv_token::mint(self.signing.as_ref(), &claims, TokenType::Access)
+            .map_err(|_| ServiceAuthError::Unavailable)
+    }
+}
+
+pub(crate) struct Fixture {
     ca: Ca,
+    command_ca: Ca,
+    describe_ca: Ca,
+    denied_ca: Ca,
     clock: ManualClock,
     store: Arc<MemStore>,
     repo: Arc<RegistryRepo<MemStore>>,
     fabric: Fabric,
+    keys: Arc<IssuerKeys>,
+    exchange: Arc<Exchange>,
+    admin: Principal,
+    agent_manager: Arc<ServiceTokenManager>,
 }
 
 impl Fixture {
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
+        Self::with_legacy_renewal(false).await
+    }
+
+    async fn with_legacy_renewal(require_registration: bool) -> Self {
         let ca = Ca::new();
+        let command_ca = Ca::new();
+        let describe_ca = Ca::new();
+        let denied_ca = Ca::new();
+        let trust = Arc::new(
+            ServiceTrust::new([
+                ca.trust(ComponentKind::NodeAgent),
+                command_ca.trust(ComponentKind::Control),
+                describe_ca.trust(ComponentKind::Control),
+                denied_ca.trust(ComponentKind::Control),
+            ])
+            .unwrap(),
+        );
         let clock = ManualClock::new();
         let store = Arc::new(MemStore::with_clock(clock.clone()));
         let repo = Arc::new(RegistryRepo::new(store.clone(), REGION).unwrap());
-        for (node_id, role) in [(CONTROL, Role::Control), (NODE, Role::Compute)] {
+        for (node_id, role) in [
+            (CONTROL, Role::Control),
+            (NODE, Role::Compute),
+            (DESCRIBER, Role::Control),
+            (DENIED, Role::Control),
+        ] {
             repo.admit(
                 &assignment(node_id),
                 OperatorFields {
@@ -191,19 +354,102 @@ impl Fixture {
                     roles: vec![role],
                     labels: Default::default(),
                     schedulable: true,
+                    underlay: None,
                     drain: DrainState::None,
                 },
             )
             .await
             .unwrap();
         }
-        let tls = transport::server_tls(ca.leaf(CONTROL), ca.roots()).unwrap();
-        let rpc = RegistryService::new(CONTROL.into(), repo.clone())
+        let iam = IamRepo::from_shared(store.clone());
+        iam.bootstrap_system_identity(
+            &SystemBootstrap {
+                issuer: ISSUER.into(),
+                trust: trust.identities().cloned().collect(),
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+        let plan = iam
+            .plan_bootstrap_owner("admin-project", "admin", false, false)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .txn(plan.compares, plan.ops, vec![])
+                .await
+                .unwrap()
+                .succeeded
+        );
+        let admin = iam
+            .verify_access_key(&plan.result.0, &plan.result.1)
+            .await
+            .unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let signing = Arc::new(TestKey(
+            SigningKey::from_pkcs8(&key.serialize_der()).unwrap(),
+        ));
+        let keys = Arc::new(
+            IssuerKeys::new(
+                ISSUER.into(),
+                Arc::new(PublishedKeys(signing.clone())),
+                Duration::from_secs(30),
+            )
+            .unwrap(),
+        );
+        let exchange = Arc::new(Exchange {
+            iam: iam.clone(),
+            trust: trust.clone(),
+            signing,
+        });
+        let agent_manager = register_credential(
+            &exchange,
+            &keys,
+            &admin,
+            ca.credential(
+                NODE,
+                CredentialKind::Node,
+                "node-agent",
+                assignment(NODE).assignment_id(),
+            ),
+            NODE,
+            ServiceResource::Registry,
+            "system.node-agent",
+        )
+        .await;
+        let tls = transport::server_tls(ca.leaf(CONTROL, "registry"), ca.roots()).unwrap();
+        let rpc = RegistryService::new(CONTROL.into(), repo.clone(), iam, trust, keys.clone())
             .unwrap()
             .into_rpc();
+        let legacy = Arc::new(AtomicBool::new(require_registration));
         let fabric = Fabric::start(tls, |incoming| {
             tokio::spawn(async move {
                 Server::builder()
+                    .layer(tower::layer::layer_fn(
+                        move |inner: tonic::service::Routes| {
+                            let legacy = legacy.clone();
+                            let mut inner = inner;
+                            service_fn(
+                                move |request: tonic::codegen::http::Request<tonic::body::Body>| {
+                                    let requires_registration = request.uri().path()
+                                        == "/cloudverve.registry.v1.Registry/Renew"
+                                        && legacy.swap(false, Ordering::Relaxed);
+                                    let result =
+                                        (!requires_registration).then(|| inner.call(request));
+                                    async move {
+                                        match result {
+                                            Some(result) => result.await,
+                                            None => Ok(tonic::Status::failed_precondition(
+                                                "re-register required",
+                                            )
+                                            .into_http()),
+                                        }
+                                    }
+                                },
+                            )
+                        },
+                    ))
                     .add_service(rpc)
                     .serve_with_incoming(incoming)
                     .await
@@ -212,18 +458,57 @@ impl Fixture {
         });
         Self {
             ca,
+            command_ca,
+            describe_ca,
+            denied_ca,
             clock,
             store,
             repo,
             fabric,
+            keys,
+            exchange,
+            admin,
+            agent_manager,
         }
     }
 
-    fn registry(&self, sender: &str, expected: &str) -> RegistryClient<Channel> {
-        let tls = ClientTls::new(self.ca.roots(), self.ca.leaf(sender), vec![b"h2".to_vec()]);
-        RegistryClient::new(self.fabric.channel(tls, expected))
+    pub(crate) async fn registry(
+        &self,
+        _sender: &str,
+        expected: &str,
+    ) -> RegistryClient<ServiceChannel> {
+        let channel = self
+            .fabric
+            .service_channel(
+                &self.agent_manager,
+                ServiceResource::Registry,
+                &self.ca,
+                expected,
+                "registry",
+            )
+            .await
+            .unwrap();
+        RegistryClient::new(channel)
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES)
+    }
+
+    async fn command_token(
+        &self,
+        ca: &Ca,
+        name: &str,
+        assignment: Uuid,
+    ) -> Arc<ServiceTokenManager> {
+        register_credential(
+            &self.exchange,
+            &self.keys,
+            &self.admin,
+            ca.credential(name, CredentialKind::Command, "control", assignment),
+            &format!("control-{}", Uuid::new_v4()),
+            ServiceResource::NodeAgent,
+            "system.control",
+        )
+        .await
     }
 
     fn agent(&self, clients: RegistryClients) -> RunningAgent {
@@ -247,6 +532,74 @@ impl Fixture {
             latest,
         }
     }
+}
+
+async fn register_credential(
+    exchange: &Arc<Exchange>,
+    keys: &Arc<IssuerKeys>,
+    admin: &Principal,
+    key: CertifiedKey,
+    client_id: &str,
+    resource: ServiceResource,
+    role: &str,
+) -> Arc<ServiceTokenManager> {
+    let peer = cv_fabric::PeerIdentity::from_leaf(&key.cert[0]).unwrap();
+    let identity = exchange.trust.identify(&key.cert[0], peer.kind()).unwrap();
+    let account = exchange
+        .iam
+        .create_service_account("cv-system", client_id)
+        .await
+        .unwrap();
+    let name = format!("cv-system/{client_id}");
+    exchange
+        .iam
+        .register_system_instance(
+            admin,
+            InstanceSpec {
+                client_id: client_id.into(),
+                tls_client_auth_san_dns: identity.node_id.clone(),
+                identity,
+                resources: [resource].into(),
+                meta_grants: vec![],
+            },
+            &name,
+            &account.uid,
+        )
+        .await
+        .unwrap();
+    let mut policy = exchange
+        .iam
+        .get_iam_policy("projects/cv-system")
+        .await
+        .unwrap();
+    let member = format!("sa:{name}#{}", account.uid).parse().unwrap();
+    if let Some(binding) = policy
+        .bindings
+        .iter_mut()
+        .find(|binding| binding.role == role)
+    {
+        binding.members.push(member);
+    } else {
+        policy.bindings.push(Binding {
+            role: role.into(),
+            members: vec![member],
+            import_pair: None,
+        });
+    }
+    exchange
+        .iam
+        .set_iam_policy("projects/cv-system", policy)
+        .await
+        .unwrap();
+    Arc::new(
+        ServiceTokenManager::new(
+            keys.clone(),
+            exchange.clone(),
+            client_id.into(),
+            Arc::new(ServiceCredential::new(key).unwrap()),
+        )
+        .unwrap(),
+    )
 }
 
 struct RunningAgent {
@@ -291,6 +644,7 @@ fn inventory_bytes() -> Vec<u8> {
         network_interfaces: vec![],
         kernel_version: "test".into(),
         components: Default::default(),
+        network: None,
         storage: None,
     }
     .to_json()
@@ -318,7 +672,7 @@ async fn within<T>(future: impl Future<Output = T>) -> T {
 #[tokio::test]
 async fn registry_binds_sender_recipient_and_retirement_to_the_tls_peer() {
     let fixture = Fixture::new().await;
-    let mut registry = fixture.registry(NODE, CONTROL);
+    let mut registry = fixture.registry(NODE, CONTROL).await;
     for (sender, target) in [(CONTROL, CONTROL), (NODE, NODE)] {
         let request = transport::request(registration(0), sender, target, RPC_TIMEOUT);
         assert_eq!(
@@ -338,6 +692,7 @@ async fn registry_binds_sender_recipient_and_retirement_to_the_tls_peer() {
     assert!(fixture.repo.record(CONTROL).await.unwrap().agent.is_none());
     fixture
         .registry(NODE, CONTROL)
+        .await
         .renew(report(Session { generation: 1 }))
         .await
         .unwrap();
@@ -373,7 +728,7 @@ async fn registry_binds_sender_recipient_and_retirement_to_the_tls_peer() {
 #[tokio::test]
 async fn registry_enforces_inventory_and_rpc_limits() {
     let fixture = Fixture::new().await;
-    let mut registry = fixture.registry(NODE, CONTROL);
+    let mut registry = fixture.registry(NODE, CONTROL).await;
     registry.register(report(registration(0))).await.unwrap();
     let initial = fixture.repo.get(NODE).await.unwrap().unwrap();
     let report_inventory = |size| {
@@ -393,6 +748,7 @@ async fn registry_enforces_inventory_and_rpc_limits() {
     // Give this client a larger send limit so the server rejects the wire message.
     let mut registry = fixture
         .registry(NODE, CONTROL)
+        .await
         .max_encoding_message_size(MAX_MESSAGE_BYTES * 2);
     assert_eq!(
         registry
@@ -408,14 +764,17 @@ async fn registry_enforces_inventory_and_rpc_limits() {
 #[tokio::test]
 async fn agent_fails_over_and_restarts_before_and_after_expiry() {
     let fixture = Fixture::new().await;
-    let wrong = fixture.registry(NODE, "wrong-controller");
-    let good = fixture.registry(NODE, CONTROL);
-    let clients = RegistryClients::from_clients(
+    let good = fixture.registry(NODE, CONTROL).await;
+    let wrong: OpenClient = Arc::new(|| {
+        Box::pin(std::future::ready(Err(tonic::Status::unavailable(
+            "wrong controller",
+        ))))
+    });
+    let working = good.clone();
+    let right: OpenClient = Arc::new(move || Box::pin(std::future::ready(Ok(working.clone()))));
+    let clients = RegistryClients::from_openers(
         NODE,
-        vec![
-            ("wrong-controller".into(), wrong),
-            (CONTROL.into(), good.clone()),
-        ],
+        vec![("wrong-controller".into(), wrong), (CONTROL.into(), right)],
     );
 
     let mut first = fixture.agent(clients.clone());
@@ -470,11 +829,29 @@ async fn agent_fails_over_and_restarts_before_and_after_expiry() {
 }
 
 #[tokio::test]
+async fn agent_reregisters_on_legacy_renewal_and_keeps_serving() {
+    let fixture = Fixture::with_legacy_renewal(true).await;
+    let mut registry = fixture.registry(NODE, CONTROL).await;
+    let clients = RegistryClients::from_clients(NODE, vec![(CONTROL.into(), registry.clone())]);
+    let mut agent = fixture.agent(clients);
+    agent.registered(2).await;
+
+    let renewed = registry
+        .renew(report(Session { generation: 2 }))
+        .await
+        .unwrap();
+    assert_eq!(renewed.into_inner().generation, 2);
+    assert!(fixture.repo.get(NODE).await.unwrap().unwrap().alive);
+    assert!(!agent.task.is_finished());
+    agent.stop().await;
+}
+
+#[tokio::test]
 async fn agent_publishes_changed_inventory_and_refreshes_it_after_thirty_seconds() {
     use futures::StreamExt;
 
     let fixture = Fixture::new().await;
-    let registry = fixture.registry(NODE, CONTROL);
+    let registry = fixture.registry(NODE, CONTROL).await;
     let clients = RegistryClients::from_clients(NODE, vec![(CONTROL.into(), registry)]);
     let mut agent = fixture.agent(clients);
     agent.registered(1).await;
@@ -515,36 +892,48 @@ async fn agent_publishes_changed_inventory_and_refreshes_it_after_thirty_seconds
 #[tokio::test]
 async fn command_authority_and_role_are_checked_on_an_open_stream() {
     let fixture = Fixture::new().await;
-    let mut registry = fixture.registry(NODE, CONTROL);
+    let mut registry = fixture.registry(NODE, CONTROL).await;
     registry.register(report(registration(0))).await.unwrap();
     let (_, generation) = watch::channel(Some(1));
 
-    let command_ca = Ca::new();
-    let describe_ca = Ca::new();
-    let temp = tempfile::tempdir().unwrap();
-    let ca_pem = temp.path().join("command-ca.pem");
-    std::fs::write(&ca_pem, command_ca.cert.pem()).unwrap();
-    let describe_ca_pem = temp.path().join("describe-ca.pem");
-    std::fs::write(&describe_ca_pem, describe_ca.cert.pem()).unwrap();
-    let (authority, roots) = CommandAuthority::load(
-        vec![
-            CommandGrant {
-                node_id: CONTROL.into(),
-                ca_pem,
-                methods: vec![CommandMethod::Ping, CommandMethod::PingStream],
-            },
-            CommandGrant {
-                node_id: CONTROL.into(),
-                ca_pem: describe_ca_pem,
-                methods: vec![CommandMethod::Describe],
-            },
-        ],
-        &fixture.ca.roots(),
-    )
-    .unwrap();
-    let tls = transport::server_tls(fixture.ca.leaf(NODE), roots).unwrap();
+    let trust = Arc::new(
+        ServiceTrust::new([
+            fixture.command_ca.trust(ComponentKind::Control),
+            fixture.describe_ca.trust(ComponentKind::Control),
+            fixture.denied_ca.trust(ComponentKind::Control),
+        ])
+        .unwrap(),
+    );
+    let mut roots = trust.roots().clone();
+    roots.extend(fixture.ca.roots().roots);
+    let tls = transport::server_tls(fixture.ca.leaf(NODE, "node-agent"), roots).unwrap();
     let clients = RegistryClients::from_clients(NODE, vec![(CONTROL.into(), registry)]);
-    let commands = Commands::new(NODE, authority, clients, generation).into_rpc();
+    let (_roles, assigned) = watch::channel(vec![Role::Compute]);
+    let verifier = ServiceVerifier::new(
+        trust,
+        fixture.keys.clone(),
+        Arc::new(CommandAuthorizer {
+            registry: clients,
+            generation,
+            methods: [
+                (
+                    fixture.command_ca.thumbprint(),
+                    ["Ping".into(), "PingStream".into()].into(),
+                ),
+                (fixture.describe_ca.thumbprint(), ["Describe".into()].into()),
+                (fixture.denied_ca.thumbprint(), ["Describe".into()].into()),
+            ]
+            .into(),
+        }),
+    );
+    let commands = Commands::new(
+        NODE,
+        REGION,
+        &assignment(NODE).assignment_id().to_string(),
+        verifier,
+        assigned,
+    )
+    .into_rpc();
     let fabric = Fabric::start(tls, |incoming| {
         tokio::spawn(async move {
             Server::builder()
@@ -554,34 +943,74 @@ async fn command_authority_and_role_are_checked_on_an_open_stream() {
                 .unwrap();
         })
     });
-    let client = |issuer: &Ca, kind| {
-        let tls = ClientTls::new(
-            fixture.ca.roots(),
-            issuer.credential(CONTROL, kind),
-            vec![b"h2".to_vec()],
-        );
-        NodeClient::new(fabric.channel(tls, NODE))
-    };
     let ping = || transport::request(PingRequest {}, CONTROL, NODE, RPC_TIMEOUT);
+    let plain_tls = ClientTls::new(
+        fixture.ca.roots(),
+        fixture.ca.leaf(CONTROL, "node-agent"),
+        vec![b"h2".to_vec()],
+    );
     assert_eq!(
-        client(&fixture.ca, cv_fabric::CredentialKind::Node)
+        NodeClient::new(fabric.channel(plain_tls, NODE))
             .ping(ping())
             .await
             .unwrap_err()
             .code(),
         Code::PermissionDenied
     );
+    let denied = fixture
+        .command_token(
+            &fixture.denied_ca,
+            DENIED,
+            assignment(DENIED).assignment_id(),
+        )
+        .await;
+    let denied = fabric
+        .service_channel(
+            &denied,
+            ServiceResource::NodeAgent,
+            &fixture.ca,
+            NODE,
+            "node-agent",
+        )
+        .await
+        .unwrap();
     assert_eq!(
-        client(&fixture.ca, cv_fabric::CredentialKind::Command)
-            .ping(ping())
+        NodeClient::new(denied)
+            .ping(transport::request(
+                PingRequest {},
+                DENIED,
+                NODE,
+                RPC_TIMEOUT
+            ))
             .await
             .unwrap_err()
             .code(),
-        Code::PermissionDenied,
+        Code::PermissionDenied
     );
-    let describe = || transport::request(DescribeRequest {}, CONTROL, NODE, RPC_TIMEOUT);
-    let description = client(&describe_ca, cv_fabric::CredentialKind::Command)
-        .describe(describe())
+    let describe = fixture
+        .command_token(
+            &fixture.describe_ca,
+            DESCRIBER,
+            assignment(DESCRIBER).assignment_id(),
+        )
+        .await;
+    let describe = fabric
+        .service_channel(
+            &describe,
+            ServiceResource::NodeAgent,
+            &fixture.ca,
+            NODE,
+            "node-agent",
+        )
+        .await
+        .unwrap();
+    let description = NodeClient::new(describe)
+        .describe(transport::request(
+            DescribeRequest {},
+            DESCRIBER,
+            NODE,
+            RPC_TIMEOUT,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -589,10 +1018,36 @@ async fn command_authority_and_role_are_checked_on_an_open_stream() {
     assert_eq!(description.version, env!("CARGO_PKG_VERSION"));
     assert_eq!(description.roles, ["compute"]);
 
-    let mut client = client(&command_ca, cv_fabric::CredentialKind::Command);
+    let command = fixture
+        .command_token(
+            &fixture.command_ca,
+            CONTROL,
+            assignment(CONTROL).assignment_id(),
+        )
+        .await;
+    let channel = fabric
+        .service_channel(
+            &command,
+            ServiceResource::NodeAgent,
+            &fixture.ca,
+            NODE,
+            "node-agent",
+        )
+        .await
+        .unwrap();
+    let mut client = NodeClient::new(channel);
     client.ping(ping()).await.unwrap();
     assert_eq!(
-        client.describe(describe()).await.unwrap_err().code(),
+        client
+            .describe(transport::request(
+                DescribeRequest {},
+                CONTROL,
+                NODE,
+                RPC_TIMEOUT
+            ))
+            .await
+            .unwrap_err()
+            .code(),
         Code::PermissionDenied
     );
 
@@ -636,16 +1091,20 @@ async fn command_authority_and_role_are_checked_on_an_open_stream() {
         client.ping(ping()).await.unwrap_err().code(),
         Code::PermissionDenied
     );
-    let tls = ClientTls::new(
-        fixture.ca.roots(),
-        command_ca.credential_for_assignment(
-            CONTROL,
-            cv_fabric::CredentialKind::Command,
-            Some(replacement),
-        ),
-        vec![b"h2".to_vec()],
-    );
-    let mut client = NodeClient::new(fabric.channel(tls, NODE));
+    let command = fixture
+        .command_token(&fixture.command_ca, CONTROL, replacement)
+        .await;
+    let channel = fabric
+        .service_channel(
+            &command,
+            ServiceResource::NodeAgent,
+            &fixture.ca,
+            NODE,
+            "node-agent",
+        )
+        .await
+        .unwrap();
+    let mut client = NodeClient::new(channel);
     client.ping(ping()).await.unwrap();
     fixture
         .repo
@@ -661,7 +1120,7 @@ async fn command_authority_and_role_are_checked_on_an_open_stream() {
 #[tokio::test]
 async fn registry_deadline_is_required() {
     let fixture = Fixture::new().await;
-    let mut registry = fixture.registry(NODE, CONTROL);
+    let mut registry = fixture.registry(NODE, CONTROL).await;
     let mut request = report(ObserveRequest {});
     request.metadata_mut().remove("grpc-timeout");
     assert_eq!(
@@ -669,3 +1128,5 @@ async fn registry_deadline_is_required() {
         Code::InvalidArgument
     );
 }
+
+mod network;

@@ -39,6 +39,33 @@ const REGION: &str = "region-a";
 const OWNER: &str = "user:owner@example.internal";
 const VIEWER: &str = "user:viewer@example.internal";
 
+#[tokio::test]
+async fn unready_overlay_blocks_new_placement_but_allows_existing_topology_recovery() {
+    let f = Fixture::new().await;
+    f.network(A, "lan", cidr("10.0.1.0", 24)).await;
+    f.vm(&intent(A, "existing", "lan", None)).await;
+    let registry = cv_registry::RegistryRepo::new(f.store.clone(), REGION).unwrap();
+    let target = NodeSession {
+        node: "compute-a".into(),
+        generation: 1,
+    };
+    let status = registry.get(&target.node).await.unwrap().unwrap();
+    let mut inventory = status.inventory.unwrap();
+    inventory.network.as_mut().unwrap().ready = false;
+    registry
+        .publish_inventory(&status.record.assignment, target.generation, &inventory)
+        .await
+        .unwrap();
+
+    assert!(f.repo.project_topology(A, &target).await.is_ok());
+    assert!(matches!(
+        f.repo
+            .plan_vm_network(&f.owner, &intent(A, "new", "lan", None), &[])
+            .await,
+        Err(ApiError::FailedPrecondition(_))
+    ));
+}
+
 struct Fixture {
     store: Arc<MemStore>,
     clock: ManualClock,
@@ -106,6 +133,12 @@ impl Fixture {
                         roles: vec![Role::Compute],
                         labels: Default::default(),
                         schedulable: true,
+                        underlay: Some(cv_registry::UnderlayConfig {
+                            interface: "fabric0".into(),
+                            endpoint: ip,
+                            ingress_path: "fabric0".into(),
+                            path_mtu: 1500,
+                        }),
                         drain: DrainState::None,
                     },
                 )
@@ -152,6 +185,12 @@ impl Fixture {
                                 })
                                 .into(),
                             kernel_version: "fixture".into(),
+                            network: Some(cv_node_inventory::NetworkReadiness {
+                                ready: true,
+                                interface: "fabric0".into(),
+                                endpoint: ip,
+                                min_usable_underlay_mtu: 1500,
+                            }),
                             storage: None,
                         },
                     },

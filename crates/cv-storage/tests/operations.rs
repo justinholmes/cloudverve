@@ -1,4 +1,6 @@
 mod common;
+#[path = "common/lifecycle.rs"]
+mod harness;
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -333,7 +335,7 @@ impl MetaStore for LostReply {
 
 #[tokio::test]
 async fn clone_pins_the_ready_snapshot_and_preserves_tenant_views() {
-    use cv_storage::model::{BackingVolume, Redundancy, SnapshotCopy, SnapshotLifecycle};
+    use cv_storage::{clone::CloneWorker, model::Redundancy, snapshot::SnapshotWorker};
 
     let f = Fixture::new().await;
     f.storage_nodes().await;
@@ -356,39 +358,13 @@ async fn clone_pins_the_ready_snapshot_and_preserves_tenant_views() {
         )
         .await
         .unwrap();
-    let mut snapshot = f
-        .repo
-        .current_step(&capture.name)
-        .await
-        .unwrap()
-        .observed_snapshot
-        .unwrap();
-    snapshot.copies = disk
-        .membership
-        .replicas
-        .iter()
-        .filter_map(|replica| {
-            replica.backing.as_ref().map(|backing| SnapshotCopy {
-                node_id: replica.node_id.clone(),
-                backing: BackingVolume {
-                    pool_id: backing.pool_id.clone(),
-                    volume_id: String::from("internal-copy"),
-                },
-                offset_bytes: 0,
-                length_bytes: 10 * GIB,
-            })
-        })
-        .collect();
-    snapshot.lifecycle = SnapshotLifecycle::Ready;
-    snapshot.redundancy = Redundancy::Full;
+    let (worker, _) = harness::worker(&f);
     let claim = f.repo.claim(&capture.name).await.unwrap();
-    commit_phase(&f.repo, &claim, "prepare", StepPhase::Prepare).await;
-    commit_phase(&f.repo, &claim, "capture", StepPhase::Capture).await;
-    commit_phase(&f.repo, &claim, "verify", StepPhase::Verify).await;
-    let mut complete = following(&f.repo, &claim, "captured", StepPhase::Finalize).await;
-    complete.snapshot = Some(snapshot);
-    complete.operation = OperationUpdate::Succeeded(json!(null));
-    f.repo.commit_step(&claim, complete).await.unwrap();
+    SnapshotWorker::new(worker.as_ref().clone())
+        .reconcile(&claim)
+        .await
+        .unwrap();
+    f.repo.release_claim(claim).await.unwrap();
 
     let snapshot_view = f.repo.get_snapshot(&f.owner, SNAPSHOT).await.unwrap();
     assert_eq!(snapshot_view.redundancy, Redundancy::Full);
@@ -403,7 +379,7 @@ async fn clone_pins_the_ready_snapshot_and_preserves_tenant_views() {
     );
     assert!(!serde_json::to_string(&snapshot_view)
         .unwrap()
-        .contains("internal-copy"));
+        .contains("012345-6789"));
     assert!(!serde_json::to_string(&view)
         .unwrap()
         .contains("wrapped-fixture"));
@@ -435,7 +411,34 @@ async fn clone_pins_the_ready_snapshot_and_preserves_tenant_views() {
         f.repo.admit(&f.owner, &deleting, &Checks).await,
         Err(ApiError::FailedPrecondition(_))
     ));
-    mark_ready(&f.repo, &cloned.name).await;
+    let claim = f.repo.claim(&cloned.name).await.unwrap();
+    let initial = f.repo.current_step(&cloned.name).await.unwrap();
+    let snapshot = initial.observed_snapshot.unwrap();
+    let formatter = &initial.transition.disks[0]
+        .placement
+        .members
+        .iter()
+        .find(|member| member.record.backing.is_some())
+        .unwrap()
+        .boot;
+    let extent = snapshot.size_gib * GIB;
+    f.meta
+        .put(
+            format!("/storage/copy-progress/{}/{}", cloned.name, snapshot.uid).into_bytes(),
+            serde_json::to_vec(
+                &json!({"source": snapshot.copies[0], "recipient": formatter,
+            "extent_bytes": extent, "verified_bytes": extent}),
+            )
+            .unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+    CloneWorker::new(worker.as_ref().clone())
+        .reconcile(&claim)
+        .await
+        .unwrap();
+    f.repo.release_claim(claim).await.unwrap();
     f.repo.admit(&f.owner, &deleting, &Checks).await.unwrap();
     let after_delete = request(
         &format!("{DISK}-later"),
@@ -855,30 +858,6 @@ async fn performance_replay_uses_original_admitted_size() {
     ));
 }
 
-async fn reboot_node(f: &Fixture, node_id: &str) -> cv_storage::model::NodeBoot {
-    let status = f.registry.get(node_id).await.unwrap().unwrap();
-    let mut inventory = status.inventory.unwrap();
-    let boot_id = uuid::Uuid::new_v4();
-    inventory.boot_id = Some(boot_id);
-    let old = status.record.agent.unwrap();
-    f.registry
-        .register(
-            &status.record.assignment,
-            &cv_registry::RegistrationRequest {
-                expected_generation: old.generation,
-                request_id: uuid::Uuid::new_v4(),
-                agent: old.fields,
-                inventory,
-            },
-        )
-        .await
-        .unwrap();
-    cv_storage::model::NodeBoot {
-        node_id: node_id.into(),
-        boot_id,
-    }
-}
-
 async fn replica_reboot_reissues_phase(phase: StepPhase) {
     let f = Fixture::new().await;
     f.storage_nodes().await;
@@ -1243,6 +1222,18 @@ async fn reissued_replica_promotion_binds_fresh_epoch_without_publishing_early()
     binding.primary_epoch = primary.epoch;
     assert!(matches!(
         f.repo.commit_step(&claim, stale).await,
+        Err(ApiError::FailedPrecondition(_))
+    ));
+    let mut generic = following(&f.repo, &claim, "generic-proof", StepPhase::Map).await;
+    generic.receipts[0].proof = json!({"verified": true});
+    assert!(matches!(
+        f.repo.commit_step(&claim, generic).await,
+        Err(ApiError::FailedPrecondition(_))
+    ));
+    let mut stale_kernel = following(&f.repo, &claim, "stale-kernel", StepPhase::Map).await;
+    stale_kernel.receipts[0].proof["binding"]["primary_epoch"] = json!(primary.epoch);
+    assert!(matches!(
+        f.repo.commit_step(&claim, stale_kernel).await,
         Err(ApiError::FailedPrecondition(_))
     ));
     let mut mapped = following(&f.repo, &claim, "map", StepPhase::Map).await;
