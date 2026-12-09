@@ -844,6 +844,30 @@ impl Drbd {
         Ok(())
     }
 
+    pub(super) fn disconnect_retired_writer(
+        &self,
+        resource: &DrbdResource,
+        uid: DiskUid,
+    ) -> Result<(), Status> {
+        let status = self
+            .inspect(resource, uid)?
+            .ok_or_else(invalid_observation)?;
+        if status.primary {
+            return Err(Status::failed_precondition("DRBD is still Primary"));
+        }
+        for peer in status.peers.iter().filter(|peer| peer.connected) {
+            host_command(
+                Command::new("drbdsetup").args([
+                    "disconnect",
+                    &resource.name,
+                    &peer.node_id.to_string(),
+                ]),
+                "could not disconnect the retired DRBD writer",
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn remove(&self, resource: &DrbdResource, uid: DiskUid) -> Result<(), Status> {
         if let Some(status) = self.inspect(resource, uid)? {
             if status.primary {
@@ -1156,6 +1180,7 @@ fn parse_status(
     let mut peers = BTreeMap::new();
     let mut peer_disks = BTreeMap::new();
     let mut complete = false;
+    let mut seen_resource = false;
     for line in text.lines() {
         if matches!(line.trim_end(), "exists -" | "exists") {
             complete = true;
@@ -1170,6 +1195,7 @@ fn parse_status(
         if fields.get("name") != Some(&resource.name.as_str()) {
             continue;
         }
+        seen_resource = true;
         let get = |key| fields.get(key).copied().ok_or_else(invalid_observation);
         match kind {
             "resource" => {
@@ -1186,7 +1212,11 @@ fn parse_status(
                 {
                     return Err(invalid_observation());
                 }
-                let quorum = matches!(get("quorum")?, "yes" | "1");
+                let quorum = match get("quorum")? {
+                    "yes" | "1" => true,
+                    "no" | "0" => false,
+                    _ => return Err(invalid_observation()),
+                };
                 disk = Some((get("disk")?.to_string(), quorum));
             }
             "connection" => {
@@ -1217,7 +1247,11 @@ fn parse_status(
         return Err(invalid_observation());
     }
     let Some((primary, io_suspended)) = role else {
-        return Ok(None);
+        return if seen_resource {
+            Err(invalid_observation())
+        } else {
+            Ok(None)
+        };
     };
     if allow_missing_minor
         && disk.is_none()

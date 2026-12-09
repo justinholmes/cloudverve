@@ -18,10 +18,13 @@ use cv_node::storage::{
 use cv_storage::{
     fabric::{
         encode,
-        wire::{node_storage_client::NodeStorageClient, ExecuteRequest},
+        wire::{
+            node_storage_client::NodeStorageClient, CheckNvmeTakeoverRequest, ExecuteRequest,
+            StorageFailureReason,
+        },
         AuthorizedCaller, CommandBinding, IntentAuthority, ServiceAuthority, ServiceCall,
         ServiceRequest, StorageAction, StorageCommand, StorageMethod, StorageObservation,
-        VerifiedCallerContext,
+        VerifiedCallerContext, NVME_TAKEOVER_VERSION,
     },
     model::{IoLimits, NodeBoot},
 };
@@ -736,6 +739,48 @@ async fn fabric_rejects_unauthorized_storage_commands_on_open_channel() {
         tx.clone(),
     );
     let good = || request(&cmd, "control-a", "node-a", "bound-token");
+
+    let check = |recipient: &NodeBoot, version| {
+        transport::request(
+            CheckNvmeTakeoverRequest {
+                recipient: encode(recipient).unwrap(),
+                version,
+            },
+            "control-a",
+            "node-a",
+            Duration::from_secs(2),
+        )
+    };
+    assert!(client
+        .check_nvme_takeover(check(&cmd.binding.recipient, NVME_TAKEOVER_VERSION))
+        .await
+        .is_ok());
+    let error = client
+        .check_nvme_takeover(check(&cmd.binding.recipient, 1))
+        .await
+        .unwrap_err();
+    assert!(StorageFailureReason::NvmeTakeoverVersionMismatch.matches(&error));
+    let mut wrong_boot = cmd.binding.recipient.clone();
+    wrong_boot.boot_id = Uuid::new_v4();
+    assert_eq!(
+        client
+            .check_nvme_takeover(check(&wrong_boot, NVME_TAKEOVER_VERSION))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::PermissionDenied
+    );
+    let mut legacy = serde_json::to_value(&cmd).unwrap();
+    legacy["action"] = serde_json::json!({"disconnect-nvme": {"paths": {}, "endpoints": []}});
+    let mut legacy_request = good();
+    legacy_request.get_mut().command = serde_json::to_vec(&legacy).unwrap();
+    let error = client.execute(legacy_request).await.unwrap_err();
+    assert!(StorageFailureReason::NvmeTakeoverVersionMismatch.matches(&error));
+    assert_eq!(host.observed.load(Ordering::SeqCst), 0);
+    assert!(!dir
+        .path()
+        .join(format!("gate-{}.json", cmd.binding.disk_uid))
+        .exists());
 
     for (req, code) in [
         (

@@ -13,6 +13,7 @@ use cv_fabric::{
 };
 use cv_kms::WrappedDek;
 use cv_storage_model::{DrbdResource, DrbdRole, ExportEvidence, Geometry, NvmetConfig, SecretRef};
+use prost::Message;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tonic::{metadata::MetadataValue, Code, Request, Status};
 use uuid::Uuid;
@@ -52,6 +53,28 @@ macro_rules! sensitive_field {
 sensitive_field!(wire::ExecuteRequest, command);
 sensitive_field!(wire::ExecuteReply, receipt);
 sensitive_field!(wire::ValidateDrbdRequest, candidate);
+
+/// Version 2 verifies the survivor and the existing LUKS mapping before deletion.
+pub const NVME_TAKEOVER_VERSION: u32 = 2;
+
+impl wire::StorageFailureReason {
+    pub fn status(self, message: &'static str) -> Status {
+        let details = wire::StorageFailure {
+            reason: self as i32,
+        };
+        Status::with_details(
+            tonic::Code::FailedPrecondition,
+            message,
+            details.encode_to_vec().into(),
+        )
+    }
+
+    pub fn matches(self, status: &Status) -> bool {
+        status.code() == tonic::Code::FailedPrecondition
+            && wire::StorageFailure::decode(status.details())
+                .is_ok_and(|details| details.reason == self as i32)
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -173,6 +196,12 @@ pub enum StorageAction {
         drbd_resource: Option<DrbdResource>,
     },
     Map(MapRequest),
+    /// Connect and verify the retained paths before deleting fenced endpoints.
+    DisconnectNvme {
+        paths: NvmePaths,
+        endpoints: Vec<SocketAddr>,
+        luks_uuid: Uuid,
+    },
     Unmap(MapRequest),
     Resize(MapRequest),
     GrowMapping(GrowMapping),
@@ -353,6 +382,7 @@ impl StorageAction {
             Self::ExportPath { .. } => "export-path",
             Self::Format { .. } => "format",
             Self::Map(_) => "map",
+            Self::DisconnectNvme { .. } => "disconnect-nvme",
             Self::Unmap(_) => "unmap",
             Self::Resize(_) => "resize",
             Self::GrowMapping(_) => "grow-mapping",
@@ -607,6 +637,7 @@ pub enum StorageObservation {
         luks_uuid: Uuid,
     },
     Mapped(MappedDisk),
+    NvmeDisconnected,
     Unmapped,
     VmDeviceReady {
         vm_uid: Uuid,
@@ -664,6 +695,7 @@ impl StorageObservation {
             )
             | (A::CheckGrow(_), O::GrowHealthy)
             | (A::RemoveDrbd(_), O::DrbdAbsent)
+            | (A::DisconnectNvme { .. }, O::NvmeDisconnected)
             | (A::Unmap(_), O::Unmapped)
             | (A::Measure, O::Measured { .. })
             | (A::MeasureQos, O::QosMeasured(_))
@@ -1109,6 +1141,42 @@ pub fn decode<T: DeserializeOwned>(value: &[u8]) -> Result<T, Status> {
     serde_json::from_slice(value).map_err(|_| Status::invalid_argument("invalid storage payload"))
 }
 
+#[allow(clippy::result_large_err)]
+pub fn decode_command(bytes: &[u8]) -> Result<StorageCommand, Status> {
+    // A version-1 disconnect has exactly paths and endpoints. Recognize it
+    // without allowing the legacy shape into command authorization or execution.
+    #[derive(Deserialize)]
+    struct LegacyCommand {
+        action: LegacyAction,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    enum LegacyAction {
+        DisconnectNvme {
+            #[serde(rename = "paths")]
+            _paths: serde::de::IgnoredAny,
+            #[serde(rename = "endpoints")]
+            _endpoints: serde::de::IgnoredAny,
+        },
+    }
+
+    decode(bytes).map_err(|error| {
+        if serde_json::from_slice::<LegacyCommand>(bytes)
+            .is_ok_and(|command| matches!(command.action, LegacyAction::DisconnectNvme { .. }))
+        {
+            nvme_takeover_version_mismatch()
+        } else {
+            error
+        }
+    })
+}
+
+pub fn nvme_takeover_version_mismatch() -> Status {
+    wire::StorageFailureReason::NvmeTakeoverVersionMismatch
+        .status("Worker and compute node require matching NVMe takeover command versions")
+}
+
 #[derive(Clone)]
 pub struct StorageEndpoint {
     pub fabric: FabricEndpoint,
@@ -1182,14 +1250,13 @@ impl StorageFabric {
         })
     }
 
-    async fn connect(
+    async fn client(
         &self,
         node: &NodeBoot,
-        request: ServiceRequest<'_>,
     ) -> Result<
         (
             wire::node_storage_client::NodeStorageClient<tonic::transport::Channel>,
-            RpcCredentials,
+            Uuid,
         ),
         Status,
     > {
@@ -1211,16 +1278,44 @@ impl StorageFabric {
             .fabric
             .channel_with_tls(tls)
             .map_err(|_| Status::unavailable("could not open storage channel"))?;
-        let credentials = self
-            .tokens
-            .credentials(endpoint.assignment_id, request)
-            .await?;
         Ok((
             wire::node_storage_client::NodeStorageClient::new(channel)
                 .max_decoding_message_size(MAX_MESSAGE_BYTES)
                 .max_encoding_message_size(MAX_MESSAGE_BYTES),
-            credentials,
+            endpoint.assignment_id,
         ))
+    }
+
+    async fn connect(
+        &self,
+        node: &NodeBoot,
+        request: ServiceRequest<'_>,
+    ) -> Result<
+        (
+            wire::node_storage_client::NodeStorageClient<tonic::transport::Channel>,
+            RpcCredentials,
+        ),
+        Status,
+    > {
+        let (client, assignment) = self.client(node).await?;
+        let credentials = self.tokens.credentials(assignment, request).await?;
+        Ok((client, credentials))
+    }
+
+    pub async fn check_nvme_takeover(&self, node: &NodeBoot) -> Result<(), Status> {
+        let (mut client, _) = self.client(node).await?;
+        client
+            .check_nvme_takeover(transport::request(
+                wire::CheckNvmeTakeoverRequest {
+                    recipient: encode(node)?,
+                    version: NVME_TAKEOVER_VERSION,
+                },
+                &self.sender,
+                &node.node_id,
+                transport::RPC_TIMEOUT,
+            ))
+            .await?;
+        Ok(())
     }
 
     pub async fn execute(

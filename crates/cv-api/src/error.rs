@@ -30,6 +30,8 @@ pub enum ApiError {
     #[error("{0}")]
     FailedPrecondition(String),
     #[error("{0}")]
+    VersionMismatch(String),
+    #[error("{0}")]
     ResourceExhausted(String),
     #[error("{0}")]
     InsufficientCapacity(String),
@@ -53,6 +55,7 @@ pub struct ErrorDetail {
 #[serde(rename_all = "kebab-case")]
 pub enum ErrorReason {
     InsufficientCapacity,
+    VersionMismatch,
 }
 
 #[derive(Serialize)]
@@ -82,7 +85,9 @@ impl ApiError {
             Self::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
             Self::MethodNotAllowed(_) => (StatusCode::METHOD_NOT_ALLOWED, "UNIMPLEMENTED"),
             Self::AlreadyExists(_) => (StatusCode::CONFLICT, "ALREADY_EXISTS"),
-            Self::FailedPrecondition(_) => (StatusCode::BAD_REQUEST, "FAILED_PRECONDITION"),
+            Self::FailedPrecondition(_) | Self::VersionMismatch(_) => {
+                (StatusCode::BAD_REQUEST, "FAILED_PRECONDITION")
+            }
             Self::Aborted(_) => (StatusCode::CONFLICT, "ABORTED"),
             Self::ResourceExhausted(_) | Self::InsufficientCapacity(_) => {
                 (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED")
@@ -98,8 +103,11 @@ impl ApiError {
             code: code.as_u16(),
             status: status.into(),
             message: self.to_string(),
-            reason: matches!(self, Self::InsufficientCapacity(_))
-                .then_some(ErrorReason::InsufficientCapacity),
+            reason: match self {
+                Self::InsufficientCapacity(_) => Some(ErrorReason::InsufficientCapacity),
+                Self::VersionMismatch(_) => Some(ErrorReason::VersionMismatch),
+                _ => None,
+            },
         }
     }
 }

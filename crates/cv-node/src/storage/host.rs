@@ -80,6 +80,8 @@ pub struct LinuxStorage {
 }
 
 pub(super) struct LinuxHost {
+    #[cfg(test)]
+    test_root: Option<PathBuf>,
     kernel: Mutex<()>,
     pub(super) state_dir: PathBuf,
     pub(super) volumes: ThinVolumes,
@@ -115,6 +117,8 @@ impl LinuxStorage {
         let crypt = Crypt::new(state_dir.clone());
         Self {
             inner: Arc::new(LinuxHost {
+                #[cfg(test)]
+                test_root: None,
                 kernel: Mutex::new(()),
                 state_dir,
                 volumes,
@@ -142,6 +146,12 @@ impl LinuxStorage {
                     // A kernel syscall already in flight may outlive the RPC.
                     // Reconciliation waits for it before admitting another mutation.
                     let _kernel = host.kernel.lock().map_err(|_| uncertain())?;
+                    #[cfg(test)]
+                    if let Some(root) = host.test_root.clone() {
+                        return super::test_host::with_root(root, || {
+                            deadline.with_sync(|| action(&host))
+                        });
+                    }
                     deadline.with_sync(|| action(&host))
                 })
                 .await
@@ -410,7 +420,12 @@ impl LinuxHost {
                 .drbd
                 .replacement_observed(resource, uid, *retired_id, *replacement_id)?
                 .map(O::Drbd),
-            InspectDrbd(resource) => self.drbd.inspect(resource, uid)?.map(O::Drbd),
+            InspectDrbd(resource) => Some(O::Drbd(self.drbd.inspect(resource, uid)?.ok_or_else(
+                || {
+                    cv_storage::fabric::wire::StorageFailureReason::DrbdResourceAbsent
+                        .status("DRBD resource is stopped")
+                },
+            )?)),
             VerifyQuorumLoss(resource) => self
                 .drbd
                 .configured(resource, uid)?
@@ -448,7 +463,13 @@ impl LinuxHost {
                 if Crypt::absent(uid, *luks_uuid)? {
                     self.drbd
                         .inspect(resource, uid)?
-                        .filter(|state| !state.primary)
+                        .filter(|state| {
+                            !state.primary
+                                && (writer.attachment.is_some()
+                                    || (!state.quorum
+                                        && !state.io_suspended
+                                        && state.peers.iter().all(|peer| !peer.connected)))
+                        })
                         .map(|state| O::DrbdWriterRetired {
                             writer: writer.clone(),
                             state,
@@ -538,6 +559,16 @@ impl LinuxHost {
                 };
                 (disconnected && Crypt::absent(uid, request.luks_uuid)?).then_some(O::Unmapped)
             }
+            DisconnectNvme {
+                paths,
+                endpoints,
+                luks_uuid,
+            } => self
+                .initiator
+                .endpoints_disconnected(paths, uid, endpoints, |device| {
+                    Crypt::inspect(uid, device, *luks_uuid).map(|_| ())
+                })?
+                .then_some(O::NvmeDisconnected),
             Measure => {
                 let disk = self.existing_mapping(&cmd.binding)?.ok_or_else(uncertain)?;
                 Some(measure(&disk.device)?)
@@ -582,12 +613,7 @@ impl LinuxHost {
         use StorageAction::*;
         let uid = cmd.binding.disk_uid;
         match &cmd.action {
-            Inspect { .. }
-            | InspectDrbd(_)
-            | VerifyQuorumLoss(_)
-            | RetireDrbdWriter { .. }
-            | CheckGrow(_)
-            | Measure => {}
+            Inspect { .. } | InspectDrbd(_) | VerifyQuorumLoss(_) | CheckGrow(_) | Measure => {}
             ResizeDrbd(grow) => resize::grow_drbd(&self.drbd, grow, uid)?,
             PrepareBacking(spec) => self.volumes.prepare(spec, uid)?,
             RemoveBacking(spec) => self.volumes.remove(spec, uid)?,
@@ -653,6 +679,16 @@ impl LinuxHost {
                 self.target.verify_inaccessible(uid)?;
                 self.drbd.demote(resource, uid)?;
             }
+            RetireDrbdWriter {
+                resource,
+                writer,
+                luks_uuid,
+            } => {
+                self.target.verify_inaccessible(uid)?;
+                if writer.attachment.is_none() && Crypt::absent(uid, *luks_uuid)? {
+                    self.drbd.disconnect_retired_writer(resource, uid)?;
+                }
+            }
             RemoveDrbd(resource) => self.drbd.remove(resource, uid)?,
             Fence(_) | Export(_) | FencePath { .. } | ExportPath { .. } | ResizeExport(_) => {
                 let (change, generation, fence) =
@@ -699,20 +735,26 @@ impl LinuxHost {
                         }
                     }
                 }
-                let device = self
-                    .data_path(uid, &request.path, true)?
-                    .ok_or_else(uncertain)?;
-                let previous = load_json::<Mapping>(&self.mapping_path(uid))?;
-                let retained = previous.as_ref().is_some_and(|record| {
-                    record.binding == cmd.binding
-                        && record.luks_uuid == request.luks_uuid
-                        && record.visible_bytes == request.visible_bytes
-                });
-                let retained = retained
-                    && Crypt::inspect(uid, &device, request.luks_uuid)?
-                        .is_some_and(|(_, bytes)| bytes == request.visible_bytes);
+                let mapping_open = !Crypt::absent(uid, request.luks_uuid)?;
+                let device = match &request.path {
+                    AttachmentPath::NvmeTcp(paths) if mapping_open => {
+                        self.initiator.connect_preserving(paths, uid, |device| {
+                            Crypt::inspect(uid, device, request.luks_uuid)?
+                                .ok_or_else(uncertain)?;
+                            Ok(())
+                        })?
+                    }
+                    _ => self
+                        .data_path(uid, &request.path, true)?
+                        .ok_or_else(uncertain)?,
+                };
                 let unlocked = || {
-                    Crypt::open(uid, &device, request.luks_uuid, key.ok_or_else(uncertain)?)?;
+                    let key = key.ok_or_else(uncertain)?;
+                    if mapping_open {
+                        Crypt::verify_released_key(&device, request.luks_uuid, key)?;
+                    } else {
+                        Crypt::open(uid, &device, request.luks_uuid, key)?;
+                    }
                     Crypt::inspect(uid, &device, request.luks_uuid)?
                         .filter(|(_, visible)| *visible == request.visible_bytes)
                         .ok_or_else(|| {
@@ -721,7 +763,7 @@ impl LinuxHost {
                     self.record_mapping(&cmd.binding, request, device)
                 };
                 if let Err(error) = unlocked() {
-                    if !retained {
+                    if !mapping_open {
                         Crypt::close(uid, request.luks_uuid)?;
                         if let AttachmentPath::NvmeTcp(paths) = &request.path {
                             self.initiator.disconnect(paths, uid)?;
@@ -736,6 +778,16 @@ impl LinuxHost {
                 if let AttachmentPath::NvmeTcp(paths) = &request.path {
                     self.initiator.disconnect(paths, uid)?;
                 }
+            }
+            DisconnectNvme {
+                paths,
+                endpoints,
+                luks_uuid,
+            } => {
+                self.initiator
+                    .disconnect_endpoints(paths, uid, endpoints, |device| {
+                        Crypt::inspect(uid, device, *luks_uuid).map(|_| ())
+                    })?;
             }
             Resize(request) => {
                 self.check_mapping_change(&cmd.binding, request)?;
@@ -1092,20 +1144,38 @@ fn uncertain() -> Status {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
-    use std::{net::SocketAddr, os::unix::fs::symlink, time::Duration};
+#[path = "../../tests/common/storage_peer.rs"]
+mod storage_peer;
 
-    use cv_storage::model::NodeBoot;
-    use cv_storage_model::{OnNoQuorum, Protocol, Quorum, SecretRef, SecretSource};
+#[cfg(test)]
+pub(super) mod tests {
+    use std::{
+        net::SocketAddr,
+        os::unix::fs::{symlink, PermissionsExt},
+        time::Duration,
+    };
+
+    use cv_storage::{
+        fabric::{
+            wire::StorageFailureReason, AuthorizedCaller, IntentAuthority, NvmePaths, NvmeTarget,
+            ServiceAuthority, ServiceCall, ServiceRequest, StorageReceipt, VerifiedCallerContext,
+        },
+        model::NodeBoot,
+    };
+    use cv_storage_model::{Geometry, OnNoQuorum, Protocol, Quorum, SecretRef, SecretSource};
     use tokio::time::Instant;
 
     use super::*;
     use crate::storage::{
+        commands::StorageAgent,
         drbd::{AssignedDrbdHost, StorageNetwork},
         nvme::{subsystem_nqn, Credentials},
     };
 
-    pub(in crate::storage) struct Fixture;
+    #[derive(Default)]
+    pub(in crate::storage) struct Fixture {
+        nvme: bool,
+    }
 
     #[tonic::async_trait]
     impl NodeKeys for Fixture {
@@ -1115,6 +1185,9 @@ pub(super) mod tests {
             _: u64,
         ) -> Result<Zeroizing<[u8; 32]>, Status> {
             assert_eq!(request.purpose, KeyPurpose::Attach);
+            if self.nvme {
+                return Ok(Zeroizing::new([0; 32]));
+            }
             Err(Status::permission_denied("test key release denied"))
         }
     }
@@ -1164,8 +1237,16 @@ pub(super) mod tests {
     }
 
     impl SecretSource for Fixture {
-        fn resolve(&self, _: &SecretRef) -> Option<String> {
-            None
+        fn resolve(&self, reference: &SecretRef) -> Option<String> {
+            self.nvme.then(|| {
+                let symbol = match reference.0.as_str() {
+                    "host" => "A",
+                    "old" => "B",
+                    "survivor" => "C",
+                    _ => panic!("unexpected fixture secret"),
+                };
+                format!("DHHC-1:00:{}:", symbol.repeat(48))
+            })
         }
     }
 
@@ -1185,12 +1266,15 @@ pub(super) mod tests {
             _: &cv_storage::fabric::NvmePaths,
             _: &cv_storage::fabric::NvmeTarget,
         ) -> bool {
-            false
+            self.nvme
         }
     }
 
     fn host(dir: &Path) -> LinuxStorage {
-        let fixture = Arc::new(Fixture);
+        linux_host(dir, Arc::new(Fixture::default()))
+    }
+
+    fn linux_host(dir: &Path, fixture: Arc<Fixture>) -> LinuxStorage {
         let hostname = fs::read_to_string("/proc/sys/kernel/hostname")
             .unwrap()
             .trim()
@@ -1211,7 +1295,12 @@ pub(super) mod tests {
             fixture.clone(),
         )
         .unwrap();
-        fixture_host(dir, drbd, ThinVolumes::new(Default::default()).unwrap())
+        host_with_fixture(
+            dir,
+            drbd,
+            ThinVolumes::new(Default::default()).unwrap(),
+            fixture,
+        )
     }
 
     pub(in crate::storage) fn fixture_host(
@@ -1219,7 +1308,15 @@ pub(super) mod tests {
         drbd: Drbd,
         volumes: ThinVolumes,
     ) -> LinuxStorage {
-        let fixture = Arc::new(Fixture);
+        host_with_fixture(dir, drbd, volumes, Arc::new(Fixture::default()))
+    }
+
+    fn host_with_fixture(
+        dir: &Path,
+        drbd: Drbd,
+        volumes: ThinVolumes,
+        fixture: Arc<Fixture>,
+    ) -> LinuxStorage {
         LinuxStorage::new(
             dir.into(),
             volumes,
@@ -1318,5 +1415,320 @@ pub(super) mod tests {
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::FailedPrecondition);
         assert_eq!(error.message(), "NVMe transport or namespace is unverified");
+    }
+
+    struct CommandAuthority {
+        command: StorageCommand,
+        caller: AuthorizedCaller,
+    }
+
+    #[tonic::async_trait]
+    impl IntentAuthority for CommandAuthority {
+        async fn validate(&self, command: &StorageCommand) -> Result<(), Status> {
+            assert_eq!(*command, self.command);
+            Ok(())
+        }
+    }
+
+    #[tonic::async_trait]
+    impl ServiceAuthority for CommandAuthority {
+        async fn authorize(&self, call: ServiceCall<'_>) -> Result<AuthorizedCaller, Status> {
+            assert_eq!(call.token, "bound-token");
+            assert_eq!(call.delegation, Some("delegated-operation"));
+            assert!(matches!(call.request, ServiceRequest::Execute(cmd) if *cmd == self.command));
+            Ok(self.caller.clone())
+        }
+    }
+
+    struct NvmeFixture {
+        dir: tempfile::TempDir,
+        paths: NvmePaths,
+        luks_uuid: Uuid,
+    }
+
+    const OLD_CONTROLLER: &str = "sys/class/nvme/nvme6";
+    const SURVIVOR_CONTROLLER: &str = "sys/class/nvme/nvme7";
+    const SURVIVOR_NAMESPACE: &str = "sys/class/nvme/nvme7/nvme2c7n1";
+
+    impl NvmeFixture {
+        fn new() -> Self {
+            let uid = Uuid::new_v4();
+            let dir = tempfile::tempdir().unwrap();
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let fixture = Self {
+                dir,
+                luks_uuid: Uuid::new_v4(),
+                paths: NvmePaths {
+                    subsystem_nqn: subsystem_nqn(uid),
+                    namespace_uuid: uid,
+                    nsid: 1,
+                    geometry: Geometry {
+                        size_bytes: 8192,
+                        logical_block_size: 512,
+                    },
+                    host_nqn: "nqn.2026-01.example.internal:node-a".into(),
+                    host_id: Uuid::new_v4(),
+                    host_secret: SecretRef("host".into()),
+                    tls_required: false,
+                    targets: [("192.0.2.6:4420", "old"), ("192.0.2.7:4420", "survivor")]
+                        .into_iter()
+                        .map(|(address, secret)| NvmeTarget {
+                            endpoint: address.parse().unwrap(),
+                            controller_secret: SecretRef(secret.into()),
+                            tls_psk: None,
+                        })
+                        .collect(),
+                },
+            };
+            fixture.write("sys/module/nvme_core/parameters/multipath", "Y");
+            fixture.write("dev/nvme2n1", "259:2");
+            fixture.write("sys/dev/block/259:2/queue/logical_block_size", "512");
+            let name = Crypt::name(uid);
+            fixture.write(&format!("dev/mapper/{name}"), "253:0");
+            fixture.write(
+                "sys/dev/block/253:0/dm/uuid",
+                &format!("CRYPT-LUKS2-{}-{name}", fixture.luks_uuid.simple()),
+            );
+            fixture.write("sys/dev/block/253:0/slaves/nvme2n1/dev", "259:2");
+            let subsystem = "sys/class/nvme-subsystem/nvme-subsys2";
+            fixture.write(
+                &format!("{subsystem}/subsysnqn"),
+                &fixture.paths.subsystem_nqn,
+            );
+            fixture.namespace(&format!("{subsystem}/nvme2n1"));
+            let secrets = Fixture { nvme: true };
+            for ((controller, name), target) in
+                [(OLD_CONTROLLER, "nvme6"), (SURVIVOR_CONTROLLER, "nvme7")]
+                    .into_iter()
+                    .zip(&fixture.paths.targets)
+            {
+                fixture.write(&format!("{subsystem}/{name}"), "");
+                for (file, value) in [
+                    ("subsysnqn", fixture.paths.subsystem_nqn.clone()),
+                    ("transport", "tcp".into()),
+                    ("hostnqn", fixture.paths.host_nqn.clone()),
+                    ("hostid", fixture.paths.host_id.to_string()),
+                    (
+                        "address",
+                        format!(
+                            "traddr={},trsvcid={}",
+                            target.endpoint.ip(),
+                            target.endpoint.port()
+                        ),
+                    ),
+                    ("state", "live".into()),
+                    ("ctrl_loss_tmo", "0".into()),
+                    (
+                        "dhchap_secret",
+                        secrets.resolve(&fixture.paths.host_secret).unwrap(),
+                    ),
+                    (
+                        "dhchap_ctrl_secret",
+                        secrets.resolve(&target.controller_secret).unwrap(),
+                    ),
+                    ("delete_controller", "0".into()),
+                ] {
+                    fixture.write(&format!("{controller}/{file}"), &value);
+                }
+            }
+            fixture.namespace(SURVIVOR_NAMESPACE);
+            fixture.write(&format!("{SURVIVOR_NAMESPACE}/ana_state"), "optimized");
+            fixture.tool(
+                "blockdev",
+                r#"root=${0%/bin/*}
+case "$2" in
+  */dev/mapper/*)
+    printf 'mapping\n' >> "$root/blockdev.calls"
+    survivor="$root/sys/class/nvme/nvme7/nvme2c7n1"
+    if [ -f "$root/change-ana" ]; then
+      printf inaccessible > "$survivor/ana_state"
+      rm "$root/change-ana"
+    fi
+    if [ -f "$root/change-head" ]; then
+      mv "$survivor" "$root/sys/class/nvme/nvme7/nvme3c7n1"
+      rm "$root/change-head"
+    fi
+    printf '4096\n'
+    ;;
+  */dev/nvme2n1) printf '8192\n' ;;
+  *) exit 1 ;;
+esac"#,
+            );
+            fixture.write("luks-uuid", &fixture.luks_uuid.to_string());
+            fixture.tool(
+                "cryptsetup",
+                r#"root=${0%/bin/*}
+case "$1:${4-}" in
+  luksUUID:*)
+    printf 'luksUUID\n' >> "$root/cryptsetup.calls"
+    cat "$root/luks-uuid"
+    ;;
+  open:--test-passphrase)
+    cat >/dev/null
+    printf 'verify-key\n' >> "$root/cryptsetup.calls"
+    [ -f "$root/correct-key" ] || exit 2
+    ;;
+  *)
+    printf '%s\n' "$1" >> "$root/cryptsetup.calls"
+    exit 5
+    ;;
+esac"#,
+            );
+            fixture
+        }
+
+        fn write(&self, path: &str, contents: &str) {
+            let path = self.dir.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+
+        fn read(&self, path: &str) -> String {
+            fs::read_to_string(self.dir.path().join(path)).unwrap()
+        }
+
+        fn tool(&self, name: &str, script: &str) {
+            let path = format!("bin/{name}");
+            self.write(&path, &format!("#!/bin/sh\nset -eu\n{script}\n"));
+            fs::set_permissions(
+                self.dir.path().join(path),
+                fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+        }
+
+        fn namespace(&self, path: &str) {
+            self.write(&format!("{path}/nsid"), "1");
+            self.write(
+                &format!("{path}/uuid"),
+                &self.paths.namespace_uuid.to_string(),
+            );
+            self.write(&format!("{path}/size"), "16");
+            self.write(&format!("{path}/queue/logical_block_size"), "512");
+        }
+
+        fn command(&self, action: StorageAction) -> StorageCommand {
+            let mut command = command(action);
+            command.binding.disk_uid = self.paths.namespace_uuid;
+            command
+        }
+
+        async fn agent(
+            &self,
+            command: &StorageCommand,
+        ) -> (StorageAgent, Arc<VerifiedCallerContext>) {
+            let mut host = linux_host(self.dir.path(), Arc::new(Fixture { nvme: true }));
+            Arc::get_mut(&mut host.inner).unwrap().test_root = Some(self.dir.path().into());
+            let assignment = Uuid::new_v4();
+            let authority = Arc::new(CommandAuthority {
+                command: command.clone(),
+                caller: AuthorizedCaller {
+                    account_uid: Uuid::new_v4(),
+                    instance_id: Uuid::new_v4(),
+                    assignment_id: assignment,
+                },
+            });
+            let agent = StorageAgent::open(
+                command.binding.recipient.clone(),
+                self.dir.path(),
+                8,
+                authority.clone(),
+                Arc::new(host),
+                authority,
+            )
+            .unwrap();
+            let caller = storage_peer::verified_context(
+                &command.binding.recipient.node_id,
+                assignment,
+                Duration::from_secs(5),
+            )
+            .await;
+            (agent, caller)
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_command_rechecks_the_live_survivor_on_the_same_head_before_deletion() {
+        for change in ["change-ana", "change-head"] {
+            let fixture = NvmeFixture::new();
+            let cmd = fixture.command(StorageAction::DisconnectNvme {
+                paths: fixture.paths.clone(),
+                endpoints: vec![fixture.paths.targets[0].endpoint],
+                luks_uuid: fixture.luks_uuid,
+            });
+            // Change the path after the initial connection and dm-crypt
+            // verification, before the separate check at controller deletion.
+            fixture.write(change, "");
+            let (agent, caller) = fixture.agent(&cmd).await;
+            let error = agent.execute(caller, cmd).await.unwrap_err();
+            assert_eq!(fixture.read("blockdev.calls"), "mapping\n");
+            assert!(!fixture.dir.path().join(change).exists());
+            assert_eq!(
+                fixture.read(&format!("{OLD_CONTROLLER}/delete_controller")),
+                "0"
+            );
+            assert_eq!(
+                fixture.read(&format!("{SURVIVOR_CONTROLLER}/delete_controller")),
+                "0"
+            );
+            assert!(
+                StorageFailureReason::NvmeSurvivorUnverified.matches(&error),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn map_command_preserves_the_open_mapping_on_key_failure_and_retry() {
+        let fixture = NvmeFixture::new();
+        // Takeover Map carries only the retained paths after controller removal.
+        fs::remove_dir_all(fixture.dir.path().join(OLD_CONTROLLER)).unwrap();
+        fs::remove_file(
+            fixture
+                .dir
+                .path()
+                .join("sys/class/nvme-subsystem/nvme-subsys2/nvme6"),
+        )
+        .unwrap();
+        let mut paths = fixture.paths.clone();
+        paths.targets.remove(0);
+        let cmd = fixture.command(StorageAction::Map(MapRequest {
+            path: AttachmentPath::NvmeTcp(paths),
+            luks_uuid: fixture.luks_uuid,
+            envelope: WrappedDek {
+                key_version: "fixture".into(),
+                ciphertext: "fixture".into(),
+            },
+            visible_bytes: 4096,
+        }));
+        let (agent, caller) = fixture.agent(&cmd).await;
+        let error = agent
+            .execute(caller.clone(), cmd.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(fixture.read("cryptsetup.calls"), "luksUUID\nverify-key\n");
+        assert_eq!(
+            error.message(),
+            "unexpected LUKS header or key; volume quarantined"
+        );
+        fixture.write("correct-key", "");
+        let StorageReceipt {
+            observation: StorageObservation::Mapped(mapped),
+            ..
+        } = agent.execute(caller, cmd).await.unwrap()
+        else {
+            panic!("retry should certify the original mapping");
+        };
+        let mapping = format!("dev/mapper/{}", Crypt::name(fixture.paths.namespace_uuid));
+        assert_eq!(mapped.device, fixture.dir.path().join(&mapping));
+        assert_eq!(fixture.read(&mapping), "253:0");
+        assert_eq!(
+            fixture.read("cryptsetup.calls"),
+            "luksUUID\nverify-key\nluksUUID\nverify-key\n"
+        );
+        assert_eq!(
+            fixture.read(&format!("{SURVIVOR_CONTROLLER}/delete_controller")),
+            "0"
+        );
     }
 }

@@ -498,7 +498,7 @@ async fn linux_commands_and_benchmark_keep_credentials_ephemeral_and_fence_after
             backing_bytes: WORKING_SET,
             drbd: drbd(),
             resource: resource.clone(),
-            initiator: Initiator::new(Arc::new(Fixture)),
+            initiator: Initiator::new(Arc::new(Fixture::default())),
             paths: NvmePaths {
                 subsystem_nqn: "test".into(),
                 namespace_uuid: uid,

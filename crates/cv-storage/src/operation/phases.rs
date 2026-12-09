@@ -28,6 +28,9 @@ pub(super) fn validate_edge(
         }
         (OperationUpdate::Running | OperationUpdate::Pending, phase) if phase != Finalize => {
             normal.windows(2).any(|edge| edge == [from, to])
+                || (admitted.kind == MutationKind::Recover
+                    && from == TakeoverFence
+                    && to == Promote)
         }
         _ => false,
     };

@@ -1,6 +1,9 @@
 //! Certificate-bound storage command transport and admission validation.
 
-use std::{sync::Arc, time::SystemTime};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use async_trait::async_trait;
 use cv_api::{
@@ -16,7 +19,9 @@ use cv_meta::{Compare, MetaStore};
 use cv_registry::RegistryRepo;
 use cv_storage::{
     admission::QuorumObservation,
-    fabric::{decode, encode, remaining, wire, StorageCommand, StorageReceipt},
+    fabric::{
+        decode, encode, remaining, wire, StorageCommand, StorageReceipt, NVME_TAKEOVER_VERSION,
+    },
     lifecycle::LifecycleTransport,
     model::{DeploymentProfile, NodeBoot},
     online::OnlineTransport,
@@ -72,7 +77,7 @@ impl CommandTransport {
     async fn connect(
         &self,
         node: &NodeBoot,
-        deadline_unix_ms: u64,
+        budget: Duration,
     ) -> Result<
         (
             wire::node_storage_client::NodeStorageClient<ServiceChannel>,
@@ -80,7 +85,6 @@ impl CommandTransport {
         ),
         Status,
     > {
-        let budget = remaining(deadline_unix_ms)?.min(transport::RPC_TIMEOUT);
         tokio::time::timeout(budget, async {
             let node_state = self
                 .registry
@@ -119,9 +123,8 @@ impl CommandTransport {
     }
 
     async fn execute(&self, command: StorageCommand) -> Result<StorageReceipt, Status> {
-        let (mut client, assignment) = self
-            .connect(&command.binding.recipient, command.deadline_unix_ms)
-            .await?;
+        let budget = remaining(command.deadline_unix_ms)?.min(transport::RPC_TIMEOUT);
+        let (mut client, assignment) = self.connect(&command.binding.recipient, budget).await?;
         let mut delegation = tokio::time::timeout(
             remaining(command.deadline_unix_ms)?,
             self.delegation.execute(&command, assignment),
@@ -154,7 +157,8 @@ impl CommandTransport {
         candidate: &DrbdResource,
         deadline: u64,
     ) -> Result<(), Status> {
-        let (mut client, _) = self.connect(node, deadline).await?;
+        let budget = remaining(deadline)?.min(transport::RPC_TIMEOUT);
+        let (mut client, _) = self.connect(node, budget).await?;
         let request = transport::request(
             wire::ValidateDrbdRequest {
                 candidate: encode(candidate)?,
@@ -172,6 +176,22 @@ impl CommandTransport {
 
 #[async_trait]
 impl LifecycleTransport for CommandTransport {
+    async fn check_nvme_takeover(&self, node: &NodeBoot) -> Result<(), Status> {
+        let (mut client, _) = self.connect(node, transport::RPC_TIMEOUT).await?;
+        client
+            .check_nvme_takeover(transport::request(
+                wire::CheckNvmeTakeoverRequest {
+                    recipient: encode(node)?,
+                    version: NVME_TAKEOVER_VERSION,
+                },
+                &self.sender,
+                &node.node_id,
+                transport::RPC_TIMEOUT,
+            ))
+            .await?;
+        Ok(())
+    }
+
     async fn execute(&self, command: StorageCommand) -> Result<StorageReceipt, Status> {
         self.execute(command).await
     }

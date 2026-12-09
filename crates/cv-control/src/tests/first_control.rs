@@ -593,6 +593,188 @@ async fn first_control_bootstraps_three_node_lifecycle() {
 }
 
 #[tokio::test]
+#[ignore = "Controller: requires TCP loopback sockets disabled in the workspace sandbox"]
+async fn controller_probes_nvme_takeover_version() {
+    use cv_control::storage::fabric::{CommandTransport, StorageDelegations};
+    use cv_registry::{AgentFields, RegistrationRequest};
+    use cv_storage::{
+        fabric::{
+            decode, nvme_takeover_version_mismatch, wire, StorageCommand, NVME_TAKEOVER_VERSION,
+        },
+        lifecycle::LifecycleTransport,
+        model::NodeBoot,
+    };
+    use tokio::net::TcpListener;
+    use tonic::{metadata::AsciiMetadataValue, Status};
+
+    struct ProbeNode {
+        boot: NodeBoot,
+        older_version: Arc<AtomicBool>,
+    }
+
+    #[tonic::async_trait]
+    impl wire::node_storage_server::NodeStorage for ProbeNode {
+        async fn check_nvme_takeover(
+            &self,
+            request: tonic::Request<wire::CheckNvmeTakeoverRequest>,
+        ) -> Result<tonic::Response<wire::CheckNvmeTakeoverReply>, Status> {
+            let peer = transport::BoundPeer::from_request(&request, &self.boot.node_id)?;
+            peer.require_kind(CredentialKind::Command)?;
+            assert_eq!(peer.node_id(), CONTROL);
+            assert!(peer.bearer_token().is_some());
+            let recipient: NodeBoot = decode(&request.get_ref().recipient)?;
+            assert_eq!(recipient, self.boot);
+            let version =
+                NVME_TAKEOVER_VERSION - u32::from(self.older_version.load(Ordering::SeqCst));
+            if request.get_ref().version != version {
+                return Err(nvme_takeover_version_mismatch());
+            }
+            Ok(tonic::Response::new(wire::CheckNvmeTakeoverReply {}))
+        }
+
+        async fn execute(
+            &self,
+            _: tonic::Request<wire::ExecuteRequest>,
+        ) -> Result<tonic::Response<wire::ExecuteReply>, Status> {
+            unreachable!("the probe must not execute storage commands")
+        }
+
+        async fn validate_drbd(
+            &self,
+            _: tonic::Request<wire::ValidateDrbdRequest>,
+        ) -> Result<tonic::Response<wire::ValidateDrbdReply>, Status> {
+            unreachable!("the probe must not validate DRBD")
+        }
+    }
+
+    struct NoDelegation;
+
+    #[tonic::async_trait]
+    impl StorageDelegations for NoDelegation {
+        async fn execute(&self, _: &StorageCommand, _: Uuid) -> Result<AsciiMetadataValue, Status> {
+            unreachable!("the probe requires no storage delegation")
+        }
+    }
+
+    let fixture = Fixture::memory();
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let assignments = assignments();
+    let [control, compute, _] = &assignments;
+    let fabric = Ca::new(root, "fabric-ca");
+    let command = Ca::new(root, "command-ca");
+    let instance = Uuid::new_v4();
+    let registry_tls = fabric.leaf(
+        root,
+        "registry",
+        control,
+        CredentialKind::Node,
+        "registry",
+        Uuid::new_v4(),
+    );
+    let command_tls = command.leaf(
+        root,
+        "command",
+        control,
+        CredentialKind::Command,
+        "control",
+        instance,
+    );
+    let node_tls = fabric.leaf(
+        root,
+        "compute",
+        compute,
+        CredentialKind::Node,
+        "node-agent",
+        Uuid::new_v4(),
+    );
+    let settings = service_settings(&registry_tls, &command, control, instance);
+    let bootstrap = serde_json::from_value::<bootstrap::Settings>(deployment(&assignments))
+        .unwrap()
+        .validate(None, Some((REGION, CONTROL)), Some(&settings))
+        .unwrap();
+    let issuer = Arc::new(
+        ServiceTokens::new(
+            settings,
+            ISSUER.into(),
+            fixture.key,
+            fixture.store.clone(),
+            [(REGION.into(), fixture.store.clone())].into(),
+        )
+        .unwrap(),
+    );
+    init_system(fixture.store.clone(), None, Some(&issuer), Some(&bootstrap))
+        .await
+        .unwrap();
+    let key = cv_tls::load_cert_resolver(&command_tls.cert, &command_tls.key)
+        .unwrap()
+        .resolve(&[], &[])
+        .unwrap();
+    let tokens = ServiceTokenManager::new(
+        issuer.issuer_keys().unwrap(),
+        Arc::new(issuer.in_process_exchange(fabric.roots.clone())),
+        CONTROL.into(),
+        Arc::new(ServiceCredential::new((*key).clone()).unwrap()),
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let registry = Arc::new(RegistryRepo::new(fixture.store, REGION).unwrap());
+    let boot = NodeBoot {
+        node_id: compute.node_id().into(),
+        boot_id: Uuid::new_v4(),
+    };
+    let mut inventory: Inventory =
+        serde_json::from_slice(&inventory_at(Some("192.0.2.11"))).unwrap();
+    inventory.boot_id = Some(boot.boot_id);
+    registry
+        .register(
+            compute,
+            &RegistrationRequest {
+                expected_generation: 0,
+                request_id: Uuid::new_v4(),
+                agent: AgentFields {
+                    fabric_address: listener.local_addr().unwrap().to_string(),
+                    version: "test".into(),
+                },
+                inventory,
+            },
+        )
+        .await
+        .unwrap();
+    let tls = transport::server_tls(
+        cv_tls::load_cert_resolver(&node_tls.cert, &node_tls.key).unwrap(),
+        command.roots,
+    )
+    .unwrap();
+    let older_version = Arc::new(AtomicBool::new(false));
+    let server = tokio::spawn(
+        Server::builder()
+            .add_service(wire::node_storage_server::NodeStorageServer::new(
+                ProbeNode {
+                    boot: boot.clone(),
+                    older_version: older_version.clone(),
+                },
+            ))
+            .serve_with_incoming(transport::incoming(listener, tls)),
+    );
+    let transport = CommandTransport::new(
+        CONTROL.into(),
+        registry,
+        fabric.roots,
+        Arc::new(tokens),
+        Arc::new(NoDelegation),
+    )
+    .unwrap();
+
+    transport.check_nvme_takeover(&boot).await.unwrap();
+    older_version.store(true, Ordering::SeqCst);
+    let error = transport.check_nvme_takeover(&boot).await.unwrap_err();
+    assert!(wire::StorageFailureReason::NvmeTakeoverVersionMismatch.matches(&error));
+    server.abort();
+}
+
+#[tokio::test]
 #[ignore = "Controller: requires a TCP loopback listener for the first Raft voter"]
 async fn first_control_raft_genesis_seeds_once() {
     let assignments = assignments();

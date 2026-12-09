@@ -19,6 +19,7 @@ const PHASES: &[StepPhase] = &[
     StepPhase::Prepare,
     StepPhase::Initialize,
     StepPhase::Fence,
+    StepPhase::TakeoverFence,
     StepPhase::Demote,
     StepPhase::Promote,
     StepPhase::Map,
@@ -150,11 +151,17 @@ fn check_edges(from: StepPhase) {
     use DiskCase::*;
     use MutationKind::{
         Attach, Clone, Create, CreateSnapshot, CreateVm, Delete, DeleteSnapshot, Detach,
-        Performance, Transfer,
+        Performance, Recover, Transfer,
     };
     use StepPhase::*;
 
     let graphs: &[(MutationKind, DiskCase, &[StepPhase], bool)] = &[
+        (
+            Recover,
+            Handoff,
+            &[Prepare, Fence, Promote, Map, ApplyLimits, Verify],
+            true,
+        ),
         (Create, New, &[Prepare, Initialize, Verify], true),
         (Clone, New, &[Prepare, Initialize, Copy, Verify], true),
         (CreateVm, None, &[Prepare, Verify], true),
@@ -235,6 +242,8 @@ fn check_edges(from: StepPhase) {
         previous.transition.phase = from;
         let successor = if from == Admitted {
             Some(Prepare)
+        } else if kind == Recover && from == TakeoverFence {
+            Some(Promote)
         } else {
             chain
                 .iter()
@@ -299,6 +308,7 @@ test_illegal_edges! {
     illegal_edges_from_prepare: Prepare,
     illegal_edges_from_initialize: Initialize,
     illegal_edges_from_fence: Fence,
+    illegal_edges_from_takeover_fence: TakeoverFence,
     illegal_edges_from_demote: Demote,
     illegal_edges_from_promote: Promote,
     illegal_edges_from_map: Map,

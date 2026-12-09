@@ -137,6 +137,7 @@ pub enum StepPhase {
     Prepare,
     Initialize,
     Fence,
+    TakeoverFence,
     Demote,
     Promote,
     Map,
@@ -283,7 +284,30 @@ pub struct PrimaryRecovery {
 }
 
 impl CommittedStep {
+    pub(crate) fn retained_nvme_primary(&self) -> Option<(&DiskIntent, &NodeBoot)> {
+        use cv_api::values::{AttachMethod, ReplicaLayout};
+
+        let [disk] = self.transition.disks.as_slice() else {
+            return None;
+        };
+        let old = disk.old.as_ref()?;
+        let primary = disk.intended.primary.as_ref()?;
+        (self.kind == MutationKind::Recover
+            && matches!(
+                self.transition.phase,
+                StepPhase::Promote | StepPhase::Map | StepPhase::ApplyLimits | StepPhase::Verify
+            )
+            && disk.placement.layout != ReplicaLayout::Single
+            && old.attachment.as_ref()?.method == AttachMethod::NvmeTcp
+            && disk.intended.attachment.as_ref()?.method == AttachMethod::NvmeTcp
+            && old.primary.as_ref()?.node.node_id == primary.node.node_id)
+            .then_some((disk, &primary.node))
+    }
+
     pub(crate) fn following_phase(&self, admitted: &Self) -> Result<StepPhase, ApiError> {
+        if self.transition.phase == StepPhase::TakeoverFence {
+            return Ok(StepPhase::Promote);
+        }
         if self.transition.phase == StepPhase::Cleanup {
             return Ok(StepPhase::Finalize);
         }
@@ -581,6 +605,47 @@ impl StorageRepo {
         self.commit_step_inner(claim, advance, true).await
     }
 
+    /// Suspend the retained writer's phase before dispatching any peer exclusion.
+    pub(crate) async fn begin_recovery_takeover(
+        &self,
+        claim: &WorkerClaim,
+        expected_step_id: &str,
+    ) -> Result<(), ApiError> {
+        let mut draft = Draft::new(&*self.store);
+        let (journal, mut step) = self.load_claimed_step(&mut draft, claim).await?;
+        if step.step_id != expected_step_id {
+            return Err(conflict());
+        }
+        let (disk, outgoing) = step
+            .retained_nvme_primary()
+            .ok_or_else(|| precondition("No retained NVMe primary to fence"))?;
+        step.transition.required_evidence = disk
+            .placement
+            .members
+            .iter()
+            .filter(|member| member.boot.node_id != outgoing.node_id)
+            .map(|member| EvidenceRequirement {
+                binding: EvidenceBinding::Disk(disk.intended.clone()),
+                node: member.boot.clone(),
+                kind: EvidenceKind::Fence,
+            })
+            .collect();
+        step.step_id = format!("takeover-fence-{}", Uuid::new_v4().simple());
+        step.reissue = None;
+        step.primary_recovery = None;
+        step.transition.phase = StepPhase::TakeoverFence;
+        validate_transition(&journal, step.vm.as_ref(), &step.transition, None)?;
+        for disk in &mut step.observed_disks {
+            let key = disk_key(parse(&disk.name, ResourceKind::Disk)?)?;
+            *disk = draft.require(&key).await?;
+            draft.put(&key, disk)?;
+        }
+        // Preserve the completed effects for audit. This phase has its own effect IDs.
+        self.persist_step(draft, claim, journal, step, false, OperationUpdate::Running)
+            .await?;
+        Ok(())
+    }
+
     async fn commit_step_inner(
         &self,
         claim: &WorkerClaim,
@@ -595,6 +660,9 @@ impl StorageRepo {
             return Err(precondition(
                 "Repair transitions require committed membership and retained-copy proofs",
             ));
+        }
+        if previous.transition.phase == StepPhase::TakeoverFence && !lifecycle {
+            return Err(precondition("Takeover requires verified writer fencing"));
         }
         let admission_key = step_key(op, ADMITTED_STEP);
         let admitted: CommittedStep = draft.require(&admission_key).await?;
@@ -912,7 +980,10 @@ impl StorageRepo {
                 ));
             }
             if advance.transition.phase == StepPhase::Promote
-                && previous.transition.phase != StepPhase::Fence
+                && !matches!(
+                    previous.transition.phase,
+                    StepPhase::Fence | StepPhase::TakeoverFence
+                )
                 && prior
                     .old
                     .as_ref()

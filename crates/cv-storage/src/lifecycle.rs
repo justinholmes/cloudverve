@@ -17,9 +17,9 @@ use zeroize::Zeroizing;
 
 use crate::{
     fabric::{
-        BackingVolume, CommandBinding, CryptVolume, DrbdObservation, IntentAuthority, MapRequest,
-        StorageAction, StorageCommand, StorageFabric, StorageObservation, StorageReceipt,
-        TargetChange,
+        wire::StorageFailureReason, AttachmentPath, BackingVolume, CommandBinding, CryptVolume,
+        DrbdObservation, IntentAuthority, MapRequest, StorageAction, StorageCommand, StorageFabric,
+        StorageFailure, StorageObservation, StorageReceipt, TargetChange,
     },
     fence::{self, IsolatedWriter, Replication, WriterFenceEvidence, WriterFenceScope},
     keys::{DiskKeyBinding, KeyAuthority, KeyGrant, KeyPurpose, KeyRequest},
@@ -44,11 +44,17 @@ pub(crate) const COMMAND_MS: u64 = 12_000;
 
 #[async_trait]
 pub trait LifecycleTransport: Send + Sync {
+    async fn check_nvme_takeover(&self, node: &NodeBoot) -> Result<(), Status>;
+
     async fn execute(&self, command: StorageCommand) -> Result<StorageReceipt, Status>;
 }
 
 #[async_trait]
 impl LifecycleTransport for StorageFabric {
+    async fn check_nvme_takeover(&self, node: &NodeBoot) -> Result<(), Status> {
+        self.check_nvme_takeover(node).await
+    }
+
     async fn execute(&self, command: StorageCommand) -> Result<StorageReceipt, Status> {
         let node = command.binding.recipient.clone();
         self.execute(&node, command).await
@@ -734,12 +740,18 @@ impl LifecycleWorker {
             match self.advance(claim, &step).await {
                 Ok(StepPhase::Finalize) => return Ok(()),
                 Ok(_) => {}
-                Err(error)
-                    if error == crate::fabric::StorageFailure::LegacyDrbdJournal.worker_error() =>
-                {
+                Err(error) if error == StorageFailure::LegacyDrbdJournal.worker_error() => {
                     return Err(error)
                 }
                 Err(error) => {
+                    if matches!(error, ApiError::VersionMismatch(_)) {
+                        self.config
+                            .pending(claim.operation_id(), step.transition.phase);
+                        return Err(error);
+                    }
+                    if self.try_recovery_takeover(claim, &step).await? {
+                        continue;
+                    }
                     let mut candidates: Vec<_> = step
                         .transition
                         .required_evidence
@@ -777,6 +789,50 @@ impl LifecycleWorker {
         }
     }
 
+    async fn try_recovery_takeover(
+        &self,
+        claim: &WorkerClaim,
+        step: &CommittedStep,
+    ) -> Result<bool, ApiError> {
+        let Some((intent, primary)) = step.retained_nvme_primary() else {
+            return Ok(false);
+        };
+        let Ok(replication) = self.teardown_replication(intent, None).await else {
+            return Ok(false);
+        };
+        if !matches!(
+            self.command(
+                claim,
+                step,
+                binding(&intent.intended, primary),
+                StorageAction::InspectDrbd(replication.resource),
+                "inspect-retained-primary",
+            )
+            .await,
+            Ok(StorageObservation::DrbdAbsent) | Err(ApiError::Unavailable(_))
+        ) {
+            return Ok(false);
+        }
+        self.repo
+            .begin_recovery_takeover(claim, &step.step_id)
+            .await?;
+        Ok(true)
+    }
+
+    async fn teardown_replication(
+        &self,
+        intent: &DiskIntent,
+        consumer: Option<&Attachment>,
+    ) -> Result<Replication, ApiError> {
+        let mut draft = Draft::new(&*self.repo.store);
+        let topology = match crate::replication::load(&mut draft, intent, consumer).await? {
+            Some(topology) => topology,
+            None => self.config.replication(intent, consumer).await?,
+        };
+        topology.validate_layout(intent, consumer)?;
+        Ok(topology)
+    }
+
     pub(crate) async fn command(
         &self,
         claim: &WorkerClaim,
@@ -797,24 +853,25 @@ impl LifecycleWorker {
             action: action.without_unused_drbd_credentials(),
         };
         self.repo.authorize_dispatch(claim, &command).await?;
-        let receipt = self
-            .transport
-            .execute(command.clone())
-            .await
-            .map_err(|status| {
-                if let Some(failure) = crate::fabric::StorageFailure::from_status(&status) {
-                    return failure.worker_error();
-                }
-                match status.code() {
-                    Code::FailedPrecondition => {
-                        precondition("Storage host postcondition is unverified")
-                    }
-                    Code::PermissionDenied | Code::Unauthenticated => {
-                        ApiError::PermissionDenied("Storage command authority was denied".into())
-                    }
-                    _ => ApiError::Unavailable("Storage host evidence is unavailable".into()),
-                }
-            })?;
+        let receipt = match self.transport.execute(command.clone()).await {
+            Ok(receipt) => receipt,
+            Err(status)
+                if matches!(command.action, StorageAction::InspectDrbd(_))
+                    && StorageFailureReason::DrbdResourceAbsent.matches(&status) =>
+            {
+                self.repo.renew_claim(claim).await?;
+                return Ok(StorageObservation::DrbdAbsent);
+            }
+            Err(status)
+                if matches!(command.action, StorageAction::DisconnectNvme { .. })
+                    && StorageFailureReason::NvmeSurvivorUnverified.matches(&status) =>
+            {
+                return Err(precondition(
+                    "Live survivor NVMe path could not be verified",
+                ));
+            }
+            Err(status) => return Err(storage_command_error(&status)),
+        };
         if !receipt.matches(&command) {
             return Err(precondition(
                 "Storage receipt differs from the committed command",
@@ -906,6 +963,9 @@ impl LifecycleWorker {
             .read_intent(claim.operation_id(), ADMITTED_STEP)
             .await?;
         let phase = step.transition.phase;
+        if phase == StepPhase::ApplyLimits && self.try_recovery_takeover(claim, step).await? {
+            return Ok(StepPhase::TakeoverFence);
+        }
         let next = if let Some(saved) = step
             .primary_recovery
             .as_ref()
@@ -940,6 +1000,9 @@ impl LifecycleWorker {
                 record,
             };
             if let Some(failure) = effect.run(&mut receipts).await? {
+                if self.try_recovery_takeover(claim, step).await? {
+                    return Ok(StepPhase::TakeoverFence);
+                }
                 return self.start_cleanup(claim, step, failure).await;
             }
             if next == StepPhase::Promote && step.primary_recovery.is_none() {
@@ -1064,6 +1127,24 @@ impl LifecycleWorker {
     }
 }
 
+fn storage_command_error(status: &Status) -> ApiError {
+    if let Some(failure) = StorageFailure::from_status(status) {
+        return failure.worker_error();
+    }
+    if StorageFailureReason::NvmeTakeoverVersionMismatch.matches(status) {
+        return ApiError::VersionMismatch(
+            "Worker and compute node require matching NVMe takeover command versions".into(),
+        );
+    }
+    match status.code() {
+        Code::FailedPrecondition => precondition("Storage host postcondition is unverified"),
+        Code::PermissionDenied | Code::Unauthenticated => {
+            ApiError::PermissionDenied("Storage command authority was denied".into())
+        }
+        _ => ApiError::Unavailable("Storage host evidence is unavailable".into()),
+    }
+}
+
 pub(crate) fn binding(identity: &DiskIdentity, recipient: &NodeBoot) -> CommandBinding {
     CommandBinding {
         disk_uid: identity.uid,
@@ -1096,6 +1177,7 @@ fn phase_label(phase: StepPhase) -> &'static str {
         StepPhase::Prepare => "prepare",
         StepPhase::Initialize => "initialize",
         StepPhase::Fence => "fence",
+        StepPhase::TakeoverFence => "takeover-fence",
         StepPhase::Demote => "demote",
         StepPhase::Promote => "promote",
         StepPhase::Map => "map",
@@ -1213,6 +1295,7 @@ impl DiskWork<'_> {
                 );
             }
             Fence => self.fence(receipts).await?,
+            TakeoverFence => self.fence_retained_primary(receipts).await?,
             Demote => {
                 self.exclude_consumer(old, new, receipts, EvidenceKind::DisklessPrimaryExcluded)
                     .await?;
@@ -1252,12 +1335,41 @@ impl DiskWork<'_> {
                     .await?;
                 self.pin_mapping(&mut request, attachment).await?;
                 self.verify_mapping(&request, attachment)?;
+                let replace_paths = if excluded.is_empty() {
+                    None
+                } else {
+                    let action = self.replace_nvme_paths(attachment, &request).await?;
+                    let check = self
+                        .worker
+                        .transport
+                        .check_nvme_takeover(&attachment.compute)
+                        .await;
+                    if let Err(status) = check {
+                        let status = if status.code() == Code::Unimplemented {
+                            crate::fabric::nvme_takeover_version_mismatch()
+                        } else {
+                            status
+                        };
+                        return Err(storage_command_error(&status));
+                    }
+                    Some(action)
+                };
                 self.open_targets(&request).await?;
+                if let Some(action) = replace_paths {
+                    self.send(
+                        new,
+                        &attachment.compute,
+                        action,
+                        "replace-excluded-nvme-paths",
+                    )
+                    .await?;
+                }
                 let action = StorageAction::Map(request);
                 match self.send(new, &attachment.compute, action, "map").await {
                     Ok(_) => self.certify(receipts, EvidenceKind::Mapped, self.handoff_evidence()),
                     Err(ApiError::FailedPrecondition(_))
-                        if self.step.kind != MutationKind::PromoteStorage
+                        if excluded.is_empty()
+                            && self.step.kind != MutationKind::PromoteStorage
                             && self
                                 .intent
                                 .old
@@ -1399,18 +1511,9 @@ impl DiskWork<'_> {
         &self,
         consumer: Option<&Attachment>,
     ) -> Result<Replication, ApiError> {
-        let mut draft = Draft::new(&*self.worker.repo.store);
-        let topology = match crate::replication::load(&mut draft, self.intent, consumer).await? {
-            Some(topology) => topology,
-            None => {
-                self.worker
-                    .config
-                    .replication(self.intent, consumer)
-                    .await?
-            }
-        };
-        topology.validate_layout(self.intent, consumer)?;
-        Ok(topology)
+        self.worker
+            .teardown_replication(self.intent, consumer)
+            .await
     }
 
     async fn backing(&self, member: &PlacedReplica) -> Result<BackingVolume, ApiError> {
@@ -1708,7 +1811,6 @@ impl DiskWork<'_> {
         mapping: &MapRequest,
         attachment: &Attachment,
     ) -> Result<(), ApiError> {
-        use crate::fabric::AttachmentPath;
         if Some(&mapping.envelope) != self.record.envelope.as_ref()
             || mapping.luks_uuid != self.record.luks_uuid
             || Some(mapping.visible_bytes) != self.record.desired.size_gib.checked_mul(1 << 30)
@@ -1723,6 +1825,50 @@ impl DiskWork<'_> {
             ));
         }
         Ok(())
+    }
+
+    async fn replace_nvme_paths(
+        &self,
+        attachment: &Attachment,
+        mapping: &MapRequest,
+    ) -> Result<StorageAction, ApiError> {
+        let original = self
+            .worker
+            .config
+            .mapping(self.record, attachment, &[])
+            .await?;
+        self.verify_mapping(&original, attachment)?;
+        let (AttachmentPath::NvmeTcp(paths), AttachmentPath::NvmeTcp(remaining)) =
+            (original.path, &mapping.path)
+        else {
+            return Err(precondition("Endpoint exclusion requires an NVMe mapping"));
+        };
+        let endpoints: Vec<_> = paths
+            .targets
+            .iter()
+            .filter(|target| !remaining.targets.contains(target))
+            .map(|target| target.endpoint)
+            .collect();
+        let mut retained = paths.clone();
+        if endpoints.is_empty()
+            || !remaining
+                .targets
+                .iter()
+                .all(|target| paths.targets.contains(target))
+        {
+            return Err(precondition(
+                "NVMe mapping does not reflect the excluded endpoints",
+            ));
+        }
+        retained.targets.clone_from(&remaining.targets);
+        if &retained != remaining {
+            return Err(precondition("NVMe mapping changed its initiator identity"));
+        }
+        Ok(StorageAction::DisconnectNvme {
+            paths,
+            endpoints,
+            luks_uuid: mapping.luks_uuid,
+        })
     }
 
     async fn fence(&self, receipts: &mut Vec<StepReceipt>) -> Result<(), ApiError> {
@@ -1862,52 +2008,12 @@ impl DiskWork<'_> {
                 {
                     return Err(error);
                 }
-                let outgoing = old.primary.as_ref().ok_or_else(internal)?;
                 if self.step.kind == MutationKind::Recover {
-                    let candidate = self
-                        .diskful()
-                        .find(|member| member.boot.node_id != outgoing.node.node_id)
-                        .ok_or_else(|| precondition("Recovery has no original diskful survivor"))?;
-                    let epoch = old.primary_epoch.checked_add(1).ok_or_else(internal)?;
-                    let primary = ServingPrimary {
-                        node: candidate.boot.clone(),
-                        epoch,
-                    };
-                    projected.intended.primary_epoch = epoch;
-                    projected.intended.primary = Some(primary.clone());
-                    takeover_primary = Some(primary);
-                    fence_identity.primary_epoch = epoch;
+                    self.choose_takeover_candidate(&mut projected)?;
+                    takeover_primary.clone_from(&projected.intended.primary);
                 }
-                let replication = self.teardown_replication(None).await?;
-                self.observe_outgoing_secondary(&fence_identity, &outgoing.node, &replication)
-                    .await?;
-                kernel = fence::exclude(
-                    self.worker,
-                    self.claim,
-                    self.step,
-                    &projected,
-                    &replication,
-                    &outgoing.node,
-                )
-                .await?;
-                let scope = fence::writer_scope(&projected, old, &outgoing.node);
-                let fenced = self
-                    .retire_writer(&fence_identity, &replication, &scope, true)
-                    .await?;
-                fence::validate_takeover(
-                    &projected,
-                    &replication,
-                    &outgoing.node,
-                    &kernel,
-                    &fenced,
-                )?;
-                self.fence_targets(
-                    &fence_identity,
-                    None,
-                    TargetMode::Fence,
-                    Some(&outgoing.node),
-                )
-                .await?;
+                let (exclusions, fenced) = self.fence_takeover(&projected).await?;
+                kernel = exclusions;
                 let old_kernel = match &fenced {
                     WriterFenceEvidence::Kernel { state, .. } => Some(state.clone()),
                     WriterFenceEvidence::Isolated(_) => None,
@@ -1927,22 +2033,157 @@ impl DiskWork<'_> {
         Ok(())
     }
 
+    async fn fence_retained_primary(
+        &self,
+        receipts: &mut Vec<StepReceipt>,
+    ) -> Result<(), ApiError> {
+        let mut projected = self.intent.clone();
+        // Map may have reached the target already. Fence the authority from
+        // the interrupted phase, including its attachment generation and epoch.
+        projected.old = Some(self.intent.intended.clone());
+        self.choose_takeover_candidate(&mut projected)?;
+        let (kernel, witness) = self.fence_takeover(&projected).await?;
+        self.certify(
+            receipts,
+            EvidenceKind::Fence,
+            json!({
+                "durable": true, "access_closed": true, "kernel": kernel,
+                "writer_fence": witness, "takeover_primary": projected.intended.primary,
+            }),
+        );
+        Ok(())
+    }
+
+    fn choose_takeover_candidate(&self, projected: &mut DiskIntent) -> Result<(), ApiError> {
+        let old = projected.old.as_ref().ok_or_else(internal)?;
+        let outgoing = old.primary.as_ref().ok_or_else(internal)?;
+        let candidate = self
+            .diskful()
+            .find(|member| member.boot.node_id != outgoing.node.node_id)
+            .ok_or_else(|| precondition("Recovery has no original diskful survivor"))?;
+        let epoch = old.primary_epoch.checked_add(1).ok_or_else(internal)?;
+        projected.intended.primary_epoch = epoch;
+        projected.intended.primary = Some(ServingPrimary {
+            node: candidate.boot.clone(),
+            epoch,
+        });
+        Ok(())
+    }
+
+    async fn fence_takeover(
+        &self,
+        projected: &DiskIntent,
+    ) -> Result<(Vec<fence::EndpointExclusion>, WriterFenceEvidence), ApiError> {
+        let old = projected.old.as_ref().ok_or_else(internal)?;
+        let outgoing = &old.primary.as_ref().ok_or_else(internal)?.node;
+        let authority = &projected.intended;
+        let replication = self.teardown_replication(None).await?;
+        let scope = fence::writer_scope(projected, old, outgoing);
+        let retained = if self.step.transition.phase == StepPhase::TakeoverFence {
+            Some(
+                self.fence_retained_writer(authority, &replication, &scope)
+                    .await?,
+            )
+        } else {
+            self.observe_outgoing_secondary(authority, outgoing, &replication)
+                .await?;
+            None
+        };
+        let kernel = fence::exclude(
+            self.worker,
+            self.claim,
+            self.step,
+            projected,
+            &replication,
+            outgoing,
+        )
+        .await?;
+        let witness = match retained {
+            Some(witness) => witness,
+            None => {
+                self.retire_writer(authority, &replication, &scope, true)
+                    .await?
+            }
+        };
+        fence::validate_takeover(projected, &replication, outgoing, &kernel, &witness)?;
+        self.fence_targets(authority, None, TargetMode::Fence, Some(outgoing))
+            .await?;
+        Ok((kernel, witness))
+    }
+
+    async fn fence_retained_writer(
+        &self,
+        authority: &DiskIdentity,
+        replication: &Replication,
+        scope: &WriterFenceScope,
+    ) -> Result<WriterFenceEvidence, ApiError> {
+        let node = &scope.writer.node;
+        let kernel = async {
+            if self
+                .inspect_outgoing(authority, node, replication)
+                .await?
+                .is_none()
+            {
+                return Err(precondition("Outgoing kernel retirement is unavailable"));
+            }
+            // Map can open this target before the worker receives its reply.
+            self.target(node, authority, None, TargetMode::Fence)
+                .await?;
+            self.send(
+                authority,
+                node,
+                StorageAction::Demote(replication.resource.clone()),
+                "demote-retained-writer",
+            )
+            .await?;
+            self.kernel_writer_fence(authority, replication, scope, true)
+                .await
+        }
+        .await;
+        match kernel {
+            Ok(witness) => Ok(witness),
+            Err(_) => self.isolate_writer(scope).await,
+        }
+    }
+
+    async fn inspect_outgoing(
+        &self,
+        authority: &DiskIdentity,
+        node: &NodeBoot,
+        replication: &Replication,
+    ) -> Result<Option<DrbdObservation>, ApiError> {
+        match self
+            .send(
+                authority,
+                node,
+                StorageAction::InspectDrbd(replication.resource.clone()),
+                "inspect-outgoing",
+            )
+            .await
+        {
+            Ok(StorageObservation::Drbd(state))
+                if replication.node_id(node) == state.local_node_id =>
+            {
+                Ok(Some(state))
+            }
+            Ok(StorageObservation::DrbdAbsent) | Err(ApiError::Unavailable(_)) => Ok(None),
+            Ok(_) => Err(precondition("DRBD observation is from a different replica")),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn observe_outgoing_secondary(
         &self,
         authority: &DiskIdentity,
         node: &NodeBoot,
         replication: &Replication,
     ) -> Result<bool, ApiError> {
-        match self
-            .observe(authority, node, replication, "inspect-outgoing")
-            .await
-        {
-            Ok(state) if state.primary => {
+        match self.inspect_outgoing(authority, node, replication).await? {
+            Some(state) if state.primary => {
                 Err(precondition("The outgoing kernel still reports Primary"))
             }
-            Ok(_) => Ok(true),
-            Err(ApiError::Unavailable(_)) => Ok(false),
-            Err(error) => Err(error),
+            Some(_) => Ok(true),
+            None => Ok(false),
         }
     }
 
@@ -1958,32 +2199,52 @@ impl DiskWork<'_> {
             .observe_outgoing_secondary(authority, node, replication)
             .await?;
         if reachable {
-            let observed = self
-                .send(
-                    authority,
-                    node,
-                    StorageAction::RetireDrbdWriter {
-                        resource: replication.resource.clone(),
-                        writer: scope.writer.clone(),
-                        luks_uuid: self.record.luks_uuid,
-                    },
-                    "retire-drbd-writer",
-                )
-                .await?;
-            if let StorageObservation::DrbdWriterRetired { writer, state } = observed {
-                if state.local_node_id == replication.node_id(node)
-                    && !state.primary
-                    && (!require_quorum_loss || (!state.quorum && !state.io_suspended))
-                {
-                    return Ok(WriterFenceEvidence::Kernel {
-                        binding: binding(authority, node),
-                        writer,
-                        state,
-                    });
-                }
-            }
-            return Err(precondition("Outgoing kernel retirement is unverified"));
+            self.kernel_writer_fence(authority, replication, scope, require_quorum_loss)
+                .await
+        } else {
+            self.isolate_writer(scope).await
         }
+    }
+
+    async fn kernel_writer_fence(
+        &self,
+        authority: &DiskIdentity,
+        replication: &Replication,
+        scope: &WriterFenceScope,
+        require_quorum_loss: bool,
+    ) -> Result<WriterFenceEvidence, ApiError> {
+        let node = &scope.writer.node;
+        let observed = self
+            .send(
+                authority,
+                node,
+                StorageAction::RetireDrbdWriter {
+                    resource: replication.resource.clone(),
+                    writer: scope.writer.clone(),
+                    luks_uuid: self.record.luks_uuid,
+                },
+                "retire-drbd-writer",
+            )
+            .await?;
+        if let StorageObservation::DrbdWriterRetired { writer, state } = observed {
+            if state.local_node_id == replication.node_id(node)
+                && !state.primary
+                && (!require_quorum_loss || (!state.quorum && !state.io_suspended))
+            {
+                return Ok(WriterFenceEvidence::Kernel {
+                    binding: binding(authority, node),
+                    writer,
+                    state,
+                });
+            }
+        }
+        Err(precondition("Outgoing kernel retirement is unverified"))
+    }
+
+    async fn isolate_writer(
+        &self,
+        scope: &WriterFenceScope,
+    ) -> Result<WriterFenceEvidence, ApiError> {
         let proof = self
             .worker
             .config
@@ -2099,9 +2360,10 @@ impl DiskWork<'_> {
         };
         let proof: WriterFenceEvidence =
             serde_json::from_value(proof.clone()).map_err(|_| internal())?;
-        let writer = match &proof {
-            WriterFenceEvidence::Kernel { writer, .. } => writer,
-            WriterFenceEvidence::Isolated(proof) => &proof.scope.writer,
+        let WriterFenceEvidence::Kernel { writer, .. } = proof else {
+            // Qualified isolation keeps the boot quarantined even if its
+            // kernel retains the old Primary role.
+            return Ok(());
         };
         let replication = self
             .teardown_replication(writer.attachment.as_ref())

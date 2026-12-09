@@ -636,7 +636,10 @@ impl FenceCoordinator {
             loop {
                 let step = self.worker.repo.claimed_step(&claim).await?;
                 match step.transition.phase {
-                    StepPhase::Admitted | StepPhase::Prepare | StepPhase::Fence => {
+                    StepPhase::Admitted
+                    | StepPhase::Prepare
+                    | StepPhase::Fence
+                    | StepPhase::TakeoverFence => {
                         if let Err(error) = self.worker.advance(&claim, &step).await {
                             self.worker.config.pending(op, step.transition.phase);
                             return Err(error);

@@ -5,7 +5,7 @@ Run the ignored tests from `storage_qualification.rs` with
 driver runs fio and reads live block sizes and counters. Use disposable disks
 only. Grow and QoS fixtures both run writes.
 
-The fixture has two maps, `grows` and `qos`. The JSON field names follow the
+The fixture has `grows`, `qos` and `recoveries` maps. The JSON field names follow the
 Rust structs in `driver.rs`. Every command is an argument array. A device
 contains a `device` path and an optional `runner` prefix, such as a command
 that executes subsequent arguments on the guest. Leave the prefix empty for
@@ -30,3 +30,11 @@ devices on the test host.
   driver uses direct 4 KiB random reads, 1 MiB writes and 64 KiB random 50/50
   traffic with 10 seconds of warm-up and a 30-second measurement window. The
   first workload binds on IOPS and the two larger workloads on byte rate.
+- Provide a fresh recovery fixture for `two-diskful` and `three-diskful`.
+  Both `old` and `recovered` identify the same disposable VM disk on the two
+  compute hosts. The test writes a block at 1 MiB. Have `begin` commit the
+  same-VM NVMe fence and pause at `Promote` or `Map` before the replacement
+  export opens. Return the committed step as JSON. Have `fault` isolate the
+  retained storage primary using the lab's qualified fence, then have `finish`
+  resume the worker and return the `Finalize` step as JSON. The device runner
+  must forward stdin to `dd` on the selected host or guest.

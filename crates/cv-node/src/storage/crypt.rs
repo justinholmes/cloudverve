@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tonic::Status;
 use uuid::Uuid;
 
-use super::{bounded_command, check_exit, host_command, load_json, persist_json};
+use super::{bounded_command, check_exit, host_command, host_path, load_json, persist_json};
 
 pub struct Crypt {
     state_dir: PathBuf,
@@ -284,13 +284,13 @@ impl Crypt {
 
     fn mapping(uid: DiskUid, uuid: Uuid) -> Result<Option<(PathBuf, PathBuf)>, Status> {
         let name = Self::name(uid);
-        let path = PathBuf::from("/dev/mapper").join(&name);
+        let path = host_path("/dev/mapper").join(&name);
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(missing()),
             Ok(_) => {}
         }
-        let sys = PathBuf::from("/sys/dev/block").join(block_number(&path)?);
+        let sys = host_path("/sys/dev/block").join(block_number(&path)?);
         let expected = format!("CRYPT-LUKS2-{}-{name}", uuid.simple());
         if fs::read_to_string(sys.join("dm/uuid"))
             .map_err(|_| missing())?
@@ -439,6 +439,10 @@ fn key_command(command: &mut Command, key: &[u8; 32]) -> Result<(), Status> {
 
 #[allow(clippy::result_large_err)]
 pub(super) fn block_number(path: &Path) -> Result<String, Status> {
+    #[cfg(test)]
+    if super::test_host::path(Path::new("dev")).is_some_and(|dev| path.starts_with(dev)) {
+        return fs::read_to_string(path).map_err(|_| missing());
+    }
     let metadata = fs::metadata(path).map_err(|_| missing())?;
     if !metadata.file_type().is_block_device() {
         return Err(missing());
