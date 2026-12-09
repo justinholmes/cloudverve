@@ -196,15 +196,34 @@ impl Drbd {
         network: Arc<dyn StorageNetwork>,
         credentials: Arc<dyn DrbdCredentials>,
     ) -> Result<Self, Status> {
-        let hostname = fs::read_to_string("/proc/sys/kernel/hostname")
-            .map_err(|_| Status::unavailable("could not read local host selector"))?
-            .trim()
-            .to_owned();
-        if !assignments.contains_key(&hostname) {
+        let drbd = Self::with_assignments(state_dir, assignments, network, credentials)?;
+        if !drbd.assignments.contains_key(&drbd.hostname) {
             return Err(Status::failed_precondition(
                 "local storage endpoint is unassigned",
             ));
         }
+        Ok(drbd)
+    }
+
+    /// Construct the host backend before any deployment has been qualified.
+    pub fn unassigned(
+        state_dir: PathBuf,
+        network: Arc<dyn StorageNetwork>,
+        credentials: Arc<dyn DrbdCredentials>,
+    ) -> Result<Self, Status> {
+        Self::with_assignments(state_dir, BTreeMap::new(), network, credentials)
+    }
+
+    fn with_assignments(
+        state_dir: PathBuf,
+        assignments: BTreeMap<String, AssignedDrbdHost>,
+        network: Arc<dyn StorageNetwork>,
+        credentials: Arc<dyn DrbdCredentials>,
+    ) -> Result<Self, Status> {
+        let hostname = fs::read_to_string("/proc/sys/kernel/hostname")
+            .map_err(|_| Status::unavailable("could not read local host selector"))?
+            .trim()
+            .to_owned();
         Ok(Self {
             hostname,
             assignments,

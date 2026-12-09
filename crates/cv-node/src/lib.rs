@@ -6,6 +6,7 @@ pub mod command;
 pub mod config;
 pub mod idempotency;
 pub mod network;
+pub mod startup;
 pub mod storage;
 
 #[cfg(test)]

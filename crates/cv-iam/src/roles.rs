@@ -147,14 +147,20 @@ const DEFINITIONS: &[(&str, &[Scope], &[Rule])] = &[
         &[
             Grant("system:commands.ping"),
             Grant("system:commands.describe"),
-            Grant("system:commands.execute-storage"),
-            Grant("system:commands.validate-drbd"),
             Grant("system:commands.ensure-project-network"),
             Grant("system:commands.attach-vm-network"),
             Grant("system:commands.detach-vm-network"),
             Grant("system:commands.apply-project-firewall"),
             Grant("system:commands.remove-project-network"),
             Grant("system:commands.describe-project-network"),
+        ],
+    ),
+    (
+        "system.storage-worker",
+        &[Scope::SystemProject, Scope::Org],
+        &[
+            Grant("system:commands.execute-storage"),
+            Grant("system:commands.validate-drbd"),
         ],
     ),
     (

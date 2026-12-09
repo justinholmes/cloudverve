@@ -967,6 +967,10 @@ pub struct ServiceCall<'a> {
 
 #[derive(Clone, Copy)]
 pub enum ServiceRequest<'a> {
+    /// Method authorization before decoding an Execute command.
+    ExecuteMethod,
+    /// Method authorization before decoding a DRBD candidate.
+    ValidateDrbdMethod,
     Execute(&'a StorageCommand),
     ValidateDrbd(&'a DrbdResource),
     ReleaseKey(&'a KeyDeliveryRequest),
@@ -975,8 +979,8 @@ pub enum ServiceRequest<'a> {
 impl ServiceRequest<'_> {
     pub const fn method(self) -> StorageMethod {
         match self {
-            Self::Execute(_) => StorageMethod::Execute,
-            Self::ValidateDrbd(_) => StorageMethod::ValidateDrbd,
+            Self::ExecuteMethod | Self::Execute(_) => StorageMethod::Execute,
+            Self::ValidateDrbdMethod | Self::ValidateDrbd(_) => StorageMethod::ValidateDrbd,
             Self::ReleaseKey(_) => StorageMethod::ReleaseKey,
         }
     }
@@ -995,9 +999,10 @@ pub struct VerifiedCallerContext {
 impl VerifiedCallerContext {
     #[allow(clippy::result_large_err)]
     pub fn from_request<T>(request: &Request<T>, local: &str) -> Result<Self, Status> {
+        let transport = BoundPeer::from_request(request, local)?;
         let (token, delegation) = service_headers(request)?;
         Ok(Self {
-            transport: BoundPeer::from_request(request, local)?,
+            transport,
             peer: PeerIdentity::from_request(request)?,
             token: Zeroizing::new(token.to_owned()),
             delegation: delegation.map(|value| Zeroizing::new(value.to_owned())),
@@ -1081,9 +1086,11 @@ pub fn service_headers<T>(request: &Request<T>) -> Result<(&str, Option<&str>), 
         }
     };
     let token = value("authorization")?
-        .and_then(|value| value.strip_prefix("Bearer "))
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token)
         .filter(|value| !value.is_empty() && !value.bytes().any(|byte| byte.is_ascii_whitespace()))
-        .ok_or_else(|| Status::unauthenticated("service token required"))?;
+        .ok_or_else(|| Status::unauthenticated("invalid service credentials"))?;
     Ok((token, value("cv-delegation")?))
 }
 

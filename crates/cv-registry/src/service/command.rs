@@ -127,9 +127,7 @@ impl<S: MetaStore + ?Sized + 'static> CommandAuthorizationService<S> {
             .await
             .map_err(iam_status)?;
         let identity = &registration.instance.identity;
-        if identity.trust.component != ComponentKind::Control
-            || identity.trust.region != repo.region()
-        {
+        if identity.trust.component != method.component || identity.trust.region != repo.region() {
             return Err(ServiceAuthError::Denied);
         }
         let (principal, mut compares) = self

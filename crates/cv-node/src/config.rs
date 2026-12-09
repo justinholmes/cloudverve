@@ -7,7 +7,10 @@ use std::{
 };
 
 use cv_fabric::{transport::parse_address, valid_node_id};
-use cv_iam::resource::{valid_id, valid_uuid};
+use cv_iam::{
+    resource::{valid_id, valid_uuid},
+    ComponentKind,
+};
 use cv_node_inventory::{InventoryConfig, ProbeCommands, Role};
 use cv_node_pki::{AppRoleConfig, NodePkiConfig, OpenBaoConfig, FABRIC_NODE_ROLE};
 use serde::{Deserialize, Serialize};
@@ -22,8 +25,13 @@ pub struct CommandCa {
     pub region: String,
     pub ca_pem: PathBuf,
     pub methods: BTreeSet<String>,
+    #[serde(default = "control_component")]
+    pub component: ComponentKind,
 }
 
+fn control_component() -> ComponentKind {
+    ComponentKind::Control
+}
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegistryEndpoint {
@@ -57,6 +65,8 @@ pub struct Settings {
     pub service_identity: ServiceIdentity,
     pub inventory: InventorySettings,
     pub network: Option<NetworkSettings>,
+    #[serde(default)]
+    pub storage: StorageSettings,
     pub pki: Pki,
     #[serde(default)]
     pub renew_interval_millis: Option<u32>,
@@ -68,6 +78,12 @@ pub struct NetworkSettings {
     pub underlay: cv_net::overlay::Underlay,
     pub journal_directory: PathBuf,
     pub journal_capacity: usize,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageSettings {
+    pub state_directory: Option<PathBuf>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -170,6 +186,13 @@ impl Settings {
         Ok(settings)
     }
 
+    pub fn storage_state_directory(&self) -> PathBuf {
+        self.storage
+            .state_directory
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("/var/lib/cv-node/storage"))
+    }
+
     fn validate(&self) -> Result<(), Box<dyn Error>> {
         if !valid_node_id(&self.node_id) || !valid_id(&self.region) || !valid_id(&self.zone) {
             return Err("valid node_id, region and zone are required".into());
@@ -194,6 +217,10 @@ impl Settings {
             || service.command_cas.is_empty()
             || service.command_cas.iter().any(|ca| {
                 ca.region != self.region
+                    || !matches!(
+                        ca.component,
+                        ComponentKind::Control | ComponentKind::StorageWorker
+                    )
                     || ca.ca_pem.as_os_str().is_empty()
                     || ca.methods.is_empty()
                     || ca
@@ -213,6 +240,14 @@ impl Settings {
                     "network journal requires an absolute directory and positive capacity".into(),
                 );
             }
+        }
+        if self
+            .storage
+            .state_directory
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            return Err("storage.state_directory must be absolute".into());
         }
         if !(1..=30).contains(&self.inventory.poll_interval_seconds)
             || !(1..=30).contains(&self.inventory.command_timeout_seconds)
@@ -334,6 +369,12 @@ mod tests {
             region = "region-a"
             ca_pem = "command-ca.pem"
             methods = ["Ping", "Describe"]
+
+            [[service_identity.command_cas]]
+            region = "region-a"
+            ca_pem = "storage-worker-ca.pem"
+            component = "storage-worker"
+            methods = ["Execute", "ValidateDrbd"]
         "#
         )
         .unwrap();
@@ -346,6 +387,35 @@ mod tests {
             .inventory
             .reserved_block_devices
             .contains(Path::new("/dev/vdb")));
-        assert_eq!(settings.service_identity.command_cas.len(), 1);
+        assert_eq!(
+            settings.service_identity.command_cas[0].component,
+            ComponentKind::Control
+        );
+        assert_eq!(
+            settings.service_identity.command_cas[1].component,
+            ComponentKind::StorageWorker
+        );
+        assert_eq!(
+            settings.storage_state_directory(),
+            Path::new("/var/lib/cv-node/storage")
+        );
+
+        writeln!(
+            file,
+            "[storage]\nstate_directory = \"/var/lib/cloudverve/storage\""
+        )
+        .unwrap();
+        let settings = Settings::load(Some(file.path())).unwrap();
+        assert_eq!(
+            settings.storage_state_directory(),
+            Path::new("/var/lib/cloudverve/storage")
+        );
+        let mut settings = settings;
+        settings.storage.state_directory = Some("storage".into());
+        assert!(settings
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("storage.state_directory must be absolute"));
     }
 }

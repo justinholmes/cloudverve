@@ -79,7 +79,7 @@ The tenant networking permission registry contains `compute:networks.{create,del
 
 The disk permission registry contains `compute:disks.{create,delete,get,list,update,use,create-snapshot,delete-snapshot,get-snapshot,list-snapshots,use-snapshot}`. Evaluate disk creation and listing only at the project, disk instance actions at the named disk, and snapshot actions only at the parent disk. A clone checks `compute:disks.use-snapshot` at the source snapshot's parent disk and `compute:disks.create` at the destination project. M6 adds the disk snapshot template to `cv-iam::ResourceName`, registers these permissions with their verb-specific targets and updates the `cv-iam` role fixture to match the table below. [Block storage IAM](0006-block-storage.md#iam)
 
-The M6 system permission registry adds `system:commands.{execute-storage,validate-drbd}` for registered control instances and `system:storage-keys.release` for the node agent assigned to the committed storage step. Evaluate these at `projects/cv-system`. [Storage RPC authorization](0007-service-identity.md#internal-rpc-authorization)
+The M6 system permission registry adds `system:commands.{execute-storage,validate-drbd}` for registered controller storage workers and `system:storage-keys.release` for the node agent assigned to the committed storage step. Evaluate these at `projects/cv-system`. [Storage RPC authorization](0007-service-identity.md#internal-rpc-authorization)
 
 ## Roles
 
@@ -102,7 +102,8 @@ Each row specifies the complete permission set. Braces expand to one permission 
 | `org.node-viewer` | `org` | `org:nodes.{get,list}` |
 | `org.node-admin` | `org` | `org:nodes.{get,list,cordon,drain,delete}` |
 | `system.node-agent` | `projects/cv-system`, `org` | `system:nodes.{register,renew,publish-inventory,report-event}`, `system:commands.authorize` (commands targeting the authenticated agent's own node), `system:storage-keys.release` |
-| `system.control` | `projects/cv-system`, `org` | `system:commands.{ping,describe,execute-storage,validate-drbd,ensure-project-network,attach-vm-network,detach-vm-network,apply-project-firewall,remove-project-network,describe-project-network}` |
+| `system.control` | `projects/cv-system`, `org` | `system:commands.{ping,describe,ensure-project-network,attach-vm-network,detach-vm-network,apply-project-firewall,remove-project-network,describe-project-network}` |
+| `system.storage-worker` | `projects/cv-system`, `org` | `system:commands.{execute-storage,validate-drbd}` |
 | `system.compute` | `projects/cv-system`, `org` | `system:workload-identities.mint` (live, assigned workloads only) |
 | `system.registry` | `projects/cv-system`, `org` | `system:registries.{write,manage-leases}` |
 | `system.iam-client` | `projects/cv-system`, `org` | `system:permissions.authorize` |

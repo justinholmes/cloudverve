@@ -23,6 +23,9 @@ const ACCOUNT: &str = "cv-system/controller";
 const CLIENT: &str = "controller-one";
 const INSTANCE: &str = "9d289dc1-589f-4497-9d9c-1b1042b76795";
 const ASSIGNMENT: &str = "d2db141e-95c2-42ba-9bc2-aca90970166b";
+const WORKER: &str = "storage-worker";
+const WORKER_INSTANCE: &str = "a55778d3-9bc4-4182-8f4b-3a654dc9632f";
+const WORKER_ASSIGNMENT: &str = "c558bc2f-31a7-4cea-8cbc-bc21eb9607d0";
 const FORM: &str =
     "grant_type=client_credentials&client_id=controller-one&resource=urn%3Acloudverve%3Anode-agent";
 
@@ -75,6 +78,7 @@ struct Fixture {
     meta_trust: TrustIdentity,
     compute_ca: Issuer<'static, KeyPair>,
     compute_trust: TrustIdentity,
+    worker_ca: Issuer<'static, KeyPair>,
     roots: RootCertStore,
     instance: InstanceSpec,
     keys: Arc<Keys>,
@@ -97,6 +101,8 @@ impl Fixture {
             issue_ca(dir.path(), "meta-client", ComponentKind::MetaClient);
         let (compute_ca, compute_trust, compute_file) =
             issue_ca(dir.path(), "compute", ComponentKind::Compute);
+        let (worker_ca, worker_trust, worker_file) =
+            issue_ca(dir.path(), WORKER, ComponentKind::StorageWorker);
         let region = control_trust.region.clone();
         let instance = InstanceSpec {
             meta_grants: vec![],
@@ -128,13 +134,27 @@ impl Fixture {
             ServiceTokens::new(
                 ServiceIdentitySettings {
                     meta_client: None,
-                    components: vec![],
+                    components: vec![SystemControlSeed {
+                        account: WORKER.into(),
+                        instance: InstanceSpec {
+                            client_id: WORKER.into(),
+                            tls_client_auth_san_dns: WORKER.into(),
+                            identity: InstanceIdentity {
+                                trust: worker_trust,
+                                node_id: WORKER.into(),
+                                instance_id: WORKER_INSTANCE.into(),
+                                assignment_id: WORKER_ASSIGNMENT.into(),
+                            },
+                            resources: [ServiceResource::NodeAgent].into(),
+                            meta_grants: vec![],
+                        },
+                    }],
                     local_clients: Default::default(),
                     listen: "127.0.0.1:0".parse().unwrap(),
                     endpoint: format!("https://{SERVER}/v1/token"),
                     registry_region: region.clone(),
                     tls,
-                    issuing_cas: vec![control_file, meta_file, compute_file],
+                    issuing_cas: vec![control_file, meta_file, compute_file, worker_file],
                     controls: vec![SystemControlSeed {
                         account: "controller".into(),
                         instance: instance.clone(),
@@ -156,6 +176,7 @@ impl Fixture {
             meta_trust,
             compute_ca,
             compute_trust,
+            worker_ca,
             roots,
             instance,
             keys,
@@ -175,9 +196,13 @@ impl Fixture {
         assignment: &str,
         component: &str,
     ) -> (Arc<ClientConfig>, CertificateDer<'static>) {
-        let mut params =
-            CertificateParams::new(vec!["cloudverve-fabric".into(), NODE.into()]).unwrap();
-        params.distinguished_name.push(DnType::CommonName, NODE);
+        let (node, kind) = if component == WORKER {
+            (WORKER, CredentialKind::Command)
+        } else {
+            (NODE, CredentialKind::Node)
+        };
+        let mut params = CertificateParams::new(vec![kind.san().into(), node.into()]).unwrap();
+        params.distinguished_name.push(DnType::CommonName, node);
         params
             .distinguished_name
             .push(DnType::OrganizationalUnitName, component);
@@ -196,6 +221,7 @@ impl Fixture {
         let ca = match component {
             "meta-client" => &self.meta_ca,
             "compute" => &self.compute_ca,
+            WORKER => &self.worker_ca,
             _ => &self.ca,
         };
         let cert = params.signed_by(&key, ca).unwrap();
@@ -522,6 +548,83 @@ async fn retired_assignment_refused_token() {
         .local(replacement_leaf, "replacement", resource)
         .await
         .is_ok());
+}
+
+#[tokio::test]
+async fn storage_worker_exchanges_a_dedicated_subject_and_gets_only_storage_grants() {
+    let fixture = Fixture::new().await;
+    let (client, leaf) = fixture.identity(WORKER, WORKER_INSTANCE, WORKER_ASSIGNMENT, WORKER);
+    let resource = ServiceResource::NodeAgent;
+    let token = fixture
+        .local(client.clone(), WORKER, resource)
+        .await
+        .unwrap();
+    let claims = verify_certificate_bound(
+        &fixture.keys.verification_keys().unwrap(),
+        &token.access_token,
+        ISSUER,
+        resource,
+        WORKER,
+        leaf.as_ref(),
+    )
+    .unwrap();
+    let worker = fixture
+        .repo()
+        .get_service_account("cv-system/storage-worker")
+        .await
+        .unwrap();
+    assert_eq!(
+        claims.access_member(),
+        Some(Member::ServiceAccount {
+            account: "cv-system/storage-worker".into(),
+            uid: Some(worker.uid),
+        })
+    );
+    assert!(matches!(
+        fixture.local(client.clone(), CLIENT, resource).await,
+        Err(ExchangeError::InvalidClient)
+    ));
+    assert!(fixture
+        .local(client, WORKER, ServiceResource::Control)
+        .await
+        .is_err());
+
+    let permissions = [
+        "system:commands.execute-storage",
+        "system:commands.validate-drbd",
+        "system:commands.ping",
+    ];
+    for (client_id, instance, assignment, component, expected) in [
+        (
+            WORKER,
+            WORKER_INSTANCE,
+            WORKER_ASSIGNMENT,
+            WORKER,
+            &permissions[..2],
+        ),
+        (CLIENT, INSTANCE, ASSIGNMENT, "control", &permissions[2..]),
+    ] {
+        let (_, leaf) = fixture.identity(client_id, instance, assignment, component);
+        let caller = fixture
+            .service
+            .authenticate(&leaf, Some(client_id), resource)
+            .await
+            .unwrap();
+        let (grants, _) = fixture
+            .repo()
+            .authorize(
+                &caller.principal,
+                ResourceName::parse("projects/cv-system").unwrap(),
+                &permissions,
+                AuthorizationContext::None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            grants.iter().map(String::as_str).collect::<Vec<_>>(),
+            expected
+        );
+    }
 }
 
 #[tokio::test]

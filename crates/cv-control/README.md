@@ -220,6 +220,15 @@ issuing CA, and registration's resource allowlist.
 | `urn:cloudverve:meta` | `cv:meta` |
 | `urn:cloudverve:control` | `cv:control` |
 
+For storage commands, provision the controller's worker with a separate
+`storage-worker` issuing CA and command credential. Give the worker its own
+keyless system account, client ID, instance UUID and regional registry
+assignment with the Control role. Seed the worker in
+`[[service_identity.components]]` with only the
+`urn:cloudverve:node-agent` resource. Bootstrap binds `system.storage-worker`
+to that account. Keep the worker's private key and renewal access scoped to
+the worker.
+
 An organization administrator creates system accounts and grants roles using
 the IAM routes. To register an instance, POST to
 `/v1/projects/cv-system/instance-registrations` with the same `instance`

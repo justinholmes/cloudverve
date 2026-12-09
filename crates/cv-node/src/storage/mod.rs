@@ -14,6 +14,7 @@ pub mod nvme;
 pub mod qos;
 pub mod resize;
 mod snapshot;
+pub(crate) mod state;
 #[doc(hidden)]
 pub mod watchdog;
 

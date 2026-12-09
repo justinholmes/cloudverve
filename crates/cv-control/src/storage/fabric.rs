@@ -8,9 +8,11 @@ use cv_api::{
     ApiError,
 };
 use cv_fabric::{
-    service::{ServiceChannel, ServiceTokenManager},
+    service::{ServiceChannel, ServiceTokenManager, ServiceTrust},
     transport::{self, FabricEndpoint, MAX_MESSAGE_BYTES},
+    CredentialKind,
 };
+use cv_iam::ComponentKind;
 use cv_kms::{Envelope, KeyRef};
 use cv_meta::{Compare, MetaStore};
 use cv_registry::RegistryRepo;
@@ -49,19 +51,23 @@ pub struct CommandTransport {
 
 impl CommandTransport {
     pub fn new(
-        sender: String,
         registry: Arc<RegistryRepo<dyn MetaStore>>,
         roots: RootCertStore,
         tokens: Arc<ServiceTokenManager>,
+        trust: &ServiceTrust,
         delegation: Arc<dyn StorageDelegations>,
     ) -> Result<Self, ApiError> {
-        if !cv_fabric::valid_node_id(&sender) {
-            return Err(ApiError::InvalidArgument(
-                "Invalid storage controller identity".into(),
-            ));
-        }
+        let identity = trust
+            .identify(tokens.credential().leaf(), CredentialKind::Command)
+            .filter(|identity| {
+                identity.trust.component == ComponentKind::StorageWorker
+                    && identity.trust.region == registry.region()
+            })
+            .ok_or_else(|| {
+                ApiError::InvalidArgument("Expected regional storage worker identity".into())
+            })?;
         Ok(Self {
-            sender,
+            sender: identity.node_id,
             registry,
             roots,
             tokens,

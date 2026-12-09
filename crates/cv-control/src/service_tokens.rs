@@ -469,7 +469,11 @@ impl ServiceTokens {
             .identify(leaf, peer.kind())
             .ok_or(ExchangeError::InvalidClient)?;
         if peer.kind() == CredentialKind::Command
-            && (client_id.is_none() || identity.trust.component != ComponentKind::Control)
+            && (client_id.is_none()
+                || !matches!(
+                    identity.trust.component,
+                    ComponentKind::Control | ComponentKind::StorageWorker
+                ))
         {
             return Err(ExchangeError::InvalidClient);
         }

@@ -72,6 +72,7 @@ const ADDRESS: &str = "127.0.0.1:8443";
 const ISSUER: &str = "https://issuer.example.internal";
 const DESCRIBER: &str = "control-describe";
 const DENIED: &str = "control-denied";
+const STORAGE_WORKER: &str = "storage-worker-a";
 const MAX_WAIT: Duration = Duration::from_secs(3);
 
 struct Ca {
@@ -309,6 +310,7 @@ pub(crate) struct Fixture {
     command_ca: Ca,
     describe_ca: Ca,
     denied_ca: Ca,
+    storage_ca: Ca,
     clock: ManualClock,
     store: Arc<MemStore>,
     repo: Arc<RegistryRepo<MemStore>>,
@@ -329,12 +331,14 @@ impl Fixture {
         let command_ca = Ca::new();
         let describe_ca = Ca::new();
         let denied_ca = Ca::new();
+        let storage_ca = Ca::new();
         let trust = Arc::new(
             ServiceTrust::new([
                 ca.trust(ComponentKind::NodeAgent),
                 command_ca.trust(ComponentKind::Control),
                 describe_ca.trust(ComponentKind::Control),
                 denied_ca.trust(ComponentKind::Control),
+                storage_ca.trust(ComponentKind::StorageWorker),
             ])
             .unwrap(),
         );
@@ -346,6 +350,7 @@ impl Fixture {
             (NODE, Role::Compute),
             (DESCRIBER, Role::Control),
             (DENIED, Role::Control),
+            (STORAGE_WORKER, Role::Control),
         ] {
             repo.admit(
                 &assignment(node_id),
@@ -461,6 +466,7 @@ impl Fixture {
             command_ca,
             describe_ca,
             denied_ca,
+            storage_ca,
             clock,
             store,
             repo,
@@ -1130,3 +1136,4 @@ async fn registry_deadline_is_required() {
 }
 
 mod network;
+mod startup;

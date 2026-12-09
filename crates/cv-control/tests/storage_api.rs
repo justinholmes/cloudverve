@@ -110,17 +110,33 @@ async fn worker_continues_past_a_claim_race_and_retries_a_transient_claim() {
     });
     let repo = Arc::new(StorageRepo::new(meta.clone()));
 
-    let controller = "control-one";
+    let worker = "storage-one";
     let mut params = rcgen::CertificateParams::new(vec![
-        controller.into(),
+        worker.into(),
         cv_fabric::CredentialKind::Command.san().into(),
     ])
     .unwrap();
     params
         .distinguished_name
-        .push(rcgen::DnType::CommonName, controller);
+        .push(rcgen::DnType::CommonName, worker);
+    params
+        .distinguished_name
+        .push(rcgen::DnType::OrganizationalUnitName, "storage-worker");
+    for oid in [vec![2, 5, 4, 5], vec![0, 9, 2342, 19200300, 100, 1, 1]] {
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CustomDnType(oid), Uuid::new_v4().to_string());
+    }
+    params
+        .extended_key_usages
+        .push(rcgen::ExtendedKeyUsagePurpose::ClientAuth);
+    let mut ca_params = rcgen::CertificateParams::default();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let issuer_ca = rcgen::Issuer::new(ca_params, ca_key);
     let key = rcgen::KeyPair::generate().unwrap();
-    let leaf = params.self_signed(&key).unwrap();
+    let leaf = params.signed_by(&key, &issuer_ca).unwrap();
     let private_key = PrivatePkcs8KeyDer::from(key.serialize_der()).into();
     let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(&private_key).unwrap();
     let credential = ServiceCredential::new(rustls::sign::CertifiedKey::new(
@@ -140,15 +156,21 @@ async fn worker_continues_past_a_claim_race_and_retries_a_transient_claim() {
             .unwrap(),
         ),
         Arc::new(UnusedOnline),
-        controller.into(),
+        worker.into(),
         Arc::new(credential),
     )
     .unwrap();
+    let trust = cv_fabric::service::ServiceTrust::new([cv_fabric::service::ServiceCa {
+        region: common::REGION.into(),
+        component: cv_iam::ComponentKind::StorageWorker,
+        certificate: ca.der().clone(),
+    }])
+    .unwrap();
     let transport = CommandTransport::new(
-        controller.into(),
         Arc::new(cv_registry::RegistryRepo::new(meta, common::REGION).unwrap()),
         roots,
         Arc::new(tokens),
+        &trust,
         Arc::new(UnusedOnline),
     )
     .unwrap();

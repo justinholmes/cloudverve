@@ -158,6 +158,9 @@ impl ServiceAuthority for AgentAuthority {
                 "lab delegation differs from committed intent",
             ));
         }
+        if matches!(call.request, ServiceRequest::ExecuteMethod) {
+            return Ok(self.caller.clone());
+        }
         let ServiceRequest::Execute(command) = call.request else {
             return Err(Status::permission_denied("invalid lab service request"));
         };

@@ -10,12 +10,14 @@ use super::*;
 const RESERVATION: &[u8] = b"/iam/system/reserved";
 const BOOTSTRAP: &[u8] = b"/iam/system/bootstrap";
 const CONTROL_ROLE: &str = "system.control";
+const STORAGE_WORKER_ROLE: &str = "system.storage-worker";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ComponentKind {
     NodeAgent,
     Control,
+    StorageWorker,
     Registry,
     MetaClient,
     Compute,
@@ -173,6 +175,9 @@ fn seed_roles(instance: &InstanceSpec) -> Vec<&'static str> {
     {
         roles.push(CONTROL_ROLE);
     }
+    if component == ComponentKind::StorageWorker {
+        roles.push(STORAGE_WORKER_ROLE);
+    }
     if matches!(
         component,
         ComponentKind::Control | ComponentKind::Kms | ComponentKind::Secrets
@@ -191,6 +196,14 @@ fn seed_roles(instance: &InstanceSpec) -> Vec<&'static str> {
 
 impl ControlSeedDigest {
     fn new(settings: &SystemBootstrap, controls: &[SystemControlSeed]) -> Result<Self> {
+        Self::with_control_storage_grants(settings, controls, false)
+    }
+
+    fn with_control_storage_grants(
+        settings: &SystemBootstrap,
+        controls: &[SystemControlSeed],
+        legacy: bool,
+    ) -> Result<Self> {
         let mut controls: Vec<_> = controls.iter().collect();
         controls.sort_by_key(|seed| &seed.instance.client_id);
         let registrations = digest(
@@ -219,7 +232,13 @@ impl ControlSeedDigest {
                 .iter()
                 .map(|(name, account)| {
                     let role = crate::role(name).expect("predefined system role");
-                    (role.name, &role.grants, account)
+                    let mut grants = role.grants.clone();
+                    if legacy && *name == CONTROL_ROLE {
+                        let worker = crate::role(STORAGE_WORKER_ROLE).expect("storage worker role");
+                        grants.extend_from_slice(&worker.grants);
+                        grants.sort_unstable();
+                    }
+                    (role.name, grants, account)
                 })
                 .collect::<Vec<_>>(),
         ))?;
@@ -246,12 +265,20 @@ fn check_bootstrap_record(
     entry: &KeyValue,
     settings: &SystemBootstrap,
     expected: &ControlSeedDigest,
+    controls: &[SystemControlSeed],
 ) -> Result<()> {
     let stored: BootstrapRecord = serde_json::from_slice(&entry.value)?;
     let Some(original) = stored.control_seed else {
         return Err(seed_conflict("the original control seed digest is missing"));
     };
-    if stored.settings == *settings && original == *expected {
+    // Accept the exact prior seed fingerprint after removing the storage
+    // permissions from the built-in control role. Runtime checks use the
+    // current grants, regardless of the historical fingerprint.
+    if stored.settings == *settings
+        && (original == *expected
+            || original
+                == ControlSeedDigest::with_control_storage_grants(settings, controls, true)?)
+    {
         return Ok(());
     }
     let changed = [
@@ -361,6 +388,7 @@ pub fn system_bootstrap_applied(
                 &entry,
                 bootstrap,
                 &ControlSeedDigest::new(bootstrap, controls)?,
+                controls,
             )?;
             Ok(true)
         }
@@ -451,7 +479,7 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
         let epoch = self.iam_epoch().await?;
         let control_seed = ControlSeedDigest::new(bootstrap, controls)?;
         let (mut compares, mut ops) = if let Some(entry) = self.store.get(BOOTSTRAP).await? {
-            check_bootstrap_record(&entry, bootstrap, &control_seed)?;
+            check_bootstrap_record(&entry, bootstrap, &control_seed, controls)?;
             if self.system_reservation().await?.is_some() {
                 return Err(system_collision());
             }
@@ -510,12 +538,23 @@ impl<S: MetaStore + ?Sized> IamRepo<S> {
             if !matches!(
                 seed.instance.identity.trust.component,
                 ComponentKind::Control
+                    | ComponentKind::StorageWorker
                     | ComponentKind::Kms
                     | ComponentKind::Secrets
                     | ComponentKind::Registry
                     | ComponentKind::MetaClient
             ) {
                 return Err(invalid_argument("unsupported bootstrap system component"));
+            }
+            if seed.instance.identity.trust.component == ComponentKind::StorageWorker
+                && controls.iter().any(|other| {
+                    other.account == seed.account
+                        && other.instance.identity.trust.component != ComponentKind::StorageWorker
+                })
+            {
+                return Err(invalid_argument(
+                    "storage worker requires a dedicated system account",
+                ));
             }
             validate_instance(&bootstrap.settings, &seed.instance)?;
             let record = match accounts.entry(&seed.account) {
@@ -916,6 +955,8 @@ fn validate_instance(bootstrap: &SystemBootstrap, spec: &InstanceSpec) -> Result
         || !valid_uuid(&identity.instance_id)
         || !valid_uuid(&identity.assignment_id)
         || spec.resources.is_empty()
+        || (identity.trust.component == ComponentKind::StorageWorker
+            && spec.resources != BTreeSet::from([ServiceResource::NodeAgent]))
         || !bootstrap.trust.contains(&identity.trust)
         || spec.meta_grants.iter().any(|grant| {
             !spec.resources.contains(&ServiceResource::Meta)

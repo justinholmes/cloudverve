@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions, TryLockError},
     future::Future,
     io::{self, BufReader, BufWriter, Write},
@@ -13,6 +13,8 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{sync::watch, task::spawn_blocking};
 use tonic::{Code, Status};
+
+use crate::storage::state::descriptor_path;
 
 /// The identity and method established by command authorization.
 #[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -117,6 +119,14 @@ impl<T: Clone + DeserializeOwned + Serialize + Send + Sync + 'static> Idempotenc
         Self::open_with_reconciliation(path, capacity, true)
     }
 
+    pub(crate) fn open_reconciling_in(
+        parent: File,
+        name: &OsStr,
+        capacity: usize,
+    ) -> io::Result<Self> {
+        Self::open_in(descriptor_path(&parent), parent, name, capacity, true)
+    }
+
     fn open_with_reconciliation(
         path: &Path,
         capacity: usize,
@@ -138,6 +148,16 @@ impl<T: Clone + DeserializeOwned + Serialize + Send + Sync + 'static> Idempotenc
             ));
         }
 
+        Self::open_in(dir, parent, name, capacity, retry_uncertain)
+    }
+
+    fn open_in(
+        dir: PathBuf,
+        parent: File,
+        name: &OsStr,
+        capacity: usize,
+        retry_uncertain: bool,
+    ) -> io::Result<Self> {
         let mut lock_name = OsString::from(name);
         lock_name.push(".lock");
         let lock_path = dir.join(lock_name);

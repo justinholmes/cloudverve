@@ -5,16 +5,15 @@ use cv_fabric::{
     service::{HttpJwks, HttpTokenExchange, IssuerKeys, ServiceCa, ServiceTrust, ServiceVerifier},
     transport,
 };
-use cv_iam::ComponentKind;
 use cv_node_pki::NodeIdentity;
 use tokio::{net::TcpListener, sync::watch};
-use tonic::transport::Server;
 
 use cv_node::{
     agent::{sample_inventory, Agent},
     clients::{RegistryClients, RegistryIdentity},
     command::{CommandAuthorizer, Commands},
     config::{Settings, DEFAULT_RENEW_INTERVAL_MS},
+    startup::{command_server, open_storage},
 };
 
 #[derive(Parser)]
@@ -59,6 +58,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 
 async fn run(settings: Settings) -> Result<(), Box<dyn Error>> {
+    let storage_state = settings.storage_state_directory();
     let roots = cv_tls::load_roots(&settings.trust_roots)?;
     let mut command_methods = std::collections::BTreeMap::new();
     let command_cas = settings
@@ -79,7 +79,7 @@ async fn run(settings: Settings) -> Result<(), Box<dyn Error>> {
             );
             Ok(ServiceCa {
                 region: ca.region,
-                component: ComponentKind::Control,
+                component: ca.component,
                 certificate,
             })
         })
@@ -144,6 +144,13 @@ async fn run(settings: Settings) -> Result<(), Box<dyn Error>> {
             methods: command_methods,
         }),
     );
+    let storage = open_storage(
+        &settings.node_id,
+        &settings.region,
+        &assignment,
+        verifier.clone(),
+        &storage_state,
+    )?;
     let commands = Commands::new(
         &settings.node_id,
         &settings.region,
@@ -168,11 +175,7 @@ async fn run(settings: Settings) -> Result<(), Box<dyn Error>> {
         .map(|network| network.underlay)
         .zip(commands.network_path_health());
     let poll_interval = Duration::from_secs(settings.inventory.poll_interval_seconds);
-    let server = Server::builder()
-        .timeout(transport::RPC_TIMEOUT)
-        .max_connection_age(Duration::from_secs(30 * 60))
-        .max_connection_age_grace(transport::RPC_TIMEOUT)
-        .add_service(commands.into_rpc())
+    let server = command_server(commands, storage)
         .serve_with_incoming(transport::incoming(listener, server_tls));
     tokio::select! {
         result = server => Ok(result?),

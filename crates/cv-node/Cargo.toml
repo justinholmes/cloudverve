@@ -20,7 +20,7 @@ cv-kms = { path = "../cv-kms" }
 cv-secrets = { path = "../cv-secrets" }
 cv-storage = { path = "../cv-storage" }
 cv-storage-model = { path = "../cv-storage-model" }
-rustix = { version = "1", features = ["fs", "net"] }
+rustix = { version = "1", features = ["fs", "net", "process"] }
 shlex = "2"
 zeroize = "1"
 cv-tls = { path = "../cv-tls" }

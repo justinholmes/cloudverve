@@ -3,7 +3,8 @@
 | `org.node-viewer` | `org` | `org:nodes.{get,list}` |
 | `org.node-admin` | `org` | `org:nodes.{get,list,cordon,drain,delete}` |
 | `system.node-agent` | `projects/cv-system`, `org` | `system:nodes.{register,renew,publish-inventory,report-event}`, `system:commands.authorize` (commands targeting the authenticated agent's own node), `system:storage-keys.release` |
-| `system.control` | `projects/cv-system`, `org` | `system:commands.{ping,describe,execute-storage,validate-drbd,ensure-project-network,attach-vm-network,detach-vm-network,apply-project-firewall,remove-project-network,describe-project-network}` |
+| `system.control` | `projects/cv-system`, `org` | `system:commands.{ping,describe,ensure-project-network,attach-vm-network,detach-vm-network,apply-project-firewall,remove-project-network,describe-project-network}` |
+| `system.storage-worker` | `projects/cv-system`, `org` | `system:commands.{execute-storage,validate-drbd}` |
 | `system.compute` | `projects/cv-system`, `org` | `system:workload-identities.mint` (live, assigned workloads only) |
 | `system.registry` | `projects/cv-system`, `org` | `system:registries.{write,manage-leases}` |
 | `system.iam-client` | `projects/cv-system`, `org` | `system:permissions.authorize` |

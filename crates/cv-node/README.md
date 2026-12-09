@@ -12,8 +12,8 @@ and `token_server.assignment_id` to the issuer's signed certificate identity. Th
 current leaf for a `cv:registry` token and replaces the token and channel as a
 pair when the leaf renews.
 
-Each `service_identity.command_cas` entry supplies `region`, `ca_pem`, and the
-exact RPC names in `methods` (`Ping`, `Describe`, or `PingStream`). Command
+Each `service_identity.command_cas` entry supplies `region`, `ca_pem`,
+`component` (defaults to `control`), and the exact RPC names in `methods`. Command
 callers present the `cloudverve-command` leaf with a `cv:node-agent` token.
 The node asks the registry to authorize the exact caller, method and target
 on each call and on every streamed message.
@@ -21,6 +21,26 @@ on each call and on every streamed message.
 MetaStore uses a service-private `meta-peer` credential with the
 `cloudverve-meta` marker. Keep that credential, its private key, and its
 issuance and renewal access with the control-plane service user.
+
+## Storage command service
+
+The command listener also serves `NodeStorage/Execute` and
+`NodeStorage/ValidateDrbd`. Allow each method explicitly on the dedicated
+`storage-worker` command CA. The registry checks the worker's
+`system.storage-worker` grant for the requested method and live target.
+
+The Linux storage agent keeps its command journal and host state in an
+directory owned by the agent and accessible only to that user. The default is
+`/var/lib/cv-node/storage`. To override it,
+set an absolute path in `storage.state_directory` or
+`CV_NODE__STORAGE__STATE_DIRECTORY`. The parent must exist on trusted local
+storage and allow the node agent to create the directory with mode `0700`,
+or the operator can provision a private directory for the node agent. Every
+component of the configured path must be a real directory.
+
+Live storage commissioning remains closed. The binary starts without qualified
+pools, assigned storage endpoints or a committed-intent authority.
+See [block storage qualification](../../docs/block-storage-qualification.md).
 
 ## Recovery and deployment
 

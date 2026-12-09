@@ -115,6 +115,7 @@ impl ServiceTrust {
         let expected_component = match ca.identity.component {
             ComponentKind::NodeAgent => "node-agent",
             ComponentKind::Control => "control",
+            ComponentKind::StorageWorker => "storage-worker",
             ComponentKind::Registry => "registry",
             ComponentKind::MetaClient => "meta-client",
             ComponentKind::Compute => "compute",

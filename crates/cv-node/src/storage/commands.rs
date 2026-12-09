@@ -2,9 +2,10 @@
 
 use std::{
     collections::BTreeSet,
-    fs, io,
+    ffi::OsStr,
+    fs::{self, File},
+    io,
     net::SocketAddr,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -29,7 +30,12 @@ use zeroize::Zeroizing;
 
 use crate::idempotency::{EffectState, Execution, Idempotency, Reconciliation, Scope};
 
-use super::{drbd::CredentialFingerprint, load_json, persist_json, HostDeadline};
+use super::{
+    drbd::CredentialFingerprint,
+    load_json, persist_json,
+    state::{descriptor_path, open_state_directory},
+    HostDeadline,
+};
 
 #[tonic::async_trait]
 pub trait StorageHost: Send + Sync {
@@ -84,6 +90,7 @@ pub struct StorageAgent {
 struct Agent {
     local: NodeBoot,
     state_dir: PathBuf,
+    _state_directory: File,
     host: Arc<dyn StorageHost>,
     intent: Arc<dyn IntentAuthority>,
     services: Arc<dyn ServiceAuthority>,
@@ -504,25 +511,40 @@ impl StorageAgent {
         host: Arc<dyn StorageHost>,
         services: Arc<dyn ServiceAuthority>,
     ) -> io::Result<Self> {
+        Self::open_in(
+            local,
+            open_state_directory(state_dir, false)?,
+            journal_capacity,
+            intent,
+            host,
+            services,
+        )
+    }
+
+    fn open_in(
+        local: NodeBoot,
+        directory: File,
+        journal_capacity: usize,
+        intent: Arc<dyn IntentAuthority>,
+        host: Arc<dyn StorageHost>,
+        services: Arc<dyn ServiceAuthority>,
+    ) -> io::Result<Self> {
         if local.boot_id.is_nil() || !cv_fabric::valid_node_id(&local.node_id) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid node boot identity",
             ));
         }
-        let state_dir = state_dir.canonicalize()?;
-        if fs::metadata(&state_dir)?.mode() & 0o077 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "storage state requires an owner-only directory",
-            ));
-        }
-        let journal =
-            Idempotency::open_reconciling(&state_dir.join("commands.json"), journal_capacity)?;
+        let journal = Idempotency::open_reconciling_in(
+            directory.try_clone()?,
+            OsStr::new("commands.json"),
+            journal_capacity,
+        )?;
         Ok(Self {
             inner: Arc::new(Agent {
                 local,
-                state_dir,
+                state_dir: descriptor_path(&directory),
+                _state_directory: directory,
                 host,
                 intent,
                 services,
@@ -532,9 +554,9 @@ impl StorageAgent {
         })
     }
 
-    pub fn from_host(
+    pub(crate) fn from_host(
         node_id: String,
-        state_dir: &Path,
+        directory: File,
         journal_capacity: usize,
         intent: Arc<dyn IntentAuthority>,
         host: Arc<dyn StorageHost>,
@@ -542,9 +564,9 @@ impl StorageAgent {
     ) -> io::Result<Self> {
         let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
         let boot_id = Uuid::parse_str(boot.trim()).map_err(io::Error::other)?;
-        Self::open(
+        Self::open_in(
             NodeBoot { node_id, boot_id },
-            state_dir,
+            directory,
             journal_capacity,
             intent,
             host,
@@ -559,6 +581,32 @@ impl StorageAgent {
     }
 
     pub async fn execute(
+        &self,
+        caller: Arc<VerifiedCallerContext>,
+        command: StorageCommand,
+    ) -> Result<StorageReceipt, Status> {
+        self.authorize_method(&caller, ServiceRequest::ExecuteMethod)
+            .await?;
+        self.execute_authorized(caller, command).await
+    }
+
+    async fn authorize_method(
+        &self,
+        caller: &VerifiedCallerContext,
+        method: ServiceRequest<'_>,
+    ) -> Result<(), Status> {
+        caller
+            .authorize(self.inner.services.as_ref(), &self.inner.local, method)
+            .await?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn lock_access(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.access.lock().await
+    }
+
+    async fn execute_authorized(
         &self,
         caller: Arc<VerifiedCallerContext>,
         command: StorageCommand,
@@ -962,11 +1010,16 @@ impl wire::node_storage_server::NodeStorage for StorageRpc {
         &self,
         request: Request<wire::ExecuteRequest>,
     ) -> Result<Response<wire::ExecuteReply>, Status> {
-        let command: StorageCommand = decode(&request.get_ref().command)?;
-        remaining(command.deadline_unix_ms)?;
         let caller =
             VerifiedCallerContext::from_request(&request, &self.agent.inner.local.node_id)?;
-        let receipt = self.agent.execute(Arc::new(caller), command).await?;
+        self.agent
+            .authorize_method(&caller, ServiceRequest::ExecuteMethod)
+            .await?;
+        let command: StorageCommand = decode(&request.get_ref().command)?;
+        let receipt = self
+            .agent
+            .execute_authorized(Arc::new(caller), command)
+            .await?;
         Ok(Response::new(wire::ExecuteReply {
             receipt: encode(&receipt)?,
         }))
@@ -976,20 +1029,23 @@ impl wire::node_storage_server::NodeStorage for StorageRpc {
         &self,
         request: Request<wire::ValidateDrbdRequest>,
     ) -> Result<Response<wire::ValidateDrbdReply>, Status> {
-        let data = request.get_ref();
-        let recipient: NodeBoot = decode(&data.recipient)?;
         let local = &self.agent.inner.local;
         let caller = VerifiedCallerContext::from_request(&request, &local.node_id)?;
+        self.agent
+            .authorize_method(&caller, ServiceRequest::ValidateDrbdMethod)
+            .await?;
+        let data = request.get_ref();
+        let recipient: NodeBoot = decode(&data.recipient)?;
         if recipient != *local {
             return Err(Status::permission_denied(
                 "incorrect storage recipient boot",
             ));
         }
         let deadline = HostDeadline::new(remaining(data.deadline_unix_ms)?, caller.deadline());
+        let candidate = decode(&data.candidate)?;
         let _access = deadline
             .run(async { Ok(self.agent.inner.access.lock().await) })
             .await?;
-        let candidate = decode(&data.candidate)?;
         deadline
             .run(caller.authorize(
                 self.agent.inner.services.as_ref(),

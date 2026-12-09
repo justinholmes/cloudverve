@@ -78,17 +78,31 @@ fn node_assignment(region: &str, node: &str, id: &str) -> Result<NodeAssignment,
 }
 
 pub fn command_method(name: &str) -> Option<ServiceMethod> {
-    let (rpc, permission) = match name {
-        "Ping" => ("Ping", "system:commands.ping"),
-        "PingStream" => ("PingStream", "system:commands.ping"),
-        "Describe" => ("Describe", "system:commands.describe"),
+    let (rpc, permission, component) = match name {
+        "Ping" => ("Ping", "system:commands.ping", ComponentKind::Control),
+        "PingStream" => ("PingStream", "system:commands.ping", ComponentKind::Control),
+        "Describe" => (
+            "Describe",
+            "system:commands.describe",
+            ComponentKind::Control,
+        ),
+        "Execute" => (
+            "Execute",
+            "system:commands.execute-storage",
+            ComponentKind::StorageWorker,
+        ),
+        "ValidateDrbd" => (
+            "ValidateDrbd",
+            "system:commands.validate-drbd",
+            ComponentKind::StorageWorker,
+        ),
         _ => return network_command_method(name),
     };
     Some(ServiceMethod {
         rpc,
         audience: ServiceResource::NodeAgent,
         credential: CredentialKind::Command,
-        component: ComponentKind::Control,
+        component,
         grant: ServiceGrant::Iam(permission.parse().expect("registered command permission")),
     })
 }

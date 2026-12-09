@@ -615,6 +615,9 @@ impl ServiceAuthority for Services {
         if !self.allowed.load(Ordering::SeqCst) {
             return Err(Status::permission_denied("caller has no command authority"));
         }
+        if matches!(call.request, ServiceRequest::ExecuteMethod) {
+            return Ok(self.caller.clone());
+        }
         let ServiceRequest::Execute(command) = call.request else {
             return Err(Status::permission_denied("unexpected delegated method"));
         };

@@ -136,7 +136,10 @@ impl<'a> RpcTarget<'a> {
             && (node.is_none()
                 || method.audience != ServiceResource::NodeAgent
                 || method.credential != CredentialKind::Command
-                || instance.trust.component != ComponentKind::Control)
+                || !matches!(
+                    instance.trust.component,
+                    ComponentKind::Control | ComponentKind::StorageWorker
+                ))
         {
             return Err(Denied);
         }
@@ -955,6 +958,23 @@ impl ServiceVerifier {
             .await
     }
 
+    /// Authorize a call whose transport evidence was retained from a tonic request.
+    pub async fn authorize_bound(
+        &self,
+        peer: &crate::transport::BoundPeer,
+        method: ServiceMethod,
+        target: RpcTarget<'_>,
+        decoded: &(dyn Any + Sync),
+    ) -> Result<AuthorizedService, ServiceAuthError> {
+        let leaf = peer.chain().first().ok_or(InvalidCredentials)?;
+        let token = peer
+            .bearer_token()
+            .filter(|token| valid_bearer_token(token))
+            .ok_or(InvalidCredentials)?;
+        self.authorize_leaf(leaf, token, method, target, decoded)
+            .await
+    }
+
     /// Authorize an in-process call using the same pinned key and token as a
     /// fabric client. A request cannot supply its own local credential context.
     pub async fn authorize_in_process<T: Any + Sync>(
@@ -974,25 +994,39 @@ impl ServiceVerifier {
             .await
     }
 
-    async fn authorize_leaf<T: Any + Sync>(
+    async fn authorize_leaf(
         &self,
         leaf: &rustls::pki_types::CertificateDer<'_>,
         token: &str,
         method: ServiceMethod,
         target: RpcTarget<'_>,
-        decoded: &T,
+        decoded: &(dyn Any + Sync),
     ) -> Result<AuthorizedService, ServiceAuthError> {
         let instance = self
             .trust
             .identify(leaf, method.credential)
             .ok_or(InvalidCredentials)?;
-        if instance.trust.component != method.component {
+        let command_component = |component| {
+            matches!(
+                component,
+                ComponentKind::Control | ComponentKind::StorageWorker
+            )
+        };
+        let component_mismatch = instance.trust.component != method.component;
+        if component_mismatch
+            && !(method.credential == CredentialKind::Command
+                && command_component(instance.trust.component)
+                && command_component(method.component))
+        {
             return Err(InvalidCredentials);
         }
         let claims = self
             .issuer
             .verify(token, method.audience, &instance.node_id, leaf)
             .await?;
+        if component_mismatch {
+            return Err(Denied);
+        }
         let principal = Principal::new(
             claims.access_member().ok_or(InvalidCredentials)?,
             vec![],
@@ -1126,14 +1160,18 @@ fn bearer<T>(request: &Request<T>) -> Result<&str, ServiceAuthError> {
     let (scheme, token) = value.split_once(' ').ok_or(InvalidCredentials)?;
     if values.next().is_some()
         || !scheme.eq_ignore_ascii_case("bearer")
-        || token.is_empty()
-        || token
-            .bytes()
-            .any(|byte| !(byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')))
+        || !valid_bearer_token(token)
     {
         return Err(InvalidCredentials);
     }
     Ok(token)
+}
+
+fn valid_bearer_token(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
 /// Tower middleware for a service over decoded tonic requests. Bind one layer
