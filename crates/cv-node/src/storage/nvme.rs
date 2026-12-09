@@ -5,13 +5,19 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     net::SocketAddr,
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
+    thread,
+    time::{Duration, Instant},
 };
 
 use cv_storage::{
-    fabric::{CommandBinding, NvmePaths, NvmeTarget, StorageObservation, TargetChange},
+    fabric::{
+        wire::StorageFailureReason, CommandBinding, NvmePaths, NvmeTarget, StorageObservation,
+        TargetChange,
+    },
     model::DiskUid,
 };
 use cv_storage_model::{
@@ -29,7 +35,7 @@ use super::{
     before_mutation,
     crypt::{block_bytes, block_number},
     drbd::StorageNetwork,
-    host_command, load_json, persist_json, sync_deadline,
+    host_command, host_path, load_json, persist_json, sync_deadline,
 };
 
 pub fn subsystem_nqn(uid: DiskUid) -> String {
@@ -111,42 +117,73 @@ impl Initiator {
         verify: impl FnOnce(&Path) -> Result<(), Status>,
     ) -> Result<PathBuf, Status> {
         Self::validate(paths, uid)?;
-        if read(Path::new("/sys/module/nvme_core/parameters/multipath"))? != "Y" {
+        self.connect_scoped(paths, paths, false, verify)
+    }
+
+    pub(super) fn connect_preserving(
+        &self,
+        paths: &NvmePaths,
+        uid: DiskUid,
+        verify: impl FnOnce(&Path) -> Result<(), Status>,
+    ) -> Result<PathBuf, Status> {
+        Self::validate(paths, uid)?;
+        self.connect_scoped(paths, paths, true, verify)
+    }
+
+    fn connect_scoped(
+        &self,
+        paths: &NvmePaths,
+        scope: &NvmePaths,
+        preserve: bool,
+        verify: impl FnOnce(&Path) -> Result<(), Status>,
+    ) -> Result<PathBuf, Status> {
+        if read(&host_path("/sys/module/nvme_core/parameters/multipath"))? != "Y" {
             return Err(Status::failed_precondition(
                 "native NVMe multipath is required",
             ));
         }
         self.connect_paths(
             paths,
-            uid,
-            verify,
+            preserve,
+            || {
+                let scan_until = Instant::now() + Duration::from_secs(1);
+                loop {
+                    let controllers = self.controllers(scope)?;
+                    if let Some(device) = self.inspect_paths(paths, &controllers, paths != scope)? {
+                        verify(&device)?;
+                        return Ok(device);
+                    }
+                    if !preserve || Instant::now() >= scan_until {
+                        return Err(unverified());
+                    }
+                    before_mutation()?;
+                    thread::sleep(Duration::from_millis(20));
+                }
+            },
             |options| {
                 let fabrics = OpenOptions::new()
                     .read(true)
                     .write(true)
-                    .open("/dev/nvme-fabrics")
+                    .open(host_path("/dev/nvme-fabrics"))
                     .map_err(|_| Status::unavailable("NVMe fabric device is unavailable"))?;
-                Self::create_controller(options, fabrics, Path::new("/sys/class/nvme"))
+                Self::create_controller(options, fabrics, &host_path("/sys/class/nvme"))
             },
-            || self.controllers(paths),
+            || self.controllers(scope),
         )
     }
 
     fn connect_paths<F>(
         &self,
         paths: &NvmePaths,
-        uid: DiskUid,
-        verify: impl FnOnce(&Path) -> Result<(), Status>,
+        preserve: bool,
+        verify: impl FnOnce() -> Result<PathBuf, Status>,
         connect: impl FnMut(&str) -> Result<(PathBuf, F), Status>,
         scan: impl FnMut() -> Result<BTreeMap<SocketAddr, Controller>, Status>,
     ) -> Result<PathBuf, Status> {
         let mut installed = Vec::new();
         let result = self
-            .connect_all(paths, uid, &mut installed, connect, scan)
-            .and_then(|path| {
-                verify(&path)?;
-                Ok(path)
-            });
+            .connect_all(paths, preserve, &mut installed, connect, scan)
+            .and_then(|()| verify());
         if result.is_err() {
             // Each descriptor names a controller installed by this attempt.
             // It cannot be redirected by controller-number reuse, and cleanup
@@ -161,16 +198,16 @@ impl Initiator {
     fn connect_all<F>(
         &self,
         paths: &NvmePaths,
-        uid: DiskUid,
+        preserve: bool,
         installed: &mut Vec<fs::File>,
         mut connect: impl FnMut(&str) -> Result<(PathBuf, F), Status>,
         mut scan: impl FnMut() -> Result<BTreeMap<SocketAddr, Controller>, Status>,
-    ) -> Result<PathBuf, Status> {
+    ) -> Result<(), Status> {
         let host_secret = self.secret(&paths.host_secret)?;
         let known = scan()?;
         for path in &paths.targets {
             if let Some(existing) = known.get(&path.endpoint) {
-                if self.reuse_controller(paths, path, existing)? {
+                if self.reuse_controller(paths, path, existing, preserve)? {
                     continue;
                 }
             }
@@ -216,7 +253,7 @@ impl Initiator {
                 },
             )?;
         }
-        self.inspect(paths, uid)?.ok_or_else(unverified)
+        Ok(())
     }
 
     fn create_controller<F: Read + Write>(
@@ -256,7 +293,7 @@ impl Initiator {
 
     fn controllers(&self, paths: &NvmePaths) -> Result<BTreeMap<SocketAddr, Controller>, Status> {
         let mut controllers = BTreeMap::new();
-        for entry in list(Path::new("/sys/class/nvme"))? {
+        for entry in list(&host_path("/sys/class/nvme"))? {
             if read(&entry.join("subsysnqn"))? != paths.subsystem_nqn {
                 continue;
             }
@@ -294,14 +331,25 @@ impl Initiator {
         paths: &NvmePaths,
         target: &NvmeTarget,
         controller: &Controller,
+        preserve: bool,
     ) -> Result<bool, Status> {
-        if read(&controller.sys.join("state"))? == "live"
-            && self.verify_controller(paths, target, controller)?
-        {
-            return Ok(true);
+        if read(&controller.sys.join("state"))? == "live" {
+            if self.verify_controller(paths, target, controller)?.is_some() {
+                return Ok(true);
+            }
+            if preserve {
+                before_mutation()?;
+                fs::write(controller.sys.join("rescan_controller"), b"1")
+                    .map_err(|_| unverified())?;
+                return Ok(true);
+            }
         }
+        if preserve {
+            return Err(unverified());
+        }
+        let mut delete = Self::pin_controller_delete(paths, target, controller)?;
         before_mutation()?;
-        fs::write(controller.sys.join("delete_controller"), b"1").map_err(|_| unverified())?;
+        delete.write_all(b"1").map_err(|_| unverified())?;
         Ok(false)
     }
 
@@ -326,7 +374,7 @@ impl Initiator {
         expected: &NvmePaths,
         target: &NvmeTarget,
         controller: &Controller,
-    ) -> Result<bool, Status> {
+    ) -> Result<Option<PathBuf>, Status> {
         let sys = &controller.sys;
         if controller.endpoint != target.endpoint {
             return Err(unverified());
@@ -358,18 +406,17 @@ impl Initiator {
         } else if read_optional(&sys.join("tls_key"))?.is_some_and(|value| !value.is_empty()) {
             return Err(unverified());
         }
-        let mut namespace_present = false;
+        let mut namespace = None;
         for path in list(sys)? {
             if !namespace_entry(&path) {
                 continue;
             }
-            if namespace_present {
+            self.verify_namespace(expected, &path)?;
+            if namespace.replace(path).is_some() {
                 return Err(unverified());
             }
-            self.verify_namespace(expected, &path)?;
-            namespace_present = true;
         }
-        Ok(namespace_present)
+        Ok(namespace)
     }
 
     fn verify_namespace(&self, paths: &NvmePaths, path: &Path) -> Result<(), Status> {
@@ -396,20 +443,30 @@ impl Initiator {
     pub fn inspect(&self, paths: &NvmePaths, uid: DiskUid) -> Result<Option<PathBuf>, Status> {
         Self::validate(paths, uid)?;
         let controllers = self.controllers(paths)?;
-        if controllers.len() != paths.targets.len() {
-            return Ok(None);
-        }
+        self.inspect_paths(paths, &controllers, false)
+    }
+
+    fn inspect_paths(
+        &self,
+        paths: &NvmePaths,
+        controllers: &BTreeMap<SocketAddr, Controller>,
+        require_live_path: bool,
+    ) -> Result<Option<PathBuf>, Status> {
+        let mut namespaces = Vec::new();
         for target in &paths.targets {
-            let controller = &controllers[&target.endpoint];
+            let Some(controller) = controllers.get(&target.endpoint) else {
+                return Ok(None);
+            };
             if read(&controller.sys.join("state"))? != "live" {
                 return Ok(None);
             }
-            if !self.verify_controller(paths, target, controller)? {
+            let Some(namespace) = self.verify_controller(paths, target, controller)? else {
                 return Ok(None);
-            }
+            };
+            namespaces.push(namespace);
         }
         let mut found = None;
-        for subsystem in list(Path::new("/sys/class/nvme-subsystem"))? {
+        for subsystem in list(&host_path("/sys/class/nvme-subsystem"))? {
             if read(&subsystem.join("subsysnqn"))? != paths.subsystem_nqn {
                 continue;
             }
@@ -445,7 +502,7 @@ impl Initiator {
                 }
                 self.verify_namespace(paths, &path)?;
                 if found
-                    .replace(Path::new("/dev").join(path.file_name().ok_or_else(unverified)?))
+                    .replace(host_path("/dev").join(path.file_name().ok_or_else(unverified)?))
                     .is_some()
                 {
                     return Err(unverified());
@@ -453,6 +510,9 @@ impl Initiator {
             }
         }
         if let Some(device) = &found {
+            if require_live_path && !live_namespace_path(device, &namespaces)? {
+                return Ok(None);
+            }
             verify_geometry(device, paths.geometry)?;
         }
         Ok(found)
@@ -470,6 +530,119 @@ impl Initiator {
     pub fn disconnected(&self, paths: &NvmePaths, uid: DiskUid) -> Result<bool, Status> {
         Self::validate(paths, uid)?;
         Ok(self.controllers(paths)?.is_empty())
+    }
+
+    pub(super) fn disconnect_endpoints(
+        &self,
+        paths: &NvmePaths,
+        uid: DiskUid,
+        endpoints: &[SocketAddr],
+        verify: impl Fn(&Path) -> Result<(), Status>,
+    ) -> Result<(), Status> {
+        let retained = Self::retained_paths(paths, uid, endpoints)?;
+        self.connect_scoped(&retained, paths, true, &verify)
+            .map_err(|_| survivor_unverified())?;
+        // Keep the survivor installed once deletion can begin, including on
+        // partial failure. Every retry checks the current kernel topology.
+        for (target, controller) in self.selected_controllers(paths, uid, endpoints)? {
+            let mut delete = Self::pin_controller_delete(paths, target, &controller)?;
+            let controllers = self.controllers(paths).map_err(|_| survivor_unverified())?;
+            if !self.survivor_ready(&retained, &controllers, &verify)? {
+                return Err(survivor_unverified());
+            }
+            before_mutation()?;
+            delete.write_all(b"1").map_err(|_| unverified())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn endpoints_disconnected(
+        &self,
+        paths: &NvmePaths,
+        uid: DiskUid,
+        endpoints: &[SocketAddr],
+        verify: impl FnOnce(&Path) -> Result<(), Status>,
+    ) -> Result<bool, Status> {
+        let retained = Self::retained_paths(paths, uid, endpoints)?;
+        let controllers = self.controllers(paths).map_err(|_| survivor_unverified())?;
+        if endpoints
+            .iter()
+            .any(|endpoint| controllers.contains_key(endpoint))
+        {
+            return Ok(false);
+        }
+        self.survivor_ready(&retained, &controllers, verify)
+    }
+
+    fn retained_paths(
+        paths: &NvmePaths,
+        uid: DiskUid,
+        endpoints: &[SocketAddr],
+    ) -> Result<NvmePaths, Status> {
+        Self::validate(paths, uid)?;
+        let mut retained = paths.clone();
+        retained
+            .targets
+            .retain(|target| !endpoints.contains(&target.endpoint));
+        if endpoints.is_empty() || retained.targets.len() + endpoints.len() != paths.targets.len() {
+            return Err(unverified());
+        }
+        Self::validate(&retained, uid)?;
+        Ok(retained)
+    }
+
+    fn survivor_ready(
+        &self,
+        retained: &NvmePaths,
+        controllers: &BTreeMap<SocketAddr, Controller>,
+        verify: impl FnOnce(&Path) -> Result<(), Status>,
+    ) -> Result<bool, Status> {
+        let Some(device) = self
+            .inspect_paths(retained, controllers, true)
+            .map_err(|_| survivor_unverified())?
+        else {
+            return Ok(false);
+        };
+        verify(&device).map_err(|_| survivor_unverified())?;
+        Ok(true)
+    }
+
+    fn selected_controllers<'a>(
+        &self,
+        paths: &'a NvmePaths,
+        uid: DiskUid,
+        endpoints: &[SocketAddr],
+    ) -> Result<Vec<(&'a NvmeTarget, Controller)>, Status> {
+        Self::validate(paths, uid)?;
+        let mut controllers = self.controllers(paths)?;
+        let mut selected = Vec::new();
+        for endpoint in endpoints {
+            let target = paths
+                .targets
+                .iter()
+                .find(|target| target.endpoint == *endpoint)
+                .ok_or_else(unverified)?;
+            if let Some(controller) = controllers.remove(endpoint) {
+                selected.push((target, controller));
+            }
+        }
+        Ok(selected)
+    }
+
+    fn pin_controller_delete(
+        paths: &NvmePaths,
+        target: &NvmeTarget,
+        controller: &Controller,
+    ) -> Result<fs::File, Status> {
+        // Resolve both identity and deletion relative to the same open sysfs
+        // directory so a recycled controller number cannot redirect deletion.
+        let directory = fs::File::open(&controller.sys).map_err(|_| unverified())?;
+        let pinned = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+        Self::verify_controller_identity(paths, target, &pinned)?;
+        OpenOptions::new()
+            .write(true)
+            .open(pinned.join("delete_controller"))
+            .map_err(|_| unverified())
     }
 }
 
@@ -1004,7 +1177,7 @@ fn mapper_matches(uid: DiskUid, change: &TargetChange) -> Result<bool, Status> {
 
 #[allow(clippy::result_large_err)]
 fn verify_geometry(path: &Path, geometry: Geometry) -> Result<(), Status> {
-    let sys = Path::new("/sys/dev/block").join(block_number(path)?);
+    let sys = host_path("/sys/dev/block").join(block_number(path)?);
     let logical = read(&sys.join("queue/logical_block_size"))?
         .parse::<u32>()
         .ok();
@@ -1049,6 +1222,40 @@ fn namespace_entry(path: &Path) -> bool {
             || numeric(controller),
             |(instance, path)| numeric(instance) && numeric(path),
         )
+}
+
+fn live_namespace_path(head: &Path, namespaces: &[PathBuf]) -> Result<bool, Status> {
+    let (subsystem, instance) = head
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("nvme"))
+        .and_then(|name| name.split_once('n'))
+        .ok_or_else(unverified)?;
+    let mut live = false;
+    for namespace in namespaces {
+        let controller = namespace
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("nvme"))
+            .ok_or_else(unverified)?;
+        // The kernel names a native path with its subsystem, controller and
+        // head instance numbers. NSID and UUID alone cannot identify a head.
+        let expected = format!("nvme{subsystem}c{controller}n{instance}");
+        if namespace.file_name().and_then(|name| name.to_str()) != Some(expected.as_str()) {
+            return Err(unverified());
+        }
+        live |= matches!(
+            read(&namespace.join("ana_state"))?.as_str(),
+            "optimized" | "non-optimized"
+        );
+    }
+    Ok(live)
+}
+
+fn survivor_unverified() -> Status {
+    StorageFailureReason::NvmeSurvivorUnverified
+        .status("Live survivor NVMe path could not be verified")
 }
 
 #[allow(clippy::result_large_err)]
@@ -1154,6 +1361,46 @@ mod tests {
     }
 
     #[test]
+    fn survivor_namespace_must_be_usable_and_belong_to_the_same_head() {
+        let sys = tempfile::tempdir().unwrap();
+        let path = sys.path().join("nvme7/nvme2c7n1");
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("ana_state"), "inaccessible\n").unwrap();
+        let head = Path::new("/dev/nvme2n1");
+        assert!(!live_namespace_path(head, std::slice::from_ref(&path)).unwrap());
+
+        fs::write(path.join("ana_state"), "optimized\n").unwrap();
+        assert!(live_namespace_path(head, std::slice::from_ref(&path)).unwrap());
+        assert!(live_namespace_path(Path::new("/dev/nvme2n3"), &[path]).is_err());
+    }
+
+    #[test]
+    fn excluded_controller_deletion_is_pinned_to_the_verified_session() {
+        let sys = tempfile::tempdir().unwrap();
+        let instance = sys.path().join("nvme7");
+        let original = sys.path().join("original");
+        let paths = test_paths(Uuid::new_v4());
+        let target = &paths.targets[0];
+        fs::create_dir(&instance).unwrap();
+        write_controller_identity(&instance, &paths);
+        fs::write(instance.join("delete_controller"), b"0").unwrap();
+        let controller = Controller {
+            sys: instance.clone(),
+            endpoint: target.endpoint,
+        };
+        let mut delete = Initiator::pin_controller_delete(&paths, target, &controller).unwrap();
+
+        fs::rename(&instance, &original).unwrap();
+        fs::create_dir(&instance).unwrap();
+        write_controller_identity(&instance, &test_paths(Uuid::new_v4()));
+        fs::write(instance.join("delete_controller"), b"0").unwrap();
+        assert!(Initiator::pin_controller_delete(&paths, target, &controller).is_err());
+        delete.write_all(b"1").unwrap();
+        assert_eq!(fs::read(original.join("delete_controller")).unwrap(), b"1");
+        assert_eq!(fs::read(instance.join("delete_controller")).unwrap(), b"0");
+    }
+
+    #[test]
     fn reconnect_rolls_back_new_controller_when_the_post_connect_scan_fails() {
         let sys = tempfile::tempdir().unwrap();
         let delete = sys.path().join("delete_controller");
@@ -1163,8 +1410,8 @@ mod tests {
         let error = initiator
             .connect_paths(
                 &paths,
-                uid,
-                |_| panic!("a failed scan must prevent mapping verification"),
+                false,
+                || panic!("a failed scan must prevent mapping verification"),
                 |_| {
                     write_controller_identity(sys.path(), &paths);
                     fs::write(&delete, b"0").unwrap();
@@ -1228,8 +1475,8 @@ mod tests {
         let error = initiator
             .connect_paths(
                 &paths,
-                uid,
-                |_| panic!("a failed scan must prevent mapping verification"),
+                false,
+                || panic!("a failed scan must prevent mapping verification"),
                 |options| {
                     fs::create_dir(&instance).unwrap();
                     write_controller_identity(&instance, &paths);
@@ -1269,8 +1516,8 @@ mod tests {
         let error = initiator
             .connect_paths(
                 &paths,
-                uid,
-                |_| panic!("an identity mismatch must prevent mapping verification"),
+                false,
+                || panic!("an identity mismatch must prevent mapping verification"),
                 |options| {
                     fs::create_dir(&instance).unwrap();
                     write_controller_identity(&instance, &paths);
@@ -1355,23 +1602,23 @@ mod tests {
         write("nvme0c0n1/size", "8");
         write("nvme0c0n1/queue/logical_block_size", "512");
         assert!(initiator
-            .reuse_controller(&paths, target, &controller)
+            .reuse_controller(&paths, target, &controller, false)
             .unwrap());
 
         write("nvme0c0n1/size", "16");
         assert!(initiator
-            .reuse_controller(&paths, target, &controller)
+            .reuse_controller(&paths, target, &controller, false)
             .is_err());
         fs::remove_file(namespace.join("nsid")).unwrap();
         assert!(initiator
-            .reuse_controller(&paths, target, &controller)
+            .reuse_controller(&paths, target, &controller, false)
             .is_err());
         assert_eq!(read(&sys.path().join("delete_controller")).unwrap(), "0");
 
         fs::remove_dir_all(namespace).unwrap();
         write("dhchap_ctrl_secret", "DHHC-1:wrong");
         assert!(initiator
-            .reuse_controller(&paths, target, &controller)
+            .reuse_controller(&paths, target, &controller, false)
             .is_err());
         assert_eq!(read(&sys.path().join("delete_controller")).unwrap(), "0");
 
@@ -1381,8 +1628,19 @@ mod tests {
                 .resolve(&paths.targets[0].controller_secret)
                 .unwrap(),
         );
+        write("rescan_controller", "0");
+        assert!(initiator
+            .reuse_controller(&paths, target, &controller, true)
+            .unwrap());
+        assert_eq!(read(&sys.path().join("rescan_controller")).unwrap(), "1");
+        write("state", "connecting");
+        assert!(initiator
+            .reuse_controller(&paths, target, &controller, true)
+            .is_err());
+        assert_eq!(read(&sys.path().join("delete_controller")).unwrap(), "0");
+        write("state", "live");
         assert!(!initiator
-            .reuse_controller(&paths, target, &controller)
+            .reuse_controller(&paths, target, &controller, false)
             .unwrap());
         assert_eq!(read(&sys.path().join("delete_controller")).unwrap(), "1");
     }

@@ -5,6 +5,7 @@
 use std::{
     collections::BTreeMap,
     env, fs,
+    io::Write,
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -12,7 +13,9 @@ use std::{
 
 use cv_storage::{
     fabric::{StorageObservation, StorageReceipt},
+    fence::{EndpointExclusion, WriterFenceEvidence},
     model::IoLimits,
+    operation::{CommittedStep, MutationKind, StepPhase},
 };
 use serde::Deserialize;
 
@@ -22,8 +25,12 @@ type Argv = Vec<String>;
 
 #[derive(Deserialize)]
 struct Lab {
+    #[serde(default)]
     grows: BTreeMap<String, Grow>,
+    #[serde(default)]
     qos: BTreeMap<String, Qos>,
+    #[serde(default)]
+    recoveries: BTreeMap<String, Recovery>,
 }
 
 #[derive(Deserialize)]
@@ -32,6 +39,18 @@ struct Device {
     #[serde(default)]
     runner: Argv,
     device: String,
+}
+
+#[derive(Deserialize)]
+struct Recovery {
+    old: Device,
+    recovered: Device,
+    /// Return the committed Promote or Map step with the retained primary.
+    begin: Argv,
+    /// Isolate the retained primary while the controller remains paused.
+    fault: Argv,
+    /// Resume the controller and return the same operation's Finalize step.
+    finish: Argv,
 }
 
 #[derive(Deserialize)]
@@ -95,6 +114,61 @@ fn lab() -> Lab {
     let path = env::var_os("CV_STORAGE_QUALIFICATION_LAB")
         .expect("set CV_STORAGE_QUALIFICATION_LAB to the lab fixture JSON");
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+pub(super) fn same_vm_recovery(layout: &str) {
+    let lab = lab();
+    let trial = &lab.recoveries[layout];
+    let acknowledged = [0x4b; 4096];
+    let stale = [0xff; 4096];
+    assert!(trial.old.write_block(&acknowledged));
+
+    let paused: CommittedStep = serde_json::from_slice(&run(&trial.begin)).unwrap();
+    assert_eq!(paused.kind, MutationKind::Recover);
+    assert!(matches!(
+        paused.transition.phase,
+        StepPhase::Promote | StepPhase::Map
+    ));
+    let disk = &paused.transition.disks[0];
+    let old = disk.old.as_ref().unwrap();
+    let outgoing = disk.intended.primary.as_ref().unwrap();
+    assert_eq!(old.primary.as_ref(), Some(outgoing));
+    let old_attachment = old.attachment.as_ref().unwrap();
+    let destination = disk.intended.attachment.as_ref().unwrap();
+    assert_eq!(old_attachment.vm_uid, destination.vm_uid);
+    assert_ne!(old_attachment.compute, destination.compute);
+    assert!(!trial.old.write_block(&stale));
+    run(&trial.fault);
+
+    let completed: CommittedStep = serde_json::from_slice(&run(&trial.finish)).unwrap();
+    assert_eq!(completed.operation_id, paused.operation_id);
+    assert_eq!(completed.transition.phase, StepPhase::Finalize);
+    let current = &completed.observed_disks[0];
+    assert_eq!(current.attachment, disk.intended.attachment);
+    assert_eq!(
+        current.membership.revision,
+        disk.intended.membership_revision
+    );
+    let primary = current.primary.as_ref().unwrap();
+    assert_ne!(primary.node, outgoing.node);
+    assert_eq!(primary.epoch, outgoing.epoch + 1);
+    let proof = &completed.receipts[0].proof;
+    let exclusions: Vec<EndpointExclusion> =
+        serde_json::from_value(proof["kernel"].clone()).unwrap();
+    assert_eq!(exclusions.len(), disk.placement.members.len() - 1);
+    assert!(exclusions
+        .iter()
+        .all(|e| e.writer.node == outgoing.node && e.original.quorum));
+    let fence: WriterFenceEvidence = serde_json::from_value(proof["writer_fence"].clone()).unwrap();
+    assert!(
+        matches!(fence, WriterFenceEvidence::Isolated(fence) if fence.scope.writer.node == outgoing.node && !fence.attestation_id.is_nil())
+    );
+
+    assert!(!trial.old.write_block(&stale));
+    assert_eq!(trial.recovered.read_block(), acknowledged);
+    let next = [0x71; 4096];
+    assert!(trial.recovered.write_block(&next));
+    assert_eq!(trial.recovered.read_block(), next);
 }
 
 pub(super) fn grow(layout: &str, method: &str) -> GeometryTrace {
@@ -227,6 +301,37 @@ pub(super) fn qos(
 }
 
 impl Device {
+    fn write_block(&self, block: &[u8; 4096]) -> bool {
+        assert!(self.device.starts_with("/dev/"));
+        let mut argv = self.runner.clone();
+        argv.extend([
+            "dd".into(),
+            format!("of={}", self.device),
+            "bs=4096".into(),
+            "seek=256".into(),
+            "count=1".into(),
+            "iflag=fullblock".into(),
+            "oflag=direct".into(),
+            "conv=fdatasync,notrunc".into(),
+        ]);
+        let mut child = bounded(&argv, 15).stdin(Stdio::piped()).spawn().unwrap();
+        let sent = child.stdin.take().unwrap().write_all(block);
+        child.wait().unwrap().success() && sent.is_ok()
+    }
+
+    fn read_block(&self) -> Vec<u8> {
+        self.output(
+            "dd",
+            &[
+                &format!("if={}", self.device),
+                "bs=4096",
+                "skip=256",
+                "count=1",
+                "iflag=direct",
+            ],
+        )
+    }
+
     fn output(&self, command: &str, args: &[&str]) -> Vec<u8> {
         let mut argv = self.runner.clone();
         argv.push(command.into());

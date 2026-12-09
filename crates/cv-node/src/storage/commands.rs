@@ -9,13 +9,17 @@ use std::{
     sync::Arc,
 };
 
-use cv_fabric::transport::MAX_MESSAGE_BYTES;
+use cv_fabric::{
+    transport::{BoundPeer, MAX_MESSAGE_BYTES},
+    CredentialKind,
+};
 use cv_iam::{ResourceKind, ResourceName};
 use cv_storage::{
     fabric::{
-        decode, encode, remaining, wire, AuthorizedCaller, CommandBinding, IntentAuthority,
-        ServiceAuthority, ServiceRequest, StorageAction, StorageCommand, StorageFailure,
-        StorageMethod, StorageObservation, StorageReceipt, VerifiedCallerContext,
+        decode, decode_command, encode, nvme_takeover_version_mismatch, remaining, wire,
+        AuthorizedCaller, CommandBinding, IntentAuthority, ServiceAuthority, ServiceRequest,
+        StorageAction, StorageCommand, StorageFailure, StorageMethod, StorageObservation,
+        StorageReceipt, VerifiedCallerContext, NVME_TAKEOVER_VERSION,
     },
     model::NodeBoot,
 };
@@ -336,6 +340,7 @@ impl DiskGate {
             command.action,
             Promote(_)
                 | Map(_)
+                | DisconnectNvme { .. }
                 | Resize(_)
                 | GrowMapping(_)
                 | ReconnectGrowNvme(_)
@@ -373,6 +378,7 @@ impl DiskGate {
                     | StorageAction::NotifyResize { .. }
                     | StorageAction::Format { .. }
                     | StorageAction::Map(_)
+                    | StorageAction::DisconnectNvme { .. }
                     | StorageAction::PresentVm { .. }
                     | StorageAction::ConfigureDrbdConsumer { .. }
             )
@@ -745,6 +751,7 @@ impl Agent {
                             && !matches!(
                                 pending_command.action,
                                 StorageAction::Map(_)
+                                    | StorageAction::DisconnectNvme { .. }
                                     | StorageAction::ReconnectGrowNvme(_)
                                     | StorageAction::CheckGrow(_)
                                     | StorageAction::SetLimits(_)
@@ -962,7 +969,7 @@ impl wire::node_storage_server::NodeStorage for StorageRpc {
         &self,
         request: Request<wire::ExecuteRequest>,
     ) -> Result<Response<wire::ExecuteReply>, Status> {
-        let command: StorageCommand = decode(&request.get_ref().command)?;
+        let command = decode_command(&request.get_ref().command)?;
         remaining(command.deadline_unix_ms)?;
         let caller =
             VerifiedCallerContext::from_request(&request, &self.agent.inner.local.node_id)?;
@@ -970,6 +977,26 @@ impl wire::node_storage_server::NodeStorage for StorageRpc {
         Ok(Response::new(wire::ExecuteReply {
             receipt: encode(&receipt)?,
         }))
+    }
+
+    async fn check_nvme_takeover(
+        &self,
+        request: Request<wire::CheckNvmeTakeoverRequest>,
+    ) -> Result<Response<wire::CheckNvmeTakeoverReply>, Status> {
+        let local = &self.agent.inner.local;
+        let peer = BoundPeer::from_request(&request, &local.node_id)?;
+        peer.require_kind(CredentialKind::Command)?;
+        let recipient: NodeBoot = decode(&request.get_ref().recipient)?;
+        if recipient != *local {
+            return Err(Status::permission_denied(
+                "incorrect storage recipient boot",
+            ));
+        }
+        peer.ensure_current()?;
+        if request.get_ref().version != NVME_TAKEOVER_VERSION {
+            return Err(nvme_takeover_version_mismatch());
+        }
+        Ok(Response::new(wire::CheckNvmeTakeoverReply {}))
     }
 
     async fn validate_drbd(

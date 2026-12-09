@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -12,14 +13,14 @@ use cv_kms::{KeyRef, WrappedDek};
 use cv_meta::{MemStore, MetaStore};
 use cv_storage::{
     fabric::{
-        AttachmentPath, BackingVolume, CommandBinding, DrbdObservation, DrbdPeerObservation,
-        IntentAuthority, MapRequest, MappedDisk, NvmePaths, NvmeTarget, StorageAction,
-        StorageCommand, StorageObservation, StorageReceipt, TargetChange,
+        wire::StorageFailureReason, AttachmentPath, BackingVolume, CommandBinding, DrbdObservation,
+        DrbdPeerObservation, IntentAuthority, MapRequest, MappedDisk, NvmePaths, NvmeTarget,
+        StorageAction, StorageCommand, StorageObservation, StorageReceipt, TargetChange,
     },
     fence::{IsolatedWriter, Replication, WriterFenceScope},
     keys::DiskKeyBinding,
     lifecycle::{LifecycleConfig, LifecycleTransport, LifecycleWorker, TargetMode},
-    model::{Attachment, DiskRecord, ReplicaRole, SnapshotCopy},
+    model::{Attachment, DiskRecord, NodeBoot, ReplicaRole, SnapshotCopy},
     operation::{DiskIntent, StepPhase},
     placement::PlacedReplica,
     snapshot::{BarrierObservation, CaptureReceipt},
@@ -45,6 +46,7 @@ pub(crate) struct Host {
     pub(crate) seed: BTreeSet<Uuid>,
     pub(crate) sizes: BTreeMap<Uuid, u64>,
     pub(crate) lost_primary: Option<String>,
+    pub(crate) stopped_drbd: Option<String>,
     pub(crate) quorum_loss: bool,
     pub(crate) outgoing_primary: bool,
     pub(crate) lost_original_quorum: bool,
@@ -52,6 +54,16 @@ pub(crate) struct Host {
     pub(crate) stale_survivor: bool,
     pub(crate) missing_exclusion: bool,
     pub(crate) fail_after_one_exclusion: bool,
+    pub(crate) lose_exclusion_reply_once: bool,
+    pub(crate) lose_serving_export_reply_once: bool,
+    pub(crate) lose_map_reply_once: bool,
+    pub(crate) original_exclusions: BTreeMap<(String, String), DrbdObservation>,
+    pub(crate) serving_exports: BTreeMap<Uuid, String>,
+    pub(crate) nvme: BTreeMap<(Uuid, String), NvmeHost>,
+    pub(crate) unavailable_nvme_paths: BTreeSet<SocketAddr>,
+    pub(crate) nvme_takeover_check_error: Option<Status>,
+    isolated_primaries: BTreeSet<String>,
+    retired_writers: BTreeSet<(Uuid, String)>,
     pub(crate) stale_receipt: bool,
     pub(crate) missing_tiebreaker: bool,
     pub(crate) independent_isolation: bool,
@@ -66,6 +78,38 @@ pub(crate) struct Host {
     pub(crate) range_timeout_sources: BTreeSet<String>,
     pub(crate) corrupt_copy: bool,
     pub(crate) copy_offsets: Vec<u64>,
+}
+
+#[derive(Default)]
+pub(crate) struct NvmeHost {
+    // A controller can remain present without a namespace. A namespace keeps
+    // the current multipath block device registered until its last path goes.
+    pub(crate) controllers: BTreeMap<SocketAddr, Option<u64>>,
+    pub(crate) mapped_head: Option<u64>,
+    head_generation: u64,
+}
+
+impl NvmeHost {
+    fn connect(&mut self, endpoint: SocketAddr) {
+        if self.controllers.values().all(Option::is_none) {
+            self.head_generation += 1;
+        }
+        self.controllers
+            .insert(endpoint, Some(self.head_generation));
+    }
+
+    fn map(&mut self) -> Result<(), Status> {
+        if self
+            .mapped_head
+            .is_some_and(|head| head != self.head_generation)
+        {
+            return Err(Status::failed_precondition(
+                "dm-crypt holds the old multipath device",
+            ));
+        }
+        self.mapped_head = Some(self.head_generation);
+        Ok(())
+    }
 }
 
 pub(crate) struct Transport {
@@ -130,11 +174,32 @@ fn state(resource: &DrbdResource, command: &StorageCommand, host: &Host) -> Drbd
             state.quorum = false;
         }
     }
+    if host.isolated_primaries.contains(id) {
+        state.primary = true;
+    }
+    if host
+        .retired_writers
+        .contains(&(command.binding.disk_uid, id.clone()))
+    {
+        state.quorum = false;
+        for peer in &mut state.peers {
+            peer.connected = false;
+        }
+    }
     state
 }
 
 #[async_trait]
 impl LifecycleTransport for Transport {
+    async fn check_nvme_takeover(&self, _: &NodeBoot) -> Result<(), Status> {
+        self.host
+            .lock()
+            .unwrap()
+            .nvme_takeover_check_error
+            .clone()
+            .map_or(Ok(()), Err)
+    }
+
     async fn execute(&self, command: StorageCommand) -> Result<StorageReceipt, Status> {
         use StorageAction as A;
         use StorageObservation as O;
@@ -165,9 +230,12 @@ impl LifecycleTransport for Transport {
         }
         let mut host = self.host.lock().unwrap();
         if host.failed.contains(command.action.name()) {
-            return Err(Status::failed_precondition(
-                "injected postcondition failure",
-            ));
+            let message = if matches!(command.action, A::InspectDrbd(_)) {
+                "DRBD resource is stopped"
+            } else {
+                "injected postcondition failure"
+            };
+            return Err(Status::failed_precondition(message));
         }
         if matches!(command.action, A::FencePath { .. })
             && host.lost_primary.as_ref() == Some(&command.binding.recipient.node_id)
@@ -180,7 +248,17 @@ impl LifecycleTransport for Transport {
         {
             return Err(Status::unavailable("old kernel unavailable"));
         }
+        if matches!(command.action, A::InspectDrbd(_))
+            && host.stopped_drbd.as_ref() == Some(&command.binding.recipient.node_id)
+        {
+            return Err(
+                cv_storage::fabric::wire::StorageFailureReason::DrbdResourceAbsent
+                    .status("DRBD resource is stopped"),
+            );
+        }
         let uid = command.binding.disk_uid;
+        let recipient = &command.binding.recipient.node_id;
+        let mut lost_reply = false;
         let observed = match &command.action {
             A::PrepareBacking(volume) | A::PrepareQualifiedBacking { volume, .. } => {
                 host.sizes.insert(uid, volume.size_bytes);
@@ -232,15 +310,30 @@ impl LifecycleTransport for Transport {
                 }
                 let mut post = state(resource, &command, &host);
                 post.peers.retain(|peer| peer.node_id != *peer_id);
-                let mut original = post.clone();
-                original.quorum = !host.lost_original_quorum;
-                original.peers.push(DrbdPeerObservation {
-                    node_id: *peer_id,
-                    connected: false,
-                    primary: false,
-                    disk_state: "DUnknown".into(),
-                    generation: None,
-                });
+                let key = (command.step.clone(), recipient.clone());
+                let original = if let Some(original) = host.original_exclusions.get(&key) {
+                    original.clone()
+                } else {
+                    let mut original = post.clone();
+                    original.quorum = !host.lost_original_quorum;
+                    // A fresh pre-exclusion observation is distinguishable
+                    // from the evidence persisted by the first host effect.
+                    for peer in &mut original.peers {
+                        peer.generation = Some(format!("observation-{}", host.actions.len()));
+                    }
+                    original.peers.push(DrbdPeerObservation {
+                        node_id: *peer_id,
+                        connected: false,
+                        primary: false,
+                        disk_state: "DUnknown".into(),
+                        generation: None,
+                    });
+                    if std::mem::take(&mut host.lose_exclusion_reply_once) {
+                        host.original_exclusions.insert(key, original.clone());
+                        lost_reply = true;
+                    }
+                    original
+                };
                 O::DrbdExcluded {
                     writer: writer.clone(),
                     original,
@@ -254,10 +347,18 @@ impl LifecycleTransport for Transport {
                 if observed.primary {
                     return Err(Status::failed_precondition("writer remains Primary"));
                 }
+                if writer.attachment.is_none() {
+                    if host.serving_exports.get(&uid) == Some(recipient) {
+                        assert_eq!(host.lost_primary.as_ref(), Some(recipient));
+                        assert!(host.quorum_loss);
+                        host.serving_exports.remove(&uid);
+                    }
+                    host.retired_writers.insert((uid, recipient.clone()));
+                }
                 host.primary.remove(&writer.node.node_id);
                 O::DrbdWriterRetired {
                     writer: writer.clone(),
-                    state: observed,
+                    state: state(resource, &command, &host),
                 }
             }
             A::ConfigureDrbdConsumer { resource, .. } => {
@@ -270,6 +371,7 @@ impl LifecycleTransport for Transport {
                     assert!(host.primary.is_empty() || host.primary.contains(&id));
                     host.primary.insert(id);
                 } else {
+                    assert_ne!(host.serving_exports.get(&uid), Some(recipient));
                     host.primary.remove(&id);
                 }
                 O::Drbd(state(resource, &command, &host))
@@ -277,11 +379,22 @@ impl LifecycleTransport for Transport {
             A::Format { volume, .. } => O::Formatted {
                 luks_uuid: volume.luks_uuid,
             },
-            A::FencePath { change, generation } => O::Fenced {
-                subsystem_nqn: change.subsystem_nqn.clone(),
-                generation: *generation,
-            },
+            A::FencePath { change, generation } => {
+                if host.serving_exports.get(&uid) == Some(recipient) {
+                    host.serving_exports.remove(&uid);
+                }
+                O::Fenced {
+                    subsystem_nqn: change.subsystem_nqn.clone(),
+                    generation: *generation,
+                }
+            }
             A::ExportPath { change, generation } => {
+                if change.serving_device.is_some() {
+                    if let Some(old) = host.serving_exports.insert(uid, recipient.clone()) {
+                        assert_eq!(old, *recipient, "two serving targets");
+                    }
+                    lost_reply = std::mem::take(&mut host.lose_serving_export_reply_once);
+                }
                 let sub = &change.config.subsystems[0];
                 let ns = &sub.namespaces[0];
                 O::Exported {
@@ -297,15 +410,79 @@ impl LifecycleTransport for Transport {
                     }),
                 }
             }
-            A::Map(request) => O::Mapped(MappedDisk {
-                device: "/dev/mapper/test".into(),
-                visible_bytes: request.visible_bytes,
-                binding: command.binding.clone(),
-            }),
+            A::Map(request) => {
+                if let AttachmentPath::NvmeTcp(paths) = &request.path {
+                    let wanted: BTreeSet<_> =
+                        paths.targets.iter().map(|target| target.endpoint).collect();
+                    let partial = std::mem::take(&mut host.lose_map_reply_once);
+                    let old_endpoint = host.serving_exports.get(&uid).map(|node| endpoint(node));
+                    let nvme = host.nvme.entry((uid, recipient.clone())).or_default();
+                    if nvme
+                        .controllers
+                        .keys()
+                        .any(|endpoint| !wanted.contains(endpoint))
+                    {
+                        return Err(Status::failed_precondition("unexpected NVMe controller"));
+                    }
+                    if partial {
+                        nvme.connect(old_endpoint.expect("serving export"));
+                        lost_reply = true;
+                    } else {
+                        for endpoint in wanted {
+                            nvme.connect(endpoint);
+                        }
+                        nvme.map()?;
+                    }
+                }
+                O::Mapped(MappedDisk {
+                    device: "/dev/mapper/test".into(),
+                    visible_bytes: request.visible_bytes,
+                    binding: command.binding.clone(),
+                })
+            }
+            A::DisconnectNvme {
+                paths, endpoints, ..
+            } => {
+                assert_eq!(paths.namespace_uuid, uid);
+                let survivor = host.serving_exports.get(&uid).map(|node| endpoint(node));
+                let survivor = survivor.filter(|survivor| {
+                    !endpoints.contains(survivor)
+                        && !host.unavailable_nvme_paths.contains(survivor)
+                        && paths
+                            .targets
+                            .iter()
+                            .any(|target| target.endpoint == *survivor)
+                });
+                host.actions.push(command.clone());
+                let survivor = survivor.ok_or_else(|| {
+                    StorageFailureReason::NvmeSurvivorUnverified
+                        .status("Live survivor NVMe path could not be verified")
+                })?;
+                let nvme = host.nvme.entry((uid, recipient.clone())).or_default();
+                nvme.connect(survivor);
+                if nvme
+                    .mapped_head
+                    .is_some_and(|head| head != nvme.head_generation)
+                {
+                    return Err(StorageFailureReason::NvmeSurvivorUnverified
+                        .status("Live survivor NVMe path could not be verified"));
+                }
+                for endpoint in endpoints {
+                    assert!(paths
+                        .targets
+                        .iter()
+                        .any(|target| target.endpoint == *endpoint));
+                    nvme.controllers.remove(endpoint);
+                }
+                O::NvmeDisconnected
+            }
             A::SetLimits(limits) => O::LimitsApplied(*limits),
             A::PresentVm { vm_uid, .. } => O::VmDeviceReady { vm_uid: *vm_uid },
             A::WithdrawVm { vm_uid } => O::VmDeviceWithdrawn { vm_uid: *vm_uid },
-            A::Unmap(_) => O::Unmapped,
+            A::Unmap(_) => {
+                host.nvme.remove(&(uid, recipient.clone()));
+                O::Unmapped
+            }
             A::RemoveDrbd(_) => O::DrbdAbsent,
             A::RemoveBacking(_) | A::RemoveQualifiedBacking { .. } => O::OwnedBacking(None),
             A::InspectBarrier(request) => host
@@ -435,8 +612,13 @@ impl LifecycleTransport for Transport {
             A::Retire => O::Retired,
             _ => panic!("unexpected effect {}", command.action.name()),
         };
-        if !matches!(command.action, A::WriteCopy(_)) {
+        if !matches!(command.action, A::WriteCopy(_) | A::DisconnectNvme { .. }) {
             host.actions.push(command.clone());
+        }
+        if lost_reply {
+            return Err(Status::unavailable(
+                "reply lost after applying storage command",
+            ));
         }
         Ok(StorageReceipt {
             operation: command.operation,
@@ -477,7 +659,7 @@ fn octet(node: &str) -> u8 {
     }
 }
 
-fn endpoint(node: &str) -> std::net::SocketAddr {
+pub(crate) fn endpoint(node: &str) -> std::net::SocketAddr {
     ([192, 0, 2, octet(node)], 4420).into()
 }
 
@@ -667,7 +849,7 @@ impl LifecycleConfig for Config {
         &self,
         disk: &DiskRecord,
         attachment: &Attachment,
-        _excluded: &[cv_storage::model::NodeBoot],
+        excluded: &[cv_storage::model::NodeBoot],
     ) -> Result<MapRequest, ApiError> {
         if attachment.is_diskless() {
             let resource = self.0.host.lock().unwrap().consumer_resources[&disk.uid].clone();
@@ -696,6 +878,7 @@ impl LifecycleConfig for Config {
                     .replicas
                     .iter()
                     .filter(|member| member.role == ReplicaRole::Diskful)
+                    .filter(|member| !excluded.iter().any(|node| node.node_id == member.node_id))
                     .map(|member| NvmeTarget {
                         endpoint: endpoint(&member.node_id),
                         controller_secret: SecretRef(format!("controller-{}", member.node_id)),
@@ -729,7 +912,13 @@ impl LifecycleConfig for Config {
         if !host.independent_isolation {
             return Ok(None);
         }
-        host.primary.remove(&scope.writer.node.node_id);
+        let node = &scope.writer.node.node_id;
+        if host.primary.remove(node) {
+            host.isolated_primaries.insert(node.clone());
+        }
+        if host.serving_exports.get(&scope.disk_uid) == Some(node) {
+            host.serving_exports.remove(&scope.disk_uid);
+        }
         Ok(Some(IsolatedWriter {
             scope: scope.clone(),
             attestation_id: Uuid::new_v4(),

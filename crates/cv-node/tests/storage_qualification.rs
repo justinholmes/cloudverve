@@ -116,6 +116,14 @@ struct GeometryTrace {
 }
 
 #[test]
+#[ignore = "Controller: needs disposable replicated NVMe disks and a qualified writer fence"]
+fn kernel_same_vm_recovery_takes_over_when_retained_primary_dies_after_fence() {
+    for layout in ["two-diskful", "three-diskful"] {
+        driver::same_vm_recovery(layout);
+    }
+}
+
+#[test]
 #[ignore = "Controller: needs attached disposable disks, both DRBD layouts and a running guest"]
 fn kernel_online_grow_keeps_geometry_consistent() {
     for layout in ["two-diskful", "three-diskful", "single"] {

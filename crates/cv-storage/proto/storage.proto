@@ -6,6 +6,7 @@ package cloudverve.storage.v1;
 service NodeStorage {
   rpc Execute (ExecuteRequest) returns (ExecuteReply);
   rpc ValidateDrbd (ValidateDrbdRequest) returns (ValidateDrbdReply);
+  rpc CheckNvmeTakeover (CheckNvmeTakeoverRequest) returns (CheckNvmeTakeoverReply);
 }
 
 service StorageKeys {
@@ -14,6 +15,18 @@ service StorageKeys {
 
 message ExecuteRequest { bytes command = 1; }
 message ExecuteReply { bytes receipt = 1; }
+message CheckNvmeTakeoverRequest {
+  bytes recipient = 1;
+  uint32 version = 2;
+}
+message CheckNvmeTakeoverReply {}
+enum StorageFailureReason {
+  STORAGE_FAILURE_REASON_UNSPECIFIED = 0;
+  STORAGE_FAILURE_REASON_DRBD_RESOURCE_ABSENT = 1;
+  STORAGE_FAILURE_REASON_NVME_SURVIVOR_UNVERIFIED = 2;
+  STORAGE_FAILURE_REASON_NVME_TAKEOVER_VERSION_MISMATCH = 3;
+}
+message StorageFailure { StorageFailureReason reason = 1; }
 message ValidateDrbdRequest {
   bytes candidate = 1;
   uint64 deadline_unix_ms = 2;

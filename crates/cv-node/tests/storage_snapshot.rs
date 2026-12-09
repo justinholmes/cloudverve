@@ -210,6 +210,10 @@ struct WatchdogTransport {
 
 #[tonic::async_trait]
 impl LifecycleTransport for WatchdogTransport {
+    async fn check_nvme_takeover(&self, node: &NodeBoot) -> Result<(), Status> {
+        self.fake.check_nvme_takeover(node).await
+    }
+
     async fn execute(&self, command: StorageCommand) -> Result<StorageReceipt, Status> {
         let observation = match &command.action {
             StorageAction::HoldBarrier(request) => {

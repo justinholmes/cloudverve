@@ -18,6 +18,7 @@ mod snapshot;
 pub mod watchdog;
 
 use std::{
+    borrow::Cow,
     cell::Cell,
     fs::{self, File},
     future::Future,
@@ -36,6 +37,14 @@ pub struct HostDeadline(Instant);
 
 thread_local! {
     static SYNC_DEADLINE: Cell<Option<HostDeadline>> = const { Cell::new(None) };
+}
+
+fn host_path(path: &str) -> Cow<'_, Path> {
+    #[cfg(test)]
+    if let Some(path) = test_host::path(Path::new(path.trim_start_matches('/'))) {
+        return Cow::Owned(path);
+    }
+    Cow::Borrowed(Path::new(path))
 }
 
 #[allow(clippy::result_large_err)]
@@ -108,9 +117,15 @@ fn bounded_command(command: &Command) -> Result<Command, Status> {
     let time = format!("{}.{:09}", budget.as_secs(), budget.subsec_nanos());
     bounded
         .args(["--signal=KILL", "--", &time])
-        .arg(command.get_program())
-        .args(command.get_args())
         .env("LC_ALL", "C");
+    #[cfg(test)]
+    if let Some(bin) = test_host::path(Path::new("bin")) {
+        bounded
+            .arg(bin.join(command.get_program()))
+            .args(command.get_args());
+        return Ok(bounded);
+    }
+    bounded.arg(command.get_program()).args(command.get_args());
     Ok(bounded)
 }
 
@@ -197,4 +212,28 @@ fn load_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, S
     serde_json::from_slice(&bytes)
         .map(Some)
         .map_err(|_| unreadable())
+}
+
+#[cfg(test)]
+mod test_host {
+    use std::{cell::RefCell, path::PathBuf};
+
+    thread_local! {
+        static ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn with_root<T>(root: PathBuf, run: impl FnOnce() -> T) -> T {
+        struct Reset(Option<PathBuf>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ROOT.replace(self.0.take());
+            }
+        }
+        let _reset = Reset(ROOT.replace(Some(root)));
+        run()
+    }
+
+    pub(super) fn path(relative: &std::path::Path) -> Option<PathBuf> {
+        ROOT.with_borrow(|root| root.as_ref().map(|root| root.join(relative)))
+    }
 }
