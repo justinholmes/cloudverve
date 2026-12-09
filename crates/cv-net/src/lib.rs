@@ -5,6 +5,7 @@ pub mod conntrack;
 pub mod dns;
 pub mod firewall;
 pub mod firewall_owner;
+pub mod gateway;
 pub mod host;
 mod journal;
 pub mod kernel;
