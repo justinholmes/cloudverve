@@ -47,7 +47,7 @@ async fn fence_requires_positive_kernel_or_peer_evidence() {
     transport.host.lock().unwrap().lost_primary = Some(old.node_id.clone());
 
     let coordinator = FenceCoordinator::new(worker.clone());
-    let caller = controller(&f).await;
+    let caller = storage_worker(&f).await;
     assert!(coordinator
         .promote_storage(&caller, record.uid, destination.clone())
         .await
@@ -175,7 +175,7 @@ async fn same_vm_recovery_can_fence_an_unreachable_primary_in_its_own_journal() 
         .observed_disks
         .remove(0);
     let old = &attached.primary.as_ref().unwrap().node;
-    let caller = controller(&f).await;
+    let caller = storage_worker(&f).await;
     let coordinator = FenceCoordinator::new(worker.clone());
     let recovery = FenceRequest {
         disk_uid: attached.uid,

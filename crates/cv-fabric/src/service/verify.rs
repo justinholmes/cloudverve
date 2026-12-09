@@ -123,6 +123,10 @@ impl<'a> RpcTarget<'a> {
                     "AuthorizeIam",
                     "system:permissions.authorize"
                 ) | (
+                    ComponentKind::StorageWorker,
+                    "FenceForRecovery" | "StopAttachment",
+                    "system:commands.execute-storage"
+                ) | (
                     ComponentKind::Secrets,
                     "CheckCmek",
                     "system:envelopes.check-cmek"
@@ -1255,6 +1259,44 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_recovery_requires_the_storage_worker_component() {
+        let worker = InstanceIdentity {
+            trust: cv_iam::TrustIdentity {
+                region: "region-one".into(),
+                component: ComponentKind::StorageWorker,
+                issuer_sha256: String::new(),
+            },
+            node_id: "worker-one".into(),
+            instance_id: String::new(),
+            assignment_id: String::new(),
+        };
+        let mut controller = worker.clone();
+        controller.trust.component = ComponentKind::Control;
+        let target = RpcTarget::system(None);
+        for rpc in ["FenceForRecovery", "StopAttachment"] {
+            let method = ServiceMethod {
+                rpc,
+                audience: ServiceResource::Control,
+                credential: CredentialKind::Node,
+                component: ComponentKind::StorageWorker,
+                grant: ServiceGrant::Iam("system:commands.execute-storage".parse().unwrap()),
+            };
+            assert_eq!(target.check(method, &worker), Ok(()));
+            assert_eq!(target.check(method, &controller), Err(Denied));
+            assert_eq!(
+                target.check(
+                    ServiceMethod {
+                        rpc: "Execute",
+                        ..method
+                    },
+                    &worker
+                ),
+                Err(Denied)
+            );
+        }
+    }
 
     #[test]
     fn meta_registration_grant_requires_a_meta_client_and_cluster_target() {

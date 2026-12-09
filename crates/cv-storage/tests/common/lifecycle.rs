@@ -763,21 +763,21 @@ pub(crate) async fn work(f: &Fixture, worker: &LifecycleWorker, op: &str) -> Res
     result
 }
 
-pub(crate) async fn controller(f: &Fixture) -> cv_iam::Principal {
+pub(crate) async fn storage_worker(f: &Fixture) -> cv_iam::Principal {
     use cv_iam::{
         ComponentKind, InstanceIdentity, InstanceSpec, ServiceResource, SystemBootstrap,
         SystemControlSeed, TrustIdentity,
     };
     let issuer = "https://issuer.example.internal";
-    let client = "storage-controller";
+    let client = "storage-worker";
     let trust = TrustIdentity {
         region: REGION.into(),
-        component: ComponentKind::Control,
+        component: ComponentKind::StorageWorker,
         issuer_sha256: "a".repeat(64),
     };
     let identity = InstanceIdentity {
         trust: trust.clone(),
-        node_id: "controller-one".into(),
+        node_id: client.into(),
         instance_id: Uuid::new_v4().to_string(),
         assignment_id: Uuid::new_v4().to_string(),
     };

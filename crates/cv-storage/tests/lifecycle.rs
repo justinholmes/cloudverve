@@ -226,7 +226,7 @@ async fn attachment_handoff_requires_old_writer_fenced_and_source_authorized() {
         .observed_disks
         .remove(0);
     let coordinator = FenceCoordinator::new(worker.clone());
-    let caller = controller(&f).await;
+    let caller = storage_worker(&f).await;
     let recovery = FenceRequest {
         disk_uid: attached.uid,
         vm_uid: Uuid::new_v4(),

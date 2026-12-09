@@ -196,11 +196,23 @@ impl Fixture {
         assignment: &str,
         component: &str,
     ) -> (Arc<ClientConfig>, CertificateDer<'static>) {
-        let (node, kind) = if component == WORKER {
-            (WORKER, CredentialKind::Command)
+        let kind = if component == WORKER {
+            CredentialKind::Command
         } else {
-            (NODE, CredentialKind::Node)
+            CredentialKind::Node
         };
+        self.identity_with_kind(name, instance, assignment, component, kind)
+    }
+
+    fn identity_with_kind(
+        &self,
+        name: &str,
+        instance: &str,
+        assignment: &str,
+        component: &str,
+        kind: CredentialKind,
+    ) -> (Arc<ClientConfig>, CertificateDer<'static>) {
+        let node = if component == WORKER { WORKER } else { NODE };
         let mut params = CertificateParams::new(vec![kind.san().into(), node.into()]).unwrap();
         params.distinguished_name.push(DnType::CommonName, node);
         params
@@ -625,6 +637,74 @@ async fn storage_worker_exchanges_a_dedicated_subject_and_gets_only_storage_gran
             expected
         );
     }
+}
+
+#[tokio::test]
+async fn storage_recovery_registration_exchanges_a_control_token_for_the_worker_account() {
+    let fixture = Fixture::new().await;
+    let admin = fixture.admin().await;
+    let account = fixture
+        .repo()
+        .get_service_account("cv-system/storage-worker")
+        .await
+        .unwrap();
+    let client_id = "storage-recovery";
+    let (client, leaf) = fixture.identity_with_kind(
+        client_id,
+        &Uuid::new_v4().to_string(),
+        &Uuid::new_v4().to_string(),
+        WORKER,
+        CredentialKind::Node,
+    );
+    let identity = fixture
+        .service
+        .trust
+        .identify(&leaf, CredentialKind::Node)
+        .unwrap();
+    let resource = ServiceResource::Control;
+    fixture
+        .repo()
+        .register_system_instance(
+            &admin,
+            InstanceSpec {
+                client_id: client_id.into(),
+                tls_client_auth_san_dns: identity.node_id.clone(),
+                identity,
+                resources: [resource].into(),
+                meta_grants: vec![],
+            },
+            "cv-system/storage-worker",
+            &account.uid,
+        )
+        .await
+        .unwrap();
+
+    let token = fixture
+        .local(client.clone(), client_id, resource)
+        .await
+        .unwrap();
+    let claims = verify_certificate_bound(
+        &fixture.keys.verification_keys().unwrap(),
+        &token.access_token,
+        ISSUER,
+        resource,
+        WORKER,
+        leaf.as_ref(),
+    )
+    .unwrap();
+    assert_eq!(
+        claims.access_member(),
+        Some(Member::ServiceAccount {
+            account: "cv-system/storage-worker".into(),
+            uid: Some(account.uid),
+        })
+    );
+    assert!(matches!(
+        fixture
+            .local(client, client_id, ServiceResource::NodeAgent)
+            .await,
+        Err(ExchangeError::InvalidTarget)
+    ));
 }
 
 #[tokio::test]

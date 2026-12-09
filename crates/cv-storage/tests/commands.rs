@@ -9,13 +9,13 @@ fn storage_rpc_contracts_use_distinct_service_permissions() {
         (
             StorageMethod::Execute,
             "cv:node-agent",
-            "system.control",
+            "system.storage-worker",
             CredentialKind::Command,
         ),
         (
             StorageMethod::ValidateDrbd,
             "cv:node-agent",
-            "system.control",
+            "system.storage-worker",
             CredentialKind::Command,
         ),
         (

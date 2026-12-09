@@ -956,7 +956,12 @@ fn validate_instance(bootstrap: &SystemBootstrap, spec: &InstanceSpec) -> Result
         || !valid_uuid(&identity.assignment_id)
         || spec.resources.is_empty()
         || (identity.trust.component == ComponentKind::StorageWorker
-            && spec.resources != BTreeSet::from([ServiceResource::NodeAgent]))
+            && !spec.resources.iter().all(|resource| {
+                matches!(
+                    resource,
+                    ServiceResource::NodeAgent | ServiceResource::Control
+                )
+            }))
         || !bootstrap.trust.contains(&identity.trust)
         || spec.meta_grants.iter().any(|grant| {
             !spec.resources.contains(&ServiceResource::Meta)

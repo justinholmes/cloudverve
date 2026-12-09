@@ -19,7 +19,7 @@ use cv_storage::{
     snapshot::SnapshotWorker,
 };
 use cv_storage::{StorageMutation, StorageRepo};
-use harness::{controller, work, worker, Config};
+use harness::{storage_worker, work, worker, Config};
 use serde_json::json;
 
 async fn create_disk(f: &Fixture, lifecycle: &LifecycleWorker) -> CommittedStep {
@@ -102,7 +102,7 @@ async fn repair_and_last_copy_removal_share_a_revision_fence() {
         f.repo.release_claim(claim).await.unwrap();
         f.node("store-d", Role::Storage, |_, _| {}).await;
         let repairs = RepairWorker::new(lifecycle);
-        let caller = controller(&f).await;
+        let caller = storage_worker(&f).await;
         let delete = request(SNAPSHOT, StorageMutation::DeleteSnapshot);
         if delete_first {
             // A deletion whose admission is committed makes the retained
@@ -238,7 +238,7 @@ async fn repair_rebinds_replacement_and_reconciles_retired_charges() {
     ));
     f.node("store-d", Role::Storage, |_, _| {}).await;
     let repairs = RepairWorker::new(lifecycle);
-    let caller = controller(&f).await;
+    let caller = storage_worker(&f).await;
     let op = repairs
         .admit(&caller, DISK, &retiring, &Checks)
         .await
@@ -432,7 +432,7 @@ async fn repair_replays_a_fence_through_dispatch_with_outgoing_metadata_removed(
     f.node("store-d", Role::Storage, |_, _| {}).await;
     let repairs = RepairWorker::new(lifecycle);
     let operation = repairs
-        .admit(&controller(&f).await, DISK, &retiring, &Checks)
+        .admit(&storage_worker(&f).await, DISK, &retiring, &Checks)
         .await
         .unwrap();
     let claim = f.repo.claim(&operation).await.unwrap();
@@ -526,7 +526,7 @@ async fn failed_repair_cleans_up_the_rebuild_and_keeps_the_last_potentially_inta
     let survivor = captured.copies[1].node_id.clone();
     f.node("store-d", Role::Storage, |_, _| {}).await;
     let repair = RepairWorker::new(lifecycle);
-    let caller = controller(&f).await;
+    let caller = storage_worker(&f).await;
     let operation = repair
         .admit(&caller, DISK, &retiring, &Checks)
         .await
@@ -625,7 +625,7 @@ async fn repair_replacement_reboot_after_sealing_runs_fenced_cleanup() {
     };
     let repairs = RepairWorker::new(lifecycle);
     let operation = repairs
-        .admit(&controller(&f).await, DISK, retiring, &Checks)
+        .admit(&storage_worker(&f).await, DISK, retiring, &Checks)
         .await
         .unwrap();
     let extent = snapshot.copies[1].length_bytes;
@@ -728,7 +728,7 @@ async fn retired_sweep_retries_on_endpoint_return_and_periodically() {
     f.node("store-d", Role::Storage, |_, _| {}).await;
     let repairs = RepairWorker::new(lifecycle);
     let operation = repairs
-        .admit(&controller(&f).await, DISK, retiring, &Checks)
+        .admit(&storage_worker(&f).await, DISK, retiring, &Checks)
         .await
         .unwrap();
     transport.host.lock().unwrap().lost_primary = Some(retiring.node_id.clone());
@@ -830,7 +830,7 @@ async fn repair_releases_guard_for_m65_takeover_after_writer_reboot() {
         .boot
         .clone();
     let repairs = RepairWorker::new(lifecycle.clone());
-    let caller = controller(&f).await;
+    let caller = storage_worker(&f).await;
     f.node("store-d", Role::Storage, |_, _| {}).await;
     let op = repairs.admit(&caller, DISK, &other, &Checks).await.unwrap();
     reboot_node(&f, &writer.node_id).await;

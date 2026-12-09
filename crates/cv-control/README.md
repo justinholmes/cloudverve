@@ -224,10 +224,15 @@ For storage commands, provision the controller's worker with a separate
 `storage-worker` issuing CA and command credential. Give the worker its own
 keyless system account, client ID, instance UUID and regional registry
 assignment with the Control role. Seed the worker in
-`[[service_identity.components]]` with only the
+`[[service_identity.components]]` with the
 `urn:cloudverve:node-agent` resource. Bootstrap binds `system.storage-worker`
 to that account. Keep the worker's private key and renewal access scoped to
 the worker.
+
+For `StorageRecovery/FenceForRecovery` and `StorageRecovery/StopAttachment`,
+use a `storage-worker` node credential and grant its registration the
+`urn:cloudverve:control` resource. An existing deployment can register a
+separate recovery instance on the dedicated storage-worker account.
 
 An organization administrator creates system accounts and grants roles using
 the IAM routes. To register an instance, POST to

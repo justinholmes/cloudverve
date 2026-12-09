@@ -68,7 +68,7 @@ impl ControlRecovery {
             rpc: method,
             audience: ServiceResource::Control,
             credential: CredentialKind::Node,
-            component: ComponentKind::Control,
+            component: ComponentKind::StorageWorker,
             grant: ServiceGrant::Iam(
                 "system:commands.execute-storage"
                     .parse()
