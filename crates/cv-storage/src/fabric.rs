@@ -14,7 +14,7 @@ use cv_fabric::{
 use cv_kms::WrappedDek;
 use cv_storage_model::{DrbdResource, DrbdRole, ExportEvidence, Geometry, NvmetConfig, SecretRef};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use tonic::{metadata::MetadataValue, Request, Status};
+use tonic::{metadata::MetadataValue, Code, Request, Status};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -246,6 +246,84 @@ impl StorageAction {
         )
     }
 
+    /// Fence and teardown actions operate on the DRBD layout and never resolve peer pins.
+    pub fn without_unused_drbd_credentials(mut self) -> Self {
+        match &mut self {
+            Self::InspectDrbd(resource)
+            | Self::VerifyQuorumLoss(resource)
+            | Self::RetireDrbdWriter { resource, .. }
+            | Self::Demote(resource)
+            | Self::RemoveDrbd(resource)
+            | Self::ExcludeDrbd { resource, .. } => resource.peers.clear(),
+            Self::Fence(change) | Self::FencePath { change, .. } => {
+                change.drbd_resource = None;
+            }
+            Self::Unmap(request) => {
+                if let AttachmentPath::DrbdDiskless(resource) = &mut request.path {
+                    resource.peers.clear();
+                }
+            }
+            _ => {}
+        }
+        self
+    }
+
+    /// The DRBD resources retained by the action, and whether they select the recipient.
+    pub fn drbd_resources(&self) -> impl Iterator<Item = (&DrbdResource, bool)> {
+        use StorageAction::*;
+        let action = match self {
+            ObserveOnline(action) if action.is_online_postcondition() => action.as_ref(),
+            _ => self,
+        };
+        let primary = match action {
+            InitializeDrbd(resource)
+            | InspectDrbd(resource)
+            | VerifyQuorumLoss(resource)
+            | SeedDrbd(resource)
+            | AdjustDrbd(resource)
+            | Promote(resource)
+            | Demote(resource)
+            | RemoveDrbd(resource)
+            | RepairDrbd { resource, .. }
+            | ConfigureDrbdConsumer { resource, .. }
+            | RetireDrbdWriter { resource, .. }
+            | ExcludeDrbd { resource, .. } => Some(resource),
+            ResizeDrbd(grow) => Some(&grow.resource),
+            CheckGrow(grow) | GrowBacking(grow) => grow.drbd.as_ref(),
+            Export(change)
+            | ResizeExport(change)
+            | Fence(change)
+            | ExportPath { change, .. }
+            | FencePath { change, .. } => change.drbd_resource.as_ref(),
+            Format { drbd_resource, .. } => drbd_resource.as_ref(),
+            Map(request) | Unmap(request) | Resize(request) => match &request.path {
+                AttachmentPath::DrbdDiskless(resource) => Some(resource),
+                _ => None,
+            },
+            GrowMapping(grow) | ReconnectGrowNvme(grow) => match &grow.mapping.path {
+                AttachmentPath::DrbdDiskless(resource) => Some(resource),
+                _ => None,
+            },
+            InspectBarrier(request)
+            | HoldBarrier(request)
+            | FinishBarrier { request, .. }
+            | AbortBarrier(request) => request.resource.as_ref(),
+            WriteCopy(write) => match &write.destination {
+                crate::clone::CopyDestination::Clone { drbd, .. } => drbd.as_ref(),
+                _ => None,
+            },
+            _ => None,
+        };
+        let secondary = match action {
+            RepairDrbd { previous, .. } => Some(previous),
+            _ => None,
+        };
+        primary
+            .into_iter()
+            .map(|resource| (resource, true))
+            .chain(secondary.into_iter().map(|resource| (resource, false)))
+    }
+
     /// Stable action component of a node effect identity. Variant arguments
     /// are fingerprinted separately so retries cannot change them.
     pub const fn name(&self) -> &'static str {
@@ -310,6 +388,78 @@ impl StorageAction {
             Self::ResizeExport(change) => change.generation().map(|gen| (change, gen, false)),
             Self::FencePath { change, generation } => Some((change, *generation, true)),
             Self::ExportPath { change, generation } => Some((change, *generation, false)),
+            _ => None,
+        }
+    }
+}
+
+/// Stable typed failures carried in the storage RPC status details.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StorageFailure {
+    DrbdCredentialUnavailable,
+    DrbdTopologyUnavailable,
+    DrbdFingerprintUnavailable,
+    DrbdFingerprintKeyMismatch,
+    LegacyDrbdJournal,
+}
+
+impl StorageFailure {
+    pub(crate) fn worker_error(self) -> cv_api::ApiError {
+        if self == Self::DrbdFingerprintUnavailable {
+            cv_api::ApiError::Unavailable(self.status().message().into())
+        } else {
+            cv_api::ApiError::FailedPrecondition(self.status().message().into())
+        }
+    }
+
+    pub fn status(self) -> Status {
+        let (code, message, details): (_, _, &'static [u8]) = match self {
+            Self::DrbdCredentialUnavailable => (
+                Code::FailedPrecondition,
+                "DRBD peer credential unavailable",
+                b"cv.storage.drbd-credential-unavailable",
+            ),
+            Self::DrbdTopologyUnavailable => (
+                Code::FailedPrecondition,
+                "committed DRBD topology is unavailable",
+                b"cv.storage.drbd-topology-unavailable",
+            ),
+            Self::DrbdFingerprintUnavailable => (
+                Code::Unavailable,
+                "live DRBD credential fingerprint is unavailable",
+                b"cv.storage.drbd-fingerprint-unavailable",
+            ),
+            Self::DrbdFingerprintKeyMismatch => (
+                Code::FailedPrecondition,
+                "DRBD credential fingerprints belong to an unknown key",
+                b"cv.storage.drbd-fingerprint-key-mismatch",
+            ),
+            Self::LegacyDrbdJournal => (
+                Code::FailedPrecondition,
+                "storage effect uses a legacy DRBD journal entry",
+                b"cv.storage.legacy-drbd-journal",
+            ),
+        };
+        Status::with_details(code, message, details.into())
+    }
+
+    pub fn from_status(status: &Status) -> Option<Self> {
+        match (status.code(), status.details()) {
+            (Code::FailedPrecondition, b"cv.storage.drbd-credential-unavailable") => {
+                Some(Self::DrbdCredentialUnavailable)
+            }
+            (Code::FailedPrecondition, b"cv.storage.drbd-topology-unavailable") => {
+                Some(Self::DrbdTopologyUnavailable)
+            }
+            (Code::Unavailable, b"cv.storage.drbd-fingerprint-unavailable") => {
+                Some(Self::DrbdFingerprintUnavailable)
+            }
+            (Code::FailedPrecondition, b"cv.storage.drbd-fingerprint-key-mismatch") => {
+                Some(Self::DrbdFingerprintKeyMismatch)
+            }
+            (Code::FailedPrecondition, b"cv.storage.legacy-drbd-journal") => {
+                Some(Self::LegacyDrbdJournal)
+            }
             _ => None,
         }
     }
@@ -432,7 +582,7 @@ pub struct MappedDisk {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub enum StorageObservation {
     OwnedBacking(Option<u64>),
     GrowHealthy,
@@ -701,6 +851,7 @@ impl StorageObservation {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DrbdObservation {
     #[serde(default)]
     pub local_node_id: Option<u8>,
@@ -749,6 +900,7 @@ impl DrbdObservation {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DrbdPeerObservation {
     pub node_id: u8,
     pub connected: bool,

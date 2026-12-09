@@ -304,8 +304,10 @@ impl SnapshotWorker {
             .map_or(&member.boot, |primary| &primary.node);
         let bound = binding(&intent.intended, coordinator);
         let replication = if disk.disk_type == cv_api::values::DiskType::Zonal {
-            let result = self.worker.config.replication(intent, consumer).await?;
-            result.validate(intent, consumer)?;
+            let result = self
+                .worker
+                .replication(claim, step, intent, consumer)
+                .await?;
             Some(result)
         } else {
             None

@@ -6,6 +6,7 @@ license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
+aws-lc-rs = "1"
 clap = { version = "4", features = ["derive"] }
 cv-config = { path = "../cv-config" }
 cv-fabric = { path = "../cv-fabric" }
@@ -16,6 +17,7 @@ cv-node-inventory = { path = "../cv-node-inventory" }
 cv-node-pki = { path = "../cv-node-pki" }
 cv-registry = { path = "../cv-registry" }
 cv-kms = { path = "../cv-kms" }
+cv-secrets = { path = "../cv-secrets" }
 cv-storage = { path = "../cv-storage" }
 cv-storage-model = { path = "../cv-storage-model" }
 rustix = { version = "1", features = ["fs", "net"] }
@@ -37,6 +39,7 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+base64 = "0.22"
 cv-api = { path = "../cv-api", features = ["iam"] }
 cv-meta = { path = "../cv-meta", default-features = false }
 cv-token = { path = "../cv-token" }

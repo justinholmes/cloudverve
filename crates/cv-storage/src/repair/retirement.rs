@@ -21,6 +21,8 @@ pub(super) struct RetiredObjects {
     #[serde(default)]
     pub operation: Option<String>,
     pub member: PlacedReplica,
+    #[serde(default)]
+    pub outgoing_topology: Option<Replication>,
     pub live: Reservation,
     pub snapshots: Vec<(SnapshotRecord, Reservation)>,
     #[serde(default)]
@@ -28,6 +30,7 @@ pub(super) struct RetiredObjects {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct RetirementDispatch {
     digest: [u8; 32],
     retirement: String,
@@ -49,6 +52,7 @@ pub(crate) async fn validate_retirement_dispatch(
     command: &StorageCommand,
 ) -> Result<(), ApiError> {
     let dispatch: RetirementDispatch = draft.require(&dispatch_key(&command.operation)).await?;
+    crate::replication::validate_command(draft, command).await?;
     if dispatch.deadline <= unix_ms()?
         || dispatch.digest != command_digest(command)?
         || !dispatch.retirement.starts_with(RETIRED)
@@ -271,7 +275,10 @@ impl RetirementWorker {
         {
             return Err(conflict());
         }
-        let (topology, _) = RepairWorker::resources(&self.worker, &repair).await?;
+        let topology = match &record.outgoing_topology {
+            Some(topology) => topology.clone(),
+            None => RepairWorker::load_resources(&mut draft, &repair).await?.0,
+        };
         let binding = binding(&repair.new.intended, &recipient);
         let mut actions = Vec::new();
         if record.member.record.backing.is_some() {
@@ -431,9 +438,10 @@ impl RetirementWorker {
             binding: binding.clone(),
             deadline_unix_ms: deadline,
             worker_claim_id: None,
-            action,
+            action: action.without_unused_drbd_credentials(),
         };
         let mut draft = draft.clone();
+        crate::replication::validate_command(&mut draft, &command).await?;
         let dispatch_key = dispatch_key(operation);
         draft.entry(&dispatch_key).await?;
         draft.put(

@@ -5,25 +5,37 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     net::{IpAddr, SocketAddr},
-    os::fd::AsRawFd,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::Arc,
 };
 
+use aws_lc_rs::{hmac, rand};
 use cv_storage::{
-    fabric::{DrbdObservation, DrbdPeerObservation},
-    model::DiskUid,
+    fabric::{CommandBinding, DrbdObservation, DrbdPeerObservation, StorageFailure},
+    model::{DiskUid, NodeBoot},
+    StorageRepo,
 };
-use cv_storage_model::{DrbdNode, DrbdPeerSecret, DrbdResource, DrbdRole};
+use cv_storage_model::{
+    drbd::ResolvedDrbd, DrbdNode, DrbdPeer, DrbdResource, DrbdRole, StorageError,
+};
 use rustix::fs::{memfd_create, MemfdFlags};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tonic::Status;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{
     before_mutation, bounded_command, check_exit, drbd_netlink, host_command, load_json,
     lvm::ThinVolumes, persist_json,
 };
+
+mod kernel;
 
 /// Confirms the storage network is isolated from guests and admits only the
 /// assigned per-resource peer endpoints. Implementations inspect live policy.
@@ -36,9 +48,134 @@ pub trait StorageNetwork: Send + Sync {
 }
 
 pub struct AssignedDrbdHost {
+    pub node_id: String,
     pub storage_address: IpAddr,
     pub storage: bool,
     pub diskless_compute: bool,
+}
+
+/// A single local link in an authorized DRBD resource.
+pub struct DrbdRelease<'a> {
+    pub binding: &'a CommandBinding,
+    pub resource: &'a DrbdResource,
+    pub local: u8,
+    pub peer: &'a DrbdPeer,
+}
+
+pub trait DrbdCredentials: Send + Sync {
+    #[allow(clippy::result_large_err)]
+    fn release(&self, request: DrbdRelease<'_>) -> Result<Zeroizing<String>, Status>;
+}
+
+pub struct SecretsDrbdCredentials {
+    pub repo: Arc<StorageRepo>,
+    pub secrets: cv_secrets::Secrets,
+    pub caller: cv_iam::Principal,
+    pub local: NodeBoot,
+    pub runtime: tokio::runtime::Handle,
+}
+
+impl DrbdCredentials for SecretsDrbdCredentials {
+    fn release(&self, request: DrbdRelease<'_>) -> Result<Zeroizing<String>, Status> {
+        if request.binding.recipient != self.local
+            || super::access::boot_id()? != self.local.boot_id
+        {
+            return Err(membership_denied());
+        }
+        let unavailable = || StorageFailure::DrbdCredentialUnavailable.status();
+        let operation = async {
+            self.repo
+                .authorize_drbd_peer(
+                    request.binding,
+                    request.resource,
+                    request.local,
+                    request.peer,
+                )
+                .await
+                .map_err(|_| membership_denied())?;
+            let pin = request.peer.credential;
+            let bytes = self
+                .secrets
+                .access_pinned(&self.caller, pin.id, pin.version)
+                .await
+                .map_err(|_| unavailable())?
+                .into_bytes()
+                .map_err(|_| unavailable())?;
+            let secret = std::str::from_utf8(&bytes).map_err(|_| unavailable())?;
+            Ok(Zeroizing::new(secret.to_owned()))
+        };
+        self.runtime.block_on(async {
+            match super::sync_deadline() {
+                Some(deadline) => tokio::time::timeout_at(deadline.into(), operation)
+                    .await
+                    .map_err(|_| unavailable())?,
+                None => operation.await,
+            }
+        })
+    }
+}
+
+fn membership_denied() -> Status {
+    Status::permission_denied("DRBD credential is outside this disk, node or boot assignment")
+}
+
+struct ResolveError(Status);
+
+impl From<StorageError> for ResolveError {
+    fn from(error: StorageError) -> Self {
+        let message = match error {
+            StorageError::Invalid(reason) => reason,
+            _ => "invalid DRBD resource or peer credential",
+        };
+        Self(Status::invalid_argument(message))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Configured {
+    boot: Uuid,
+    topology: [u8; 32],
+    #[serde(default)]
+    keyed_credentials: BTreeMap<u8, CredentialFingerprint>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(untagged)]
+pub enum CredentialFingerprint {
+    Keyed { key_id: [u8; 32], digest: [u8; 32] },
+    // Keep older records readable so their fences still apply, but do not
+    // use these fingerprints to prove credential rotation.
+    Legacy([u8; 32]),
+}
+
+impl CredentialFingerprint {
+    pub(super) fn key_id(self) -> Option<[u8; 32]> {
+        match self {
+            Self::Keyed { key_id, .. } => Some(key_id),
+            Self::Legacy(_) => None,
+        }
+    }
+}
+
+struct FingerprintKey {
+    key: hmac::Key,
+    id: [u8; 32],
+}
+
+impl FingerprintKey {
+    fn sign(&self, credential: &str) -> CredentialFingerprint {
+        CredentialFingerprint::Keyed {
+            key_id: self.id,
+            digest: credential_hmac(&self.key, credential.as_bytes()),
+        }
+    }
+}
+
+fn credential_hmac(key: &hmac::Key, bytes: &[u8]) -> [u8; 32] {
+    hmac::sign(key, bytes)
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 HMAC is 32 bytes")
 }
 
 pub struct Drbd {
@@ -46,6 +183,9 @@ pub struct Drbd {
     assignments: BTreeMap<String, AssignedDrbdHost>,
     pub(super) state_dir: PathBuf,
     network: Arc<dyn StorageNetwork>,
+    credentials: Arc<dyn DrbdCredentials>,
+    #[cfg(test)]
+    pub(super) kernel_version_fixture: Option<PathBuf>,
 }
 
 #[allow(clippy::result_large_err)]
@@ -54,6 +194,7 @@ impl Drbd {
         state_dir: PathBuf,
         assignments: BTreeMap<String, AssignedDrbdHost>,
         network: Arc<dyn StorageNetwork>,
+        credentials: Arc<dyn DrbdCredentials>,
     ) -> Result<Self, Status> {
         let hostname = fs::read_to_string("/proc/sys/kernel/hostname")
             .map_err(|_| Status::unavailable("could not read local host selector"))?
@@ -69,6 +210,9 @@ impl Drbd {
             assignments,
             state_dir,
             network,
+            credentials,
+            #[cfg(test)]
+            kernel_version_fixture: None,
         })
     }
 
@@ -77,6 +221,55 @@ impl Drbd {
     }
 
     pub fn validate(&self, resource: &DrbdResource) -> Result<(), Status> {
+        self.validate_environment(resource)?;
+        let local = self.local(resource)?.node_id;
+        let resolved = resource
+            .resolve(Some(local), |peer| {
+                Ok::<_, ResolveError>(Zeroizing::new(format!(
+                    "cv-validation-{}-{}",
+                    peer.node_ids[0], peer.node_ids[1]
+                )))
+            })
+            .map_err(|error| error.0)?;
+        Self::validate_up(&resource.name, local, &resolved)
+    }
+
+    fn validate_up(name: &str, local_id: u8, resolved: &ResolvedDrbd<'_>) -> Result<(), Status> {
+        let output = Self::adm(name, resolved, &["-d", "up"])?;
+        plan(name, local_id, resolved, &output)?;
+        Ok(())
+    }
+
+    fn validate_environment(&self, resource: &DrbdResource) -> Result<(), Status> {
+        self.validate_endpoints(resource)?;
+        let local = self.local(resource)?;
+        let version_path = Path::new("/sys/module/drbd/version");
+        #[cfg(test)]
+        let version_path = self
+            .kernel_version_fixture
+            .as_deref()
+            .unwrap_or(version_path);
+        let version = fs::read_to_string(version_path)
+            .map_err(|_| Status::failed_precondition("DRBD kernel support is missing"))?;
+        if !version
+            .split_whitespace()
+            .next()
+            .is_some_and(|version| version.starts_with("9."))
+        {
+            return Err(Status::failed_precondition(
+                "DRBD 9 kernel support is required",
+            ));
+        }
+        let peers: Vec<_> = resource
+            .nodes
+            .iter()
+            .filter(|node| node.node_id != local.node_id)
+            .map(|node| node.address)
+            .collect();
+        self.network.verify_drbd(local.address, &peers)
+    }
+
+    fn validate_endpoints(&self, resource: &DrbdResource) -> Result<(), Status> {
         resource
             .validate()
             .map_err(|_| Status::invalid_argument("invalid DRBD candidate"))?;
@@ -96,28 +289,34 @@ impl Drbd {
                 "DRBD peers differ from assigned storage endpoints",
             ));
         }
-        let local = self.local(resource)?;
-        let version = fs::read_to_string("/sys/module/drbd/version")
-            .map_err(|_| Status::failed_precondition("DRBD kernel support is missing"))?;
-        if !version
-            .split_whitespace()
-            .next()
-            .is_some_and(|version| version.starts_with("9."))
-        {
-            return Err(Status::failed_precondition(
-                "DRBD 9 kernel support is required",
-            ));
-        }
-        let peers: Vec<_> = resource
-            .nodes
-            .iter()
-            .filter(|node| node.node_id != local.node_id)
-            .map(|node| node.address)
-            .collect();
-        self.network.verify_drbd(local.address, &peers)?;
-        let output = Self::adm(resource, &["-d", "up"])?;
-        plan(resource, local.node_id, &output)?;
         Ok(())
+    }
+
+    fn resolve<'a>(
+        &self,
+        resource: &'a DrbdResource,
+        binding: &CommandBinding,
+    ) -> Result<ResolvedDrbd<'a>, Status> {
+        self.owned(resource, binding.disk_uid)?;
+        self.validate_endpoints(resource)?;
+        let local = self.local(resource)?.node_id;
+        if self.assignments[&self.hostname].node_id != binding.recipient.node_id
+            || super::access::boot_id()? != binding.recipient.boot_id
+        {
+            return Err(membership_denied());
+        }
+        resource
+            .resolve(Some(local), |peer| {
+                self.credentials
+                    .release(DrbdRelease {
+                        binding,
+                        resource,
+                        local,
+                        peer,
+                    })
+                    .map_err(ResolveError)
+            })
+            .map_err(|error| error.0)
     }
 
     pub fn local<'a>(&self, resource: &'a DrbdResource) -> Result<&'a DrbdNode, Status> {
@@ -126,6 +325,13 @@ impl Drbd {
             .iter()
             .find(|node| node.host == self.hostname)
             .ok_or_else(|| Status::permission_denied("DRBD candidate does not select this host"))
+    }
+
+    pub(super) fn assigned_node(&self, node: &DrbdNode, identity: &NodeBoot) -> bool {
+        self.assignments.get(&node.host).is_some_and(|assignment| {
+            assignment.node_id == identity.node_id
+                && assignment.storage_address == node.address.ip()
+        })
     }
 
     pub fn device(&self, resource: &DrbdResource, uid: DiskUid) -> Result<PathBuf, Status> {
@@ -143,7 +349,7 @@ impl Drbd {
             ));
         }
         resource
-            .validate()
+            .validate_layout()
             .map_err(|_| Status::invalid_argument("invalid DRBD resource"))?;
         if resource.volumes.len() != 1 || resource.volumes[0].number != 0 {
             return Err(Status::invalid_argument("invalid DRBD volume assignment"));
@@ -168,7 +374,6 @@ impl Drbd {
     ) -> Result<Option<DrbdObservation>, Status> {
         self.owned(resource, uid)?;
         let output = setup(
-            resource,
             &["events2", "--now", "--full", "all"],
             "could not inspect DRBD state",
         )?;
@@ -184,7 +389,6 @@ impl Drbd {
                 }
                 let id = peer.node_id.to_string();
                 let output = setup(
-                    resource,
                     &["get-gi", &resource.name, &id, "0"],
                     "could not inspect DRBD data generation",
                 )?;
@@ -212,18 +416,170 @@ impl Drbd {
         let Some(status) = self.inspect(resource, uid)? else {
             return Ok(None);
         };
-        let output = Self::adm(resource, &["-d", "adjust"])?;
-        Ok(output.iter().all(u8::is_ascii_whitespace).then_some(status))
+        let topology = Self::topology_digest(resource)?;
+        Ok((self
+            .configuration(resource, uid)?
+            .is_some_and(|record| record.topology == topology)
+            && self.has_peer_set(resource, &status)?
+            && self
+                .live_configuration(resource, uid, &BTreeSet::new(), None)?
+                .is_some())
+        .then_some(status))
+    }
+
+    pub(super) fn has_peer_set(
+        &self,
+        resource: &DrbdResource,
+        status: &DrbdObservation,
+    ) -> Result<bool, Status> {
+        let local = self.local(resource)?.node_id;
+        let expected: BTreeSet<_> = resource
+            .nodes
+            .iter()
+            .map(|node| node.node_id)
+            .filter(|id| *id != local)
+            .collect();
+        let actual: BTreeSet<_> = status.peers.iter().map(|peer| peer.node_id).collect();
+        Ok(actual == expected && actual.len() == status.peers.len())
+    }
+
+    fn configuration_path(&self, uid: DiskUid) -> PathBuf {
+        self.state_dir.join(format!("drbd-configured-{uid}.json"))
+    }
+
+    pub(super) fn topology_digest(resource: &DrbdResource) -> Result<[u8; 32], Status> {
+        Ok(Sha256::digest(cv_storage::fabric::encode(resource)?).into())
+    }
+
+    pub(super) fn fence_topology_digest(resource: &DrbdResource) -> Result<[u8; 32], Status> {
+        let mut layout = resource.clone();
+        layout.peers.clear();
+        Self::topology_digest(&layout)
+    }
+
+    fn configuration(
+        &self,
+        resource: &DrbdResource,
+        uid: DiskUid,
+    ) -> Result<Option<Configured>, Status> {
+        self.owned(resource, uid)?;
+        let boot = super::access::boot_id()?;
+        // The owned resource name is derived from this disk UID. Its installed
+        // fingerprints are independent of the pins in a candidate command.
+        Ok(load_json::<Configured>(&self.configuration_path(uid))?
+            .filter(|record| record.boot == boot))
+    }
+
+    pub(super) fn live_peer_credential(
+        &self,
+        resource: &DrbdResource,
+        uid: DiskUid,
+        peer: u8,
+        absent: &BTreeSet<u8>,
+    ) -> Result<CredentialFingerprint, Status> {
+        self.live_configuration(resource, uid, absent, Some(peer))?
+            .ok_or_else(invalid_observation)?
+            .fingerprint
+            .ok_or_else(|| StorageFailure::DrbdFingerprintUnavailable.status())
+    }
+
+    pub(super) fn candidate_peer_credentials(
+        &self,
+        resource: &DrbdResource,
+        binding: &CommandBinding,
+        peer: u8,
+    ) -> Result<BTreeSet<CredentialFingerprint>, Status> {
+        let resolved = self.resolve(resource, binding)?;
+        let key = self.fingerprint_key(true)?;
+        Ok(resolved
+            .peer_secrets()
+            .filter(|(pair, _)| pair.contains(&peer))
+            .map(|(_, value)| key.sign(value))
+            .collect())
+    }
+
+    fn record_configuration(
+        &self,
+        resource: &DrbdResource,
+        binding: &CommandBinding,
+        resolved: &ResolvedDrbd<'_>,
+    ) -> Result<(), Status> {
+        let local = self.local(resource)?.node_id;
+        let key = self.fingerprint_key(true)?;
+        let keyed_credentials = resolved
+            .peer_secrets()
+            .map(|([left, right], value)| {
+                (if left == local { right } else { left }, key.sign(value))
+            })
+            .collect();
+        persist_json(
+            &self.configuration_path(binding.disk_uid),
+            &Configured {
+                boot: binding.recipient.boot_id,
+                topology: Self::topology_digest(resource)?,
+                keyed_credentials,
+            },
+        )
+    }
+
+    fn fingerprint_key(&self, create: bool) -> Result<FingerprintKey, Status> {
+        let path = self.state_dir.join("drbd-fingerprint.key");
+        let unavailable = || StorageFailure::DrbdFingerprintUnavailable.status();
+        let read = || {
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                .open(&path)
+        };
+        let file = match read() {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => {
+                before_mutation()?;
+                let mut key = Zeroizing::new([0; 32]);
+                rand::fill(key.as_mut()).map_err(|_| unavailable())?;
+                let mut staged = tempfile::Builder::new()
+                    .permissions(fs::Permissions::from_mode(0o600))
+                    .tempfile_in(&self.state_dir)
+                    .map_err(|_| unavailable())?;
+                staged.write_all(key.as_ref()).map_err(|_| unavailable())?;
+                staged.as_file().sync_all().map_err(|_| unavailable())?;
+                before_mutation()?;
+                match staged.persist_noclobber(&path) {
+                    Ok(_) => File::open(&self.state_dir)
+                        .and_then(|dir| dir.sync_all())
+                        .map_err(|_| unavailable())?,
+                    Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(_) => return Err(unavailable()),
+                }
+                read().map_err(|_| unavailable())?
+            }
+            Err(_) => return Err(unavailable()),
+        };
+        let metadata = file.metadata().map_err(|_| unavailable())?;
+        if !metadata.is_file()
+            || metadata.mode() & 0o777 != 0o600
+            || (!cfg!(test) && metadata.uid() != 0)
+            || metadata.len() != 32
+        {
+            return Err(unavailable());
+        }
+        let mut key = Zeroizing::new([0; 32]);
+        (&file)
+            .read_exact(key.as_mut())
+            .map_err(|_| unavailable())?;
+        let key = hmac::Key::new(hmac::HMAC_SHA256, key.as_ref());
+        let id = credential_hmac(&key, b"cloudverve/drbd-fingerprint-key/v1");
+        Ok(FingerprintKey { key, id })
     }
 
     pub fn adjust(
         &self,
         resource: &DrbdResource,
-        uid: DiskUid,
+        binding: &CommandBinding,
         volumes: &ThinVolumes,
         initialize: bool,
     ) -> Result<(), Status> {
-        self.adjust_inner(resource, uid, volumes, initialize, false)
+        self.adjust_inner(resource, binding, volumes, initialize, false)
     }
 
     pub(super) fn replacement_observed(
@@ -253,10 +609,11 @@ impl Drbd {
         &self,
         resource: &DrbdResource,
         previous: &DrbdResource,
-        uid: DiskUid,
+        binding: &CommandBinding,
         volumes: &ThinVolumes,
         (retired, replacement): (u8, u8),
     ) -> Result<(), Status> {
+        let uid = binding.disk_uid;
         self.owned(resource, uid)?;
         let local = self.local(resource)?;
         if previous.name != resource.name
@@ -292,7 +649,7 @@ impl Drbd {
                 if !super::access::has_excluded_peer(self, uid, retired)? {
                     super::access::rebind_exclusion(self, previous, uid, retired, None)?;
                 }
-                self.adjust_inner(resource, uid, volumes, false, true)?;
+                self.adjust_inner(resource, binding, volumes, false, true)?;
             }
             if !super::access::has_excluded_peer(self, uid, retired)? {
                 super::access::rebind_exclusion(self, previous, uid, retired, state.as_ref())?;
@@ -329,20 +686,29 @@ impl Drbd {
                 }
             }
         }
-        self.adjust_inner(resource, uid, volumes, local.node_id == replacement, true)
+        self.adjust_inner(
+            resource,
+            binding,
+            volumes,
+            local.node_id == replacement,
+            true,
+        )
     }
 
     fn adjust_inner(
         &self,
         resource: &DrbdResource,
-        uid: DiskUid,
+        binding: &CommandBinding,
         volumes: &ThinVolumes,
         initialize: bool,
         repair: bool,
     ) -> Result<(), Status> {
+        let uid = binding.disk_uid;
         self.owned(resource, uid)?;
-        self.validate(resource)?;
+        self.validate_environment(resource)?;
+        let resolved = self.resolve(resource, binding)?;
         let local = self.local(resource)?;
+        Self::validate_up(&resource.name, local.node_id, &resolved)?;
         for backing in local.backing.values() {
             volumes.verify_device(&backing.data, uid)?;
             if backing.metadata.is_some() {
@@ -384,11 +750,12 @@ impl Drbd {
                 // Once an attempt has started, accept only a readable metadata
                 // dump. Never reinitialize an ambiguous or torn superblock.
                 persist_json(&marker, &true)?;
-                Self::adm(resource, &["create-md"])?;
+                Self::adm(&resource.name, &resolved, &["create-md"])?;
             }
-            Self::adm(resource, &["dump-md"])?;
+            Self::adm(&resource.name, &resolved, &["dump-md"])?;
         }
-        Self::apply(resource, local.node_id)?;
+        Self::apply(&resource.name, local.node_id, &resolved)?;
+        self.record_configuration(resource, binding, &resolved)?;
         if changes_peers
             && !self
                 .inspect(resource, uid)?
@@ -415,16 +782,53 @@ impl Drbd {
         Ok((!primary || status.primary) && status.can_serve(resource))
     }
 
-    pub fn promote(&self, resource: &DrbdResource, uid: DiskUid) -> Result<(), Status> {
+    pub fn promote(&self, resource: &DrbdResource, binding: &CommandBinding) -> Result<(), Status> {
+        self.verify_promotion_pin(resource, binding)?;
+        let uid = binding.disk_uid;
         if !self.can_serve(resource, uid, false)? {
             return Err(Status::failed_precondition(
                 "DRBD has no verified quorate data path",
             ));
         }
         if !self.can_serve(resource, uid, true)? {
-            Self::adm(resource, &["primary"])?;
+            setup(
+                &["primary", &resource.name],
+                "could not promote DRBD resource",
+            )?;
         }
         Ok(())
+    }
+
+    pub(super) fn verify_promotion_pin(
+        &self,
+        resource: &DrbdResource,
+        binding: &CommandBinding,
+    ) -> Result<(), Status> {
+        let resolved = self.resolve(resource, binding)?;
+        let uid = binding.disk_uid;
+        let Some(state) = self.inspect(resource, uid)? else {
+            return Ok(());
+        };
+        if super::access::after_peer_fence(self, resource, uid)?.is_some() {
+            return Ok(());
+        }
+        if !self.has_peer_set(resource, &state)? {
+            return Err(invalid_observation());
+        }
+        let output = Self::adm(&resource.name, &resolved, &["-d", "adjust"])?;
+        if !plan(
+            &resource.name,
+            self.local(resource)?.node_id,
+            &resolved,
+            &output,
+        )?
+        .is_empty()
+        {
+            return Err(Status::failed_precondition(
+                "DRBD configuration has not converged",
+            ));
+        }
+        self.record_configuration(resource, binding, &resolved)
     }
 
     pub fn demote(&self, resource: &DrbdResource, uid: DiskUid) -> Result<(), Status> {
@@ -432,7 +836,10 @@ impl Drbd {
             .inspect(resource, uid)?
             .is_some_and(|status| status.primary)
         {
-            Self::adm(resource, &["secondary"])?;
+            setup(
+                &["secondary", &resource.name],
+                "could not demote DRBD resource",
+            )?;
         }
         Ok(())
     }
@@ -442,12 +849,16 @@ impl Drbd {
             if status.primary {
                 return Err(Status::failed_precondition("DRBD is still Primary"));
             }
-            Self::adm(resource, &["down"])?;
+            setup(&["down", &resource.name], "could not remove DRBD resource")?;
         }
         Ok(())
     }
 
-    fn adm(resource: &DrbdResource, args: &[&str]) -> Result<Zeroizing<Vec<u8>>, Status> {
+    fn adm(
+        name: &str,
+        resolved: &ResolvedDrbd<'_>,
+        args: &[&str],
+    ) -> Result<Zeroizing<Vec<u8>>, Status> {
         before_mutation()?;
         let memfd = || {
             memfd_create("cv-drbd", MemfdFlags::CLOEXEC)
@@ -458,18 +869,18 @@ impl Drbd {
         let dry_run = args.first() == Some(&"-d");
         // The read-only planner needs the complete candidate to detect drift.
         // Mutating drbdadm calls only need the resource or disk definition.
-        let config = Zeroizing::new(if dry_run {
-            resource.render()
+        let config = if dry_run {
+            resolved.render()
         } else {
-            resource.render_without_peer_auth()
-        });
+            resolved.render_without_peer_auth()
+        };
         before_mutation()?;
         file.write_all(config.as_bytes())
             .map_err(|_| Status::unavailable("could not stage DRBD data in memory"))?;
         let path = format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
         let mut command = Command::new("drbdadm");
-        command.args(["-c", &path]).args(args).arg(&resource.name);
-        check_command(resource, &command)?;
+        command.args(["-c", &path]).args(args).arg(name);
+        check_command(&command, Some(resolved))?;
         let mut output = dry_run.then(memfd).transpose()?;
         let read_error = |_| Status::unavailable("could not read DRBD dry-run plan");
         let stdout = output.as_ref().map_or_else(
@@ -499,9 +910,9 @@ impl Drbd {
         Ok(bytes)
     }
 
-    fn apply(resource: &DrbdResource, local_id: u8) -> Result<(), Status> {
-        let output = Self::adm(resource, &["-d", "adjust"])?;
-        let plan = plan(resource, local_id, &output)?;
+    fn apply(name: &str, local_id: u8, resolved: &ResolvedDrbd<'_>) -> Result<(), Status> {
+        let output = Self::adm(name, resolved, &["-d", "adjust"])?;
+        let plan = plan(name, local_id, resolved, &output)?;
         let mut netlink = plan
             .iter()
             .any(|step| matches!(step, ApplyStep::Peer { .. }))
@@ -514,19 +925,19 @@ impl Drbd {
                 ApplyStep::Peer {
                     operation,
                     id,
-                    name,
+                    peer_name,
                     secret,
                 } => {
                     netlink.as_mut().unwrap().configure_peer(
                         operation,
-                        &resource.name,
-                        id,
                         name,
-                        secret.0.as_bytes(),
+                        id,
+                        peer_name,
+                        secret.as_bytes(),
                     )?;
                 }
                 ApplyStep::Tool(mut command) => {
-                    check_command(resource, &command)?;
+                    check_command(&command, Some(resolved))?;
                     host_command(&mut command, "could not apply DRBD resource")?;
                 }
             }
@@ -539,8 +950,8 @@ enum ApplyStep<'a> {
     Peer {
         operation: drbd_netlink::PeerCommand,
         id: u8,
-        name: Option<&'a str>,
-        secret: &'a DrbdPeerSecret,
+        peer_name: Option<&'a str>,
+        secret: &'a str,
     },
     Tool(Command),
 }
@@ -551,8 +962,9 @@ fn invalid_plan() -> Status {
 
 #[allow(clippy::result_large_err)]
 fn plan<'a>(
-    resource: &'a DrbdResource,
+    name: &str,
     local_id: u8,
+    resolved: &'a ResolvedDrbd<'_>,
     output: &'a [u8],
 ) -> Result<Vec<ApplyStep<'a>>, Status> {
     let output = std::str::from_utf8(output).map_err(|_| invalid_plan())?;
@@ -571,11 +983,11 @@ fn plan<'a>(
                     _ => None,
                 };
                 if let Some(op) = op {
-                    return peer_step(resource, local_id, op, words);
+                    return peer_step(name, local_id, resolved, op, words);
                 }
             }
 
-            check_child_arguments(resource, line.as_bytes())?;
+            check_child_arguments(resolved, line.as_bytes())?;
             let mut words = shlex::Shlex::new(line);
             let program = words.next().ok_or_else(invalid_plan)?;
             let args: Vec<_> = words.by_ref().collect();
@@ -615,7 +1027,7 @@ fn plan<'a>(
             }
             let mut command = Command::new(program);
             command.args(args);
-            check_command(resource, &command)?;
+            check_command(&command, Some(resolved))?;
             Ok(ApplyStep::Tool(command))
         })
         .collect()
@@ -623,32 +1035,26 @@ fn plan<'a>(
 
 #[allow(clippy::result_large_err)]
 fn peer_step<'a>(
-    resource: &'a DrbdResource,
+    name: &str,
     local_id: u8,
+    resolved: &'a ResolvedDrbd<'_>,
     operation: drbd_netlink::PeerCommand,
     mut words: impl Iterator<Item = &'a str>,
 ) -> Result<ApplyStep<'a>, Status> {
-    if words.next() != Some(resource.name.as_str()) {
+    if words.next() != Some(name) {
         return Err(invalid_plan());
     }
     let id = words
         .next()
         .and_then(|word| word.parse::<u8>().ok())
         .ok_or_else(invalid_plan)?;
-    let secret = &resource
-        .peers
-        .iter()
-        .find(|peer| {
-            id != local_id && peer.node_ids.contains(&local_id) && peer.node_ids.contains(&id)
+    let secret = resolved
+        .peer_secrets()
+        .find_map(|(pair, secret)| {
+            (id != local_id && pair.contains(&local_id) && pair.contains(&id)).then_some(secret)
         })
-        .ok_or_else(invalid_plan)?
-        .secret;
-    if secret.0.len() > DrbdPeerSecret::MAX_LEN {
-        return Err(Status::invalid_argument(
-            "invalid DRBD peer credential length",
-        ));
-    }
-    let mut name = None;
+        .ok_or_else(invalid_plan)?;
+    let mut peer_name = None;
     for option in words {
         match option {
             "--set-defaults"
@@ -656,7 +1062,7 @@ fn peer_step<'a>(
             | "--allow-two-primaries=no"
             | "--cram-hmac-alg=sha256"
             | "--transport=tcp" => {}
-            _ if option.strip_prefix("--shared-secret=") == Some(secret.0.as_str()) => {}
+            _ if option.strip_prefix("--shared-secret=") == Some(secret) => {}
             _ => {
                 let value = option
                     .strip_prefix("--_name=")
@@ -668,52 +1074,49 @@ fn peer_step<'a>(
                                 .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
                     })
                     .ok_or_else(invalid_plan)?;
-                name = Some(value);
+                peer_name = Some(value);
             }
         }
     }
     Ok(ApplyStep::Peer {
         operation,
         id,
-        name,
+        peer_name,
         secret,
     })
 }
 
 #[allow(clippy::result_large_err)]
-pub(super) fn setup(
-    resource: &DrbdResource,
-    args: &[&str],
-    operation: &'static str,
-) -> Result<Output, Status> {
+pub(super) fn setup(args: &[&str], operation: &'static str) -> Result<Output, Status> {
     let mut command = Command::new("drbdsetup");
     command.args(args);
-    check_command(resource, &command)?;
+    check_command(&command, None)?;
     host_command(&mut command, operation)
 }
 
 #[allow(clippy::result_large_err)]
-fn check_command(resource: &DrbdResource, command: &Command) -> Result<(), Status> {
+fn check_command(command: &Command, resolved: Option<&ResolvedDrbd<'_>>) -> Result<(), Status> {
     for arg in std::iter::once(command.get_program()).chain(command.get_args()) {
         let arg = arg.as_encoded_bytes();
         if arg == b"--shared-secret" || arg.starts_with(b"--shared-secret=") {
             return Err(credential_in_arguments());
         }
-        check_child_arguments(resource, arg)?;
+        if let Some(resolved) = resolved {
+            check_child_arguments(resolved, arg)?;
+        }
     }
     Ok(())
 }
 
 #[allow(clippy::result_large_err)]
-fn check_child_arguments(resource: &DrbdResource, proposed: &[u8]) -> Result<(), Status> {
+fn check_child_arguments(resource: &ResolvedDrbd<'_>, proposed: &[u8]) -> Result<(), Status> {
     // Refuse tool builds that would expose peer credentials through a child
     // process's arguments. The dry-run output stays in zeroizing memory.
-    if resource.peers.iter().any(|peer| {
-        let secret = peer.secret.0.as_bytes();
-        !secret.is_empty()
-            && proposed
-                .windows(secret.len())
-                .any(|window| window == secret)
+    if resource.peer_secrets().any(|(_, secret)| {
+        let secret = secret.as_bytes();
+        proposed
+            .windows(secret.len())
+            .any(|window| window == secret)
     }) {
         return Err(credential_in_arguments());
     }
@@ -863,7 +1266,9 @@ fn invalid_observation() -> Status {
 mod tests {
     use std::{env, os::unix::fs::PermissionsExt};
 
-    use cv_storage_model::{DrbdBacking, DrbdPeer, DrbdVolume, OnNoQuorum, Protocol, Quorum};
+    use cv_storage_model::{
+        DrbdBacking, DrbdCredentialRef, DrbdPeer, DrbdVolume, OnNoQuorum, Protocol, Quorum,
+    };
     use uuid::Uuid;
 
     use super::*;
@@ -902,7 +1307,10 @@ mod tests {
             .into_iter()
             .map(|node_ids| DrbdPeer {
                 node_ids,
-                secret: DrbdPeerSecret(Uuid::new_v4().simple().to_string()),
+                credential: DrbdCredentialRef {
+                    id: Uuid::new_v4(),
+                    version: 1.try_into().unwrap(),
+                },
             })
             .collect();
         DrbdResource {
@@ -917,58 +1325,68 @@ mod tests {
         }
     }
 
+    fn test_credential(peer: &DrbdPeer) -> Zeroizing<String> {
+        Zeroizing::new(peer.credential.id.simple().to_string())
+    }
+
     #[test]
     fn only_recognized_peer_steps_can_carry_credentials() {
         let resource = test_resource("cv-test".into(), "cv-test-local".into(), 1);
-        let secret = &resource.peers[0].secret.0;
+        let secret = test_credential(&resource.peers[0]);
+        let secret = secret.as_str();
+        let resolved = resource
+            .resolve(Some(0), |peer| Ok::<_, StorageError>(test_credential(peer)))
+            .unwrap();
+        let parse = |output| plan(&resource.name, 0, &resolved, output);
         let output = Zeroizing::new(format!(
             "/sbin/drbdsetup new-peer cv-test 1 --_name=cv-test-peer-b --cram-hmac-alg=sha256 --shared-secret={secret}\n\
             drbdsetup net-options cv-test 2 --set-defaults\n\
             drbdsetup connect cv-test 1\n"
         ));
-        let steps = plan(&resource, 0, output.as_bytes()).unwrap();
+        let steps = parse(output.as_bytes()).unwrap();
         assert!(matches!(&steps[..], [
             ApplyStep::Peer { operation: drbd_netlink::PeerCommand::New, id: 1, secret: credential, .. },
             ApplyStep::Peer { operation: drbd_netlink::PeerCommand::Update, id: 2, .. },
             ApplyStep::Tool(_),
-        ] if credential.0 == *secret));
+        ] if *credential == secret));
 
         let leak = Zeroizing::new(format!("drbdsetup connect cv-test 1 --extra={secret}"));
-        assert!(check_child_arguments(&resource, leak.as_bytes()).is_err());
-        assert!(plan(&resource, 0, leak.as_bytes()).is_err());
-        assert!(plan(
-            &resource,
-            0,
-            b"drbdsetup connect cv-test 1 --shared-secret=old"
-        )
-        .is_err());
-        assert!(plan(&resource, 0, b"drbdsetup new-peer cv-test 0").is_err());
-        assert!(plan(
-            &resource,
-            0,
-            b"drbdsetup net-options cv-test 1 --shared-secret=wrong"
-        )
-        .is_err());
-        assert!(plan(
-            &resource,
-            0,
-            b"drbdsetup net-options cv-test 1 --allow-two-primaries=yes"
-        )
-        .is_err());
-        assert!(!resource.render_without_peer_auth().contains(secret));
+        assert!(check_child_arguments(&resolved, leak.as_bytes()).is_err());
+        assert!(parse(leak.as_bytes()).is_err());
+        assert!(parse(b"drbdsetup connect cv-test 1 --shared-secret=old").is_err());
+        assert!(parse(b"drbdsetup new-peer cv-test 0").is_err());
+        assert!(parse(b"drbdsetup net-options cv-test 1 --shared-secret=wrong").is_err());
+        assert!(parse(b"drbdsetup net-options cv-test 1 --allow-two-primaries=yes").is_err());
+        assert!(!resolved.render_without_peer_auth().contains(secret));
     }
 
     #[test]
-    fn plan_checks_peer_credential_length() {
-        let mut resource = test_resource("cv-test".into(), "cv-test-local".into(), 1);
-        resource.peers[0].secret.0 = "a".repeat(63);
+    fn resolution_checks_peer_credential_length_before_planning() {
+        let resource = test_resource("cv-test".into(), "cv-test-local".into(), 1);
+        let resolve = |len| {
+            resource.resolve(Some(0), |peer| {
+                Ok::<_, ResolveError>(if peer.node_ids == [0, 1] {
+                    Zeroizing::new("a".repeat(len))
+                } else {
+                    test_credential(peer)
+                })
+            })
+        };
         let output = b"drbdsetup new-peer cv-test 1";
-        assert!(plan(&resource, 0, output).is_ok());
+        let resolved = resolve(63).map_err(|error| error.0).unwrap();
+        assert!(plan(&resource.name, 0, &resolved, output).is_ok());
 
-        resource.peers[0].secret.0.push('a');
-        let error = plan(&resource, 0, output).err().unwrap();
+        let error = resolve(64).err().unwrap().0;
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
         assert_eq!(error.message(), "invalid DRBD peer credential length");
+    }
+
+    struct LabCredentials;
+
+    impl DrbdCredentials for LabCredentials {
+        fn release(&self, request: DrbdRelease<'_>) -> Result<Zeroizing<String>, Status> {
+            Ok(test_credential(request.peer))
+        }
     }
 
     #[test]
@@ -1072,7 +1490,7 @@ esac
             .expect("no free test minor");
         let resource = test_resource(name.clone(), hostname.trim().into(), minor);
         let mut changed = resource.clone();
-        changed.peers[0].secret = DrbdPeerSecret(Uuid::new_v4().simple().to_string());
+        changed.peers[0].credential.id = Uuid::new_v4();
         let state = tempfile::tempdir().unwrap();
         let drbd = Drbd::new(
             state.path().into(),
@@ -1083,6 +1501,7 @@ esac
                     (
                         node.host.clone(),
                         AssignedDrbdHost {
+                            node_id: node.host.clone(),
                             storage_address: node.address.ip(),
                             storage: true,
                             diskless_compute: false,
@@ -1091,8 +1510,19 @@ esac
                 })
                 .collect(),
             Arc::new(LabNetwork),
+            Arc::new(LabCredentials),
         )
         .unwrap();
+        let binding = CommandBinding {
+            disk_uid: uid,
+            membership_revision: 1,
+            attachment_generation: 0,
+            primary_epoch: 0,
+            recipient: NodeBoot {
+                node_id: hostname.trim().into(),
+                boot_id: super::super::access::boot_id().unwrap(),
+            },
+        };
         let volumes = ThinVolumes::new(BTreeSet::new()).unwrap();
         assert!(drbd.inspect(&resource, uid).unwrap().is_none());
 
@@ -1101,7 +1531,6 @@ esac
             fn drop(&mut self) {
                 if let Some(resource) = self.0 {
                     let _ = setup(
-                        resource,
                         &["down", &resource.name],
                         "could not clean up test DRBD resource",
                     );
@@ -1109,7 +1538,7 @@ esac
             }
         }
         let mut cleanup = Cleanup(Some(&resource));
-        drbd.adjust(&resource, uid, &volumes, false).unwrap();
+        drbd.adjust(&resource, &binding, &volumes, false).unwrap();
         let observed = drbd
             .configured(&resource, uid)
             .unwrap()
@@ -1124,14 +1553,16 @@ esac
         );
 
         assert!(drbd.configured(&changed, uid).unwrap().is_none());
-        drbd.adjust(&changed, uid, &volumes, false).unwrap();
+        drbd.adjust(&changed, &binding, &volumes, false).unwrap();
         assert!(drbd.configured(&changed, uid).unwrap().is_some());
         drbd.remove(&resource, uid).unwrap();
         cleanup.0 = None;
 
+        let original = drbd.resolve(&resource, &binding).unwrap();
+        let updated = drbd.resolve(&changed, &binding).unwrap();
         let has_credential = |log: &[u8]| {
-            check_child_arguments(&resource, log).is_err()
-                || check_child_arguments(&changed, log).is_err()
+            check_child_arguments(&original, log).is_err()
+                || check_child_arguments(&updated, log).is_err()
         };
         for tool in ["drbdadm", "drbdsetup"] {
             let log = Zeroizing::new(fs::read(shim_dir.join(format!("{tool}.log"))).unwrap());
@@ -1145,7 +1576,7 @@ esac
         // Exercise the same shim and detector with a deliberate argv leak.
         let _ = Command::new(shim_dir.join("drbdsetup"))
             .arg("--version")
-            .arg(&changed.peers[0].secret.0)
+            .arg(test_credential(&changed.peers[0]).as_str())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()

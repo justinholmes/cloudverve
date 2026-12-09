@@ -10,9 +10,9 @@ use std::{
 
 use crate::{
     apply::apply_fixture as apply, verify_fence, AdrFam, AnaState, AppliedFence, ApplyOperation,
-    DrbdBacking, DrbdNode, DrbdPeer, DrbdPeerSecret, DrbdResource, DrbdRole, DrbdVolume, Geometry,
-    HostNqn, Namespace, NamespaceBacking, NvmetConfig, OnNoQuorum, Port, Protocol, Quorum,
-    SecretRef, StorageError, Subsystem, TrType,
+    DrbdBacking, DrbdCredentialRef, DrbdNode, DrbdPeer, DrbdResource, DrbdRole, DrbdVolume,
+    Geometry, HostNqn, Namespace, NamespaceBacking, NvmetConfig, OnNoQuorum, Port, Protocol,
+    Quorum, SecretRef, StorageError, Subsystem, TrType,
 };
 use serde::{
     de::value::{Error as DeserializeError, StrDeserializer},
@@ -103,26 +103,58 @@ fn resource() -> DrbdResource {
 fn peer(node_ids: [u8; 2]) -> DrbdPeer {
     DrbdPeer {
         node_ids,
-        secret: DrbdPeerSecret(format!("fixture-peer-{}-{}", node_ids[0], node_ids[1])),
+        credential: DrbdCredentialRef {
+            id: uuid::Uuid::from_u128(
+                0x10000000_0000_4000_8000_000000000000 + u128::from(u16::from_be_bytes(node_ids)),
+            ),
+            version: 7.try_into().unwrap(),
+        },
     }
+}
+
+fn drbd_secret(peer: &DrbdPeer) -> Result<zeroize::Zeroizing<String>, StorageError> {
+    if peer.credential.version.get() != 7 {
+        return Err(StorageError::Secret);
+    }
+    let [left, right] = peer.node_ids;
+    Ok(zeroize::Zeroizing::new(format!(
+        "fixture-peer-{left}-{right}"
+    )))
+}
+
+fn render(resource: &DrbdResource) -> zeroize::Zeroizing<String> {
+    resource
+        .resolve(None, drbd_secret)
+        .map(|resolved| resolved.render())
+        .unwrap_or_default()
 }
 
 #[test]
 fn res_render_two_diskful_one_diskless() {
     let resource = resource();
     resource.validate().unwrap();
-    assert_eq!(resource.render(), include_str!("fixtures/replicated.res"));
+    assert_eq!(
+        render(&resource).as_str(),
+        include_str!("fixtures/replicated.res")
+    );
 }
 
 #[test]
 fn res_checks_peer_credential_length() {
-    let mut resource = resource();
-    resource.peers[0].secret.0 = "a".repeat(63);
-    resource.validate().unwrap();
+    let resource = resource();
+    let resolve = |len| {
+        resource.resolve(None, |peer| {
+            if peer.node_ids == [0, 1] {
+                Ok(zeroize::Zeroizing::new("a".repeat(len)))
+            } else {
+                drbd_secret(peer)
+            }
+        })
+    };
+    assert!(resolve(63).is_ok());
 
-    resource.peers[0].secret.0.push('a');
     assert!(matches!(
-        resource.validate(),
+        resolve(64),
         Err(StorageError::Invalid("invalid DRBD peer credential length"))
     ));
 }
@@ -133,17 +165,17 @@ fn res_rejects_injection() {
         let mut resource = resource();
         resource.name.push(ch);
         assert!(resource.validate().is_err());
-        assert!(resource.render().is_empty());
+        assert!(render(&resource).is_empty());
 
         let mut resource = self::resource();
         resource.nodes[0].host.push(ch);
         assert!(resource.validate().is_err());
-        assert!(resource.render().is_empty());
+        assert!(render(&resource).is_empty());
 
         let mut resource = self::resource();
         resource.nodes[0].backing.get_mut(&0).unwrap().data = format!("/dev/example/a{ch}b").into();
         assert!(resource.validate().is_err());
-        assert!(resource.render().is_empty());
+        assert!(render(&resource).is_empty());
     }
 }
 
@@ -158,7 +190,7 @@ fn res_requires_quorum_majority_io_error() {
     let mut resource = resource();
     resource.nodes[1].role = DrbdRole::Tiebreaker;
     assert!(resource.validate().is_err());
-    assert!(resource.render().is_empty());
+    assert!(render(&resource).is_empty());
 }
 
 #[test]
@@ -962,10 +994,10 @@ fn res_rejects_out_of_range_volume_and_minor() {
     resource.volumes[0].minor = 1_048_575;
     resource.validate().unwrap();
     resource.volumes[0].number += 1;
-    assert!(resource.render().is_empty());
+    assert!(render(&resource).is_empty());
     resource.volumes[0].number -= 1;
     resource.volumes[0].minor += 1;
-    assert!(resource.render().is_empty());
+    assert!(render(&resource).is_empty());
 }
 
 #[test]
@@ -1306,7 +1338,10 @@ fn refuses_host_creation_if_traversal_cannot_be_restricted() {
 #[test]
 fn drbd_render_binds_each_reserved_device_and_peer() {
     let mut two = resource();
-    assert_eq!(two.render(), include_str!("fixtures/replicated.res"));
+    assert_eq!(
+        render(&two).as_str(),
+        include_str!("fixtures/replicated.res")
+    );
     let mut three = two.clone();
     three.nodes[2].role = DrbdRole::Diskful;
     three.nodes[2].backing.insert(
@@ -1316,8 +1351,8 @@ fn drbd_render_binds_each_reserved_device_and_peer() {
             metadata: None,
         },
     );
-    assert!(three.render().contains("disk \"/dev/example/2-volume-a\";"));
-    assert!(!three.render().contains("disk none;"));
+    assert!(render(&three).contains("disk \"/dev/example/2-volume-a\";"));
+    assert!(!render(&three).contains("disk none;"));
 
     for topology in [&mut two, &mut three] {
         topology.nodes.push(DrbdNode {
@@ -1331,7 +1366,7 @@ fn drbd_render_binds_each_reserved_device_and_peer() {
         topology
             .peers
             .extend([[0, 9], [1, 9], [2, 9]].into_iter().map(peer));
-        let rendered = topology.render();
+        let rendered = render(topology);
         for required in [
             "protocol C;",
             "allow-two-primaries no;",
@@ -1356,7 +1391,7 @@ fn drbd_render_binds_each_reserved_device_and_peer() {
         assert!(!format!("{topology:?}").contains("fixture-peer-"));
         topology.nodes.reverse();
         topology.peers.reverse();
-        assert_eq!(topology.render(), rendered);
+        assert_eq!(render(topology).as_str(), rendered.as_str());
         let missing = topology.peers.pop().unwrap();
         assert!(topology.validate().is_err());
         topology.peers.push(missing);
@@ -1802,11 +1837,32 @@ fn drbd_rejects_metacharacters_in_peer_secrets() {
     for ch in [
         ' ', '{', '}', '"', '\n', '\r', '\t', '#', '\\', '\'', ';', '\0',
     ] {
-        let mut resource = resource();
-        resource.peers[0].secret.0.push(ch);
-        assert!(resource.validate().is_err(), "{ch:?}");
-        assert!(resource.render().is_empty(), "{ch:?}");
+        let resource = resource();
+        let source = |peer: &DrbdPeer| {
+            let mut secret = drbd_secret(peer)?;
+            secret.push(ch);
+            Ok::<_, StorageError>(secret)
+        };
+        assert!(resource.resolve(None, source).is_err(), "{ch:?}");
     }
+}
+
+#[test]
+fn drbd_rejects_unavailable_or_reused_version_payloads() {
+    let mut resource = resource();
+    resource.peers[0].credential.version = 8.try_into().unwrap();
+    assert!(matches!(
+        resource.resolve(None, drbd_secret),
+        Err(StorageError::Secret)
+    ));
+    assert!(matches!(
+        resource.resolve(None, |_| Ok(zeroize::Zeroizing::new(
+            "same-peer-secret".into()
+        ))),
+        Err(StorageError::Invalid(
+            "invalid or reused DRBD peer credential"
+        ))
+    ));
 }
 
 #[test]
@@ -2008,4 +2064,40 @@ fn node_export_rejects_disabled_namespace_before_changing_a_live_export() {
         &Path::new("ports/1/subsystems").join(SUBSYSTEM),
         &subsystem(SUBSYSTEM),
     );
+}
+
+#[test]
+fn drbd_reference_requires_a_canonical_secrets_generation_and_number() {
+    let pin = peer([0, 1]).credential;
+    let valid = serde_json::to_value(pin).unwrap();
+    assert_eq!(
+        serde_json::from_value::<DrbdCredentialRef>(valid.clone()).unwrap(),
+        pin
+    );
+    for id in [
+        "cv129-plaintext-peer-secret",
+        "projects/test/secrets/peer",
+        "00000000-0000-0000-0000-000000000000",
+        "A0000000-0000-4000-8000-000000000000",
+        "10000000000040008000000000000000",
+    ] {
+        let mut invalid = valid.clone();
+        invalid["id"] = serde_json::json!(id);
+        let error = serde_json::from_value::<DrbdCredentialRef>(invalid).unwrap_err();
+        assert!(!error.to_string().contains(id));
+    }
+    for version in [
+        serde_json::json!("07"),
+        serde_json::json!("latest"),
+        serde_json::json!(0),
+    ] {
+        let mut invalid = valid.clone();
+        invalid["version"] = version;
+        assert!(serde_json::from_value::<DrbdCredentialRef>(invalid).is_err());
+    }
+    assert!(serde_json::to_value(DrbdCredentialRef {
+        id: uuid::Uuid::nil(),
+        ..pin
+    })
+    .is_err());
 }

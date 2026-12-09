@@ -43,6 +43,8 @@ pub(super) struct PinnedDevice {
     pin: Pin,
     /// An unreaped kernel I/O retains the disposable allocation.
     pub(super) settled: bool,
+    #[cfg(test)]
+    worker_fixture: Option<PathBuf>,
 }
 
 impl PinnedDevice {
@@ -74,16 +76,30 @@ impl PinnedDevice {
             file,
             pin,
             settled: true,
+            #[cfg(test)]
+            worker_fixture: None,
         })
     }
 
     pub(super) fn run(&mut self, workload: Workload) -> Result<Sample, StorageError> {
+        #[cfg(test)]
+        if let Some(exe) = self.worker_fixture.clone() {
+            return self.run_worker(&exe, workload);
+        }
+        let exe = std::env::current_exe().map_err(|_| invalid_device())?;
+        self.run_worker(&exe, workload)
+    }
+
+    pub(super) fn run_worker(
+        &mut self,
+        exe: &Path,
+        workload: Workload,
+    ) -> Result<Sample, StorageError> {
         if !self.settled {
             return Err(StorageError::Deadline);
         }
         let payload =
             serde_json::to_string(&(&self.pin, workload)).map_err(|_| invalid_device())?;
-        let exe = std::env::current_exe().map_err(|_| invalid_device())?;
         let log = tempfile::tempfile().map_err(|_| invalid_device())?;
         let out = log.try_clone().map_err(|_| invalid_device())?;
         // dup preserves the opened block device. The worker never receives its path.
@@ -126,6 +142,24 @@ impl PinnedDevice {
         let mut log = log;
         log.rewind().map_err(|_| invalid_device())?;
         serde_json::from_reader(log).map_err(|_| invalid_device())
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_descriptor(
+        directory: &Path,
+        volume: VolumeIdentity,
+    ) -> Result<Self, StorageError> {
+        Ok(Self {
+            file: tempfile::tempfile_in(directory).map_err(|_| invalid_device())?,
+            pin: Pin {
+                major: 259,
+                minor: 7,
+                sequence: 1,
+                volume,
+            },
+            settled: true,
+            worker_fixture: Some(directory.join("benchmark-worker")),
+        })
     }
 }
 

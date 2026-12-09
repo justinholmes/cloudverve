@@ -12,7 +12,7 @@ pub use payload::{Payload, MAX_PAYLOAD_BYTES};
 pub use routes::router;
 pub use versions::VersionAction;
 
-use std::sync::Arc;
+use std::{num::NonZeroU64, sync::Arc};
 
 use cv_api::ApiError;
 use cv_bao::BaoClient;
@@ -147,6 +147,9 @@ impl Secrets {
             last_version: 0,
             deleting: false,
         };
+        let index = generation_key(record.generation);
+        compares.push(Compare::Missing(index.clone()));
+        ops.push(put(index, &name)?);
         ops.push(put(key.clone(), &record)?);
         if !self.store.txn(compares, ops, vec![]).await?.succeeded {
             if self.store.get(&key).await?.is_some() {
@@ -328,6 +331,47 @@ fn put(key: Vec<u8>, data: &impl Serialize) -> Result<Op> {
 
 fn secret_key(name: &str) -> Vec<u8> {
     format!("/secrets/records/{name}").into_bytes()
+}
+
+fn generation_key(id: Uuid) -> Vec<u8> {
+    format!("/secrets/generations/{id}").into_bytes()
+}
+
+/// The canonical resource name and registration fences for one immutable version.
+/// Storage uses these in the transaction that first commits a credential pin.
+pub async fn registered_version(
+    store: &dyn MetaStore,
+    id: Uuid,
+    version: NonZeroU64,
+) -> Result<(String, Vec<Compare>)> {
+    let index = generation_entry(store, id).await?;
+    let record = store
+        .get(&secret_key(&index.value))
+        .await?
+        .map(Entry::decode)
+        .transpose()?;
+    let record = active(record)?;
+    if record.value.generation != id || record.value.secret.name != index.value {
+        return Err(secret_missing());
+    }
+    let key = VersionKey::new(&record, version.get());
+    let entry = store.get(&key.row()).await?.ok_or_else(secret_missing)?;
+    let entry = Entry::<VersionStatus>::decode(entry)?;
+    if entry.value.public_state().is_none() {
+        return Err(secret_missing());
+    }
+    let compares = vec![index.compare(), record.compare(), entry.compare()];
+    Ok((index.value, compares))
+}
+
+async fn generation_entry(store: &dyn MetaStore, id: Uuid) -> Result<Entry<String>> {
+    let row = store
+        .get(&generation_key(id))
+        .await?
+        .ok_or_else(secret_missing)?;
+    let entry = Entry::<String>::decode(row)?;
+    secret_name(&entry.value)?;
+    Ok(entry)
 }
 
 fn resource(name: &str) -> Result<ResourceName<'_>> {

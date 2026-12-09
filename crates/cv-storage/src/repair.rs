@@ -47,6 +47,8 @@ struct Repair {
     replacement: PlacedReplica,
     old: DiskIntent,
     new: DiskIntent,
+    #[serde(default)]
+    outgoing_topology: Option<Replication>,
     snapshots: BTreeMap<String, Uuid>,
     exclusion: Option<FenceProof>,
     #[serde(default)]
@@ -63,6 +65,18 @@ impl Repair {
             .as_ref()
             .is_some_and(|primary| self.rebound.contains(&primary.node.node_id))
     }
+}
+
+pub(crate) async fn repair_fence_topology(
+    draft: &mut Draft<'_>,
+    operation: &str,
+    disk: &DiskIntent,
+    consumer: Option<&crate::model::Attachment>,
+) -> Result<Replication, ApiError> {
+    let repair: Repair = draft.require(&repair_key(operation)).await?;
+    let topology = RepairWorker::outgoing_topology(draft, &repair).await?;
+    topology.validate(disk, consumer)?;
+    Ok(topology)
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -260,6 +274,17 @@ impl RepairWorker {
             placement: old_placement,
             cmek: None,
         };
+        let consumer = identity
+            .attachment
+            .as_ref()
+            .filter(|attach| attach.is_diskless());
+        let old_base = self.plan_replication(&mut draft, &old, None, None).await?;
+        let old_topology = if consumer.is_some() {
+            self.plan_replication(&mut draft, &old, consumer, Some(&old_base))
+                .await?
+        } else {
+            old_base.clone()
+        };
         let index = old
             .placement
             .members
@@ -292,12 +317,22 @@ impl RepairWorker {
                 replacement,
                 old: old.clone(),
                 new,
+                outgoing_topology: Some(old_topology.clone()),
                 snapshots: BTreeMap::new(),
                 exclusion: None,
                 rebound: BTreeSet::new(),
                 copy_started: false,
             };
-            let (_, topology) = Self::resources(&self.worker, &repair).await?;
+            let base = self
+                .plan_replication(&mut candidate, &repair.new, None, Some(&old_base))
+                .await?;
+            let topology = if consumer.is_some() {
+                self.plan_replication(&mut candidate, &repair.new, consumer, Some(&old_topology))
+                    .await?
+            } else {
+                base
+            };
+            Self::validate_replacement(&repair, &old_topology, &topology)?;
             if history.allows(&topology) {
                 checks.validate_placement(&repair.new.placement).await?;
                 state.held = reservation.hold(&state.held, &mut candidate).await?;
@@ -459,7 +494,7 @@ impl RepairWorker {
         }
         let disk = repair.old.intended.uid;
         let mut history = self.exclusion_history(&mut draft, disk).await?;
-        let (topology, _) = Self::resources(&self.worker, repair).await?;
+        let topology = Self::outgoing_topology(&mut draft, repair).await?;
         history.add(repair, &topology)?;
         draft.put(&history_key(disk), &history)?;
         commit_draft(repo, draft).await
@@ -478,6 +513,9 @@ impl RepairWorker {
                 return Err(precondition("The operation does not repair storage"));
             }
             let repair: Repair = draft.require(&repair_key(claim.operation_id())).await?;
+            if repair.outgoing_topology.is_none() {
+                Self::load_resources(&mut draft, &repair).await?;
+            }
             if !draft.validate().await? {
                 return Err(conflict());
             }
@@ -814,8 +852,35 @@ impl RepairWorker {
             .await
     }
 
+    async fn plan_replication(
+        &self,
+        draft: &mut Draft<'_>,
+        disk: &DiskIntent,
+        consumer: Option<&crate::model::Attachment>,
+        prior: Option<&Replication>,
+    ) -> Result<Replication, ApiError> {
+        if let Some(saved) = crate::replication::load(draft, disk, consumer).await? {
+            return Ok(saved);
+        }
+        let mut planned = self.worker.config.replication(disk, consumer).await?;
+        if let Some(prior) = prior {
+            crate::replication::carry_peers(&mut planned, prior);
+        }
+        crate::replication::stage(&*self.worker.repo.store, draft, disk, consumer, &planned)
+            .await?;
+        Ok(planned)
+    }
+
     async fn resources(
         worker: &LifecycleWorker,
+        repair: &Repair,
+    ) -> Result<(Replication, Replication), ApiError> {
+        let mut draft = Draft::new(&*worker.repo.store);
+        Self::load_resources(&mut draft, repair).await
+    }
+
+    async fn load_resources(
+        draft: &mut Draft<'_>,
         repair: &Repair,
     ) -> Result<(Replication, Replication), ApiError> {
         let consumer = repair
@@ -824,10 +889,35 @@ impl RepairWorker {
             .attachment
             .as_ref()
             .filter(|attach| attach.is_diskless());
-        let old = worker.config.replication(&repair.old, consumer).await?;
-        let new = worker.config.replication(&repair.new, consumer).await?;
+        let old = Self::outgoing_topology(draft, repair).await?;
+        let new = crate::replication::require(draft, &repair.new, consumer).await?;
         old.validate(&repair.old, consumer)?;
         new.validate(&repair.new, consumer)?;
+        Self::validate_replacement(repair, &old, &new)?;
+        Ok((old, new))
+    }
+
+    async fn outgoing_topology(
+        draft: &mut Draft<'_>,
+        repair: &Repair,
+    ) -> Result<Replication, ApiError> {
+        if let Some(topology) = &repair.outgoing_topology {
+            return Ok(topology.clone());
+        }
+        let consumer = repair
+            .old
+            .intended
+            .attachment
+            .as_ref()
+            .filter(|attach| attach.is_diskless());
+        crate::replication::require(draft, &repair.old, consumer).await
+    }
+
+    fn validate_replacement(
+        repair: &Repair,
+        old: &Replication,
+        new: &Replication,
+    ) -> Result<(), ApiError> {
         let retired = old.node_id(&repair.retiring.boot).ok_or_else(internal)?;
         let replacement = new.node_id(&repair.replacement.boot).ok_or_else(internal)?;
         if retired == replacement
@@ -849,7 +939,7 @@ impl RepairWorker {
                 "Replacement changed surviving DRBD identities",
             ));
         }
-        Ok((old, new))
+        Ok(())
     }
 
     async fn sync(
@@ -1459,9 +1549,11 @@ impl RepairWorker {
         }
         if done && !cleaning {
             self.fence_boots(&mut draft, &repair).await?;
+            let (outgoing_topology, _) = Self::load_resources(&mut draft, &repair).await?;
             let mut retired = RetiredObjects {
                 operation: Some(step.operation_id.clone()),
                 member: repair.retiring.clone(),
+                outgoing_topology: Some(outgoing_topology),
                 live: state.held.take_member(&repair.retiring),
                 snapshots: vec![],
                 removed: 0,

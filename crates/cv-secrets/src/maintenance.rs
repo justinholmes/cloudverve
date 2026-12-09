@@ -133,7 +133,13 @@ impl Secrets {
             self.commit(compares, vec![]).await?;
         } else {
             entry.value.deleting = true;
-            let mut ops = vec![entry.save()?, job.put()?];
+            let mut ops = vec![
+                entry.save()?,
+                job.put()?,
+                Op::Delete {
+                    key: crate::generation_key(entry.value.generation),
+                },
+            ];
             if let Some(rotation) = &entry.value.secret.rotation {
                 ops.push(Work::rotation(name, rotation).remove());
             }

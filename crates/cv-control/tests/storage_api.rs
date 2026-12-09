@@ -155,6 +155,7 @@ async fn worker_continues_past_a_claim_race_and_retries_a_transient_claim() {
     let config = lifecycle::Config(Arc::new(lifecycle::Transport {
         repo: repo.clone(),
         host: Default::default(),
+        meta: f.meta.clone(),
     }));
     let runtime = StorageRuntime::with_fabric(
         repo,

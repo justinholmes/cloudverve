@@ -1,6 +1,6 @@
 //! Exact command intent and positive receipts for each leased online effect.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use cv_api::{
     values::{AttachMethod, ReplicaLayout},
@@ -14,7 +14,7 @@ use super::OnlineTransport;
 use crate::{
     fabric::{
         CommandBinding, IntentAuthority, StorageAction, StorageCommand, StorageFabric,
-        StorageReceipt,
+        StorageFailure, StorageReceipt,
     },
     lifecycle::dispatch_key,
     operation::{
@@ -68,9 +68,37 @@ pub(crate) fn to_status(error: ApiError) -> Status {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Effects {
     pub commands: Vec<StorageCommand>,
     pub completed: Vec<StorageReceipt>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    legacy: BTreeSet<usize>,
+}
+
+impl Effects {
+    fn runnable(&self) -> impl Iterator<Item = (usize, &StorageCommand)> {
+        // Stages on the same disk may rely on earlier stages. Within a
+        // stage, commands on different nodes have independent postconditions.
+        self.commands.iter().enumerate().filter(|(index, command)| {
+            !self.legacy.range(..=*index).any(|failed| {
+                let prior = &self.commands[*failed];
+                prior.binding.disk_uid == command.binding.disk_uid
+                    && (prior.binding.recipient == command.binding.recipient
+                        || effect_rank(&prior.action) != effect_rank(&command.action))
+            })
+        })
+    }
+
+    fn completed_commands(&self) -> impl Iterator<Item = &StorageCommand> {
+        self.runnable()
+            .take(self.completed.len())
+            .map(|(_, command)| command)
+    }
+
+    fn next(&self) -> Option<(usize, &StorageCommand)> {
+        self.runnable().nth(self.completed.len())
+    }
 }
 
 impl StorageRepo {
@@ -115,12 +143,11 @@ impl StorageRepo {
                 .require(&key(&command.operation, &command.step))
                 .await?;
             validate_plan(&current, &effects.commands)?;
-            validate_order(current.transition.phase, &effects.commands)?;
+            validate_order(&effects.commands)?;
             match &candidate.action {
                 StorageAction::ObserveOnline(action) if action.is_online_postcondition() => {
                     candidate.action = *action.clone();
-                    effects.commands[..effects.completed.len().min(effects.commands.len())]
-                        .contains(&candidate)
+                    effects.completed_commands().any(|done| done == &candidate)
                 }
                 _ => matches_next(&effects, command),
             }
@@ -130,6 +157,7 @@ impl StorageRepo {
                 "Storage command differs from the next committed effect",
             ));
         }
+        crate::replication::validate_command(&mut draft, command).await?;
         draft
             .compares
             .push(cv_meta::Compare::BeforeDeadline(command.deadline_unix_ms));
@@ -167,22 +195,40 @@ impl StorageRepo {
         effects: Effects,
         transport: &dyn OnlineTransport,
     ) -> Result<Vec<StorageReceipt>, ApiError> {
-        let mut observed = effects.completed;
-        for command in effects.commands.iter().take(observed.len()) {
+        let mut effects = effects;
+        for command in effects.completed_commands() {
             if command.action.is_online_postcondition() {
                 self.execute_online_command(claim, &mut probe(command.clone()), transport)
-                    .await?;
+                    .await?
+                    .map_err(StorageFailure::worker_error)?;
             }
         }
-        for mut command in effects.commands.into_iter().skip(observed.len()) {
-            let receipt = self
+        while let Some((index, mut command)) = effects
+            .next()
+            .map(|(index, command)| (index, command.clone()))
+        {
+            let receipt = match self
                 .execute_online_command(claim, &mut command, transport)
+                .await?
+            {
+                Ok(receipt) => receipt,
+                Err(failure @ StorageFailure::LegacyDrbdJournal) => {
+                    self.record_online_effect(claim, &command, Err(failure))
+                        .await?;
+                    effects.legacy.insert(index);
+                    continue;
+                }
+                Err(failure) => return Err(failure.worker_error()),
+            };
+            self.record_online_effect(claim, &command, Ok(receipt.clone()))
                 .await?;
-            self.record_online_effect(claim, &command, receipt.clone())
-                .await?;
-            observed.push(receipt);
+            effects.completed.push(receipt);
         }
-        Ok(observed)
+        if effects.legacy.is_empty() {
+            Ok(effects.completed)
+        } else {
+            Err(StorageFailure::LegacyDrbdJournal.worker_error())
+        }
     }
 
     pub(super) async fn verify_online_change(
@@ -199,7 +245,8 @@ impl StorageRepo {
         self.fence_submitter(&mut draft, &journal).await?;
         for mut command in verify_commands(&mut draft, &current).await? {
             self.execute_online_command(claim, &mut command, transport)
-                .await?;
+                .await?
+                .map_err(StorageFailure::worker_error)?;
         }
         Ok(())
     }
@@ -209,7 +256,7 @@ impl StorageRepo {
         claim: &WorkerClaim,
         command: &mut StorageCommand,
         transport: &dyn OnlineTransport,
-    ) -> Result<StorageReceipt, ApiError> {
+    ) -> Result<Result<StorageReceipt, StorageFailure>, ApiError> {
         self.renew_claim(claim).await?;
         command.deadline_unix_ms = unix_ms()?.checked_add(15_000).ok_or_else(pending)?;
         command.worker_claim_id = Some(claim.id());
@@ -217,8 +264,12 @@ impl StorageRepo {
         if matches!(command.action, StorageAction::Map(_)) {
             self.authorize_dispatch(claim, command).await?;
         }
-        match transport.execute(command.clone()).await {
-            Ok(receipt) if receipt.matches(command) => Ok(receipt),
+        let result = transport.execute(command.clone()).await;
+        if let Some(failure) = result.as_ref().err().and_then(StorageFailure::from_status) {
+            return Ok(Err(failure));
+        }
+        match result {
+            Ok(receipt) if receipt.matches(command) => Ok(Ok(receipt)),
             _ if self
                 .reissue_step(claim, &command.step, &command.binding.recipient.node_id)
                 .await
@@ -256,10 +307,14 @@ impl StorageRepo {
             return Ok(None);
         };
         validate_plan(&current, &commands)?;
-        validate_order(current.transition.phase, &commands)?;
+        validate_order(&commands)?;
+        for command in &commands {
+            crate::replication::validate_command(&mut draft, command).await?;
+        }
         let effects = Effects {
             commands,
             completed: Vec::new(),
+            legacy: BTreeSet::new(),
         };
         draft.put(&key, &effects)?;
         self.commit_effect_draft(draft).await?;
@@ -270,23 +325,29 @@ impl StorageRepo {
         &self,
         claim: &WorkerClaim,
         command: &StorageCommand,
-        receipt: StorageReceipt,
+        outcome: Result<StorageReceipt, StorageFailure>,
     ) -> Result<(), ApiError> {
         let mut draft = Draft::new(&*self.store);
         let (journal, current) = self.load_claimed_step(&mut draft, claim).await?;
         if current.step_id != command.step
             || command.worker_claim_id != Some(claim.id())
-            || !receipt.matches(command)
+            || !match &outcome {
+                Ok(receipt) => receipt.matches(command),
+                Err(failure) => *failure == StorageFailure::LegacyDrbdJournal,
+            }
         {
             return Err(conflict());
         }
         self.fence_submitter(&mut draft, &journal).await?;
         let key = key(&command.operation, &command.step);
         let mut effects: Effects = draft.require(&key).await?;
-        if !matches_next(&effects, command) {
-            return Err(conflict());
+        let index = next_index(&effects, command).ok_or_else(conflict)?;
+        match outcome {
+            Ok(receipt) => effects.completed.push(receipt),
+            Err(_) => {
+                effects.legacy.insert(index);
+            }
         }
-        effects.completed.push(receipt);
         draft
             .compares
             .push(cv_meta::Compare::BeforeDeadline(command.deadline_unix_ms));
@@ -541,31 +602,28 @@ fn validate_plan(step: &CommittedStep, commands: &[StorageCommand]) -> Result<()
     Ok(())
 }
 
-fn validate_order(phase: StepPhase, commands: &[StorageCommand]) -> Result<(), ApiError> {
+fn effect_rank(action: &StorageAction) -> u8 {
     use StorageAction as A;
-    let rank = |action: &A| match (phase, action) {
-        (StepPhase::Promote, A::AdjustDrbd(_)) => 0,
-        (StepPhase::Promote, A::Promote(_)) => 1,
-        (StepPhase::Promote, A::Export(_) | A::ExportPath { .. }) => 2,
-        (StepPhase::ApplyLimits, A::Map(_)) => 0,
-        (StepPhase::ApplyLimits, A::SetLimits(_)) => 1,
-        (StepPhase::ApplyLimits, A::PresentVm { .. }) => 2,
-        (StepPhase::Grow, A::AdjustDrbd(_)) => 0,
-        (StepPhase::Grow, A::CheckGrow(_)) => 1,
-        (StepPhase::Grow, A::GrowBacking(_)) => 2,
-        (StepPhase::Grow, A::ResizeDrbd(grow)) if grow.initiate => 3,
-        (StepPhase::Grow, A::ResizeDrbd(_)) => 4,
-        (StepPhase::Grow, A::ResizeExport(_) | A::Export(_) | A::ExportPath { .. }) => 5,
-        (StepPhase::Grow, A::Map(_) | A::ReconnectGrowNvme(_)) => 6,
-        (StepPhase::Grow, A::GrowMapping(_)) => 7,
-        (StepPhase::Grow, A::SetLimits(_)) => 8,
-        (StepPhase::Grow, A::PresentVm { .. }) => 9,
-        (StepPhase::Grow, A::NotifyResize { .. }) => 10,
+    match action {
+        A::AdjustDrbd(_) => 0,
+        A::Promote(_) | A::CheckGrow(_) => 1,
+        A::GrowBacking(_) => 2,
+        A::ResizeDrbd(grow) if grow.initiate => 3,
+        A::ResizeDrbd(_) => 4,
+        A::ResizeExport(_) | A::Export(_) | A::ExportPath { .. } => 5,
+        A::Map(_) | A::ReconnectGrowNvme(_) => 6,
+        A::GrowMapping(_) => 7,
+        A::SetLimits(_) => 8,
+        A::PresentVm { .. } => 9,
+        A::NotifyResize { .. } => 10,
         _ => u8::MAX,
-    };
+    }
+}
+
+fn validate_order(commands: &[StorageCommand]) -> Result<(), ApiError> {
     let mut ranks = std::collections::BTreeMap::new();
     for command in commands {
-        let rank = rank(&command.action);
+        let rank = effect_rank(&command.action);
         if ranks
             .insert(command.binding.disk_uid, rank)
             .is_some_and(|prior| prior > rank)
@@ -599,7 +657,8 @@ pub(crate) async fn require_completion(
         .await?
         .ok_or_else(pending)?;
     validate_plan(step, &effects.commands)?;
-    if effects.commands.len() != effects.completed.len()
+    if !effects.legacy.is_empty()
+        || effects.commands.len() != effects.completed.len()
         || !effects
             .commands
             .iter()
@@ -635,13 +694,15 @@ pub(crate) async fn require_completion(
 }
 
 fn matches_next(effects: &Effects, command: &StorageCommand) -> bool {
-    let Some(expected) = effects.commands.get(effects.completed.len()) else {
-        return false;
-    };
+    next_index(effects, command).is_some()
+}
+
+fn next_index(effects: &Effects, command: &StorageCommand) -> Option<usize> {
+    let (index, expected) = effects.next()?;
     let mut candidate = command.clone();
     candidate.deadline_unix_ms = 0;
     candidate.worker_claim_id = None;
-    &candidate == expected
+    (&candidate == expected).then_some(index)
 }
 
 fn lock_key_path(operation: &str) -> String {

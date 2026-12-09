@@ -9,6 +9,7 @@ use std::{
 use crate::common::*;
 use cv_api::ApiError;
 use cv_kms::{KeyRef, WrappedDek};
+use cv_meta::{MemStore, MetaStore};
 use cv_storage::{
     fabric::{
         AttachmentPath, BackingVolume, CommandBinding, DrbdObservation, DrbdPeerObservation,
@@ -25,17 +26,21 @@ use cv_storage::{
     StorageRepo,
 };
 use cv_storage_model::{
-    AdrFam, AnaState, DrbdBacking, DrbdNode, DrbdPeer, DrbdPeerSecret, DrbdResource, DrbdRole,
-    DrbdVolume, ExportEvidence, Geometry, HostNqn, Namespace, NamespaceBacking, NamespaceEvidence,
-    NvmetConfig, OnNoQuorum, Port, Protocol, Quorum, SecretRef, Subsystem, TrType,
+    AdrFam, AnaState, DrbdBacking, DrbdNode, DrbdPeer, DrbdResource, DrbdRole, DrbdVolume,
+    ExportEvidence, Geometry, HostNqn, Namespace, NamespaceBacking, NamespaceEvidence, NvmetConfig,
+    OnNoQuorum, Port, Protocol, Quorum, SecretRef, Subsystem, TrType,
 };
 use tonic::{async_trait, Status};
 use uuid::Uuid;
+
+const PEER_SECRET: &str = "cv129-distinctive-lifecycle-credential";
 
 #[derive(Default)]
 pub(crate) struct Host {
     pub(crate) actions: Vec<StorageCommand>,
     pub(crate) failed: BTreeSet<&'static str>,
+    pub(crate) pin_version: u64,
+    pub(crate) skip_pin_registration: bool,
     pub(crate) primary: BTreeSet<String>,
     pub(crate) seed: BTreeSet<Uuid>,
     pub(crate) sizes: BTreeMap<Uuid, u64>,
@@ -46,6 +51,7 @@ pub(crate) struct Host {
     pub(crate) lose_quorum_before_export: bool,
     pub(crate) stale_survivor: bool,
     pub(crate) missing_exclusion: bool,
+    pub(crate) fail_after_one_exclusion: bool,
     pub(crate) stale_receipt: bool,
     pub(crate) missing_tiebreaker: bool,
     pub(crate) independent_isolation: bool,
@@ -65,6 +71,7 @@ pub(crate) struct Host {
 pub(crate) struct Transport {
     pub(crate) repo: Arc<StorageRepo>,
     pub(crate) host: Mutex<Host>,
+    pub(crate) meta: Arc<MemStore>,
 }
 
 fn state(resource: &DrbdResource, command: &StorageCommand, host: &Host) -> DrbdObservation {
@@ -132,6 +139,30 @@ impl LifecycleTransport for Transport {
         use StorageAction as A;
         use StorageObservation as O;
         self.repo.validate(&command).await?;
+        if let A::InitializeDrbd(resource) = &command.action {
+            assert!(resource
+                .resolve(None, |peer| {
+                    let [a, b] = peer.node_ids;
+                    Ok::<_, cv_storage_model::StorageError>(zeroize::Zeroizing::new(format!(
+                        "{PEER_SECRET}-{a}-{b}"
+                    )))
+                })
+                .unwrap()
+                .render()
+                .contains(PEER_SECRET));
+        }
+        if matches!(command.action, A::InitializeDrbd(_) | A::RemoveDrbd(_)) {
+            let prefix = if command.step.starts_with("retired-objects-") {
+                "retirement-dispatch"
+            } else {
+                "dispatch"
+            };
+            let key = format!("/storage/{prefix}/{}", command.operation);
+            let record = self.meta.get(key.as_bytes()).await.unwrap().unwrap();
+            let stored = std::str::from_utf8(&record.value).unwrap();
+            assert!(stored.contains("\"digest\""));
+            assert!(!stored.contains(PEER_SECRET));
+        }
         let mut host = self.host.lock().unwrap();
         if host.failed.contains(command.action.name()) {
             return Err(Status::failed_precondition(
@@ -177,7 +208,26 @@ impl LifecycleTransport for Transport {
                 writer,
                 peer_id,
             } => {
-                if host.missing_exclusion {
+                if host.actions.iter().any(|prior| {
+                    prior.operation == command.operation
+                        && prior.effect_step_id() == command.effect_step_id()
+                        && prior.node_effect_id() == command.node_effect_id()
+                        && prior.binding.recipient == command.binding.recipient
+                        && prior.action.name() == command.action.name()
+                        && prior.action != command.action
+                }) {
+                    return Err(Status::already_exists(
+                        "idempotency key reused with different arguments",
+                    ));
+                }
+                if host.missing_exclusion
+                    || (host.fail_after_one_exclusion
+                        && host.actions.iter().any(|prior| {
+                            prior.step == command.step
+                                && prior.operation == command.operation
+                                && prior.action.name() == "exclude-drbd"
+                        }))
+                {
                     return Err(Status::unavailable("peer exclusion unavailable"));
                 }
                 let mut post = state(resource, &command, &host);
@@ -457,6 +507,10 @@ impl LifecycleConfig for Config {
         disk: &DiskIntent,
         consumer: Option<&Attachment>,
     ) -> Result<Replication, ApiError> {
+        let (version, register) = {
+            let host = self.0.host.lock().unwrap();
+            (host.pin_version.max(1), !host.skip_pin_registration)
+        };
         let nodes: Vec<_> = disk
             .placement
             .members
@@ -493,17 +547,23 @@ impl LifecycleConfig for Config {
             .iter()
             .enumerate()
             .flat_map(|(index, left)| {
-                nodes[index + 1..].iter().map(move |right| DrbdPeer {
-                    node_ids: [left.node_id, right.node_id],
-                    secret: DrbdPeerSecret(format!(
-                        "test-peer-{}-{}",
-                        left.node_id.min(right.node_id),
-                        left.node_id.max(right.node_id)
-                    )),
+                nodes[index + 1..].iter().map(move |right| {
+                    let mut node_ids = [left.node_id, right.node_id];
+                    node_ids.sort_unstable();
+                    let generation =
+                        if left.role == DrbdRole::Consumer || right.role == DrbdRole::Consumer {
+                            consumer.unwrap().generation
+                        } else {
+                            0
+                        };
+                    DrbdPeer {
+                        node_ids,
+                        credential: drbd_pin(disk.intended.uid, node_ids, generation, version),
+                    }
                 })
             })
             .collect();
-        Ok(Replication {
+        let topology = Replication {
             nodes: nodes
                 .iter()
                 .map(|node| (node.host.clone(), node.node_id))
@@ -521,7 +581,13 @@ impl LifecycleConfig for Config {
                 nodes,
                 peers,
             },
-        })
+        };
+        if register {
+            let mut assignment = disk.clone();
+            assignment.intended.attachment = consumer.cloned();
+            register_drbd_pins(&*self.0.meta, &assignment, &topology.resource).await;
+        }
+        Ok(topology)
     }
 
     async fn target(
@@ -678,6 +744,7 @@ pub(crate) fn worker(f: &Fixture) -> (Arc<LifecycleWorker>, Arc<Transport>) {
     let transport = Arc::new(Transport {
         repo: repo.clone(),
         host: Mutex::default(),
+        meta: f.meta.clone(),
     });
     (
         Arc::new(LifecycleWorker::new(

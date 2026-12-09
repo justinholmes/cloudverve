@@ -121,7 +121,7 @@ pub(crate) fn writer_scope(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Replication {
     pub resource: DrbdResource,
     /// Maps committed registry node IDs to DRBD's stable kernel node IDs.
@@ -130,6 +130,28 @@ pub struct Replication {
 
 impl Replication {
     pub(crate) fn validate(
+        &self,
+        disk: &DiskIntent,
+        consumer: Option<&Attachment>,
+    ) -> Result<(), ApiError> {
+        self.resource
+            .validate()
+            .map_err(|_| precondition("DRBD resource differs from committed membership"))?;
+        self.validate_membership(disk, consumer)
+    }
+
+    pub(crate) fn validate_layout(
+        &self,
+        disk: &DiskIntent,
+        consumer: Option<&Attachment>,
+    ) -> Result<(), ApiError> {
+        self.resource
+            .validate_layout()
+            .map_err(|_| precondition("DRBD resource differs from committed membership"))?;
+        self.validate_membership(disk, consumer)
+    }
+
+    fn validate_membership(
         &self,
         disk: &DiskIntent,
         consumer: Option<&Attachment>,
@@ -150,8 +172,7 @@ impl Replication {
             .chain(
                 consumer.map(|consumer| (consumer.compute.node_id.as_str(), DrbdRole::Consumer)),
             );
-        if self.resource.validate().is_err()
-            || self.resource.name != format!("cv-{}", disk.intended.uid.simple())
+        if self.resource.name != format!("cv-{}", disk.intended.uid.simple())
             || self.resource.volumes.len() != 1
             || self.resource.volumes[0].number != 0
             || self.nodes.len() != disk.placement.members.len() + usize::from(consumer.is_some())
@@ -724,8 +745,12 @@ impl FenceCoordinator {
             .attachment
             .as_ref()
             .filter(|attachment| attachment.method == AttachMethod::DrbdDiskless);
-        let replication = self.worker.config.replication(disk, consumer).await?;
-        replication.validate(disk, consumer)?;
+        let replication =
+            crate::repair::repair_fence_topology(&mut draft, claim.operation_id(), disk, consumer)
+                .await?;
+        if !draft.validate().await? {
+            return Err(conflict());
+        }
         let endpoint_exclusions =
             exclude(&self.worker, claim, &step, disk, &replication, node).await?;
         if endpoint_exclusions.iter().any(|proof| {

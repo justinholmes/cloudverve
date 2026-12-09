@@ -49,6 +49,8 @@ pub enum EffectState<T> {
 #[derive(Serialize, Deserialize)]
 struct Record<T> {
     arguments: [u8; 32],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    drbd_pins: bool,
     outcome: Outcome<T>,
 }
 
@@ -207,8 +209,15 @@ impl<T: Clone + DeserializeOwned + Serialize + Send + Sync + 'static> Idempotenc
         R: Future<Output = Result<Reconciliation<T>, Status>> + Send,
         E: Future<Output = Execution<T>> + Send,
     {
-        self.execute_inner(scope, key, arguments, false, move |_| reconcile(), execute)
-            .await
+        self.execute_inner(
+            scope,
+            key,
+            arguments,
+            EffectMode::Command,
+            move |_| reconcile(),
+            execute,
+        )
+        .await
     }
 
     /// Inspect durable effects before every dispatch, including completed
@@ -217,7 +226,7 @@ impl<T: Clone + DeserializeOwned + Serialize + Send + Sync + 'static> Idempotenc
         &self,
         scope: Scope,
         key: &str,
-        arguments: &[u8],
+        arguments: (&[u8], bool),
         reconcile: impl FnOnce(EffectState<T>) -> R + Send + 'static,
         execute: impl FnOnce() -> E + Send + 'static,
     ) -> Result<T, Status>
@@ -225,8 +234,17 @@ impl<T: Clone + DeserializeOwned + Serialize + Send + Sync + 'static> Idempotenc
         R: Future<Output = Result<Reconciliation<T>, Status>> + Send,
         E: Future<Output = Execution<T>> + Send,
     {
-        self.execute_inner(scope, key, arguments, true, reconcile, execute)
-            .await
+        self.execute_inner(
+            scope,
+            key,
+            arguments.0,
+            EffectMode::Storage {
+                drbd_pins: arguments.1,
+            },
+            reconcile,
+            execute,
+        )
+        .await
     }
 
     async fn execute_inner<R, E>(
@@ -234,7 +252,7 @@ impl<T: Clone + DeserializeOwned + Serialize + Send + Sync + 'static> Idempotenc
         scope: Scope,
         key: &str,
         arguments: &[u8],
-        reconcile_completed: bool,
+        mode: EffectMode,
         reconcile: impl FnOnce(EffectState<T>) -> R + Send + 'static,
         execute: impl FnOnce() -> E + Send + 'static,
     ) -> Result<T, Status>
@@ -252,7 +270,7 @@ impl<T: Clone + DeserializeOwned + Serialize + Send + Sync + 'static> Idempotenc
             let start = shared
                 .lock()
                 .expect("command journal lock poisoned")
-                .start(&key, arguments, reconcile_completed)?;
+                .start(&key, arguments, mode)?;
             Ok::<_, Status>(match start {
                 Start::Watch(result) => result,
                 Start::Execute {
@@ -261,18 +279,19 @@ impl<T: Clone + DeserializeOwned + Serialize + Send + Sync + 'static> Idempotenc
                     previous,
                 } => {
                     tokio::spawn(async move {
-                        let execution =
-                            if reconcile_completed || !matches!(previous, EffectState::New) {
-                                match reconcile(previous).await {
-                                    Ok(Reconciliation::Completed(outcome)) => {
-                                        Execution::Completed(outcome)
-                                    }
-                                    Ok(Reconciliation::NotApplied) => execute().await,
-                                    Err(error) => Execution::Uncertain(error),
+                        let execution = if matches!(mode, EffectMode::Storage { .. })
+                            || !matches!(previous, EffectState::New)
+                        {
+                            match reconcile(previous).await {
+                                Ok(Reconciliation::Completed(outcome)) => {
+                                    Execution::Completed(outcome)
                                 }
-                            } else {
-                                execute().await
-                            };
+                                Ok(Reconciliation::NotApplied) => execute().await,
+                                Err(error) => Execution::Uncertain(error),
+                            }
+                        } else {
+                            execute().await
+                        };
                         let outcome = match execution {
                             Execution::Uncertain(error) => {
                                 let mut journal =
@@ -318,22 +337,31 @@ enum Start<T> {
     },
 }
 
+#[derive(Clone, Copy)]
+enum EffectMode {
+    Command,
+    Storage { drbd_pins: bool },
+}
+
 #[allow(clippy::result_large_err)]
 impl<T: Clone + Serialize> Journal<T> {
     fn start(
         &mut self,
         key: &Key,
         arguments: [u8; 32],
-        reconcile_completed: bool,
+        mode: EffectMode,
     ) -> Result<Start<T>, Status> {
         let previous = if let Some(record) = self.records.get(key) {
+            if matches!(mode, EffectMode::Storage { drbd_pins: true }) && !record.drbd_pins {
+                return Err(cv_storage::fabric::StorageFailure::LegacyDrbdJournal.status());
+            }
             if record.arguments != arguments {
                 return Err(Status::already_exists(
                     "idempotency key reused with different arguments",
                 ));
             }
             match &record.outcome {
-                Outcome::Done(value) if !reconcile_completed => {
+                Outcome::Done(value) if matches!(mode, EffectMode::Command) => {
                     return Ok(Start::Watch(watch::channel(Some(Ok(value.clone()))).1))
                 }
                 Outcome::Failed(error) => {
@@ -359,6 +387,7 @@ impl<T: Clone + Serialize> Journal<T> {
                 key.clone(),
                 Record {
                     arguments,
+                    drbd_pins: matches!(mode, EffectMode::Storage { drbd_pins: true }),
                     outcome: Outcome::Pending,
                 },
             );

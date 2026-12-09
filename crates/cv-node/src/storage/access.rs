@@ -7,7 +7,7 @@ use std::{
 };
 
 use cv_storage::{
-    fabric::{DrbdObservation, DrbdWriter},
+    fabric::{CommandBinding, DrbdObservation, DrbdWriter, StorageFailure},
     model::DiskUid,
 };
 use cv_storage_model::{DrbdResource, DrbdRole};
@@ -16,7 +16,7 @@ use tonic::Status;
 use uuid::Uuid;
 
 use super::{
-    drbd::{setup, Drbd},
+    drbd::{setup, CredentialFingerprint, Drbd},
     load_json, persist_json,
 };
 
@@ -55,6 +55,16 @@ struct RemovedPeers {
 struct OriginalPeer {
     writer: DrbdWriter,
     state: DrbdObservation,
+    #[serde(default)]
+    topology: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    credential: Option<CredentialFingerprint>,
+}
+
+impl OriginalPeer {
+    fn matches(&self, writer: &DrbdWriter, topology: [u8; 32]) -> bool {
+        &self.writer == writer && self.topology == Some(topology)
+    }
 }
 
 fn excluded_path(drbd: &Drbd, uid: DiskUid) -> PathBuf {
@@ -62,7 +72,7 @@ fn excluded_path(drbd: &Drbd, uid: DiskUid) -> PathBuf {
 }
 
 #[allow(clippy::result_large_err)]
-fn boot_id() -> Result<Uuid, Status> {
+pub(super) fn boot_id() -> Result<Uuid, Status> {
     fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .ok()
         .and_then(|value| value.trim().parse().ok())
@@ -88,7 +98,7 @@ pub(super) fn after_peer_fence(
         .filter(|node| node.node_id != local.node_id && !removed.nodes.contains(&node.node_id))
         .map(|node| node.node_id)
         .collect();
-    Ok(drbd.inspect(resource, uid)?.filter(|state| {
+    let Some(state) = drbd.inspect(resource, uid)?.filter(|state| {
         state
             .peers
             .iter()
@@ -111,7 +121,12 @@ pub(super) fn after_peer_fence(
                                 }
                     })
                 })
-    }))
+    }) else {
+        return Ok(None);
+    };
+    Ok(drbd
+        .live_configuration(resource, uid, &removed.nodes, None)?
+        .map(|_| state))
 }
 
 #[allow(clippy::result_large_err)]
@@ -178,7 +193,6 @@ pub(super) fn seed(drbd: &Drbd, resource: &DrbdResource, uid: DiskUid) -> Result
         Some(_) => return Err(unverified()),
     }
     setup(
-        resource,
         &[
             "new-current-uuid",
             &resource.volumes[0].minor.to_string(),
@@ -198,7 +212,10 @@ pub(super) fn excluded(
     writer: &DrbdWriter,
 ) -> Result<Option<(DrbdObservation, DrbdObservation)>, Status> {
     if drbd.local(resource)?.node_id == peer_id
-        || !resource.nodes.iter().any(|node| node.node_id == peer_id)
+        || !resource
+            .nodes
+            .iter()
+            .any(|node| node.node_id == peer_id && drbd.assigned_node(node, &writer.node))
     {
         return Err(unverified());
     }
@@ -208,17 +225,51 @@ pub(super) fn excluded(
     else {
         return Ok(None);
     };
+    let topology = Drbd::fence_topology_digest(resource)?;
     let Some(original) = removed
         .proofs
         .get(&peer_id)
-        .filter(|proof| &proof.writer == writer)
+        .filter(|proof| proof.matches(writer, topology))
     else {
         return Ok(None);
     };
-    Ok(drbd
+    let state = drbd
         .inspect(resource, uid)?
         .filter(|state| state.peers.iter().all(|peer| peer.node_id != peer_id))
-        .map(|state| (original.state.clone(), state)))
+        .filter(|state| !state.io_suspended);
+    let Some(state) = state else { return Ok(None) };
+    Ok(drbd
+        .live_configuration(resource, uid, &removed.nodes, None)?
+        .map(|_| (original.state.clone(), state)))
+}
+
+#[allow(clippy::result_large_err)]
+pub(super) fn exclusion_credentials(
+    drbd: &Drbd,
+    resource: &DrbdResource,
+    uid: DiskUid,
+    peer_id: u8,
+    writer: &DrbdWriter,
+) -> Result<BTreeSet<CredentialFingerprint>, Status> {
+    if writer.attachment.is_none() {
+        return Ok(BTreeSet::new());
+    }
+    let boot = boot_id()?;
+    let topology = Drbd::fence_topology_digest(resource)?;
+    let removed =
+        load_json::<RemovedPeers>(&excluded_path(drbd, uid))?.filter(|state| state.boot == boot);
+    if let Some(fingerprint) = removed
+        .as_ref()
+        .and_then(|state| state.proofs.get(&peer_id))
+        .filter(|proof| proof.matches(writer, topology))
+        .and_then(|proof| proof.credential)
+    {
+        return Ok(BTreeSet::from([fingerprint]));
+    }
+    let absent = removed.map_or_else(BTreeSet::new, |state| state.nodes);
+    Ok(BTreeSet::from([
+        drbd.live_peer_credential(resource, uid, peer_id, &absent)?
+    ]))
 }
 
 #[allow(clippy::result_large_err)]
@@ -281,7 +332,11 @@ pub(super) fn exclude(
     let peer = resource
         .nodes
         .iter()
-        .find(|node| node.node_id == peer_id && node.node_id != local.node_id)
+        .find(|node| {
+            node.node_id == peer_id
+                && node.node_id != local.node_id
+                && drbd.assigned_node(node, &writer.node)
+        })
         .ok_or_else(unverified)?;
     let boot = boot_id()?;
     let marker = excluded_path(drbd, uid);
@@ -293,8 +348,20 @@ pub(super) fn exclude(
             proofs: BTreeMap::new(),
         });
     let before = drbd.inspect(resource, uid)?.ok_or_else(unverified)?;
+    let topology = Drbd::fence_topology_digest(resource)?;
+    let peer_present = before
+        .peers
+        .iter()
+        .any(|endpoint| endpoint.node_id == peer_id);
+    let mut absent = removed.nodes.clone();
+    if peer_present {
+        absent.remove(&peer_id);
+    }
     if !before.quorum
         || before.io_suspended
+        || drbd
+            .live_configuration(resource, uid, &absent, None)?
+            .is_none()
         || (peer.role == DrbdRole::Consumer && before.primary)
         || (peer.role != DrbdRole::Consumer
             && before
@@ -306,14 +373,12 @@ pub(super) fn exclude(
     }
     if let Some(recorded) = removed.proofs.get_mut(&peer_id) {
         if recorded.writer.node == writer.node
+            && recorded.topology == Some(topology)
             && recorded.writer.membership_revision == writer.membership_revision
             && recorded.writer.attachment.is_none()
             && writer.attachment.is_none()
             && recorded.writer.primary_epoch < writer.primary_epoch
-            && before
-                .peers
-                .iter()
-                .all(|endpoint| endpoint.node_id != peer_id)
+            && !peer_present
         {
             recorded.writer = writer.clone();
             persist_json(&marker, &removed)?;
@@ -322,35 +387,38 @@ pub(super) fn exclude(
     if !removed
         .proofs
         .get(&peer_id)
-        .is_some_and(|proof| &proof.writer == writer)
+        .is_some_and(|proof| proof.matches(writer, topology))
     {
-        let original = drbd
-            .configured(resource, uid)?
-            .filter(|state| {
-                state == &before && state.peers.iter().any(|seen| seen.node_id == peer_id)
-            })
-            .ok_or_else(unverified)?;
+        if !peer_present || !drbd.has_peer_set(resource, &before)? {
+            return Err(unverified());
+        }
+        let credential = (peer.role == DrbdRole::Consumer)
+            .then(|| drbd.live_peer_credential(resource, uid, peer_id, &absent))
+            .transpose()?;
+        if writer.attachment.is_some() && credential.is_none() {
+            return Err(StorageFailure::DrbdFingerprintUnavailable.status());
+        }
         removed.nodes.insert(peer_id);
         removed.proofs.insert(
             peer_id,
             OriginalPeer {
                 writer: writer.clone(),
-                state: original,
+                state: before.clone(),
+                topology: Some(topology),
+                credential,
             },
         );
         persist_json(&marker, &removed)?;
     }
-    if before.peers.iter().any(|seen| seen.node_id == peer_id) {
+    if peer_present {
         let id = peer_id.to_string();
         if peer.role == DrbdRole::Consumer {
             setup(
-                resource,
                 &["disconnect", &resource.name, &id],
                 "could not disconnect the fenced DRBD peer",
             )?;
         }
         setup(
-            resource,
             &["del-peer", &resource.name, &id],
             "could not remove the fenced DRBD peer paths",
         )?;
@@ -376,10 +444,11 @@ pub(super) fn consumer_needs_reconciliation(
 pub(super) fn reconcile_consumer(
     drbd: &Drbd,
     resource: &DrbdResource,
-    uid: DiskUid,
+    binding: &CommandBinding,
     consumer: u8,
     volumes: &super::lvm::ThinVolumes,
 ) -> Result<(), Status> {
+    let uid = binding.disk_uid;
     let file = excluded_path(drbd, uid);
     let mut removed = load_json::<RemovedPeers>(&file)?;
     if let Some(fence) = removed
@@ -401,7 +470,7 @@ pub(super) fn reconcile_consumer(
             return Err(unverified());
         }
     }
-    drbd.adjust(resource, uid, volumes, false)?;
+    drbd.adjust(resource, binding, volumes, false)?;
     if let Some(fence) = removed.as_mut() {
         if fence.nodes.remove(&consumer) {
             fence.proofs.remove(&consumer);

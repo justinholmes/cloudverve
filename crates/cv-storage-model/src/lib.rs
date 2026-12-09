@@ -17,7 +17,7 @@ pub use apply::{
     NodeApply, SecretSource,
 };
 pub use drbd::{
-    DrbdBacking, DrbdNode, DrbdPeer, DrbdPeerSecret, DrbdResource, DrbdRole, DrbdVolume,
+    DrbdBacking, DrbdCredentialRef, DrbdNode, DrbdPeer, DrbdResource, DrbdRole, DrbdVolume,
     OnNoQuorum, Protocol, Quorum,
 };
 pub use nvmet::{

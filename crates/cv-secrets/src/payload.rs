@@ -18,6 +18,16 @@ pub struct Payload {
 }
 
 impl Payload {
+    pub fn into_bytes(self) -> Result<Zeroizing<Vec<u8>>, ApiError> {
+        let raw = self.data.expose_secret();
+        let mut decoded = Zeroizing::new(vec![0; raw.len().div_ceil(4) * 3]);
+        let len = STANDARD
+            .decode_slice(raw, &mut decoded)
+            .map_err(|_| invalid_payload())?;
+        decoded.truncate(len);
+        Ok(decoded)
+    }
+
     pub fn from_base64(data: SecretString) -> Result<Self, ApiError> {
         let raw = data.expose_secret();
         if raw.len() > MAX_PAYLOAD_BYTES.div_ceil(3) * 4 {

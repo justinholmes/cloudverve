@@ -13,6 +13,8 @@ pub mod operation;
 pub mod placement;
 pub mod qos;
 pub mod repair;
+mod replication;
+pub use replication::drbd_peer_secret_name;
 pub mod repo;
 pub mod routes;
 pub mod snapshot;

@@ -427,7 +427,7 @@ fn record_tls_mode<'a>(
     Ok(())
 }
 
-fn valid_ref(reference: &SecretRef) -> bool {
+pub(crate) fn valid_ref(reference: &SecretRef) -> bool {
     !reference.0.is_empty()
         && !reference
             .0

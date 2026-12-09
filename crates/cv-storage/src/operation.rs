@@ -2,6 +2,7 @@
 
 mod phases;
 mod primary_recovery;
+mod proof;
 mod reissue;
 
 use std::{collections::BTreeMap, sync::Mutex};
@@ -223,6 +224,7 @@ pub struct DisklessDemotionProof {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StepReceipt {
     pub claim_id: Uuid,
     pub operation_id: String,
@@ -235,6 +237,7 @@ pub struct StepReceipt {
     /// `PrimaryBootFenceProof`, diskless demotion receipts carry a
     /// `DisklessDemotionProof`, removal receipts attest `object_absent`,
     /// and other successful observations attest `verified`.
+    #[serde(with = "proof")]
     pub proof: serde_json::Value,
 }
 
@@ -246,6 +249,7 @@ pub struct StepTransition {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommittedStep {
     pub operation_id: String,
     pub step_id: String,
@@ -355,6 +359,7 @@ impl From<&Principal> for SubmitterIdentity {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Journal {
     pub(crate) kind: MutationKind,
     pub(crate) target: String,

@@ -16,9 +16,9 @@ use cv_meta::MetaStore;
 use cv_node_inventory::storage::ReplicationMode;
 use cv_registry::Role;
 use cv_storage::{
-    fabric::IntentAuthority,
+    fabric::{IntentAuthority, StorageAction},
     fence::{FenceCoordinator, FenceRequest},
-    model::{DeploymentProfile, DiskLifecycle},
+    model::{DeploymentProfile, DiskLifecycle, NodeBoot},
     operation::StepPhase,
     placement::Placement,
     AdmissionChecks, StorageMutation,
@@ -69,7 +69,31 @@ async fn lifecycle_reconciles_initialization_and_uncertain_removal() {
         .await
         .unwrap();
     assert!(transport.host.lock().unwrap().actions.is_empty());
+    transport.host.lock().unwrap().failed.insert("demote");
+    assert!(work(&f, &worker, &zonal.name).await.is_err());
+    assert_eq!(
+        f.repo
+            .current_step(&zonal.name)
+            .await
+            .unwrap()
+            .transition
+            .phase,
+        StepPhase::Verify
+    );
+    remove_rows(&*f.meta, &[b"/storage/drbd-", b"/secrets/"]).await;
+    {
+        let mut host = transport.host.lock().unwrap();
+        host.skip_pin_registration = true;
+        host.failed.clear();
+    }
     work(&f, &worker, &zonal.name).await.unwrap();
+    assert!(transport
+        .host
+        .lock()
+        .unwrap()
+        .actions
+        .iter()
+        .any(|c| c.action.name() == "demote"));
     let step = f.repo.current_step(&zonal.name).await.unwrap();
     let record = &step.observed_disks[0];
     assert_eq!(record.lifecycle, DiskLifecycle::Detached);
@@ -142,6 +166,21 @@ async fn lifecycle_reconciles_initialization_and_uncertain_removal() {
     );
     transport.host.lock().unwrap().failed.clear();
     work(&f, &worker, &delete.name).await.unwrap();
+    assert!(transport
+        .host
+        .lock()
+        .unwrap()
+        .actions
+        .iter()
+        .any(|c| c.action.name() == "remove-drbd"));
+    assert!(f
+        .meta
+        .range(b"/storage/drbd-", 1)
+        .await
+        .unwrap()
+        .0
+        .is_empty());
+    assert!(f.meta.range(b"/secrets/", 1).await.unwrap().0.is_empty());
     assert!(f.meta.get(policy.as_bytes()).await.unwrap().is_none());
 }
 
@@ -306,6 +345,125 @@ async fn attachment_handoff_requires_old_writer_fenced_and_source_authorized() {
         DiskLifecycle::Detached
     );
     assert!(finished.observed_disks[0].attachment.is_none());
+}
+
+#[tokio::test]
+async fn diskless_exclusion_replays_after_pin_changes_without_topology_or_secrets() {
+    let f = Fixture::new().await;
+    f.storage_nodes().await;
+    let (assignment, inventory, _) = f
+        .node("compute-diskless", Role::Compute, |_, config| {
+            config.attachment = Some(cv_registry::AttachmentCapability::DrbdDiskless);
+        })
+        .await;
+    let compute = NodeBoot {
+        node_id: assignment.node_id().into(),
+        boot_id: inventory.boot_id.unwrap(),
+    };
+    let (worker, transport) = worker(&f);
+    transport.host.lock().unwrap().diskless_qualified = true;
+    let create_op = f
+        .repo
+        .admit(
+            &f.owner,
+            &request(DISK, StorageMutation::Create { disk: create(2) }),
+            &Checks,
+        )
+        .await
+        .unwrap();
+    work(&f, &worker, &create_op.name).await.unwrap();
+    ready_vm(&f, VM, compute.clone()).await;
+    let attach = f
+        .repo
+        .admit(
+            &f.owner,
+            &request(DISK, StorageMutation::Attach { vm: VM.into() }),
+            &Checks,
+        )
+        .await
+        .unwrap();
+    work(&f, &worker, &attach.name).await.unwrap();
+    assert!(transport
+        .host
+        .lock()
+        .unwrap()
+        .primary
+        .contains(&compute.node_id));
+
+    let detach = f
+        .repo
+        .admit(&f.owner, &request(DISK, StorageMutation::Detach), &Checks)
+        .await
+        .unwrap();
+    assert!(!remove_rows(&*f.meta, &[b"/storage/drbd-"]).await.is_empty());
+    assert!(!remove_rows(&*f.meta, &[b"/secrets/"]).await.is_empty());
+    {
+        let mut host = transport.host.lock().unwrap();
+        host.skip_pin_registration = true;
+        host.fail_after_one_exclusion = true;
+    }
+    let interruption = work(&f, &worker, &detach.name).await.unwrap_err();
+    let pending = f.repo.current_step(&detach.name).await.unwrap();
+    assert_eq!(pending.transition.phase, StepPhase::Fence);
+    let excluded = {
+        let host = transport.host.lock().unwrap();
+        assert!(!host.primary.contains(&compute.node_id), "{interruption:?}");
+        assert!(host.actions.iter().any(|cmd| {
+            cmd.operation == detach.name
+                && cmd.binding.recipient == compute
+                && matches!(cmd.action, StorageAction::Demote(_))
+        }));
+        host.actions
+            .iter()
+            .find(|cmd| {
+                cmd.operation == detach.name
+                    && matches!(&cmd.action, StorageAction::ExcludeDrbd { writer, .. }
+                        if writer.node == compute && writer.attachment.is_some())
+            })
+            .unwrap()
+            .clone()
+    };
+    assert!(excluded
+        .action
+        .drbd_resources()
+        .all(|(resource, _)| resource.peers.is_empty()));
+
+    {
+        let mut host = transport.host.lock().unwrap();
+        host.pin_version = 2;
+        host.fail_after_one_exclusion = false;
+    }
+    work(&f, &worker, &detach.name).await.unwrap();
+    assert!(
+        transport
+            .host
+            .lock()
+            .unwrap()
+            .actions
+            .iter()
+            .filter(|cmd| {
+                cmd.operation == excluded.operation
+                    && cmd.step == excluded.step
+                    && cmd.node_effect_id() == excluded.node_effect_id()
+                    && cmd.binding == excluded.binding
+                    && cmd.action == excluded.action
+            })
+            .count()
+            >= 2
+    );
+    let finished = f.repo.current_step(&detach.name).await.unwrap();
+    assert_eq!(
+        finished.observed_disks[0].lifecycle,
+        DiskLifecycle::Detached
+    );
+    assert!(finished.observed_disks[0].primary.is_none());
+    assert!(f
+        .meta
+        .range(b"/storage/drbd-", 1)
+        .await
+        .unwrap()
+        .0
+        .is_empty());
 }
 
 #[tokio::test]
