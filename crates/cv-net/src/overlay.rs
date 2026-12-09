@@ -295,20 +295,27 @@ pub struct PathHealth(Arc<Mutex<PathHealthState>>);
 #[derive(Default)]
 struct PathHealthState {
     floor_unready: bool,
+    inventory_unready: bool,
     unready_projects: BTreeSet<String>,
 }
 
 impl PathHealth {
     pub fn ready(&self) -> bool {
-        self.0
-            .lock()
-            .is_ok_and(|health| !health.floor_unready && health.unready_projects.is_empty())
+        self.0.lock().is_ok_and(|health| {
+            !health.floor_unready && !health.inventory_unready && health.unready_projects.is_empty()
+        })
     }
 
     fn project_ready(&self, project: &str) -> bool {
-        self.0
-            .lock()
-            .is_ok_and(|health| !health.floor_unready && !health.unready_projects.contains(project))
+        self.0.lock().is_ok_and(|health| {
+            !health.floor_unready
+                && !health.inventory_unready
+                && !health.unready_projects.contains(project)
+        })
+    }
+
+    fn set_inventory_ready(&self, ready: bool) {
+        self.0.lock().expect("path health lock").inventory_unready = !ready;
     }
 
     pub fn set(&self, project: &str, ready: bool) {
@@ -754,7 +761,7 @@ impl HostKernel for LinuxOverlay {
         fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(kernel)
     }
 
-    fn install_base(&mut self, owned: &[(String, u32)]) -> Result<(), NetError> {
+    fn lock_host(&mut self) -> Result<(), NetError> {
         let host_lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -765,11 +772,28 @@ impl HostKernel for LinuxOverlay {
             .map_err(kernel)?;
         host_lock.try_lock().map_err(kernel)?;
         self.host_lock = Some(host_lock);
-        self.floor.refresh()?;
+        Ok(())
+    }
+
+    fn mark_unready(&mut self) {
+        self.health
+            .0
+            .lock()
+            .expect("path health lock")
+            .floor_unready = true;
+    }
+
+    fn fence_unjournaled(&mut self) -> Result<bool, NetError> {
+        fence::unjournaled(&self.health)
+    }
+
+    fn install_base(&mut self, owned: &[(String, u32)]) -> Result<(), NetError> {
+        let links = fence::startup_links(&self.health)?;
+        self.floor.refresh_startup()?;
         delete_table("bridge", "cv_bridge_guard")?;
         for legacy in ["cv-bridge-admission", "cv-bridge-firewall"] {
             if table("bridge", legacy)?.is_some() {
-                fence::projects()?;
+                fence::fence_projects(&links)?;
                 delete_table("bridge", legacy)?;
             }
         }
@@ -780,17 +804,18 @@ impl HostKernel for LinuxOverlay {
         )?;
         self.floor_worker = Some(FloorWorker::start(self.floor.clone())?);
         self.link_watch = Some(LinkWatch::start(self.health.clone()).or_else(|error| {
-            fence::projects()?;
+            fence::fence_projects(&links)?;
             Err(error)
         })?);
-        match fence::fence_orphans(owned) {
-            Ok(false) => Ok(()),
-            Ok(true) => fence::projects(),
-            Err(error) => {
-                fence::projects()?;
-                Err(error)
-            }
-        }
+        fence::verify_startup_inventory(
+            &self.health,
+            || fence::fence_orphans(owned, &links),
+            || fence::fence_projects(&links),
+        )
+    }
+
+    fn finish_startup(&mut self) -> Result<(), NetError> {
+        fence::remove_startup_gate().inspect_err(|_| self.health.set_inventory_ready(false))
     }
 
     fn prepare_zone(&mut self, reserved: &BTreeSet<u16>) -> Result<u16, NetError> {
@@ -1450,7 +1475,7 @@ pub(crate) fn commit_owned_firewall(
         if current.as_ref().is_none_or(|current| !owned(current)) {
             let mut script = String::new();
             if current.is_some() {
-                writeln!(script, "delete table {family} \"{name}\"").expect("string write");
+                writeln!(script, "delete table {family} {name}").expect("string write");
             }
             writeln!(script, "add table {family} \"{name}\" {{ flags owner; }}")
                 .expect("string write");
@@ -1526,9 +1551,10 @@ pub(crate) fn commit_owned_gate(
     }
     let retained = previous.as_ref().map_or_else(BTreeSet::new, gate_receipts);
     let deadline = new_gate_admission(request, &retained)?;
-    if previous.as_ref().is_some_and(|table| {
-        snapshot_matches(table, &request.rules) && retained == request.admissions
-    }) {
+    let reference = gate::reference_gate(gate::Verifier::Owner, &request.rules)?;
+    if previous.as_ref().map_or(Ok(false), |table| {
+        owned_gate_matches(table, &request.rules, &reference)
+    })? {
         return Ok(());
     }
     if let Some(activation) = &request.activation {
@@ -1548,7 +1574,12 @@ pub(crate) fn commit_owned_gate(
         bridge_floor()?;
     }
     transact(Transaction::Text(script), deadline)?;
-    if !verify_owned_gate(&bridge, &request.rules).unwrap_or(false) {
+    let verified = policy_table("bridge", &bridge).and_then(|snapshot| {
+        snapshot.map_or(Ok(false), |table| {
+            owned_gate_matches(&table, &request.rules, &reference)
+        })
+    });
+    if !verified.unwrap_or(false) {
         let close = transact(
             Transaction::Json(vec![json!({"delete": {
                 "table": {"family": "bridge", "name": bridge}
@@ -3093,13 +3124,24 @@ fn install_table(family: &str, name: &str, body: &str) -> Result<(), NetError> {
 fn table_script(family: &str, name: &str, body: &str, owned: bool) -> Result<String, NetError> {
     let mut script = String::new();
     if table(family, name)?.is_some() {
-        writeln!(script, "delete table {family} \"{name}\"").expect("string write");
+        writeln!(script, "delete table {family} {name}").expect("string write");
     }
+    let flags = if owned { "owner" } else { "" };
+    script.push_str(&table_definition(family, name, body, flags));
+    Ok(script)
+}
+
+fn table_definition(family: &str, name: &str, body: &str, flags: &str) -> String {
     let digest = hex(&Sha256::digest(body));
-    let flags = if owned { "flags owner; " } else { "" };
+    let flags = if flags.is_empty() {
+        String::new()
+    } else {
+        format!("flags {flags}; ")
+    };
+    let mut script = String::new();
     writeln!(
         script,
-        "table {family} \"{name}\" {{ {flags}comment \"cloudverve:{digest}\";"
+        "table {family} {name} {{ {flags}comment \"cloudverve:{digest}\";"
     )
     .expect("string write");
     // Stamp each actual rule so missing rules are detectable on adoption.
@@ -3113,7 +3155,7 @@ fn table_script(family: &str, name: &str, body: &str, owned: bool) -> Result<Str
         }
     }
     script.push_str("}\n");
-    Ok(script)
+    script
 }
 
 fn verify_table(family: &str, name: &str, body: &str) -> Result<bool, NetError> {
@@ -3124,11 +3166,21 @@ fn verify_table(family: &str, name: &str, body: &str) -> Result<bool, NetError> 
 }
 
 fn verify_owned_gate(name: &str, body: &str) -> Result<bool, NetError> {
-    Ok(policy_table("bridge", name)?.is_some_and(|table| {
-        owned(&table)
-            && snapshot_matches(&table, body)
-            && gate_receipts(&table) == gate_receipts_from_rules(body)
-    }))
+    let Some(snapshot) = policy_table("bridge", name)?.filter(owned) else {
+        return Ok(false);
+    };
+    owned_gate_matches(
+        &snapshot,
+        body,
+        &gate::reference_gate(gate::Verifier::Host, body)?,
+    )
+}
+
+fn owned_gate_matches(table: &Value, body: &str, reference: &str) -> Result<bool, NetError> {
+    let stamp = format!("cloudverve:{}", hex(&Sha256::digest(body)));
+    Ok(owned(table)
+        && policy_entries(table).any(|entry| entry["table"]["comment"] == stamp)
+        && gate::policy_fingerprint(table, None)? == reference)
 }
 
 fn snapshot_matches(table: &Value, body: &str) -> bool {
@@ -3269,6 +3321,42 @@ fn invalid(message: &str) -> NetError {
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn project_gate_rejects_changed_hook_priority_or_expression_with_matching_comments() {
+        let body = "chain ingress { type filter hook prerouting priority -350; policy accept;\n\
+                    meta ibrname \"cvb-00004d\" drop\n}\n";
+        let digest = hex(&Sha256::digest(body));
+        let expected = json!({"nftables": [
+            {"table": {"family": "bridge", "name": "check", "flags": ["dormant"]}},
+            {"chain": {"family": "bridge", "table": "check", "name": "ingress",
+                "type": "filter", "hook": "prerouting", "prio": -350, "policy": "accept"}},
+            {"rule": {"family": "bridge", "table": "check", "chain": "ingress", "handle": 8,
+                "comment": format!("{digest}:0"), "expr": [
+                    {"match": {"op": "==", "left": {"meta": {"key": "ibrname"}}, "right": "cvb-00004d"}},
+                    {"drop": null}
+                ]}}
+        ]});
+        let reference = gate::policy_fingerprint(&expected, None).unwrap();
+        let mut installed = expected;
+        installed["nftables"][0]["table"] = json!({"family": "bridge", "name": "cvb-00004d",
+            "flags": ["owner"], "comment": format!("cloudverve:{digest}")});
+        installed["nftables"][1]["chain"]["table"] = json!("cvb-00004d");
+        installed["nftables"][2]["rule"]["table"] = json!("cvb-00004d");
+        installed["nftables"][2]["rule"]["handle"] = json!(29);
+        assert!(owned_gate_matches(&installed, body, &reference).unwrap());
+
+        let mut changed = installed.clone();
+        changed["nftables"][2]["rule"]["expr"][1] = json!({"accept": null});
+        assert!(snapshot_matches(&changed, body));
+        assert!(!owned_gate_matches(&changed, body, &reference).unwrap());
+
+        for (field, value) in [("hook", json!("forward")), ("prio", json!(-349))] {
+            let mut changed = installed.clone();
+            changed["nftables"][1]["chain"][field] = value;
+            assert!(!owned_gate_matches(&changed, body, &reference).unwrap());
+        }
+    }
 
     #[test]
     fn persistent_bridge_floor_verifies_both_drop_hooks_and_every_rule() {

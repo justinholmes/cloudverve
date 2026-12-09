@@ -144,6 +144,9 @@ impl HostKernel for Host {
     fn install_base(&mut self, _: &[(String, u32)]) -> Result<(), NetError> {
         Ok(())
     }
+    fn fence_unjournaled(&mut self) -> Result<bool, NetError> {
+        Ok(false)
+    }
     fn quarantine(&mut self, _: &str, _: u32) -> Result<(), NetError> {
         self.0 = KernelState::default();
         Ok(())

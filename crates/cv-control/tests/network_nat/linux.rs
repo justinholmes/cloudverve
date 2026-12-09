@@ -9,6 +9,7 @@ use std::{
     process::{Child, ChildStdout, Command, Stdio},
     sync::Arc,
     task::Poll,
+    time::{Duration, Instant},
 };
 
 use cv_api::MutationPlan;
@@ -19,14 +20,16 @@ use cv_net::{
     gateway::{
         apply_gateway,
         linux::{LinuxGateway, LinuxGatewayConfig, TransitPathKey},
-        withdraw_gateway, GatewayKernel,
+        withdraw_gateway, GatewayKernel, GatewayRecoveryState, NatStage,
     },
+    host::{HostKernel, ProjectIntent, TapOwnership},
     kernel::{KernelBatch, NetError, ProjectKernel},
     model::{
         Attachment, AttachmentKey, Endpoint, GatewaySnapshot, Ipv4Cidr, NatBlock, NatSpace,
         Network, NodeSession, ProjectSnapshot, SnapshotDigest,
     },
     nat::{identifiers, NatBlockState},
+    overlay::{FeatureReadiness, LinuxOverlay, ProjectFeatures, Underlay},
 };
 use uuid::Uuid;
 
@@ -255,6 +258,41 @@ exec "$CV_NAT_REAL_NFT" "$@"
             .env("CV_NAT_FAIL_NFT_GATE", wrapper.path().join("fail-gate"))
             .env("CV_NAT_FAIL_NFT_READ", wrapper.path().join("fail-read"));
     }
+    if name.ends_with("linux_late_recovery_keeps_disjoint_nat_allocating") {
+        let real = Command::new("sh")
+            .args(["-c", "command -v timeout"])
+            .output()
+            .unwrap();
+        assert!(real.status.success());
+        let real = String::from_utf8(real.stdout).unwrap();
+        let shim = wrapper.path().join("timeout");
+        fs::write(
+            &shim,
+            r#"#!/bin/sh
+if [ "$3:$4:$5" = 'nft:-f:-' ] && [ -f "$CV_NAT_HOLD_GATE" ]; then
+    commands=$(cat)
+    case "$commands" in
+        'delete table ip cv_nat_gate_'*)
+            touch "$CV_NAT_GATE_WAITING"
+            "$CV_NAT_REAL_TIMEOUT" 40s sh -c 'while [ -f "$CV_NAT_HOLD_GATE" ]; do sleep 0.02; done' || exit $?
+            ;;
+    esac
+    printf '%s\n' "$commands" | "$CV_NAT_REAL_TIMEOUT" "$@"
+    exit $?
+fi
+exec "$CV_NAT_REAL_TIMEOUT" "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = std::env::var_os("PATH").unwrap();
+        let paths = std::iter::once(wrapper.path().to_owned()).chain(std::env::split_paths(&path));
+        child
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .env("CV_NAT_REAL_TIMEOUT", real.trim())
+            .env("CV_NAT_HOLD_GATE", wrapper.path().join("hold-gate"))
+            .env("CV_NAT_GATE_WAITING", wrapper.path().join("gate-waiting"));
+    }
     let status = child.status().unwrap();
     assert!(status.success());
 }
@@ -400,7 +438,7 @@ impl Lab {
         };
         let zone = 10 + u16::from(index);
         let writer = Writer {
-            gateway: fresh_gateway(config.clone()),
+            gateway: Some(fresh_gateway(config.clone())),
             zone,
         };
         let mut project = Project {
@@ -411,7 +449,7 @@ impl Lab {
             topology,
         };
         project.apply();
-        assert!(project.writer.gateway.egress_ready().unwrap());
+        assert!(project.writer.live().egress_ready().unwrap());
         project
     }
 
@@ -452,7 +490,8 @@ impl Project {
     }
 
     fn reopen_writer(&mut self, ledger: &Ledger) {
-        self.writer.gateway = ledger.open_writer(self.config.clone()).unwrap();
+        self.writer.close();
+        self.writer.gateway = Some(ledger.open_writer(self.config.clone()).unwrap());
     }
 
     fn retire(&mut self) -> cv_net::model::NatRetirementProof {
@@ -480,7 +519,8 @@ impl Project {
         self.config
             .journal
             .set_extension(gateway.uplink.to_string());
-        self.writer.gateway = fresh_gateway(self.config.clone());
+        self.writer.close();
+        self.writer.gateway = Some(fresh_gateway(self.config.clone()));
         self.topology.gateway = Some(gateway);
         self.topology.revision += 1;
         self.apply();
@@ -488,8 +528,18 @@ impl Project {
 }
 
 struct Writer {
-    gateway: LinuxGateway,
+    gateway: Option<LinuxGateway>,
     zone: u16,
+}
+
+impl Writer {
+    fn live(&self) -> &LinuxGateway {
+        self.gateway.as_ref().expect("open gateway writer")
+    }
+
+    fn close(&mut self) {
+        drop(self.gateway.take());
+    }
 }
 
 impl ProjectKernel for Writer {
@@ -506,7 +556,7 @@ impl ProjectKernel for Writer {
     }
 
     fn gateway(&mut self) -> Result<&mut dyn GatewayKernel, NetError> {
-        Ok(&mut self.gateway)
+        Ok(self.gateway.as_mut().expect("open gateway writer"))
     }
 }
 
@@ -710,7 +760,7 @@ const UDP_CLIENT: &str = r#"
 import socket, sys
 with socket.socket(type=socket.SOCK_DGRAM) as s:
     s.settimeout(4)
-    s.bind(('10.77.0.2', 39000))
+    s.bind(('10.77.0.2', int(sys.argv[4]) if len(sys.argv) > 4 else 39000))
     s.sendto(b'udp', (sys.argv[1], int(sys.argv[2])))
     assert s.recvfrom(32)[0].decode() == sys.argv[3]
 "#;
@@ -1018,7 +1068,8 @@ fn linux_crash_before_proof_persist_recovers_under_new_generation() {
                 let zone = project.writer.zone;
                 project
                     .writer
-                    .gateway
+                    .gateway()
+                    .unwrap()
                     .begin_retirement(&intent, zone)
                     .unwrap();
 
@@ -1077,7 +1128,7 @@ fn linux_crash_between_retirement_commit_and_journal_withdraws_on_adoption() {
             project.change_session(&successor, &ledger);
             assert_transit_down(&project);
             run(&mut py(&project.guest, UDP_TIMEOUT, &[OUTSIDE, "4444"]));
-            let proof = project.writer.gateway.withdrawal_proof().unwrap();
+            let proof = project.writer.live().withdrawal_proof().unwrap();
             assert_eq!(proof.session, old);
             assert_eq!(proof.revision, retirement.revision);
             assert_eq!(proof.blocks, retirement.blocks);
@@ -1119,6 +1170,7 @@ fn linux_stalled_retirement_recovery_stays_fenced_after_cancellation() {
             let (_, identifier) = probe(&project, &mut server, "udp");
             let retirement = ledger.retirement_intent(&project);
             let journal = fs::read(&project.config.journal).unwrap();
+            project.writer.close();
             let mut requested = project.config.clone();
             requested.session = successor.clone();
             let contacted = Cell::new(false);
@@ -1128,9 +1180,12 @@ fn linux_stalled_retirement_recovery_stays_fenced_after_cancellation() {
             }));
             ledger.rt.block_on(poll_fn(|cx| {
                 assert!(opening.as_mut().poll(cx).is_pending());
-                Poll::Ready(())
+                if contacted.get() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
             }));
-            assert!(contacted.get());
             assert_recovery_gate_blocks(&lab, &project, identifier);
 
             drop(opening);
@@ -1140,7 +1195,7 @@ fn linux_stalled_retirement_recovery_stays_fenced_after_cancellation() {
             project.change_session(&successor, &ledger);
             assert_transit_down(&project);
             assert!(counters(None, "from_project").is_empty());
-            let proof = project.writer.gateway.withdrawal_proof().unwrap();
+            let proof = project.writer.live().withdrawal_proof().unwrap();
             assert_eq!(proof.session, old);
             assert_eq!(proof.revision, retirement.revision);
             ledger
@@ -1160,11 +1215,12 @@ fn linux_stalled_recovery_fences_renamed_transit_by_ifindex() {
             let mut lab = Lab::new();
             let ledger = Ledger::new();
             let old = session(1);
-            let project =
+            let mut project =
                 lab.project_from(1, &old, ledger.allocate(1, UPLINK, "100.64.0.10", &old));
             let mut server = lab.server();
             let (_, identifier) = probe(&project, &mut server, "udp");
             let retirement = ledger.retirement_intent(&project);
+            project.writer.close();
             let mut requested = project.config.clone();
             requested.session = session(2);
             let contacted = Cell::new(false);
@@ -1174,9 +1230,12 @@ fn linux_stalled_recovery_fences_renamed_transit_by_ifindex() {
             }));
             ledger.rt.block_on(poll_fn(|cx| {
                 assert!(opening.as_mut().poll(cx).is_pending());
-                Poll::Ready(())
+                if contacted.get() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
             }));
-            assert!(contacted.get());
 
             let configured = &project.config.host_transit_link;
             let renamed = "moved-transit";
@@ -1233,7 +1292,7 @@ fn linux_recovery_fences_only_the_marked_renamed_transit() {
             let mut lab = Lab::new();
             let ledger = Ledger::new();
             let old = session(1);
-            let project =
+            let mut project =
                 lab.project_from(1, &old, ledger.allocate(1, UPLINK, "100.64.0.10", &old));
             let mut server = lab.server();
             let (_, identifier) = probe(&project, &mut server, "udp");
@@ -1260,6 +1319,7 @@ fn linux_recovery_fences_only_the_marked_renamed_transit() {
                 assert_eq!(links.len(), 1, "the replacement veth must stay up");
             };
 
+            project.writer.close();
             let mut requested = project.config.clone();
             requested.session = session(2);
             let recover =
@@ -1282,7 +1342,6 @@ fn linux_recovery_fences_only_the_marked_renamed_transit() {
 
             ip(&["link", "delete", "dev", renamed]);
             assert!(recover().is_err());
-            assert!(!project.writer.gateway.egress_ready().unwrap());
             let record: serde_json::Value =
                 serde_json::from_slice(&fs::read(journal).unwrap()).unwrap();
             assert_eq!(record["transit_missing"], true);
@@ -1378,6 +1437,146 @@ fn linux_startup_rejects_journal_without_ownership_markers() {
 
 #[test]
 #[ignore = "Controller: requires Linux network namespaces, veth, nftables and conntrack"]
+fn linux_live_retirement_and_withdrawal_exclude_a_same_path_reopen() {
+    test_in_network(
+        "linux::linux_live_retirement_and_withdrawal_exclude_a_same_path_reopen",
+        || {
+            use tokio::sync::oneshot;
+
+            let mut lab = Lab::new();
+            let ledger = Ledger::new();
+            let old = session(1);
+            let mut project =
+                lab.project_from(1, &old, ledger.allocate(1, UPLINK, "100.64.0.10", &old));
+            let mut other =
+                lab.project_from(2, &old, ledger.allocate(2, UPLINK, "100.64.0.20", &old));
+            let mut server = lab.server();
+            probe(&project, &mut server, "udp");
+            let intent = ledger.retirement_intent(&project);
+            let mut config = project.config.clone();
+            config.session = session(2);
+            let mut writer = project.writer.gateway.take().unwrap();
+            let zone = project.writer.zone;
+            other.writer.close();
+            let repo = &ledger.repo;
+
+            ledger.rt.block_on(async {
+                let (retiring, retirement_started) = oneshot::channel();
+                let (withdraw, start_withdrawal) = std::sync::mpsc::channel();
+                let (withdrawing, routes_removed) = oneshot::channel();
+                let (finish, finish_withdrawal) = std::sync::mpsc::channel();
+                let retirement = tokio::task::spawn_blocking(move || {
+                    writer.begin_retirement(&intent, zone).unwrap();
+                    retiring.send(()).unwrap();
+                    start_withdrawal
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap();
+                    writer.close_packet_gate().unwrap();
+                    writer.withdraw_routes_and_mappings().unwrap();
+                    withdrawing.send(()).unwrap();
+                    finish_withdrawal
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap();
+                    writer.flush_nat(NatStage::Project).unwrap();
+                    writer.flush_nat(NatStage::Uplink).unwrap();
+                    writer.verify_withdrawn().unwrap();
+                    writer.withdrawal_proof().unwrap()
+                });
+                retirement_started.await.unwrap();
+                let journal = &project.config.journal;
+                let reopen = || {
+                    LinuxGateway::open(config.clone(), |request| async move {
+                        let record: serde_json::Value =
+                            serde_json::from_slice(&fs::read(journal).unwrap()).unwrap();
+                        assert_eq!(record["withdrawn"], true);
+                        Ok(repo.recover_gateway(request, &[]).await.unwrap())
+                    })
+                };
+                assert!(matches!(reopen().await, Err(NetError::PathBusy)));
+                let other_writer = LinuxGateway::open(other.config, |request| async move {
+                    Ok(repo.recover_gateway(request, &[]).await.unwrap())
+                })
+                .await
+                .unwrap();
+                drop(other_writer);
+                withdraw.send(()).unwrap();
+                routes_removed.await.unwrap();
+                assert!(matches!(reopen().await, Err(NetError::PathBusy)));
+                finish.send(()).unwrap();
+                let proof = retirement.await.unwrap();
+                let reopened = reopen().await.unwrap();
+                assert_eq!(reopened.withdrawal_proof().unwrap(), proof);
+            });
+        },
+    );
+}
+
+#[test]
+#[ignore = "Controller: requires Linux network namespaces, veth, nftables and conntrack"]
+fn linux_first_reopen_restores_a_live_nat_path_lowered_by_startup_fence() {
+    test_in_network(
+        "linux::linux_first_reopen_restores_a_live_nat_path_lowered_by_startup_fence",
+        || {
+            let mut lab = Lab::new();
+            let ledger = Ledger::new();
+            let old = session(1);
+            let mut project =
+                lab.project_from(1, &old, ledger.allocate(1, UPLINK, "100.64.0.10", &old));
+            let mut server = lab.server();
+            probe(&project, &mut server, "udp");
+            project.writer.close();
+            let journal = &project.config.journal;
+            let backup = journal.with_extension("backup");
+            fs::rename(journal, &backup).unwrap();
+
+            struct NoOverlayProject;
+            impl TapOwnership for NoOverlayProject {
+                fn owns(&self, _: &str, _: AttachmentKey, _: u32) -> Result<bool, NetError> {
+                    unreachable!()
+                }
+            }
+            impl ProjectFeatures for NoOverlayProject {
+                fn reconcile(&mut self, _: &ProjectIntent<'_>, _: &str) -> Result<(), NetError> {
+                    unreachable!()
+                }
+                fn inspect(
+                    &self,
+                    _: &ProjectIntent<'_>,
+                    _: &str,
+                ) -> Result<FeatureReadiness, NetError> {
+                    unreachable!()
+                }
+                fn withdraw(&mut self, _: &str, _: &Attachment) -> Result<(), NetError> {
+                    unreachable!()
+                }
+                fn withdrawn(&self, _: &str, _: AttachmentKey) -> Result<bool, NetError> {
+                    unreachable!()
+                }
+            }
+            let mut overlay = LinuxOverlay::new(
+                Underlay {
+                    interface: "uplink".into(),
+                    endpoint: addr(UPLINK),
+                    path_mtu: 1500,
+                },
+                Box::new(NoOverlayProject),
+                Box::new(NoOverlayProject),
+            )
+            .unwrap();
+            assert!(overlay.fence_unjournaled().unwrap());
+            assert_link_down(None, &project.config.host_transit_link);
+            run(&mut py(&project.guest, UDP_TIMEOUT, &[OUTSIDE, "4444"]));
+
+            fs::rename(backup, journal).unwrap();
+            project.change_session(&session(2), &ledger);
+            assert!(project.writer.live().egress_ready().unwrap());
+            probe(&project, &mut server, "udp");
+        },
+    );
+}
+
+#[test]
+#[ignore = "Controller: requires Linux network namespaces, veth, nftables and conntrack"]
 fn linux_stalled_recovery_stays_fenced_after_namespace_handle_removal() {
     test_in_network(
         "linux::linux_stalled_recovery_stays_fenced_after_namespace_handle_removal",
@@ -1385,11 +1584,12 @@ fn linux_stalled_recovery_stays_fenced_after_namespace_handle_removal() {
             let mut lab = Lab::new();
             let ledger = Ledger::new();
             let old = session(1);
-            let project =
+            let mut project =
                 lab.project_from(1, &old, ledger.allocate(1, UPLINK, "100.64.0.10", &old));
             let mut server = lab.server();
             let (_, identifier) = probe(&project, &mut server, "udp");
             let journal = fs::read(&project.config.journal).unwrap();
+            project.writer.close();
             let mut requested = project.config.clone();
             requested.session = session(2);
             let contacted = Cell::new(false);
@@ -1408,9 +1608,12 @@ fn linux_stalled_recovery_stays_fenced_after_namespace_handle_removal() {
             }));
             ledger.rt.block_on(poll_fn(|cx| {
                 assert!(opening.as_mut().poll(cx).is_pending());
-                Poll::Ready(())
+                if contacted.get() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
             }));
-            assert!(contacted.get());
 
             let namespace_path = Path::new("/run/netns").join(&project.config.namespace);
             let namespace = fs::File::open(&namespace_path).unwrap();
@@ -1463,27 +1666,31 @@ fn linux_cancelled_active_recovery_resumes_only_after_authorization() {
                 lab.project_from(1, &old, ledger.allocate(1, UPLINK, "100.64.0.10", &old));
             let mut server = lab.server();
             let (_, identifier) = probe(&project, &mut server, "udp");
+            project.writer.close();
             let mut requested = project.config.clone();
             requested.session = successor.clone();
             let committed = Cell::new(false);
             let mut opening = Box::pin(LinuxGateway::open(requested, |request| async {
                 assert!(matches!(
                     ledger.repo.recover_gateway(request, &[]).await.unwrap(),
-                    cv_net::gateway::GatewayRecoveryState::Active(_)
+                    GatewayRecoveryState::Active(_)
                 ));
                 committed.set(true);
                 pending().await
             }));
             ledger.rt.block_on(poll_fn(|cx| {
                 assert!(opening.as_mut().poll(cx).is_pending());
-                Poll::Ready(())
+                if committed.get() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
             }));
-            assert!(committed.get());
             drop(opening);
             assert_recovery_gate_blocks(&lab, &project, identifier);
 
             project.change_session(&successor, &ledger);
-            assert!(project.writer.gateway.egress_ready().unwrap());
+            assert!(project.writer.live().egress_ready().unwrap());
             assert!(counters(None, "from_project").is_empty());
             assert_eq!(probe(&project, &mut server, "udp").1, identifier);
         },
@@ -1512,12 +1719,13 @@ fn linux_recovery_fences_links_when_packet_gate_cannot_close() {
             let mut lab = Lab::new();
             let ledger = Ledger::new();
             let old = session(1);
-            let project =
+            let mut project =
                 lab.project_from(1, &old, ledger.allocate(1, UPLINK, "100.64.0.10", &old));
             let mut server = lab.server();
             probe(&project, &mut server, "udp");
             let marker = PathBuf::from(std::env::var_os("CV_NAT_FAIL_NFT_GATE").unwrap());
             fs::write(marker, "").unwrap();
+            project.writer.close();
             let mut requested = project.config.clone();
             requested.session = session(2);
             let contacted = Cell::new(false);
@@ -1553,12 +1761,13 @@ fn linux_lost_recovery_reply_fences_and_preserves_the_retirement_obligation() {
             probe(&project, &mut server, "udp");
             let mut requested = project.config.clone();
             requested.session = transferred.clone();
+            project.writer.close();
             let lost = ledger
                 .rt
                 .block_on(LinuxGateway::open(requested, |request| async {
                     assert!(matches!(
                         ledger.repo.recover_gateway(request, &[]).await.unwrap(),
-                        cv_net::gateway::GatewayRecoveryState::Active(_)
+                        GatewayRecoveryState::Active(_)
                     ));
                     Err(NetError::Kernel(
                         "committed authorization reply lost".into(),
@@ -1584,7 +1793,7 @@ fn linux_lost_recovery_reply_fences_and_preserves_the_retirement_obligation() {
             );
             project.change_session(&session(3), &ledger);
             assert_transit_down(&project);
-            let proof = project.writer.gateway.withdrawal_proof().unwrap();
+            let proof = project.writer.live().withdrawal_proof().unwrap();
             assert_eq!(proof.session, transferred);
             ledger
                 .rt
@@ -1603,10 +1812,11 @@ fn linux_gateway_recovery_fences_orphaned_rules() {
             let mut lab = Lab::new();
             let ledger = Ledger::new();
             let old = session(1);
-            let project =
+            let mut project =
                 lab.project_from(1, &old, ledger.allocate(1, UPLINK, "100.64.0.10", &old));
             let mut server = lab.server();
             probe(&project, &mut server, "udp");
+            project.writer.close();
             fs::remove_file(&project.config.journal).unwrap();
             assert!(ledger.open_writer(project.config.clone()).is_err());
             assert_link_down(None, &project.config.host_transit_link);
@@ -1694,12 +1904,12 @@ fn linux_install_stays_fenced_when_rule_proof_read_fails() {
                 zone,
             )
             .is_err());
-            assert!(!project.writer.gateway.egress_ready().unwrap());
+            assert!(!project.writer.live().egress_ready().unwrap());
             assert_recovery_gate_blocks(&lab, &project, identifier);
 
             fs::remove_file(marker).unwrap();
             project.apply();
-            assert!(project.writer.gateway.egress_ready().unwrap());
+            assert!(project.writer.live().egress_ready().unwrap());
             assert!(counters(None, "from_project").is_empty());
             probe(&project, &mut server, "udp");
         },
@@ -1727,7 +1937,7 @@ fn linux_retirement_stays_fenced_when_journal_write_fails() {
             let pending = format!("{}.pending", project.config.journal.display());
             fs::create_dir(&pending).unwrap();
             assert!(project.withdraw_with(retired.clone()).is_err());
-            assert!(project.writer.gateway.withdrawal_proof().is_none());
+            assert!(project.writer.live().withdrawal_proof().is_none());
             assert_eq!(fs::read(&project.config.journal).unwrap(), journal);
             assert_recovery_gate_blocks(&lab, &project, identifier);
 
@@ -1752,7 +1962,7 @@ fn linux_retirement_stays_fenced_when_journal_write_fails() {
 }
 
 fn assert_transit_down(project: &Project) {
-    assert!(!project.writer.gateway.egress_ready().unwrap());
+    assert!(!project.writer.live().egress_ready().unwrap());
     assert_link_down(None, &project.config.host_transit_link);
     assert_link_down(
         Some(&project.config.namespace),
@@ -1949,10 +2159,109 @@ fn linux_disjoint_nat_falls_back_when_first_range_is_full() {
                     "120",
                 ]));
             }
-            assert!(project.writer.gateway.egress_ready().unwrap());
+            assert!(project.writer.live().egress_ready().unwrap());
             let mut server = lab.server();
             let (_, mapped) = probe(&project, &mut server, "udp");
             assert!((3072..4096).contains(&mapped));
+        },
+    );
+}
+
+#[test]
+#[ignore = "Controller: requires Linux network namespaces, nftables, conntrack and NFQUEUE"]
+fn linux_late_recovery_keeps_disjoint_nat_allocating() {
+    test_in_network(
+        "linux::linux_late_recovery_keeps_disjoint_nat_allocating",
+        || {
+            let mut lab = Lab::new();
+            let ledger = Ledger::new();
+            let target = session(1);
+            ledger.allocate(1, UPLINK, "100.64.0.10", &target);
+            let allocate_udp = |project| {
+                ledger.commit(
+                    ledger
+                        .rt
+                        .block_on(ledger.repo.plan_block(project, addr(UPLINK), NatSpace::Udp))
+                        .unwrap(),
+                )
+            };
+            allocate_udp("project-2");
+            let second_block = allocate_udp("project-1");
+            let second_range_start = *identifiers(NatSpace::Udp, second_block.index)
+                .unwrap()
+                .start();
+            let snapshot = ledger.commit(
+                ledger
+                    .rt
+                    .block_on(ledger.repo.plan_gateway(
+                        "project-1",
+                        addr(UPLINK),
+                        addr("100.64.0.10"),
+                        &target,
+                    ))
+                    .unwrap(),
+            );
+            let mut project = lab.project_from(1, &target, snapshot);
+            project.writer.close();
+
+            let open = |runtime: &tokio::runtime::Runtime| {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    let result = runtime.block_on(LinuxGateway::open(
+                        project.config.clone(),
+                        |request| async {
+                            Ok(ledger.repo.recover_gateway(request, &[]).await.unwrap())
+                        },
+                    ));
+                    match result {
+                        Err(NetError::PathBusy) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        result => break result,
+                    }
+                }
+            };
+            let hold_gate = PathBuf::from(std::env::var_os("CV_NAT_HOLD_GATE").unwrap());
+            let gate_waiting = PathBuf::from(std::env::var_os("CV_NAT_GATE_WAITING").unwrap());
+            let recovery_runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            fs::write(&hold_gate, []).unwrap();
+            let result = open(&recovery_runtime);
+            assert!(
+                matches!(result, Err(NetError::Pending(message)) if message.contains("reconciling the NAT path"))
+            );
+            assert!(gate_waiting.is_file());
+            assert!(!counters(None, "from_project").is_empty());
+            assert!(matches!(
+                ledger.open_writer(project.config.clone()),
+                Err(NetError::PathBusy)
+            ));
+            fs::remove_file(hold_gate).unwrap();
+            // Runtime shutdown joins the detached blocking worker before probing.
+            drop(recovery_runtime);
+            assert!(counters(None, "from_project").is_empty());
+
+            let mut server = lab.server();
+            let probe_new_flow = |server: &mut Process, port: u16| {
+                run(&mut py(
+                    &project.guest,
+                    UDP_CLIENT,
+                    &[OUTSIDE, "4444", "udp", &port.to_string()],
+                ));
+                assert_eq!(observed(&project, server, "udp").1, port);
+            };
+            // The preferred ports are in the second, disjoint UDP range.
+            probe_new_flow(&mut server, second_range_start + 1);
+            let claimed = ledger.open_writer(project.config.clone()).unwrap();
+            assert!(claimed.egress_ready().unwrap());
+            probe_new_flow(&mut server, second_range_start + 2);
+            assert!(matches!(
+                ledger.open_writer(project.config.clone()),
+                Err(NetError::PathBusy)
+            ));
+            project.writer.gateway = Some(claimed);
+            ledger.retire(&mut project);
         },
     );
 }

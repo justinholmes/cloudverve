@@ -3,8 +3,8 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    io::{self, Read},
+    os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -18,6 +18,8 @@ use crate::{
         SnapshotDigest, WithdrawalProof,
     },
 };
+
+const LOCK_VERSION: &[u8] = b"cloudverve-network-lock v1\n";
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub(crate) struct Floor {
@@ -85,7 +87,7 @@ pub(crate) struct State {
 }
 
 pub(crate) struct Journal {
-    _lock: File,
+    lock: File,
     directory: File,
     path: PathBuf,
     pub state: State,
@@ -97,7 +99,31 @@ pub(crate) fn digest(value: &impl Serialize) -> Result<SnapshotDigest, NetError>
 }
 
 impl Journal {
-    pub fn open(directory: &Path, node: &str, boot: &str) -> Result<Self, NetError> {
+    pub fn open(
+        directory: &Path,
+        node: &str,
+        boot: &str,
+        fence_unjournaled: impl FnOnce() -> Result<bool, NetError>,
+    ) -> Result<Self, NetError> {
+        let mut fence = Some(fence_unjournaled);
+        let mut fence_once = || fence.take().map_or(Ok(false), |fence| fence());
+        match Self::load(directory, node, boot, &mut fence_once) {
+            Err(NetError::Journal(error)) => match fence_once() {
+                Ok(_) => Err(NetError::Journal(error)),
+                Err(failure) => Err(NetError::journal(format!(
+                    "{error}; fencing failed: {failure}"
+                ))),
+            },
+            result => result,
+        }
+    }
+
+    fn load(
+        directory: &Path,
+        node: &str,
+        boot: &str,
+        fence_unjournaled: &mut impl FnMut() -> Result<bool, NetError>,
+    ) -> Result<Self, NetError> {
         let directory = directory.canonicalize().map_err(NetError::journal)?;
         let dir = File::open(&directory).map_err(NetError::journal)?;
         if dir.metadata().map_err(NetError::journal)?.mode() & 0o022 != 0 {
@@ -105,46 +131,64 @@ impl Journal {
                 "network journal directory is writable by other users".into(),
             ));
         }
-        let lock_path = directory.join("network.lock");
         let path = directory.join("network.json");
-        for file in [&lock_path, &path] {
-            match fs::symlink_metadata(file) {
-                Ok(meta) if meta.is_file() && meta.mode() & 0o077 == 0 => (),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                Err(error) => return Err(NetError::journal(error)),
-                Ok(_) => return Err(NetError::Journal("unsafe network journal file".into())),
-            }
-        }
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(lock_path)
+        let initialized_path = directory.join("network.initialized");
+        let lock = lock_writer(&directory, &dir)?;
+        let mut version = Vec::new();
+        (&lock)
+            .take(LOCK_VERSION.len() as u64 + 1)
+            .read_to_end(&mut version)
             .map_err(NetError::journal)?;
-        lock.try_lock().map_err(NetError::journal)?;
-        let state = match File::open(&path) {
-            Ok(file) => serde_json::from_reader(file).map_err(NetError::journal)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => State {
+        let initialized = journal_file_exists(&initialized_path)?;
+        let exists = journal_file_exists(&path)?;
+        let state = if exists {
+            let file = File::open(&path).map_err(NetError::journal)?;
+            serde_json::from_reader(file).map_err(NetError::journal)?
+        } else {
+            let found = fence_unjournaled()?;
+            if !initialized && version != LOCK_VERSION {
+                return Err(NetError::UnversionedJournalLock);
+            }
+            if initialized || found {
+                return Err(NetError::Journal("network journal is missing".into()));
+            }
+            State {
                 node: node.to_owned(),
                 boot: boot.to_owned(),
                 projects: BTreeMap::new(),
-            },
-            Err(error) => return Err(NetError::journal(error)),
+            }
         };
         if state.node != node {
             return Err(NetError::Journal(
                 "network journal belongs to a different node".into(),
             ));
         }
-        Ok(Self {
-            _lock: lock,
+        let mut journal = Self {
+            lock,
             directory: dir,
             path,
             state,
             failed: false,
-        })
+        };
+        if !exists {
+            journal.persist(journal.state.clone())?;
+        }
+        if !initialized {
+            // Record completion only after the first journal (or an existing
+            // journal written by an older version) is durable.
+            let staged = tempfile::NamedTempFile::new_in(&directory).map_err(NetError::journal)?;
+            staged.as_file().sync_all().map_err(NetError::journal)?;
+            staged
+                .persist(initialized_path)
+                .map_err(NetError::journal)?;
+            journal.directory.sync_all().map_err(NetError::journal)?;
+        }
+        if version != LOCK_VERSION {
+            // A legacy lock can be stamped after initialization is durable.
+            // Leave ambiguous locks untouched so every retry stays fail closed.
+            stamp_lock(&journal.lock)?;
+        }
+        Ok(journal)
     }
 
     pub fn check(&self) -> Result<(), NetError> {
@@ -173,5 +217,47 @@ impl Journal {
         }
         self.state = next;
         Ok(())
+    }
+}
+
+fn stamp_lock(lock: &File) -> Result<(), NetError> {
+    lock.write_all_at(LOCK_VERSION, 0)
+        .map_err(NetError::journal)?;
+    lock.set_len(LOCK_VERSION.len() as u64)
+        .map_err(NetError::journal)?;
+    lock.sync_all().map_err(NetError::journal)
+}
+
+fn lock_writer(directory: &Path, dir: &File) -> Result<File, NetError> {
+    let path = directory.join("network.lock");
+    if !journal_file_exists(&path)? {
+        // Publish a stamped inode so a crash cannot leave an empty fresh lock.
+        let staged = tempfile::NamedTempFile::new_in(directory).map_err(NetError::journal)?;
+        stamp_lock(staged.as_file())?;
+        match staged.persist_noclobber(&path) {
+            Ok(_) => dir.sync_all().map_err(NetError::journal)?,
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                journal_file_exists(&path)?;
+            }
+            Err(error) => return Err(NetError::journal(error)),
+        }
+    }
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(NetError::journal)?;
+    lock.try_lock().map_err(|error| {
+        NetError::Conflict(format!("could not acquire network journal writer: {error}"))
+    })?;
+    Ok(lock)
+}
+
+fn journal_file_exists(path: &Path) -> Result<bool, NetError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && meta.mode() & 0o077 == 0 => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(NetError::journal(error)),
+        Ok(_) => Err(NetError::Journal("unsafe network journal file".into())),
     }
 }

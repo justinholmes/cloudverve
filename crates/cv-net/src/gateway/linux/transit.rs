@@ -1,7 +1,4 @@
-use std::{
-    fs, fs::File, os::fd::AsFd, os::unix::fs::MetadataExt, path::Path, process::Command,
-    time::Duration,
-};
+use std::{fs, fs::File, os::fd::AsFd, os::unix::fs::MetadataExt, path::Path, time::Duration};
 
 use rustix::{
     net::{
@@ -12,7 +9,7 @@ use rustix::{
 };
 use serde_json::Value;
 
-use super::{checked, kernel_error, LinuxGateway, LinuxGatewayConfig, NetError};
+use super::{bounded_command, checked, kernel_error, LinuxGateway, LinuxGatewayConfig, NetError};
 
 // Cloudverve's reserved rtnetlink device group.
 const CLOUDVERVE_DEVICE_GROUP: u32 = 0x4356;
@@ -22,6 +19,11 @@ impl LinuxGatewayConfig {
     /// Retain the path key when reopening the gateway.
     pub fn create_transit_veth(&self) -> Result<(), NetError> {
         self.validate()?;
+        let _writer = self
+            .path_key()?
+            .writer_lock()
+            .try_lock_owned()
+            .map_err(|_| NetError::Pending("NAT path already has a writer".into()))?;
         let alias = self
             .transit_alias()
             .ok_or_else(|| NetError::InvalidArgument("Missing gateway transit path key".into()))?;
@@ -101,6 +103,7 @@ pub(super) struct VerifiedTransit {
     pub(super) identity: TransitIdentity,
     namespace: File,
     configured_names: bool,
+    pub(super) project_up: bool,
     down: bool,
 }
 
@@ -147,6 +150,28 @@ impl HostTransit {
 }
 
 impl VerifiedTransit {
+    pub(super) fn bring_project_up(&self) -> Result<(), NetError> {
+        self.change_project_link(LinkChange::Up)
+    }
+
+    fn change_project_link(&self, change: LinkChange) -> Result<(), NetError> {
+        // setns affects only the calling thread.
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    move_into_link_name_space(
+                        self.namespace.as_fd(),
+                        Some(LinkNameSpaceType::Network),
+                    )
+                    .map_err(kernel_error)?;
+                    change_link(self.identity.project, change)
+                })
+                .map_err(kernel_error)?
+                .join()
+                .expect("transit link worker")
+        })
+    }
+
     pub(super) fn require_configured_names(&self) -> Result<(), NetError> {
         if !self.configured_names {
             return Err(kernel_error("gateway transit veth names changed"));
@@ -225,6 +250,7 @@ impl LinuxGateway {
             },
             namespace,
             configured_names: host["ifname"] == *host_name && project["ifname"] == *project_name,
+            project_up: !link_down(project),
             down: link_down(host) && link_down(project),
         })
     }
@@ -242,22 +268,7 @@ impl LinuxGateway {
         if transit.down {
             return Ok(());
         }
-        // setns affects only the calling thread. Keep the gateway writer in
-        // the host namespace and use the verified namespace handle for the peer.
-        let project = std::thread::scope(|scope| {
-            std::thread::Builder::new()
-                .spawn_scoped(scope, || {
-                    move_into_link_name_space(
-                        transit.namespace.as_fd(),
-                        Some(LinkNameSpaceType::Network),
-                    )
-                    .map_err(kernel_error)?;
-                    change_link(transit.identity.project, LinkChange::Down)
-                })
-                .map_err(kernel_error)?
-                .join()
-                .expect("transit fence thread")
-        });
+        let project = transit.change_project_link(LinkChange::Down);
         let after = self.verified_transit()?;
         if after.identity != transit.identity || !after.down {
             return Err(kernel_error(format!(
@@ -279,7 +290,7 @@ fn host_links() -> Result<Vec<Value>, NetError> {
 fn run_ip(args: &[&str]) -> Result<Vec<u8>, NetError> {
     checked(
         "ip",
-        Command::new("ip")
+        bounded_command("ip")
             .args(args)
             .output()
             .map_err(kernel_error)?,

@@ -60,7 +60,16 @@ pub trait HostKernel: Send {
         None
     }
     fn boot_id(&self) -> Result<String, NetError>;
+    fn lock_host(&mut self) -> Result<(), NetError> {
+        Ok(())
+    }
+    fn mark_unready(&mut self) {}
+    /// Fence discoverable paths and return whether the host has residual ownership.
+    fn fence_unjournaled(&mut self) -> Result<bool, NetError>;
     fn install_base(&mut self, owned: &[(String, u32)]) -> Result<(), NetError>;
+    fn finish_startup(&mut self) -> Result<(), NetError> {
+        Ok(())
+    }
     /// Reserve an unused zone after verifying that no stale state remains.
     fn prepare_zone(&mut self, reserved: &BTreeSet<u16>) -> Result<u16, NetError> {
         (1..=u16::MAX)
@@ -99,8 +108,16 @@ impl HostNetwork {
         directory: &Path,
         mut kernel: Box<dyn HostKernel>,
     ) -> Result<Self, NetError> {
+        kernel.lock_host()?;
         let boot = kernel.boot_id()?;
-        let mut journal = Journal::open(directory, node, &boot)?;
+        let mut journal = match Journal::open(directory, node, &boot, || kernel.fence_unjournaled())
+        {
+            Ok(journal) => journal,
+            Err(error) => {
+                kernel.mark_unready();
+                return Err(error);
+            }
+        };
         let owned = journal
             .state
             .projects
@@ -116,7 +133,8 @@ impl HostNetwork {
                 || record.zone == 0
                 || !zones.insert(record.zone)
         }) {
-            kernel.install_base(&[])?;
+            kernel.mark_unready();
+            kernel.fence_unjournaled()?;
             return Err(NetError::Journal(
                 "invalid project or conntrack zone ownership".into(),
             ));
@@ -227,6 +245,7 @@ impl HostNetwork {
             }
             journal.persist(state)?;
         }
+        kernel.finish_startup()?;
         Ok(Self {
             node: node.into(),
             journal,

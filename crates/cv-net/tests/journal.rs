@@ -9,6 +9,7 @@ use cv_net::{
     host::{HostKernel, HostNetwork, KernelState, ProjectIntent},
     kernel::NetError,
     model::{AttachmentKey, DetachVmNetworkRequest, ForwardingAdmission, NodeSession},
+    overlay::PathHealth,
 };
 use support::{policy, stage, topology};
 
@@ -19,6 +20,9 @@ struct Kernel {
     quarantine: usize,
     crash_after_commit: bool,
     remote_down: bool,
+    owned_paths: Vec<bool>,
+    fail_inventory: bool,
+    health: PathHealth,
 }
 
 struct Fixture {
@@ -34,6 +38,23 @@ impl HostKernel for Fixture {
 
     fn install_base(&mut self, _: &[(String, u32)]) -> Result<(), NetError> {
         Ok(())
+    }
+
+    fn mark_unready(&mut self) {
+        self.kernel
+            .lock()
+            .unwrap()
+            .health
+            .set("test-project", false);
+    }
+
+    fn fence_unjournaled(&mut self) -> Result<bool, NetError> {
+        let mut kernel = self.kernel.lock().unwrap();
+        if kernel.fail_inventory {
+            return Err(NetError::Kernel("inventory unavailable".into()));
+        }
+        kernel.owned_paths.fill(false);
+        Ok(!kernel.owned_paths.is_empty())
     }
 
     fn quarantine(&mut self, _: &str, _: u32) -> Result<(), NetError> {
@@ -114,6 +135,124 @@ impl HostKernel for Fixture {
     fn withdrawn(&self, _: &str, _: u32, key: AttachmentKey) -> Result<bool, NetError> {
         let kernel = self.kernel.lock().unwrap();
         Ok(!kernel.state.staged.contains(&key) && !kernel.state.active.contains(&key))
+    }
+}
+
+#[test]
+fn missing_journal_fences_all_owned_paths_and_marks_host_unready() {
+    journal_failure_fences_owned_paths(None);
+}
+
+#[test]
+fn corrupt_journal_fences_all_owned_paths_and_marks_host_unready() {
+    journal_failure_fences_owned_paths(Some(b"{invalid json"));
+}
+
+fn journal_failure_fences_owned_paths(data: Option<&[u8]>) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("network.json");
+    if let Some(data) = data {
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap()
+            .write_all(data)
+            .unwrap();
+    }
+    let kernel = Arc::new(Mutex::new(Kernel {
+        owned_paths: vec![true, true],
+        ..Kernel::default()
+    }));
+    let result = HostNetwork::open(
+        "compute-a",
+        dir.path(),
+        Box::new(Fixture {
+            path: path.clone(),
+            kernel: kernel.clone(),
+            boot: "boot-one".into(),
+        }),
+    );
+    assert!(matches!(result, Err(NetError::Journal(_))));
+    let state = kernel.lock().unwrap();
+    assert_eq!(state.owned_paths, [false, false]);
+    assert!(!state.health.ready());
+    assert_eq!(state.calls, 0);
+    assert_eq!(std::fs::read(path).ok().as_deref(), data);
+}
+
+#[test]
+fn abandoned_versioned_lock_can_initialize_on_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("network.json");
+    let kernel = Arc::new(Mutex::new(Kernel {
+        fail_inventory: true,
+        ..Kernel::default()
+    }));
+    let open = || {
+        HostNetwork::open(
+            "compute-a",
+            dir.path(),
+            Box::new(Fixture {
+                path: path.clone(),
+                kernel: kernel.clone(),
+                boot: "boot-one".into(),
+            }),
+        )
+    };
+    assert!(matches!(open(), Err(NetError::Kernel(_))));
+    assert_eq!(
+        std::fs::read(dir.path().join("network.lock")).unwrap(),
+        b"cloudverve-network-lock v1\n"
+    );
+    assert!(!path.exists());
+    assert!(!dir.path().join("network.initialized").exists());
+
+    kernel.lock().unwrap().fail_inventory = false;
+    drop(open().unwrap());
+    assert!(path.is_file());
+
+    // A completed initialization survives loss of the journal even with no
+    // remaining links, unlike the abandoned lock above.
+    std::fs::remove_file(&path).unwrap();
+    assert!(matches!(open(), Err(NetError::Journal(_))));
+    assert!(!kernel.lock().unwrap().health.ready());
+}
+
+#[test]
+fn ambiguous_legacy_lock_fails_closed_on_every_retry() {
+    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let journal_path = dir.path().join("network.json");
+    let lock_path = dir.path().join("network.lock");
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .unwrap();
+    let kernel: Arc<Mutex<Kernel>> = Default::default();
+
+    for _ in 0..2 {
+        let result = HostNetwork::open(
+            "compute-a",
+            dir.path(),
+            Box::new(Fixture {
+                path: journal_path.clone(),
+                kernel: kernel.clone(),
+                boot: "boot-one".into(),
+            }),
+        );
+        assert!(matches!(result, Err(NetError::UnversionedJournalLock)));
+        assert!(!kernel.lock().unwrap().health.ready());
+        assert!(!journal_path.exists());
+        assert!(!dir.path().join("network.initialized").exists());
+        assert!(std::fs::read(&lock_path).unwrap().is_empty());
     }
 }
 

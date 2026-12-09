@@ -6,10 +6,9 @@ use std::{
     net::Ipv4Addr,
     ops::RangeInclusive,
     os::fd::OwnedFd,
-    process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -18,12 +17,12 @@ use std::{
 use rustix::{
     event::{poll, PollFd, PollFlags, Timespec},
     net::{
-        bind, netlink, netlink::SocketAddrNetlink, recvfrom, sendto, socket_with, AddressFamily,
-        RecvFlags, SendFlags, SocketFlags, SocketType,
+        bind, netlink, netlink::SocketAddrNetlink, recvfrom, sendto, socket_with, sockopt,
+        AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType,
     },
 };
 
-use super::{checked, kernel_error};
+use super::{bounded_command, checked, kernel_error, OwnedMutexGuard};
 use crate::{
     kernel::NetError,
     model::{GatewaySnapshot, NatSpace},
@@ -46,16 +45,40 @@ pub(super) fn needed(gateway: &GatewaySnapshot) -> bool {
 pub(super) struct Allocator {
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    live: Arc<Mutex<bool>>,
+}
+
+struct LiveQueue {
+    queue: Queue,
+    live: Arc<Mutex<bool>>,
+}
+
+impl Drop for LiveQueue {
+    fn drop(&mut self) {
+        // Serialize queue teardown with the transaction that opens transit.
+        *self.live.lock().unwrap_or_else(|error| error.into_inner()) = false;
+    }
 }
 
 impl Allocator {
-    pub(super) fn start(gateway: GatewaySnapshot, zone: u16) -> Result<Self, NetError> {
-        let mut queue = Queue::bind(zone)?;
+    pub(super) fn start(
+        gateway: GatewaySnapshot,
+        zone: u16,
+        path_writer: Arc<OwnedMutexGuard<()>>,
+    ) -> Result<Self, NetError> {
+        let live = Arc::new(Mutex::new(true));
+        let queue = LiveQueue {
+            queue: Queue::bind(zone)?,
+            live: live.clone(),
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let worker = thread::Builder::new()
             .name(format!("nat-allocation-{zone}"))
             .spawn(move || {
+                let _path_writer = path_writer;
+                let mut queue = queue;
+                let queue = &mut queue.queue;
                 while !stopping.load(Ordering::Relaxed) {
                     let packet = match queue.next_packet() {
                         Ok(Some(packet)) => packet,
@@ -68,7 +91,7 @@ impl Allocator {
                         .map(|identifier| {
                             (packet.mark & !ALLOCATION_MASK) | ALLOCATED | u32::from(identifier)
                         });
-                    if queue.verdict(packet.id, mark).is_err() {
+                    if stopping.load(Ordering::Relaxed) || queue.verdict(packet.id, mark).is_err() {
                         return;
                     }
                 }
@@ -77,7 +100,21 @@ impl Allocator {
         Ok(Self {
             stop,
             worker: Some(worker),
+            live,
         })
+    }
+
+    pub(super) fn with_live_queue<T>(
+        &self,
+        work: impl FnOnce() -> Result<T, NetError>,
+    ) -> Result<T, NetError> {
+        let live = self.live.lock().map_err(kernel_error)?;
+        if !*live || self.stop.load(Ordering::Relaxed) {
+            return Err(kernel_error(
+                "NAT allocator stopped before transit gate release",
+            ));
+        }
+        work()
     }
 
     pub(super) fn running(&self) -> bool {
@@ -85,14 +122,39 @@ impl Allocator {
             .as_ref()
             .is_some_and(|worker| !worker.is_finished())
     }
+
+    pub(super) fn shutdown(&mut self) -> Result<(), NetError> {
+        // The worker can already be in a bounded conntrack query or waiting
+        // for a verdict ACK.
+        self.shutdown_with_timeout(Duration::from_secs(8))
+    }
+
+    fn shutdown_with_timeout(&mut self, wait: Duration) -> Result<(), NetError> {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = &self.worker {
+            let deadline = Instant::now() + wait;
+            while !worker.is_finished() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(NetError::AllocatorShutdownTimeout);
+                }
+                thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+        }
+        if let Some(worker) = self.worker.take() {
+            worker
+                .join()
+                .map_err(|_| kernel_error("NAT allocator worker panicked"))?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Allocator {
     fn drop(&mut self) {
+        // Drop may run on an executor. The worker keeps ownership of the path
+        // until its netlink socket is closed, even when explicit shutdown fails.
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
     }
 }
 
@@ -117,7 +179,7 @@ fn classify(gateway: &GatewaySnapshot, zone: u16, payload: &[u8]) -> Result<Opti
         NatSpace::Udp => "udp",
         NatSpace::IcmpEcho => "icmp",
     };
-    let output = Command::new("conntrack")
+    let output = bounded_command("conntrack")
         .args([
             "-L",
             "-f",
@@ -232,7 +294,7 @@ struct Queue {
 }
 
 impl Queue {
-    fn bind(zone: u16) -> Result<Self, NetError> {
+    fn socket() -> Result<OwnedFd, NetError> {
         let fd = socket_with(
             AddressFamily::NETLINK,
             SocketType::RAW,
@@ -240,6 +302,13 @@ impl Queue {
             Some(netlink::NETFILTER),
         )
         .map_err(kernel_error)?;
+        sockopt::set_socket_timeout(&fd, sockopt::Timeout::Send, Some(Duration::from_secs(1)))
+            .map_err(kernel_error)?;
+        Ok(fd)
+    }
+
+    fn bind(zone: u16) -> Result<Self, NetError> {
+        let fd = Self::socket()?;
         bind(&fd, &KERNEL).map_err(kernel_error)?;
         let mut queue = Self {
             fd,
@@ -312,8 +381,15 @@ impl Queue {
             return Ok(None);
         }
         let mut buffer = [0; 8192];
-        let (_, size, peer) =
-            recvfrom(&self.fd, &mut buffer[..], RecvFlags::TRUNC).map_err(kernel_error)?;
+        let (_, size, peer) = match recvfrom(
+            &self.fd,
+            &mut buffer[..],
+            RecvFlags::TRUNC | RecvFlags::DONTWAIT,
+        ) {
+            Ok(received) => received,
+            Err(rustix::io::Errno::AGAIN) => return Ok(None),
+            Err(error) => return Err(kernel_error(error)),
+        };
         if peer.and_then(|peer| SocketAddrNetlink::try_from(peer).ok()) != Some(KERNEL) {
             return Err(kernel_error("unexpected NAT queue sender"));
         }
@@ -403,6 +479,44 @@ fn decode_packet(bytes: &[u8], zone: u16) -> Option<Packet> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn netfilter_socket_bounds_send_wait() {
+        let socket = Queue::socket().unwrap();
+        assert_eq!(
+            sockopt::socket_timeout(&socket, sockopt::Timeout::Send).unwrap(),
+            Some(Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn shutdown_times_out_and_the_worker_retains_path_ownership() {
+        use std::sync::mpsc;
+        use tokio::sync::Mutex;
+
+        let path = Arc::new(Mutex::new(()));
+        let writer = Arc::new(path.clone().try_lock_owned().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (release, released) = mpsc::channel::<()>();
+        let worker = thread::spawn(move || {
+            let _writer = writer;
+            released.recv().unwrap();
+        });
+        let mut allocator = Allocator {
+            stop: stop.clone(),
+            worker: Some(worker),
+            live: Arc::new(std::sync::Mutex::new(true)),
+        };
+        assert!(matches!(
+            allocator.shutdown_with_timeout(Duration::from_millis(10)),
+            Err(NetError::AllocatorShutdownTimeout)
+        ));
+        assert!(stop.load(Ordering::Relaxed));
+        assert!(path.clone().try_lock_owned().is_err());
+        release.send(()).unwrap();
+        allocator.shutdown().unwrap();
+        assert!(path.try_lock_owned().is_ok());
+    }
 
     #[test]
     fn skips_full_ranges_and_reuses_existing_bindings() {

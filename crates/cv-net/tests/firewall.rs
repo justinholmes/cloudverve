@@ -127,8 +127,14 @@ fn host_refuses_to_assign_a_zone_after_a_failed_flush_on_a_missing_journal() {
             Ok(())
         }
 
+        fn fence_unjournaled(&mut self) -> Result<bool, NetError> {
+            Ok(false)
+        }
+
         fn prepare_zone(&mut self, reserved: &BTreeSet<u16>) -> Result<u16, NetError> {
-            assert!(!self.journal.exists());
+            let state: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&self.journal).unwrap()).unwrap();
+            assert_eq!(state["projects"], serde_json::json!({}));
             assert!(reserved.is_empty());
             if self.flush_fails {
                 Err(NetError::Kernel("zone still contains a stale flow".into()))
@@ -184,7 +190,6 @@ fn host_refuses_to_assign_a_zone_after_a_failed_flush_on_a_missing_journal() {
     };
     let error = open(true).ensure(&snapshot).unwrap_err();
     assert!(error.to_string().contains("stale flow"));
-    assert!(!journal.exists());
     assert!(open(false).ensure(&snapshot).unwrap().path_ready);
 }
 

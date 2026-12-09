@@ -15,10 +15,18 @@ pub enum NetError {
     Conflict(String),
     #[error("{0}")]
     Pending(String),
+    #[error("NAT path busy: another writer holds the path")]
+    PathBusy,
+    #[error("timed out stopping the NAT allocator worker")]
+    AllocatorShutdownTimeout,
+    #[error("failed to start the gateway command pipe writer: {0}")]
+    PipeWriterSpawn(#[source] std::io::Error),
     #[error("network forwarding quarantined: {0}")]
     Quarantined(String),
     #[error("network journal: {0}")]
     Journal(String),
+    #[error("network journal is missing and network.lock has no recognized format version")]
+    UnversionedJournalLock,
     #[error("network kernel operation failed: {0}")]
     Kernel(String),
 }

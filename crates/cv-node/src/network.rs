@@ -752,6 +752,13 @@ fn status(error: NetError) -> Status {
         NetError::Stale(message) => Status::failed_precondition(message),
         NetError::Conflict(message) => Status::already_exists(message),
         NetError::Pending(message) => Status::unavailable(message),
+        NetError::PathBusy | NetError::AllocatorShutdownTimeout => {
+            Status::unavailable(error.to_string())
+        }
+        NetError::UnversionedJournalLock | NetError::PipeWriterSpawn(_) => {
+            tracing::warn!(%error, "Network realization is unavailable");
+            unavailable()
+        }
         NetError::Kernel(message) | NetError::Journal(message) | NetError::Quarantined(message) => {
             tracing::warn!(%message, "Network realization is unavailable");
             unavailable()

@@ -609,7 +609,7 @@ fn overlay_fixture(test: &str, flush_with_dead_owner: bool) {
     let proof = host.detach(&detach).unwrap();
     assert_eq!(host.withdrawal(&detach).unwrap(), Some(proof));
 
-    // A fresh journal treats the surviving bridge as an orphan at startup.
+    // A missing journal leaves surviving paths fenced and the host unready.
     drop(host);
     let vxlan = "cvx-00004d";
     ok("/usr/sbin/ip", &["link", "set", "dev", vxlan, "up"]);
@@ -617,8 +617,10 @@ fn overlay_fixture(test: &str, flush_with_dead_owner: bool) {
     let overlay = new_overlay();
     let health = overlay.path_health();
     assert!(health.ready());
-    let _restarted =
-        HostNetwork::open(&topology.target.node, startup.path(), Box::new(overlay)).unwrap();
+    assert!(matches!(
+        HostNetwork::open(&topology.target.node, startup.path(), Box::new(overlay)),
+        Err(NetError::Journal(_))
+    ));
     assert!(
         !health.ready(),
         "startup quarantine must withdraw leased path readiness"
