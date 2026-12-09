@@ -182,6 +182,8 @@ pub enum StorageAction {
         visible_bytes: u64,
     },
     SetLimits(IoLimits),
+    /// Read an online effect's live postcondition without applying it.
+    ObserveOnline(Box<StorageAction>),
     PresentVm {
         vm_uid: Uuid,
         limits: IoLimits,
@@ -231,6 +233,19 @@ pub enum StorageAction {
 }
 
 impl StorageAction {
+    pub fn is_online_postcondition(&self) -> bool {
+        matches!(
+            self,
+            Self::CheckGrow(_)
+                | Self::GrowBacking(_)
+                | Self::ResizeDrbd(_)
+                | Self::ResizeExport(_)
+                | Self::GrowMapping(_)
+                | Self::NotifyResize { .. }
+                | Self::SetLimits(_)
+        )
+    }
+
     /// Stable action component of a node effect identity. Variant arguments
     /// are fingerprinted separately so retries cannot change them.
     pub const fn name(&self) -> &'static str {
@@ -266,6 +281,7 @@ impl StorageAction {
             Self::ReconnectGrowNvme(_) => "reconnect-grow-nvme",
             Self::NotifyResize { .. } => "notify-resize",
             Self::SetLimits(_) => "set-limits",
+            Self::ObserveOnline(_) => "observe-online",
             Self::PresentVm { .. } => "present-vm",
             Self::WithdrawVm { .. } => "withdraw-vm",
             Self::Measure => "measure",
@@ -485,7 +501,11 @@ impl StorageObservation {
     pub fn matches(&self, command: &StorageCommand) -> bool {
         use StorageAction as A;
         use StorageObservation as O;
-        match (&command.action, self) {
+        let action = match &command.action {
+            A::ObserveOnline(action) if action.is_online_postcondition() => action.as_ref(),
+            action => action,
+        };
+        match (action, self) {
             (A::Inspect { .. }, O::OwnedBacking(_))
             | (A::RemoveBacking(_) | A::RemoveQualifiedBacking { .. }, O::OwnedBacking(None))
             | (
@@ -539,8 +559,7 @@ impl StorageObservation {
                     subsystem_nqn,
                     generation,
                 },
-            ) => command
-                .action
+            ) => action
                 .target(&command.binding)
                 .is_some_and(|(change, expected, _)| {
                     change.subsystem_nqn == *subsystem_nqn && expected == *generation
@@ -552,8 +571,7 @@ impl StorageObservation {
                     generation,
                     evidence: Some(evidence),
                 },
-            ) => command
-                .action
+            ) => action
                 .target(&command.binding)
                 .is_some_and(|(change, expected, _)| {
                     change.subsystem_nqn == *subsystem_nqn

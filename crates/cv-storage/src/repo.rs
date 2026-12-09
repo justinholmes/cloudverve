@@ -117,9 +117,12 @@ impl StorageRepo {
         for _ in 0..RETRIES {
             let mut draft = Draft::new(&*self.store);
             let result = async {
-                let record: DiskRecord = draft.require(&disk_key(disk)?).await?;
                 self.authorize(&mut draft, caller, disk, "compute:disks.get")
                     .await?;
+                let record: DiskRecord = draft.require(&disk_key(disk)?).await?;
+                if record.name != disk.as_str() {
+                    return Err(internal());
+                }
                 Ok(DiskView::from_record(&record))
             }
             .await;
@@ -157,7 +160,14 @@ impl StorageRepo {
             if draft.validate().await? {
                 return records
                     .iter()
-                    .map(|entry| decode(&entry.value).map(|disk| DiskView::from_record(&disk)))
+                    .map(|entry| {
+                        let disk: DiskRecord = decode(&entry.value)?;
+                        let name = parse(&disk.name, ResourceKind::Disk).map_err(|_| internal())?;
+                        if disk_key(name)?.as_bytes() != entry.key {
+                            return Err(internal());
+                        }
+                        Ok(DiskView::from_record(&disk))
+                    })
                     .collect();
             }
         }
@@ -207,6 +217,9 @@ impl StorageRepo {
                         other => other,
                     })?;
                 let parent: DiskRecord = draft.require(&disk_key(disk)?).await?;
+                if parent.name != disk.as_str() {
+                    return Err(internal());
+                }
                 let snapshots: Vec<SnapshotRecord> = if let Some(name) = snapshot {
                     vec![draft.require(&snapshot_key(name)).await?]
                 } else {
@@ -219,7 +232,12 @@ impl StorageRepo {
                 };
                 Ok(snapshots
                     .iter()
-                    .filter(|snapshot| snapshot.disk_uid == parent.uid)
+                    .filter(|record| {
+                        record.disk_uid == parent.uid
+                            && parse(&record.name, ResourceKind::DiskSnapshot)
+                                .is_ok_and(|name| snapshot_parent(name) == disk)
+                            && snapshot.is_none_or(|name| record.name == name)
+                    })
                     .map(SnapshotView::from_record)
                     .collect())
             }

@@ -27,13 +27,16 @@ use cv_control::{
     listener::BoundListener,
     network::{network_routes, NetworkRepo, NetworkSettings},
     service_tokens::{ServiceIdentitySettings, ServiceTokens},
+    storage::StorageRuntime,
 };
 use cv_iam::IamRepo;
 use cv_meta::{MemStore, MetaStore, RaftStore};
 use cv_registry::RegistryRepo;
 use cv_secrets::Secrets;
+use cv_storage::model::DeploymentProfile;
 use cv_token::FileKeyProvider;
 use tokio::time::{interval, timeout, MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
 
 use auth::IamAuth;
 use bootstrap::{init_admin, init_system, Destination, NodeBootstrap};
@@ -77,6 +80,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return command.run().await;
     }
     let config = Config::load(args.config.as_deref())?;
+    if let Some(storage) = &config.storage {
+        storage.validate()?;
+    }
     let bootstrap = config
         .bootstrap
         .map(|settings| {
@@ -203,6 +209,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
             )),
             (None, None) => None,
         };
+        let storage = config
+            .storage
+            .map(|settings| {
+                if registry
+                    .as_ref()
+                    .is_some_and(|registry| registry.region() != settings.region)
+                {
+                    return Err(ApiError::InvalidArgument(
+                        "Storage and registry regions must match".into(),
+                    ));
+                }
+                let profile = match config.profile {
+                    config::Profile::Evaluation => DeploymentProfile::Evaluation,
+                    config::Profile::Production => DeploymentProfile::Production,
+                };
+                StorageRuntime::metadata(store.clone(), settings, profile)
+            })
+            .transpose()?;
         serve(
             Endpoints {
                 http,
@@ -210,6 +234,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 service,
                 network: config.network,
                 meta: raft.as_deref().zip(meta_identity),
+                storage,
             },
             store,
             Arc::new(tokens),
@@ -237,6 +262,7 @@ struct Endpoints<'a> {
     fabric: Option<FabricRegistry>,
     service: Option<ServiceEndpoint>,
     network: Option<NetworkSettings>,
+    storage: Option<StorageRuntime>,
 }
 
 struct ServiceEndpoint {
@@ -354,11 +380,18 @@ async fn serve(
         service,
         network,
         meta,
+        storage,
     } = endpoints;
     if let Some((raft, identity)) = &meta {
         raft.enable_service_identity(identity)?;
     }
     let system_management = service.is_some();
+    let storage_routes = storage.as_ref().map(|storage| {
+        storage.router(Arc::new(IamAuth {
+            repo: repo.clone(),
+            tokens: tokens.clone(),
+        }))
+    });
     let (app_store, app_repo, app_kms, app_secrets) =
         (store.clone(), repo.clone(), kms.clone(), secrets.clone());
     let application = async {
@@ -393,9 +426,14 @@ async fn serve(
         if let Some(network) = network {
             app = app.merge(network);
         }
+        if let Some(storage) = storage_routes {
+            app = app.merge(storage);
+        }
         http.serve(app, shutdown()).await?;
         Ok::<(), Box<dyn Error>>(())
     };
+    let storage_shutdown = CancellationToken::new();
+    let storage_worker = storage.map(|storage| tokio::spawn(storage.run(storage_shutdown.clone())));
     let kms_worker = kms.map(|worker| tokio::spawn(async move { worker.run_worker().await }));
     let maintenance = tokio::spawn(run_maintenance(store, repo, secrets));
     let http = async {
@@ -411,13 +449,27 @@ async fn serve(
             None => application.await,
         }
     };
-    let result: Result<(), Box<dyn Error>> = if let Some(fabric) = fabric {
-        tokio::select! {
-            result = http => result,
-            result = fabric.serve() => result.map_err(Into::into),
+    let listeners = async {
+        if let Some(fabric) = fabric {
+            tokio::select! {
+                result = http => result,
+                result = fabric.serve() => result.map_err(Into::into),
+            }
+        } else {
+            http.await
         }
+    };
+    let result = if let Some(mut worker) = storage_worker {
+        let (listeners, stopped) = tokio::select! {
+            result = listeners => {
+                storage_shutdown.cancel();
+                (result, worker.await)
+            }
+            result = &mut worker => (Ok(()), result),
+        };
+        listeners.and_then(|()| stopped?.map_err(Into::into))
     } else {
-        http.await
+        listeners.await
     };
     if let Some((raft, _)) = meta {
         raft.disable_service_identity();

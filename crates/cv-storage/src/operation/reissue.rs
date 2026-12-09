@@ -10,7 +10,7 @@ use uuid::Uuid;
 use super::{
     primary_recovery, step_key, validate_disk_intent, validate_transition, CommittedStep,
     DiskIdentity, DiskIntent, EvidenceBinding, EvidenceKind, EvidenceRequirement, PrimaryRecovery,
-    StepPhase, StepReceipt, StepReissue, StorageRepo, WorkerClaim, ADMITTED_STEP,
+    StepPhase, StepReissue, StorageRepo, WorkerClaim, ADMITTED_STEP,
 };
 use crate::{
     model::{DiskRecord, NodeBoot},
@@ -38,6 +38,9 @@ impl StorageRepo {
         if previous.step_id != expected_step_id {
             return Err(conflict());
         }
+        let verify_effect =
+            crate::online::effects::verify_effect_step(&mut draft, &previous).await?;
+        let effect = verify_effect.as_ref().unwrap_or(&previous);
         let pending_promotion = previous
             .primary_recovery
             .as_ref()
@@ -58,12 +61,12 @@ impl StorageRepo {
                         .is_some_and(|primary| primary.node.node_id == node_id)
             })
             .collect();
-        let mut scopes = previous
+        let mut scopes = effect
             .transition
             .required_evidence
             .iter()
             .filter(|evidence| evidence.node.node_id == node_id)
-            .map(|evidence| endpoint_scope(&previous, evidence))
+            .map(|evidence| endpoint_scope(effect, evidence))
             .chain(
                 primaries
                     .iter()
@@ -91,11 +94,10 @@ impl StorageRepo {
                     .then(|| (disk.intended.uid, disk.intended.clone()))
             })
             .collect();
-        let stale_endpoint = previous
-            .transition
-            .required_evidence
-            .iter()
-            .any(|evidence| evidence.node.node_id == node_id && evidence.node != replacement.boot);
+        let stale_endpoint =
+            effect.transition.required_evidence.iter().any(|evidence| {
+                evidence.node.node_id == node_id && evidence.node != replacement.boot
+            });
         if outgoing.is_empty() && !stale_endpoint {
             return Err(precondition("Reissue requires a new endpoint boot"));
         }
@@ -104,7 +106,7 @@ impl StorageRepo {
         next.step_id = format!("reissue-{}", Uuid::new_v4().simple());
         next.reissue = Some(StepReissue {
             previous_step_id: previous.step_id.clone(),
-            effect_step_id: previous.effect_step_id().into(),
+            effect_step_id: effect.effect_step_id().into(),
         });
         if restarting_primary {
             let resume_steps = if let Some(recovery) = pending_promotion {
@@ -124,6 +126,13 @@ impl StorageRepo {
             next.reissue = None;
             next.transition.phase = StepPhase::Fence;
             next.transition.required_evidence.clear();
+        } else if let Some(effect) = &verify_effect {
+            // Rebuild the host state on the new boot before probing again.
+            next.transition.phase = effect.transition.phase;
+            next.transition
+                .required_evidence
+                .clone_from(&effect.transition.required_evidence);
+            next.receipts.clone_from(&effect.receipts);
         }
         if let Some(vm) = &mut next.vm {
             if vm.compute.node_id == node_id && replacement.roles.contains(&Role::Compute) {
@@ -223,25 +232,26 @@ impl StorageRepo {
         Ok(next)
     }
 
-    pub(super) async fn fence_receipt_boots(
+    pub(super) async fn fence_evidence_boots(
         &self,
         draft: &mut Draft<'_>,
         previous: &CommittedStep,
-        receipts: &[StepReceipt],
+        evidence: &[&EvidenceRequirement],
     ) -> Result<(), ApiError> {
         let mut checked = Vec::new();
-        for receipt in receipts {
-            let node = &receipt.evidence.node;
-            let scope = endpoint_scope(previous, &receipt.evidence)?;
-            if !checked.contains(&(node, scope)) {
-                let current = self.current_endpoint(draft, &scope, &node.node_id).await?;
-                if current.boot != *node {
-                    return Err(precondition(
-                        "Storage phase must be reissued for the current endpoint boot",
-                    ));
-                }
-                checked.push((node, scope));
+        for requirement in evidence {
+            let node = &requirement.node;
+            let scope = endpoint_scope(previous, requirement)?;
+            if checked.contains(&(node, scope)) {
+                continue;
             }
+            let current = self.current_endpoint(draft, &scope, &node.node_id).await?;
+            if current.boot != *node {
+                return Err(precondition(
+                    "Storage phase must be reissued for the current endpoint boot",
+                ));
+            }
+            checked.push((node, scope));
         }
         Ok(())
     }

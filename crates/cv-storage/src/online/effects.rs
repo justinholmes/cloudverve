@@ -10,6 +10,7 @@ use cv_iam::{ResourceKind, ResourceName};
 use serde::{Deserialize, Serialize};
 use tonic::Status;
 
+use super::OnlineTransport;
 use crate::{
     fabric::{
         CommandBinding, IntentAuthority, StorageAction, StorageCommand, StorageFabric,
@@ -74,7 +75,8 @@ pub(super) struct Effects {
 
 impl StorageRepo {
     /// Check the currently authorized online command at the node's intent
-    /// boundary. It must match the next unfinished effect and its worker lease.
+    /// boundary. Mutations match the next unfinished effect. Read-only
+    /// checks match committed postconditions under the same worker lease.
     pub async fn authorize_online_effect(&self, command: &StorageCommand) -> Result<(), ApiError> {
         if !ResourceName::parse(&command.operation)
             .is_ok_and(|name| name.kind() == ResourceKind::Operation)
@@ -98,15 +100,32 @@ impl StorageRepo {
             return Err(conflict());
         }
         self.fence_submitter(&mut draft, &journal).await?;
-        let effects: Effects = draft
-            .require(&key(&command.operation, &command.step))
-            .await?;
         let current: CommittedStep = draft
             .require(&step_key(&command.operation, &command.step))
             .await?;
-        validate_plan(&current, &effects.commands)?;
-        validate_order(current.transition.phase, &effects.commands)?;
-        if !matches_next(&effects, command) {
+        let mut candidate = command.clone();
+        candidate.deadline_unix_ms = 0;
+        candidate.worker_claim_id = None;
+        let authorized = if current.transition.phase == StepPhase::Verify {
+            verify_commands(&mut draft, &current)
+                .await?
+                .contains(&candidate)
+        } else {
+            let effects: Effects = draft
+                .require(&key(&command.operation, &command.step))
+                .await?;
+            validate_plan(&current, &effects.commands)?;
+            validate_order(current.transition.phase, &effects.commands)?;
+            match &candidate.action {
+                StorageAction::ObserveOnline(action) if action.is_online_postcondition() => {
+                    candidate.action = *action.clone();
+                    effects.commands[..effects.completed.len().min(effects.commands.len())]
+                        .contains(&candidate)
+                }
+                _ => matches_next(&effects, command),
+            }
+        };
+        if !authorized {
             return Err(precondition(
                 "Storage command differs from the next committed effect",
             ));
@@ -146,37 +165,71 @@ impl StorageRepo {
         &self,
         claim: &WorkerClaim,
         effects: Effects,
-        transport: &dyn super::OnlineTransport,
+        transport: &dyn OnlineTransport,
     ) -> Result<Vec<StorageReceipt>, ApiError> {
         let mut observed = effects.completed;
-        for mut command in effects.commands.into_iter().skip(observed.len()) {
-            self.renew_claim(claim).await?;
-            command.deadline_unix_ms = unix_ms()?.checked_add(15_000).ok_or_else(pending)?;
-            command.worker_claim_id = Some(claim.id());
-            self.authorize_online_effect(&command).await?;
-            if matches!(command.action, StorageAction::Map(_)) {
-                self.authorize_dispatch(claim, &command).await?;
+        for command in effects.commands.iter().take(observed.len()) {
+            if command.action.is_online_postcondition() {
+                self.execute_online_command(claim, &mut probe(command.clone()), transport)
+                    .await?;
             }
-            let receipt = match transport.execute(command.clone()).await {
-                Ok(receipt) if receipt.matches(&command) => receipt,
-                _ => {
-                    if self
-                        .reissue_step(claim, &command.step, &command.binding.recipient.node_id)
-                        .await
-                        .is_ok()
-                    {
-                        return Err(ApiError::Aborted(
-                            "Storage step was reissued after a node reboot".into(),
-                        ));
-                    }
-                    return Err(pending());
-                }
-            };
+        }
+        for mut command in effects.commands.into_iter().skip(observed.len()) {
+            let receipt = self
+                .execute_online_command(claim, &mut command, transport)
+                .await?;
             self.record_online_effect(claim, &command, receipt.clone())
                 .await?;
             observed.push(receipt);
         }
         Ok(observed)
+    }
+
+    pub(super) async fn verify_online_change(
+        &self,
+        claim: &WorkerClaim,
+        step: &CommittedStep,
+        transport: &dyn OnlineTransport,
+    ) -> Result<(), ApiError> {
+        let mut draft = Draft::new(&*self.store);
+        let (journal, current) = self.load_claimed_step(&mut draft, claim).await?;
+        if current.step_id != step.step_id {
+            return Err(conflict());
+        }
+        self.fence_submitter(&mut draft, &journal).await?;
+        for mut command in verify_commands(&mut draft, &current).await? {
+            self.execute_online_command(claim, &mut command, transport)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn execute_online_command(
+        &self,
+        claim: &WorkerClaim,
+        command: &mut StorageCommand,
+        transport: &dyn OnlineTransport,
+    ) -> Result<StorageReceipt, ApiError> {
+        self.renew_claim(claim).await?;
+        command.deadline_unix_ms = unix_ms()?.checked_add(15_000).ok_or_else(pending)?;
+        command.worker_claim_id = Some(claim.id());
+        self.authorize_online_effect(command).await?;
+        if matches!(command.action, StorageAction::Map(_)) {
+            self.authorize_dispatch(claim, command).await?;
+        }
+        match transport.execute(command.clone()).await {
+            Ok(receipt) if receipt.matches(command) => Ok(receipt),
+            _ if self
+                .reissue_step(claim, &command.step, &command.binding.recipient.node_id)
+                .await
+                .is_ok() =>
+            {
+                Err(ApiError::Aborted(
+                    "Storage step was reissued after a node reboot".into(),
+                ))
+            }
+            _ => Err(pending()),
+        }
     }
 
     pub(super) async fn online_effects(
@@ -262,6 +315,108 @@ impl StorageRepo {
         }
         Ok(())
     }
+}
+
+fn probe(mut command: StorageCommand) -> StorageCommand {
+    command.action = StorageAction::ObserveOnline(Box::new(command.action));
+    command
+}
+
+/// Verify checks the endpoints from the effect phase that just completed.
+/// The Verify step itself carries no receipt requirements.
+pub(crate) async fn verify_effect_step(
+    draft: &mut Draft<'_>,
+    step: &CommittedStep,
+) -> Result<Option<CommittedStep>, ApiError> {
+    let phase = match (step.transition.phase, step.kind) {
+        (StepPhase::Verify, MutationKind::Grow) => StepPhase::Grow,
+        (StepPhase::Verify, MutationKind::Performance)
+            if step
+                .transition
+                .disks
+                .iter()
+                .any(|disk| disk.intended.attachment.is_some()) =>
+        {
+            StepPhase::ApplyLimits
+        }
+        _ => return Ok(None),
+    };
+    let parent = &step.receipts.first().ok_or_else(pending)?.step_id;
+    let effect: CommittedStep = draft.require(&step_key(&step.operation_id, parent)).await?;
+    if effect.transition.phase != phase || effect.transition.disks != step.transition.disks {
+        return Err(pending());
+    }
+    Ok(Some(effect))
+}
+
+async fn verify_commands(
+    draft: &mut Draft<'_>,
+    step: &CommittedStep,
+) -> Result<Vec<StorageCommand>, ApiError> {
+    use StorageAction as A;
+    let [intent] = step.transition.disks.as_slice() else {
+        return Err(pending());
+    };
+    let mut commands = match step.kind {
+        MutationKind::Grow => {
+            let grow = verify_effect_step(draft, step).await?.ok_or_else(pending)?;
+            let effects: Effects = draft
+                .require(&key(&step.operation_id, &grow.step_id))
+                .await?;
+            validate_plan(&grow, &effects.commands)?;
+            effects
+                .commands
+                .into_iter()
+                .filter(|command| {
+                    matches!(
+                        command.action,
+                        A::GrowBacking(_)
+                            | A::ResizeDrbd(_)
+                            | A::ResizeExport(_)
+                            | A::GrowMapping(_)
+                    )
+                })
+                .collect()
+        }
+        MutationKind::Performance => Vec::new(),
+        _ => return Err(pending()),
+    };
+    if let Some(attachment) = &intent.intended.attachment {
+        let settings = intent.placement.settings;
+        let visible_bytes = settings.size_gib.checked_mul(1 << 30).ok_or_else(pending)?;
+        for action in [
+            A::SetLimits(settings.limits),
+            A::NotifyResize {
+                vm_uid: attachment.vm_uid,
+                visible_bytes,
+            },
+        ] {
+            commands.push(StorageCommand {
+                operation: step.operation_id.clone(),
+                step: step.step_id.clone(),
+                effect_step_id: None,
+                node_effect_id: None,
+                binding: CommandBinding {
+                    disk_uid: intent.intended.uid,
+                    membership_revision: intent.intended.membership_revision,
+                    attachment_generation: intent.intended.attachment_generation,
+                    primary_epoch: intent.intended.primary_epoch,
+                    recipient: attachment.compute.clone(),
+                },
+                deadline_unix_ms: 0,
+                worker_claim_id: None,
+                action,
+            });
+        }
+    }
+    Ok(commands
+        .into_iter()
+        .map(|mut command| {
+            command.step.clone_from(&step.step_id);
+            command.effect_step_id = None;
+            probe(command)
+        })
+        .collect())
 }
 
 fn effect_phase(phase: StepPhase) -> bool {

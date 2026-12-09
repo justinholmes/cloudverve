@@ -512,6 +512,24 @@ impl Agent {
             return Err(Status::invalid_argument("invalid storage step ID"));
         }
         let path = self.gate_path(&command);
+        if let StorageAction::ObserveOnline(action) = &command.action {
+            if command.worker_claim_id.is_none() || !action.is_online_postcondition() {
+                return Err(Status::permission_denied(
+                    "invalid online postcondition check",
+                ));
+            }
+            let mut probe = command.clone();
+            probe.action = *action.clone();
+            if let Some(gate) = load_json::<DiskGate>(&path)? {
+                gate.check(&probe)?;
+            }
+            let receipt = self
+                .observe(&probe, deadline)
+                .await?
+                .ok_or_else(|| Status::failed_precondition("storage postcondition is absent"))?;
+            self.recheck(&caller, &command, &verified, deadline).await?;
+            return Ok(receipt);
+        }
         if let Some(gate) = load_json::<DiskGate>(&path)? {
             gate.check(&command)?;
         }

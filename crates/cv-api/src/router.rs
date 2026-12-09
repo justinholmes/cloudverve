@@ -86,14 +86,30 @@ async fn get_operation<S: MetaStore + ?Sized>(
         .await;
     if decision != PolicyDecision::Deny {
         permission_result(decision)?;
-        let operation = state
-            .operations
-            .get(&name)
-            .await
-            .map_err(|error| match error {
-                ApiError::Unavailable(_) => error,
-                _ => crate::operations::not_found(),
-            })?;
+        let (operation, committed_target) =
+            state
+                .operations
+                .get_with_target(&name)
+                .await
+                .map_err(|error| match error {
+                    ApiError::Unavailable(_) => error,
+                    _ => crate::operations::not_found(),
+                })?;
+        if let Some(target) = committed_target.as_deref().filter(|target| {
+            ResourceName::parse(target).is_ok_and(|name| {
+                matches!(
+                    name.kind(),
+                    cv_iam::ResourceKind::Disk
+                        | cv_iam::ResourceKind::DiskSnapshot
+                        | cv_iam::ResourceKind::Vm
+                )
+            })
+        }) {
+            if operation.name != name {
+                return Err(crate::operations::not_found());
+            }
+            return operation.storage_view(target).map(Json);
+        }
         return Ok(Json(operation));
     }
 

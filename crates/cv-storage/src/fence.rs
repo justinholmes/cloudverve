@@ -548,8 +548,23 @@ impl FenceCoordinator {
         caller: &Principal,
         request: FenceRequest,
     ) -> Result<FenceProof, ApiError> {
+        self.fence_for_recovery_fenced(caller, request, &[]).await
+    }
+
+    /// Compare the authenticated service decision in the admission transaction.
+    pub async fn fence_for_recovery_fenced(
+        &self,
+        caller: &Principal,
+        request: FenceRequest,
+        authorization: &[cv_meta::Compare],
+    ) -> Result<FenceProof, ApiError> {
         let op = self
-            .admit(caller, request.disk_uid, Handoff::Compute(request))
+            .admit(
+                caller,
+                request.disk_uid,
+                Handoff::Compute(request),
+                authorization,
+            )
             .await?;
         self.fence_operation(&op).await
     }
@@ -561,7 +576,7 @@ impl FenceCoordinator {
         destination: NodeBoot,
     ) -> Result<FenceProof, ApiError> {
         let op = self
-            .admit(caller, disk_uid, Handoff::Storage(destination))
+            .admit(caller, disk_uid, Handoff::Storage(destination), &[])
             .await?;
         self.fence_operation(&op).await
     }
@@ -574,7 +589,20 @@ impl FenceCoordinator {
         disk_uid: DiskUid,
         vm_uid: Uuid,
     ) -> Result<(), ApiError> {
-        let operation = self.admit(caller, disk_uid, Handoff::Stop(vm_uid)).await?;
+        self.stop_attachment_fenced(caller, disk_uid, vm_uid, &[])
+            .await
+    }
+
+    pub async fn stop_attachment_fenced(
+        &self,
+        caller: &Principal,
+        disk_uid: DiskUid,
+        vm_uid: Uuid,
+        authorization: &[cv_meta::Compare],
+    ) -> Result<(), ApiError> {
+        let operation = self
+            .admit(caller, disk_uid, Handoff::Stop(vm_uid), authorization)
+            .await?;
         let claim = self.worker.repo.claim(&operation).await?;
         let result = self.worker.reconcile(&claim).await;
         let released = self.worker.repo.release_claim(claim).await;
@@ -860,12 +888,14 @@ impl FenceCoordinator {
         caller: &Principal,
         uid: DiskUid,
         handoff: Handoff,
+        authorization: &[cv_meta::Compare],
     ) -> Result<String, ApiError> {
         let repo = &self.worker.repo;
         if !matches!(caller.member(), Member::ServiceAccount { uid: Some(_), .. }) {
             return Err(denied());
         }
         let mut draft = Draft::new(&*repo.store);
+        draft.compares.extend_from_slice(authorization);
         let system = parse(SYSTEM_PROJECT_RESOURCE, ResourceKind::Project)?;
         repo.authorize(
             &mut draft,

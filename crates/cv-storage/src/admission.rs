@@ -45,6 +45,12 @@ pub trait AdmissionChecks: Send + Sync {
 
     fn deployment_profile(&self) -> DeploymentProfile;
 
+    /// Gate fresh operations before planning. An existing receipt is still
+    /// subject to tenant replay authorization while commissioning is closed.
+    fn check_commissioning(&self) -> Result<(), ApiError> {
+        Ok(())
+    }
+
     async fn validate_placement(&self, placement: &Placement) -> Result<(), ApiError>;
 
     /// Read current kernel state on each assigned storage peer. The caller
@@ -143,7 +149,7 @@ pub enum VmDiskRequest {
 }
 
 impl StorageMutation {
-    fn kind(&self) -> MutationKind {
+    pub(crate) fn kind(&self) -> MutationKind {
         match self {
             Self::Create { .. } => MutationKind::Create,
             Self::Attach { .. } => MutationKind::Attach,
@@ -400,6 +406,7 @@ impl StorageRepo {
         mutation: &StorageMutation,
         checks: &dyn AdmissionChecks,
     ) -> Result<(MutationPlan<Operation>, Option<Value>), ApiError> {
+        checks.check_commissioning()?;
         let plan = self
             .operations
             .plan_create(target.as_str(), Some(json!({ "target": target.as_str() })))?;
@@ -462,6 +469,7 @@ impl StorageRepo {
         allocation: &VmAllocation,
         checks: &dyn AdmissionChecks,
     ) -> Result<MutationPlan<Operation>, ApiError> {
+        checks.check_commissioning()?;
         let vm = parse(&allocation.name, ResourceKind::Vm)?;
         if allocation.uid.is_nil() || allocation.ram_bytes == 0 || allocation.vcpus == 0 {
             return Err(invalid("A VM UID, RAM and vCPUs are required"));

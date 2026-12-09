@@ -455,14 +455,41 @@ impl StorageRepo {
     }
 
     pub async fn claim(&self, op: &str) -> Result<WorkerClaim, ApiError> {
+        self.claim_inner(op, false).await?.ok_or_else(conflict)
+    }
+
+    /// Claim an operation from a pending scan. Completion or a lost claim
+    /// comparison can race the scan and leave no work for this controller.
+    pub async fn claim_pending(&self, op: &str) -> Result<Option<WorkerClaim>, ApiError> {
+        self.claim_inner(op, true).await
+    }
+
+    async fn claim_inner(
+        &self,
+        op: &str,
+        pending_scan: bool,
+    ) -> Result<Option<WorkerClaim>, ApiError> {
         parse(op, ResourceKind::Operation)?;
         let mut draft = Draft::new(&*self.store);
         let journal_key = journal_key(op);
         let journal: Journal = draft.require(&journal_key).await?;
         if journal.done {
+            if pending_scan {
+                return Ok(None);
+            }
             return Err(precondition("Storage operation is complete"));
         }
-        let expected = read_expected(&mut draft, op, &journal).await?;
+        let expected = match read_expected(&mut draft, op, &journal).await {
+            Err(error @ (ApiError::Aborted(_) | ApiError::NotFound(_))) if pending_scan => {
+                let listed = revision(draft.entry(&journal_key).await?);
+                let current = self.store.get(journal_key.as_bytes()).await?;
+                if current.is_some_and(|entry| entry.mod_revision != listed) {
+                    return Ok(None);
+                }
+                return Err(error);
+            }
+            result => result?,
+        };
         let key = lock_key(op);
         let lease = self.store.lease_grant(WORKER_TTL).await?;
         let id = Uuid::new_v4();
@@ -478,18 +505,18 @@ impl StorageRepo {
             result: (),
         });
         match self.store.txn(plan.compares, plan.ops, vec![]).await {
-            Ok(result) if result.succeeded => Ok(WorkerClaim {
+            Ok(result) if result.succeeded => Ok(Some(WorkerClaim {
                 id,
                 operation_id: op.into(),
                 lease,
                 lock,
                 expected: Mutex::new(expected),
-            }),
+            })),
             result => {
                 // Revoking an ambiguously granted lock is safe. The unique
                 // lease cannot be shared by another claimant.
                 let _ = self.store.lease_revoke(lease).await;
-                Err(result.err().map_or_else(conflict, ApiError::from))
+                result.map(|_| None).map_err(Into::into)
             }
         }
     }
@@ -591,8 +618,29 @@ impl StorageRepo {
                 .iter()
                 .all(|receipt| receipt.outcome == ReceiptOutcome::Failed);
         if !aborted_capture {
-            self.fence_receipt_boots(&mut draft, &previous, &advance.receipts)
+            let evidence: Vec<_> = advance
+                .receipts
+                .iter()
+                .map(|receipt| &receipt.evidence)
+                .collect();
+            self.fence_evidence_boots(&mut draft, &previous, &evidence)
                 .await?;
+            if advance.transition.phase == StepPhase::Finalize {
+                if let Some(effect) =
+                    crate::online::effects::verify_effect_step(&mut draft, &previous).await?
+                {
+                    self.fence_evidence_boots(
+                        &mut draft,
+                        &effect,
+                        &effect
+                            .transition
+                            .required_evidence
+                            .iter()
+                            .collect::<Vec<_>>(),
+                    )
+                    .await?;
+                }
+            }
             self.fence_primary_boots(&mut draft, &previous).await?;
         }
         validate_transition(&journal, previous.vm.as_ref(), &advance.transition, None)?;
@@ -720,6 +768,12 @@ impl StorageRepo {
         }
         journal.step.clone_from(&step.step_id);
         journal.done = done;
+        let outcome = match &update {
+            OperationUpdate::Succeeded(_) => "succeeded",
+            OperationUpdate::Failed(_) => "failed",
+            _ => "advanced",
+        };
+        audit_step(&mut draft, &journal, &step, outcome)?;
         draft.put(&journal_key(op), &journal)?;
         draft.put(&step_key, &step)?;
         if done {
@@ -1456,7 +1510,50 @@ pub(crate) fn stage_admission(
     ]);
     draft.put(&journal_key(&step.operation_id), journal)?;
     draft.put(&step_key(&step.operation_id, &step.step_id), step)?;
+    audit_step(draft, journal, step, "admitted")?;
     draft.put(&pending_key(&step.operation_id), &step.operation_id)
+}
+
+fn audit_step(
+    draft: &mut Draft<'_>,
+    journal: &Journal,
+    step: &CommittedStep,
+    outcome: &str,
+) -> Result<(), ApiError> {
+    for disk in &step.transition.disks {
+        let target = journal
+            .snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.name == journal.target)
+            .map_or(disk.intended.uid, |snapshot| snapshot.uid);
+        stage_audit(
+            draft,
+            journal.submitter.clone(),
+            target,
+            &step.operation_id,
+            outcome,
+            disk.intended.attachment_generation,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn stage_audit(
+    draft: &mut Draft<'_>,
+    principal: String,
+    target_uid: Uuid,
+    operation: &str,
+    outcome: &str,
+    generation: u64,
+) -> Result<(), ApiError> {
+    let event = serde_json::json!({
+        "principal": principal,
+        "target_uid": target_uid,
+        "operation": operation,
+        "outcome": outcome,
+        "generation": generation,
+    });
+    draft.put(&format!("/storage/audit/{}", Uuid::new_v4()), &event)
 }
 
 pub(crate) fn validate_step_id(step: &str) -> Result<(), ApiError> {

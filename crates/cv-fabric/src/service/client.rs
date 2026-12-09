@@ -434,6 +434,29 @@ impl ServiceTokenManager {
         .await
     }
 
+    /// Bind the token and TLS connection to a specific node-agent assignment.
+    pub async fn bind_node_assignment(
+        self: &Arc<Self>,
+        endpoint: FabricEndpoint,
+        roots: RootCertStore,
+        assignment: String,
+    ) -> Result<ServiceChannel, ServiceAuthError> {
+        if !cv_iam::resource::valid_uuid(&assignment) {
+            return Err(InvalidCredentials);
+        }
+        self.bind(
+            ServiceResource::NodeAgent,
+            endpoint,
+            roots,
+            CredentialKind::Node,
+            ServerBinding {
+                component: "node-agent".into(),
+                assignment_id: assignment,
+            },
+        )
+        .await
+    }
+
     /// Bind a pinned service to a caller-supplied transport, including in-memory I/O.
     pub async fn bind_with_connector<I, F>(
         self: &Arc<Self>,
