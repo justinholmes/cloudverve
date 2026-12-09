@@ -30,11 +30,14 @@ wait_for() {
   return 1
 }
 
+# Each dev server writes its root token to $HOME/.vault-token via a temp-file rename;
+# separate homes stop the two servers racing on that rename.
+mkdir -p "$work/home-http" "$work/home-https"
 # Dev servers also bind a cluster listener on API port + 1, so the HTTPS server
 # must not sit on 8201.
-"$bao" server -dev -dev-listen-address=127.0.0.1:8200 -dev-root-token-id=$TOKEN >"$work/bao-http.log" 2>&1 &
+HOME="$work/home-http" "$bao" server -dev -dev-listen-address=127.0.0.1:8200 -dev-root-token-id=$TOKEN >"$work/bao-http.log" 2>&1 &
 mkdir -p "$work/tls"
-"$bao" server -dev -dev-tls -dev-tls-cert-dir="$work/tls" -dev-listen-address=127.0.0.1:8300 \
+HOME="$work/home-https" "$bao" server -dev -dev-tls -dev-tls-cert-dir="$work/tls" -dev-listen-address=127.0.0.1:8300 \
   -dev-root-token-id=$TOKEN >"$work/bao-https.log" 2>&1 &
 wait_for http://127.0.0.1:8200 "$work/bao-http.log"
 wait_for https://127.0.0.1:8300 "$work/bao-https.log"
