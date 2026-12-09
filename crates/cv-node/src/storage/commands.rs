@@ -14,8 +14,8 @@ use cv_iam::{ResourceKind, ResourceName};
 use cv_storage::{
     fabric::{
         decode, encode, remaining, wire, AuthorizedCaller, CommandBinding, IntentAuthority,
-        ServiceAuthority, ServiceRequest, StorageAction, StorageCommand, StorageMethod,
-        StorageObservation, StorageReceipt, VerifiedCallerContext,
+        ServiceAuthority, ServiceRequest, StorageAction, StorageCommand, StorageFailure,
+        StorageMethod, StorageObservation, StorageReceipt, VerifiedCallerContext,
     },
     model::NodeBoot,
 };
@@ -29,7 +29,7 @@ use zeroize::Zeroizing;
 
 use crate::idempotency::{EffectState, Execution, Idempotency, Reconciliation, Scope};
 
-use super::{load_json, persist_json, HostDeadline};
+use super::{drbd::CredentialFingerprint, load_json, persist_json, HostDeadline};
 
 #[tonic::async_trait]
 pub trait StorageHost: Send + Sync {
@@ -38,6 +38,19 @@ pub trait StorageHost: Send + Sync {
         candidate: &DrbdResource,
         deadline: HostDeadline,
     ) -> Result<(), Status>;
+
+    /// Read the installed fingerprint for exclusion or verify the new consumer credential.
+    async fn drbd_peer_credentials(
+        &self,
+        command: &StorageCommand,
+        _deadline: HostDeadline,
+    ) -> Result<BTreeSet<CredentialFingerprint>, Status> {
+        if matches!(command.action, StorageAction::ExcludeDrbd { .. }) {
+            Ok(BTreeSet::new())
+        } else {
+            Err(cv_storage::fabric::StorageFailure::DrbdCredentialUnavailable.status())
+        }
+    }
 
     /// Positively inspect kernel and local durable state. An absent postcondition
     /// permits retry only for an operation that reconciles partial mutations.
@@ -102,26 +115,85 @@ struct DiskGate {
     retired_writers: Vec<cv_storage::fabric::DrbdWriter>,
 }
 
+#[cfg(test)]
+pub(super) fn record_consumer_fence(
+    path: &Path,
+    excluded: &StorageCommand,
+    retired: &BTreeSet<CredentialFingerprint>,
+) {
+    let mut gate = DiskGate::new(excluded);
+    assert_eq!(
+        cv_storage::fabric::StorageFailure::from_status(
+            &gate.check(excluded, &BTreeSet::new()).unwrap_err()
+        ),
+        Some(cv_storage::fabric::StorageFailure::DrbdFingerprintUnavailable)
+    );
+    gate.check(excluded, retired).unwrap();
+    gate.accept(excluded, retired);
+    gate.accept(excluded, retired);
+    persist_json(path, &gate).unwrap();
+}
+
+#[cfg(test)]
+pub(super) fn verify_consumer_rotation(
+    path: &Path,
+    retired: &BTreeSet<CredentialFingerprint>,
+    configure: &StorageCommand,
+    rotated: &BTreeSet<CredentialFingerprint>,
+    after_key_loss: &BTreeSet<CredentialFingerprint>,
+) {
+    let gate = load_json::<DiskGate>(path).unwrap().unwrap();
+    assert_eq!(gate.retired_peers.len(), 1);
+    assert!(gate.check(configure, retired).is_err());
+    gate.check(configure, rotated).unwrap();
+    assert!(retired.is_disjoint(after_key_loss));
+    let error = gate.check(configure, after_key_loss).unwrap_err();
+    assert_eq!(
+        StorageFailure::from_status(&error),
+        Some(StorageFailure::DrbdFingerprintKeyMismatch)
+    );
+}
+
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct RetiredDrbdPeer {
     writer: cv_storage::fabric::DrbdWriter,
     kernel_id: u8,
     address: SocketAddr,
-    credentials: BTreeSet<[u8; 32]>,
-}
-
-fn peer_credentials(resource: &cv_storage_model::DrbdResource, id: u8) -> BTreeSet<[u8; 32]> {
-    resource
-        .peers
-        .iter()
-        .filter(|peer| peer.node_ids.contains(&id))
-        .map(|peer| Sha256::digest(peer.secret.0.as_bytes()).into())
-        .collect()
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    credentials: BTreeSet<CredentialFingerprint>,
 }
 
 #[allow(clippy::result_large_err)]
 impl DiskGate {
-    fn check(&self, command: &StorageCommand) -> Result<(), Status> {
+    fn new(command: &StorageCommand) -> Self {
+        Self {
+            accepted: command.binding.clone(),
+            retired: false,
+            fence_pending: false,
+            active_hosts: BTreeSet::new(),
+            retired_hosts: BTreeSet::new(),
+            excluded_boots: BTreeSet::new(),
+            active_generation: 0,
+            excluded_endpoints: BTreeSet::new(),
+            removed_drbd_endpoints: BTreeSet::new(),
+            retired_peers: vec![],
+            retired_writers: vec![],
+        }
+    }
+
+    fn check(
+        &self,
+        command: &StorageCommand,
+        credentials: &BTreeSet<CredentialFingerprint>,
+    ) -> Result<(), Status> {
+        self.check_inner(command, Some(credentials))
+    }
+
+    fn check_inner(
+        &self,
+        command: &StorageCommand,
+        credentials: Option<&BTreeSet<CredentialFingerprint>>,
+    ) -> Result<(), Status> {
         let new = &command.binding;
         let old = &self.accepted;
         let stale = || Status::failed_precondition("stale storage command binding");
@@ -167,32 +239,53 @@ impl DiskGate {
                             && node.role == cv_storage_model::DrbdRole::Consumer
                     })
                     .ok_or_else(stale)?;
-                let credentials = peer_credentials(resource, *consumer_id);
                 if attachment.disk_uid != new.disk_uid
                     || attachment.generation != new.attachment_generation
                     || !attachment.is_diskless()
-                    || credentials.is_empty()
+                    || credentials.is_some_and(BTreeSet::is_empty)
                     || resource
                         .nodes
                         .iter()
                         .any(|node| self.removed_drbd_endpoints.contains(&node.address))
-                    || self.retired_peers.iter().any(|old| {
-                        resource.nodes.iter().any(|node| {
-                            node.node_id == old.kernel_id || node.address == old.address
-                        }) && (old
-                            .writer
-                            .attachment
-                            .as_ref()
-                            .is_none_or(|retired| retired.generation >= attachment.generation)
-                            || new.membership_revision < old.writer.membership_revision
-                            || !credentials.is_disjoint(&old.credentials)
-                            || resource.nodes.iter().any(|node| {
-                                (node.node_id == old.kernel_id || node.address == old.address)
-                                    && node.node_id != consumer.node_id
-                            }))
-                    })
                 {
                     return Err(stale());
+                }
+                for old in &self.retired_peers {
+                    let mut reused = resource
+                        .nodes
+                        .iter()
+                        .filter(|node| node.node_id == old.kernel_id || node.address == old.address)
+                        .peekable();
+                    if reused.peek().is_none() {
+                        continue;
+                    }
+                    if old
+                        .writer
+                        .attachment
+                        .as_ref()
+                        .is_none_or(|retired| retired.generation >= attachment.generation)
+                        || new.membership_revision < old.writer.membership_revision
+                        || old.credentials.is_empty()
+                        || reused.any(|node| node.node_id != consumer.node_id)
+                    {
+                        return Err(stale());
+                    }
+                    if let Some(candidate) = credentials {
+                        let key_id = candidate
+                            .first()
+                            .and_then(|fingerprint| fingerprint.key_id());
+                        if key_id.is_none()
+                            || candidate
+                                .iter()
+                                .chain(&old.credentials)
+                                .any(|fingerprint| fingerprint.key_id() != key_id)
+                        {
+                            return Err(StorageFailure::DrbdFingerprintKeyMismatch.status());
+                        }
+                        if !candidate.is_disjoint(&old.credentials) {
+                            return Err(stale());
+                        }
+                    }
                 }
             }
             RetireDrbdWriter { writer, .. } => {
@@ -215,6 +308,11 @@ impl DiskGate {
                 writer,
                 peer_id,
             } => {
+                if writer.attachment.is_some() && credentials.is_some_and(BTreeSet::is_empty) {
+                    return Err(
+                        cv_storage::fabric::StorageFailure::DrbdFingerprintUnavailable.status(),
+                    );
+                }
                 if writer.node.node_id == new.recipient.node_id
                     || writer.membership_revision != new.membership_revision
                     || writer.primary_epoch > new.primary_epoch
@@ -335,7 +433,7 @@ impl DiskGate {
         Ok(())
     }
 
-    fn accept(&mut self, command: &StorageCommand) {
+    fn accept(&mut self, command: &StorageCommand, credentials: &BTreeSet<CredentialFingerprint>) {
         self.fence_pending |= matches!(
             command.action,
             StorageAction::Fence(_) | StorageAction::FencePath { .. }
@@ -371,9 +469,17 @@ impl DiskGate {
                         writer: writer.clone(),
                         kernel_id: *peer_id,
                         address: peer.address,
-                        credentials: peer_credentials(resource, *peer_id),
+                        credentials: credentials.clone(),
                     };
-                    if !self.retired_peers.contains(&retired) {
+                    if let Some(old) = self.retired_peers.iter_mut().find(|old| {
+                        old.writer == retired.writer
+                            && old.kernel_id == retired.kernel_id
+                            && old.address == retired.address
+                    }) {
+                        if old.credentials.is_empty() {
+                            old.credentials.clone_from(credentials);
+                        }
+                    } else {
                         self.retired_peers.push(retired);
                     }
                 }
@@ -520,9 +626,9 @@ impl Agent {
             }
             let mut probe = command.clone();
             probe.action = *action.clone();
-            if let Some(gate) = load_json::<DiskGate>(&path)? {
-                gate.check(&probe)?;
-            }
+            load_json::<DiskGate>(&path)?
+                .unwrap_or_else(|| DiskGate::new(&probe))
+                .check_inner(&probe, None)?;
             let receipt = self
                 .observe(&probe, deadline)
                 .await?
@@ -530,9 +636,9 @@ impl Agent {
             self.recheck(&caller, &command, &verified, deadline).await?;
             return Ok(receipt);
         }
-        if let Some(gate) = load_json::<DiskGate>(&path)? {
-            gate.check(&command)?;
-        }
+        load_json::<DiskGate>(&path)?
+            .unwrap_or_else(|| DiskGate::new(&command))
+            .check_inner(&command, None)?;
 
         // Copy ranges are replayed from committed, verified offsets. Keep
         // payloads entirely out of the persistent node receipt journal.
@@ -540,7 +646,9 @@ impl Agent {
             command.action,
             StorageAction::ReadCopy(_) | StorageAction::WriteCopy(_)
         ) {
-            let receipt = self.apply(&command, &caller, &verified, deadline).await?;
+            let receipt = self
+                .apply(&command, &BTreeSet::new(), &caller, &verified, deadline)
+                .await?;
             self.recheck(&caller, &command, &verified, deadline).await?;
             return Ok(receipt);
         }
@@ -563,6 +671,9 @@ impl Agent {
             ))?)
         );
         let effect = effect_arguments(&command.action);
+        let drbd_pins = effect
+            .drbd_resources()
+            .any(|(resource, _)| !resource.peers.is_empty());
         let arguments = Zeroizing::new(encode(&(
             command.binding.disk_uid,
             command.binding.membership_revision,
@@ -584,7 +695,7 @@ impl Agent {
             .execute_effect(
                 scope,
                 &key,
-                &arguments,
+                (&arguments, drbd_pins),
                 move |previous| async move {
                     pending_agent
                         .recheck(
@@ -608,7 +719,10 @@ impl Agent {
                                 return Ok(Reconciliation::Completed(Ok(recorded)));
                             }
                         }
-                        pending_agent.accept(&pending_command, deadline, true)?;
+                        let credentials = pending_agent
+                            .credentials(&pending_command, deadline)
+                            .await?;
+                        pending_agent.accept(&pending_command, &credentials, deadline, true)?;
                         return Ok(Reconciliation::Completed(Ok(observed)));
                     }
                     if let EffectState::Completed(recorded) = previous {
@@ -652,8 +766,18 @@ impl Agent {
                     Ok(Reconciliation::NotApplied)
                 },
                 move || async move {
+                    let credentials = match run_agent.credentials(&run_command, deadline).await {
+                        Ok(credentials) => credentials,
+                        Err(error) => return Execution::Uncertain(error),
+                    };
                     match run_agent
-                        .apply(&run_command, &run_caller, &run_verified, deadline)
+                        .apply(
+                            &run_command,
+                            &credentials,
+                            &run_caller,
+                            &run_verified,
+                            deadline,
+                        )
                         .await
                     {
                         Ok(receipt) => Execution::Completed(Ok(receipt)),
@@ -674,6 +798,23 @@ impl Agent {
     fn gate_path(&self, command: &StorageCommand) -> PathBuf {
         self.state_dir
             .join(format!("gate-{}.json", command.binding.disk_uid))
+    }
+
+    async fn credentials(
+        &self,
+        command: &StorageCommand,
+        deadline: HostDeadline,
+    ) -> Result<BTreeSet<CredentialFingerprint>, Status> {
+        if matches!(
+            command.action,
+            StorageAction::ConfigureDrbdConsumer { .. } | StorageAction::ExcludeDrbd { .. }
+        ) {
+            deadline
+                .run(self.host.drbd_peer_credentials(command, deadline))
+                .await
+        } else {
+            Ok(BTreeSet::new())
+        }
     }
 
     async fn recheck(
@@ -722,25 +863,14 @@ impl Agent {
     fn accept(
         &self,
         command: &StorageCommand,
+        credentials: &BTreeSet<CredentialFingerprint>,
         deadline: HostDeadline,
         complete: bool,
     ) -> Result<(), Status> {
         let path = self.gate_path(command);
-        let mut gate = load_json::<DiskGate>(&path)?.unwrap_or_else(|| DiskGate {
-            accepted: command.binding.clone(),
-            retired: false,
-            fence_pending: false,
-            active_hosts: BTreeSet::new(),
-            retired_hosts: BTreeSet::new(),
-            excluded_boots: BTreeSet::new(),
-            active_generation: 0,
-            excluded_endpoints: BTreeSet::new(),
-            removed_drbd_endpoints: BTreeSet::new(),
-            retired_peers: vec![],
-            retired_writers: vec![],
-        });
-        gate.check(command)?;
-        gate.accept(command);
+        let mut gate = load_json::<DiskGate>(&path)?.unwrap_or_else(|| DiskGate::new(command));
+        gate.check(command, credentials)?;
+        gate.accept(command, credentials);
         if complete {
             match command.action {
                 StorageAction::Retire => gate.retired = true,
@@ -757,12 +887,13 @@ impl Agent {
     async fn apply(
         &self,
         command: &StorageCommand,
+        credentials: &BTreeSet<CredentialFingerprint>,
         caller: &VerifiedCallerContext,
         verified: &AuthorizedCaller,
         deadline: HostDeadline,
     ) -> Result<StorageReceipt, Status> {
         self.recheck(caller, command, verified, deadline).await?;
-        self.accept(command, deadline, false)?;
+        self.accept(command, credentials, deadline, false)?;
         self.recheck(caller, command, verified, deadline).await?;
         let receipt = if let Some(observation) = deadline
             .run(self.host.apply_with_observation(command, deadline))
@@ -778,14 +909,14 @@ impl Agent {
             command.action,
             StorageAction::Retire | StorageAction::Fence(_) | StorageAction::FencePath { .. }
         ) {
-            self.accept(command, deadline, true)?;
+            self.accept(command, credentials, deadline, true)?;
         }
         Ok(receipt)
     }
 }
 
 fn effect_arguments(action: &StorageAction) -> StorageAction {
-    let mut effect = action.clone();
+    let mut effect = action.clone().without_unused_drbd_credentials();
     if let StorageAction::Export(change)
     | StorageAction::ResizeExport(change)
     | StorageAction::Fence(change)
@@ -877,7 +1008,7 @@ impl wire::node_storage_server::NodeStorage for StorageRpc {
 mod tests {
     use cv_storage::{fabric::DrbdWriter, model::Attachment};
     use cv_storage_model::{
-        DrbdNode, DrbdPeer, DrbdPeerSecret, DrbdRole, OnNoQuorum, Protocol, Quorum,
+        DrbdCredentialRef, DrbdNode, DrbdPeer, DrbdRole, OnNoQuorum, Protocol, Quorum,
     };
 
     use super::*;
@@ -897,7 +1028,7 @@ mod tests {
             primary_epoch: 2,
             recipient: storage,
         };
-        let resource = |secret: &str| cv_storage_model::DrbdResource {
+        let resource = |version: u64| cv_storage_model::DrbdResource {
             name: "cv-test".into(),
             port: 7789,
             protocol: Protocol::C,
@@ -922,7 +1053,10 @@ mod tests {
             ],
             peers: vec![DrbdPeer {
                 node_ids: [1, 2],
-                secret: DrbdPeerSecret(secret.into()),
+                credential: DrbdCredentialRef {
+                    id: Uuid::new_v4(),
+                    version: version.try_into().unwrap(),
+                },
             }],
         };
         let old: Attachment = serde_json::from_value(serde_json::json!({
@@ -942,7 +1076,7 @@ mod tests {
             action,
         };
         let exclude = command(StorageAction::ExcludeDrbd {
-            resource: resource("old-secret"),
+            resource: resource(1),
             writer: DrbdWriter {
                 node: consumer,
                 membership_revision: 1,
@@ -951,26 +1085,43 @@ mod tests {
             },
             peer_id: 2,
         });
-        gate.check(&exclude).unwrap();
-        gate.accept(&exclude);
-        let configure = |attachment, secret| {
+        let fingerprints = |byte| {
+            BTreeSet::from([CredentialFingerprint::Keyed {
+                key_id: [1; 32],
+                digest: [byte; 32],
+            }])
+        };
+        let old_credentials = fingerprints(2);
+        let new_credentials = fingerprints(3);
+        gate.check(&exclude, &old_credentials).unwrap();
+        gate.accept(&exclude, &old_credentials);
+        let configure = |attachment, version| {
             command(StorageAction::ConfigureDrbdConsumer {
-                resource: resource(secret),
+                resource: resource(version),
                 attachment,
                 consumer_id: 2,
             })
         };
-        assert!(gate.check(&configure(old.clone(), "new-secret")).is_err());
+        assert!(gate
+            .check(&configure(old.clone(), 2), &new_credentials)
+            .is_err());
         let replacement = Attachment {
             generation: 2,
             ..old
         };
         assert!(gate
-            .check(&configure(replacement.clone(), "old-secret"))
+            .check(&configure(replacement.clone(), 1), &old_credentials)
             .is_err());
         assert!(gate
-            .check(&command(StorageAction::AdjustDrbd(resource("new-secret"))))
+            .check(&configure(replacement.clone(), 2), &old_credentials)
             .is_err());
-        gate.check(&configure(replacement, "new-secret")).unwrap();
+        assert!(gate
+            .check(
+                &command(StorageAction::AdjustDrbd(resource(2))),
+                &new_credentials
+            )
+            .is_err());
+        gate.check(&configure(replacement, 2), &new_credentials)
+            .unwrap();
     }
 }

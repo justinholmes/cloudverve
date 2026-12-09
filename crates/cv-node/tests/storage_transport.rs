@@ -998,3 +998,104 @@ fn kernel_nvme_transport_rejects_substitution_and_downgrade() {
 #[cfg(target_os = "linux")]
 #[path = "support/storage_access.rs"]
 mod storage_access;
+
+#[tokio::test]
+async fn legacy_drbd_journal_entry_fails_closed_without_blocking_other_effects() {
+    use cv_storage::fabric::StorageFailure;
+    use cv_storage_model::{DrbdCredentialRef, DrbdPeer, OnNoQuorum, Protocol, Quorum};
+    use sha2::{Digest, Sha256};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let dir = state_dir();
+    let limits = command();
+    let cmd = StorageCommand {
+        action: StorageAction::AdjustDrbd(DrbdResource {
+            name: format!("cv-{}", limits.binding.disk_uid.simple()),
+            port: 7789,
+            protocol: Protocol::C,
+            quorum: Quorum::Majority,
+            on_no_quorum: OnNoQuorum::IoError,
+            nodes: vec![],
+            volumes: vec![],
+            peers: vec![DrbdPeer {
+                node_ids: [0, 1],
+                credential: DrbdCredentialRef {
+                    id: Uuid::new_v4(),
+                    version: 1.try_into().unwrap(),
+                },
+            }],
+        }),
+        ..limits.clone()
+    };
+    let scope = serde_json::json!({
+        "caller": "storage-authority",
+        "target": cmd.binding.recipient.node_id,
+        "method": StorageMethod::Execute.path(),
+    });
+    let key = format!(
+        "{:x}",
+        Sha256::digest(
+            encode(&(
+                cmd.binding.disk_uid,
+                &cmd.operation,
+                cmd.effect_step_id(),
+                cmd.action.name(),
+                cmd.node_effect_id(),
+            ))
+            .unwrap()
+        )
+    );
+    let mut inline = serde_json::to_value(&cmd.action).unwrap();
+    let peer = inline["adjust-drbd"]["peers"][0].as_object_mut().unwrap();
+    peer.remove("credential");
+    peer.insert(
+        "secret".into(),
+        serde_json::json!("cv129-old-peer-argument"),
+    );
+    let old_arguments = Sha256::digest(
+        encode(&(
+            cmd.binding.disk_uid,
+            cmd.binding.membership_revision,
+            cmd.binding.attachment_generation,
+            inline,
+        ))
+        .unwrap(),
+    );
+    let journal = dir.path().join("commands.json");
+    let legacy = serde_json::to_vec(&serde_json::json!([
+        [[scope, key], {"arguments": old_arguments.as_slice(), "outcome": "pending"}]
+    ]))
+    .unwrap();
+    fs::write(&journal, &legacy).unwrap();
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
+    let services = Services::new();
+    let intent = authority(&cmd);
+    let host = Arc::new(Host::default());
+    let agent = StorageAgent::open(
+        cmd.binding.recipient.clone(),
+        dir.path(),
+        4,
+        intent.clone(),
+        host.clone(),
+        services.clone(),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let caller = verified_context(services.caller.assignment_id).await;
+        let err = agent.execute(caller, cmd.clone()).await.unwrap_err();
+        assert_eq!(
+            StorageFailure::from_status(&err),
+            Some(StorageFailure::LegacyDrbdJournal)
+        );
+    }
+    assert_eq!(host.observed.load(Ordering::SeqCst), 0);
+    assert_eq!(host.applied.load(Ordering::SeqCst), 0);
+    assert_eq!(fs::read(&journal).unwrap(), legacy);
+    *intent.current.lock().unwrap() = limits.clone();
+    let caller = verified_context(services.caller.assignment_id).await;
+    agent.execute(caller, limits).await.unwrap();
+    assert_eq!(host.applied.load(Ordering::SeqCst), 1);
+    assert!(!fs::read_to_string(journal)
+        .unwrap()
+        .contains("cv129-old-peer-argument"));
+}

@@ -4,11 +4,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
     net::SocketAddr,
+    num::NonZeroU64,
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::{valid_name, StorageError};
 
@@ -28,6 +30,7 @@ pub enum OnNoQuorum {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct DrbdResource {
     pub name: String,
     /// Common port used by every node's address.
@@ -41,6 +44,7 @@ pub struct DrbdResource {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct DrbdNode {
     pub host: String,
     pub node_id: u8,
@@ -51,6 +55,7 @@ pub struct DrbdNode {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct DrbdVolume {
     pub number: u16,
     pub minor: u32,
@@ -65,41 +70,89 @@ pub enum DrbdRole {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct DrbdBacking {
     pub data: PathBuf,
     pub metadata: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct DrbdPeer {
     pub node_ids: [u8; 2],
-    pub secret: DrbdPeerSecret,
+    pub credential: DrbdCredentialRef,
 }
 
-/// Per-resource connection credential. The rendered file contains this value.
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct DrbdPeerSecret(pub String);
-
-impl DrbdPeerSecret {
-    /// The legacy DRBD ABI reserves one byte of its 64-byte field for NUL.
-    pub const MAX_LEN: usize = 63;
+/// A peer credential pinned to an immutable Secrets version.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrbdCredentialRef {
+    #[serde(with = "generation")]
+    pub id: Uuid,
+    pub version: NonZeroU64,
 }
 
-impl Drop for DrbdPeerSecret {
-    fn drop(&mut self) {
-        self.0.zeroize();
+/// The DRBD ABI reserves one byte of its 64-byte credential field for NUL.
+pub const MAX_DRBD_PEER_SECRET_LEN: usize = 63;
+
+mod generation {
+    use serde::{de, ser, Deserialize, Deserializer, Serializer};
+    use uuid::Uuid;
+
+    pub(super) fn valid(id: &Uuid) -> bool {
+        id.get_version_num() == 4 && id.get_variant() == uuid::Variant::RFC4122
+    }
+
+    pub(super) fn serialize<S: Serializer>(id: &Uuid, serializer: S) -> Result<S::Ok, S::Error> {
+        if !valid(id) {
+            return Err(ser::Error::custom("invalid Secrets resource ID"));
+        }
+        serializer.collect_str(id)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Uuid, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Uuid::parse_str(&raw)
+            .ok()
+            .filter(|id| valid(id) && id.to_string() == raw)
+            .ok_or_else(|| de::Error::custom("invalid Secrets resource ID"))
     }
 }
 
-impl std::fmt::Debug for DrbdPeerSecret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("DrbdPeerSecret([redacted])")
-    }
+/// Apply-time material, kept outside the serializable resource.
+pub struct ResolvedDrbd<'a> {
+    resource: &'a DrbdResource,
+    secrets: BTreeMap<[u8; 2], Zeroizing<String>>,
 }
 
 impl DrbdResource {
     pub fn validate(&self) -> Result<(), StorageError> {
+        self.validate_layout()?;
+        let node_ids: BTreeSet<_> = self.nodes.iter().map(|node| node.node_id).collect();
+        let mut pairs = BTreeSet::new();
+        let mut references = BTreeSet::new();
+        for peer in &self.peers {
+            let [a, b] = sorted_pair(peer.node_ids);
+            if a == b || !node_ids.contains(&a) || !node_ids.contains(&b) || !pairs.insert([a, b]) {
+                return Err(StorageError::Invalid("invalid or duplicate DRBD peer pair"));
+            }
+            let credential = &peer.credential;
+            if !generation::valid(&credential.id) || !references.insert(credential) {
+                return Err(StorageError::Invalid(
+                    "invalid or reused DRBD peer credential reference",
+                ));
+            }
+        }
+        let count = self.nodes.len();
+        if pairs.len() != count * (count - 1) / 2 {
+            return Err(StorageError::Invalid("incomplete DRBD peer configuration"));
+        }
+        Ok(())
+    }
+
+    pub fn validate_layout(&self) -> Result<(), StorageError> {
         if !valid_name(&self.name, 48) {
             return Err(StorageError::Invalid("invalid DRBD resource name"));
         }
@@ -182,56 +235,70 @@ impl DrbdResource {
                 }
             }
         }
-        let mut pairs = BTreeSet::new();
-        let mut secrets = BTreeSet::new();
-        for peer in &self.peers {
-            let [a, b] = sorted_pair(peer.node_ids);
-            if a == b || !node_ids.contains(&a) || !node_ids.contains(&b) || !pairs.insert([a, b]) {
-                return Err(StorageError::Invalid("invalid or duplicate DRBD peer pair"));
-            }
-            let secret = &peer.secret.0;
-            if secret.len() > DrbdPeerSecret::MAX_LEN {
-                return Err(StorageError::Invalid("invalid DRBD peer credential length"));
-            }
-            if !valid_name(secret, DrbdPeerSecret::MAX_LEN) || !secrets.insert(secret) {
-                return Err(StorageError::Invalid(
-                    "invalid or reused DRBD peer credential",
-                ));
-            }
-        }
-        let count = self.nodes.len();
-        if pairs.len() != count * (count - 1) / 2 {
-            return Err(StorageError::Invalid("incomplete DRBD peer configuration"));
-        }
         Ok(())
     }
 
-    /// Renders a resource file. Invalid input yields an empty string. Use
-    /// [Self::validate] when the caller needs the reason validation failed.
-    pub fn render(&self) -> String {
+    pub fn resolve<E: From<StorageError>>(
+        &self,
+        local: Option<u8>,
+        mut fetch: impl FnMut(&DrbdPeer) -> Result<Zeroizing<String>, E>,
+    ) -> Result<ResolvedDrbd<'_>, E> {
+        self.validate()?;
+        let mut secrets = BTreeMap::new();
+        for peer in self
+            .peers
+            .iter()
+            .filter(|peer| local.is_none_or(|local| peer.node_ids.contains(&local)))
+        {
+            let secret = fetch(peer)?;
+            if secret.len() > MAX_DRBD_PEER_SECRET_LEN {
+                return Err(StorageError::Invalid("invalid DRBD peer credential length").into());
+            }
+            if !valid_name(&secret, MAX_DRBD_PEER_SECRET_LEN)
+                || secrets.values().any(|used| used == &secret)
+            {
+                return Err(StorageError::Invalid("invalid or reused DRBD peer credential").into());
+            }
+            secrets.insert(sorted_pair(peer.node_ids), secret);
+        }
+        Ok(ResolvedDrbd {
+            resource: self,
+            secrets,
+        })
+    }
+}
+
+impl ResolvedDrbd<'_> {
+    pub fn peer_secrets(&self) -> impl Iterator<Item = ([u8; 2], &str)> {
+        self.secrets
+            .iter()
+            .map(|(&pair, secret)| (pair, secret.as_str()))
+    }
+
+    pub fn render(&self) -> Zeroizing<String> {
         self.render_config(true)
     }
 
-    /// Renders the topology and disk settings for tools that do not apply
-    /// connection authentication.
-    pub fn render_without_peer_auth(&self) -> String {
+    /// Render a resource for metadata operations that have no peer authentication.
+    pub fn render_without_peer_auth(&self) -> Zeroizing<String> {
         self.render_config(false)
     }
 
-    fn render_config(&self, peer_auth: bool) -> String {
-        if self.validate().is_err() {
-            return String::new();
-        }
-
-        let Protocol::C = self.protocol;
-        let Quorum::Majority = self.quorum;
-        let OnNoQuorum::IoError = self.on_no_quorum;
-        let mut output = format!(
+    fn render_config(&self, peer_auth: bool) -> Zeroizing<String> {
+        let resource = self.resource;
+        let Protocol::C = resource.protocol;
+        let Quorum::Majority = resource.quorum;
+        let OnNoQuorum::IoError = resource.on_no_quorum;
+        let mut output = Zeroizing::new(format!(
             "resource {} {{\n    net {{\n        protocol C;\n        allow-two-primaries no;\n    }}\n    disk {{\n        disk-barrier no;\n        disk-flushes yes;\n        disk-drain yes;\n        md-flushes yes;\n    }}\n    options {{\n        auto-promote no;\n        quorum majority;\n        on-no-quorum io-error;\n        on-no-data-accessible io-error;\n    }}\n",
-            quoted(&self.name)
-        );
-        let nodes: BTreeMap<_, _> = self.nodes.iter().map(|node| (node.node_id, node)).collect();
-        let mut volumes: Vec<_> = self.volumes.iter().collect();
+            quoted(&resource.name)
+        ));
+        let nodes: BTreeMap<_, _> = resource
+            .nodes
+            .iter()
+            .map(|node| (node.node_id, node))
+            .collect();
+        let mut volumes: Vec<_> = resource.volumes.iter().collect();
         volumes.sort_unstable_by_key(|volume| volume.number);
         for node in nodes.values() {
             let family = if node.address.is_ipv4() {
@@ -269,28 +336,24 @@ impl DrbdResource {
             }
             output.push_str("    }\n");
         }
-        let mut peers: Vec<_> = self.peers.iter().collect();
-        peers.sort_unstable_by_key(|peer| sorted_pair(peer.node_ids));
-        // Reserve the bounded connection section before writing credentials.
-        output.reserve(peers.len() * 384 + 2);
-        for peer in peers {
-            let [a, b] = sorted_pair(peer.node_ids);
+        // Reserve the maximum per connection before writing any secrets to
+        // keep the plaintext out of any allocation freed by a resize.
+        output.reserve(512 * self.secrets.len() + 2);
+        for ([a, b], secret) in self.peer_secrets() {
             output.push_str("    connection {\n");
             for node in [nodes[&a], nodes[&b]] {
                 writeln!(
                     output,
                     "        host {} port {};",
                     quoted(&node.host),
-                    self.port
+                    resource.port
                 )
                 .unwrap();
             }
             if peer_auth {
-                // Validation restricts credentials to unescaped ASCII tokens.
                 writeln!(
                     output,
-                    "        net {{\n            cram-hmac-alg sha256;\n            shared-secret \"{}\";\n        }}",
-                    peer.secret.0,
+                    "        net {{\n            cram-hmac-alg sha256;\n            shared-secret \"{secret}\";\n        }}",
                 )
                 .unwrap();
             }

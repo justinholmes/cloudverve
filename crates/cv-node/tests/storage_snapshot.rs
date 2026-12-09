@@ -497,6 +497,15 @@ impl StorageNetwork for Host {
         unreachable!("local capture fixture")
     }
 }
+impl cv_node::storage::drbd::DrbdCredentials for Host {
+    fn release(
+        &self,
+        _: cv_node::storage::drbd::DrbdRelease<'_>,
+    ) -> Result<zeroize::Zeroizing<String>, Status> {
+        Err(cv_storage::fabric::StorageFailure::DrbdCredentialUnavailable.status())
+    }
+}
+
 impl SecretSource for Host {
     fn resolve(&self, _: &SecretRef) -> Option<String> {
         None
@@ -555,11 +564,13 @@ fn linux_host(root: &Path, volumes: ThinVolumes) -> LinuxStorage {
         BTreeMap::from([(
             hostname,
             AssignedDrbdHost {
+                node_id: "lab".into(),
                 storage_address: "192.0.2.1".parse().unwrap(),
                 storage: true,
                 diskless_compute: false,
             },
         )]),
+        host.clone(),
         host.clone(),
     )
     .unwrap();

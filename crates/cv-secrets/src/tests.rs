@@ -1011,3 +1011,61 @@ async fn purges_progress_while_deletes_are_slow() {
     );
     lease.release().await.unwrap();
 }
+
+#[tokio::test]
+async fn pinned_version_rejects_revocation_and_same_name_recreation() {
+    let (service, _) = fixture().await;
+    let admin = principal(ADMIN);
+    let reader = principal(ACCESSOR);
+    let version = 1.try_into().unwrap();
+    service
+        .add_version(&admin, NAME, payload("original peer key"))
+        .await
+        .unwrap();
+    let old = service.pin_version(&admin, NAME, version).await.unwrap();
+    assert_eq!(
+        &*service
+            .access_pinned(&reader, old, version)
+            .await
+            .unwrap()
+            .into_bytes()
+            .unwrap(),
+        b"original peer key"
+    );
+    service
+        .change_version(&admin, NAME, "1", VersionAction::Disable)
+        .await
+        .unwrap();
+    assert!(matches!(
+        service.access_pinned(&reader, old, version).await,
+        Err(ApiError::FailedPrecondition(_))
+    ));
+    service.delete(&admin, NAME).await.unwrap();
+    service
+        .create(&admin, PROJECT, "export-key", SecretSettings::default())
+        .await
+        .unwrap();
+    service
+        .add_version(&admin, NAME, payload("replacement peer key"))
+        .await
+        .unwrap();
+    let new = service.pin_version(&admin, NAME, version).await.unwrap();
+    assert_ne!(old, new);
+    assert!(matches!(
+        service.access_pinned(&reader, old, version).await,
+        Err(ApiError::NotFound(_))
+    ));
+    assert!(matches!(
+        crate::registered_version(&*service.store, old, version).await,
+        Err(ApiError::NotFound(_))
+    ));
+    assert_eq!(
+        &*service
+            .access_pinned(&reader, new, version)
+            .await
+            .unwrap()
+            .into_bytes()
+            .unwrap(),
+        b"replacement peer key"
+    );
+}

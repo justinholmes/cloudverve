@@ -74,7 +74,6 @@ pub(super) fn grow_drbd(drbd: &Drbd, grow: &DrbdGrow, uid: DiskUid) -> Result<()
     }
     if grow.initiate && size < grow.size_bytes {
         setup(
-            &grow.resource,
             &[
                 "resize",
                 &grow.resource.volumes[0].minor.to_string(),

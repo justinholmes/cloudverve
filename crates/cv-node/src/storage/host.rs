@@ -1,6 +1,7 @@
 //! Linux storage host implementation shared by local and fabric dispatch.
 
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -26,7 +27,7 @@ use super::{
     access,
     commands::StorageHost,
     crypt::{block_bytes, block_number, Crypt},
-    drbd::Drbd,
+    drbd::{CredentialFingerprint, Drbd},
     load_json,
     lvm::ThinVolumes,
     nvme::{Initiator, Target},
@@ -160,6 +161,36 @@ impl StorageHost for LinuxStorage {
         let candidate = candidate.clone();
         self.blocking(deadline, move |host| host.drbd.validate(&candidate))
             .await
+    }
+
+    async fn drbd_peer_credentials(
+        &self,
+        command: &StorageCommand,
+        deadline: HostDeadline,
+    ) -> Result<BTreeSet<CredentialFingerprint>, Status> {
+        let command = command.clone();
+        self.blocking(deadline, move |host| match &command.action {
+            StorageAction::ConfigureDrbdConsumer {
+                resource,
+                consumer_id,
+                ..
+            } => host
+                .drbd
+                .candidate_peer_credentials(resource, &command.binding, *consumer_id),
+            StorageAction::ExcludeDrbd {
+                resource,
+                peer_id,
+                writer,
+            } => super::access::exclusion_credentials(
+                &host.drbd,
+                resource,
+                command.binding.disk_uid,
+                *peer_id,
+                writer,
+            ),
+            _ => Ok(BTreeSet::new()),
+        })
+        .await
     }
 
     async fn observe(
@@ -427,6 +458,7 @@ impl LinuxHost {
                 }
             }
             Promote(resource) => {
+                self.drbd.verify_promotion_pin(resource, &cmd.binding)?;
                 if self.drbd.can_serve(resource, uid, true)? {
                     self.drbd
                         .inspect(resource, uid)?
@@ -578,7 +610,7 @@ impl LinuxHost {
             }
             InitializeDrbd(resource) | AdjustDrbd(resource) => self.drbd.adjust(
                 resource,
-                uid,
+                &cmd.binding,
                 &self.volumes,
                 matches!(cmd.action, InitializeDrbd(_)),
             )?,
@@ -591,7 +623,7 @@ impl LinuxHost {
                 self.drbd.replace(
                     resource,
                     previous,
-                    uid,
+                    &cmd.binding,
                     &self.volumes,
                     (*retired_id, *replacement_id),
                 )?;
@@ -609,10 +641,14 @@ impl LinuxHost {
                 resource,
                 consumer_id,
                 ..
-            } => {
-                access::reconcile_consumer(&self.drbd, resource, uid, *consumer_id, &self.volumes)?
-            }
-            Promote(resource) => self.drbd.promote(resource, uid)?,
+            } => access::reconcile_consumer(
+                &self.drbd,
+                resource,
+                &cmd.binding,
+                *consumer_id,
+                &self.volumes,
+            )?,
+            Promote(resource) => self.drbd.promote(resource, &cmd.binding)?,
             Demote(resource) => {
                 self.target.verify_inaccessible(uid)?;
                 self.drbd.demote(resource, uid)?;
@@ -1056,7 +1092,7 @@ fn uncertain() -> Status {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{net::SocketAddr, os::unix::fs::symlink, time::Duration};
 
     use cv_storage::model::NodeBoot;
@@ -1069,7 +1105,7 @@ mod tests {
         nvme::{subsystem_nqn, Credentials},
     };
 
-    struct Fixture;
+    pub(in crate::storage) struct Fixture;
 
     #[tonic::async_trait]
     impl NodeKeys for Fixture {
@@ -1118,6 +1154,15 @@ mod tests {
         }
     }
 
+    impl super::super::drbd::DrbdCredentials for Fixture {
+        fn release(
+            &self,
+            _: super::super::drbd::DrbdRelease<'_>,
+        ) -> Result<Zeroizing<String>, Status> {
+            Err(cv_storage::fabric::StorageFailure::DrbdCredentialUnavailable.status())
+        }
+    }
+
     impl SecretSource for Fixture {
         fn resolve(&self, _: &SecretRef) -> Option<String> {
             None
@@ -1155,6 +1200,7 @@ mod tests {
             [(
                 hostname,
                 AssignedDrbdHost {
+                    node_id: "test".into(),
                     storage_address: "192.0.2.10".parse().unwrap(),
                     storage: true,
                     diskless_compute: false,
@@ -1162,11 +1208,21 @@ mod tests {
             )]
             .into(),
             fixture.clone(),
+            fixture.clone(),
         )
         .unwrap();
+        fixture_host(dir, drbd, ThinVolumes::new(Default::default()).unwrap())
+    }
+
+    pub(in crate::storage) fn fixture_host(
+        dir: &Path,
+        drbd: Drbd,
+        volumes: ThinVolumes,
+    ) -> LinuxStorage {
+        let fixture = Arc::new(Fixture);
         LinuxStorage::new(
             dir.into(),
-            ThinVolumes::new(Default::default()).unwrap(),
+            volumes,
             drbd,
             Target::new(
                 dir.into(),

@@ -1042,3 +1042,120 @@ pub async fn reboot_node(f: &Fixture, node_id: &str) -> cv_storage::model::NodeB
         boot_id,
     }
 }
+
+pub fn drbd_pin(
+    uid: Uuid,
+    mut pair: [u8; 2],
+    generation: u64,
+    version: u64,
+) -> cv_storage_model::DrbdCredentialRef {
+    use sha2::{Digest, Sha256};
+    pair.sort_unstable();
+    let mut hash = Sha256::new();
+    hash.update(uid.as_bytes());
+    hash.update(pair);
+    hash.update(generation.to_be_bytes());
+    let mut id: [u8; 16] = hash.finalize()[..16].try_into().unwrap();
+    id[6] = (id[6] & 0xf) | 0x40;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    cv_storage_model::DrbdCredentialRef {
+        id: Uuid::from_bytes(id),
+        version: version.try_into().unwrap(),
+    }
+}
+
+/// Fixture metadata only. Secrets payload access is exercised separately against Secrets.
+pub async fn register_drbd_pins(
+    store: &dyn MetaStore,
+    disk: &cv_storage::operation::DiskIntent,
+    resource: &cv_storage_model::DrbdResource,
+) {
+    register_fixture_pins(store, disk, resource, false).await;
+}
+
+pub async fn register_fixture_pins(
+    store: &dyn MetaStore,
+    disk: &cv_storage::operation::DiskIntent,
+    resource: &cv_storage_model::DrbdResource,
+    unrelated: bool,
+) {
+    for peer in &resource.peers {
+        let pin = peer.credential;
+        if cv_secrets::registered_version(store, pin.id, pin.version)
+            .await
+            .is_ok()
+        {
+            continue;
+        }
+        let nodes = peer.node_ids.map(|id| {
+            resource
+                .nodes
+                .iter()
+                .find(|node| node.node_id == id)
+                .unwrap()
+        });
+        let consumer_generation = disk
+            .intended
+            .attachment
+            .as_ref()
+            .filter(|attachment| {
+                nodes.iter().any(|node| {
+                    node.host == attachment.compute.node_id
+                        && node.role == cv_storage_model::DrbdRole::Consumer
+                })
+            })
+            .map(|attachment| attachment.generation);
+        let name = if unrelated {
+            format!("projects/{PROJECT}/secrets/unrelated-{}", pin.id.simple())
+        } else {
+            cv_storage::drbd_peer_secret_name(
+                &disk.name,
+                disk.intended.uid,
+                nodes.map(|node| node.host.as_str()),
+                consumer_generation,
+            )
+            .unwrap()
+        };
+        let registration = format!("/secrets/generations/{}", pin.id);
+        let record = format!("/secrets/records/{name}");
+        let version = format!(
+            "/secrets/versions/{name}/{}/{:020}",
+            pin.id,
+            u64::MAX - pin.version.get()
+        );
+        store
+            .txn(vec![], vec![
+                (registration, serde_json::json!(name)),
+                (record, serde_json::json!({
+                    "secret": {
+                        "name": name, "labels": {}, "annotations": {}, "expire_time": null,
+                        "rotation": null, "replication": { "type": "automatic" }, "cmek": null,
+                        "version_aliases": {},
+                    },
+                    "generation": pin.id, "last_version": pin.version, "deleting": false,
+                })),
+                (version, serde_json::json!("Enabled")),
+            ].into_iter().map(|(key, value)| cv_meta::Op::Put {
+                key: key.into_bytes(), value: serde_json::to_vec(&value).unwrap(), lease: None,
+            }).collect(), vec![]).await.unwrap();
+    }
+}
+
+pub async fn remove_rows(store: &dyn MetaStore, prefixes: &[&[u8]]) -> Vec<cv_meta::Op> {
+    let mut removed = Vec::new();
+    let mut deletes = Vec::new();
+    for prefix in prefixes {
+        for entry in store.range(prefix, usize::MAX).await.unwrap().0 {
+            deletes.push(cv_meta::Op::Delete {
+                key: entry.key.clone(),
+            });
+            removed.push(cv_meta::Op::Put {
+                key: entry.key,
+                value: entry.value,
+                lease: entry.lease,
+            });
+        }
+    }
+    store.txn(vec![], deletes, vec![]).await.unwrap();
+    removed
+}

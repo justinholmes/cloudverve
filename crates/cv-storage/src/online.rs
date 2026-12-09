@@ -287,7 +287,7 @@ impl OnlineWorker {
         let effects = if let Some(stored) = self.repo.online_effects(claim, step, None).await? {
             stored
         } else {
-            let commands = self.plan_effects(step, intent, disk).await?;
+            let commands = self.plan_effects(claim, step, intent, disk).await?;
             self.repo
                 .online_effects(claim, step, Some(commands))
                 .await?
@@ -300,6 +300,7 @@ impl OnlineWorker {
 
     async fn plan_effects(
         &self,
+        claim: &WorkerClaim,
         step: &CommittedStep,
         intent: &DiskIntent,
         disk: &DiskRecord,
@@ -315,7 +316,10 @@ impl OnlineWorker {
                         .is_some_and(|old| old.compute != attachment.compute)
                 });
                 if let Some(attachment) = restore {
-                    let mapping = self.host.restored_mapping(intent, disk).await?;
+                    let mut mapping = self.host.restored_mapping(intent, disk).await?;
+                    if let AttachmentPath::DrbdDiskless(resource) = &mut mapping.path {
+                        *resource = self.pinned_resource(claim, step, intent, resource).await?;
+                    }
                     let applied_size = disk.applied.ok_or_else(unverified)?.size_gib;
                     if mapping.visible_bytes
                         != applied_size.checked_mul(1 << 30).ok_or_else(unverified)?
@@ -343,8 +347,22 @@ impl OnlineWorker {
                 }
             }
             StepPhase::Promote => {
+                let consumer = intent
+                    .intended
+                    .attachment
+                    .as_ref()
+                    .filter(|a| a.is_diskless());
                 for requirement in &step.transition.required_evidence {
-                    let resource = self.host.promotion_resource(step, requirement).await?;
+                    let resource = self
+                        .repo
+                        .pin_replication(claim, step, intent, consumer, async {
+                            self.host
+                                .promotion_resource(step, requirement)
+                                .await
+                                .map(crate::replication::online_topology)
+                        })
+                        .await?
+                        .resource;
                     actions.push((
                         requirement.node.clone(),
                         StorageAction::AdjustDrbd(resource.clone()),
@@ -359,10 +377,8 @@ impl OnlineWorker {
                         .as_ref()
                         .is_some_and(|a| a.method == AttachMethod::NvmeTcp)
                     {
-                        let export = self.host.primary_export(step, intent, disk).await?;
-                        if export.drbd_resource.as_ref() != Some(&resource) {
-                            return Err(unverified());
-                        }
+                        let mut export = self.host.primary_export(step, intent, disk).await?;
+                        export.drbd_resource = Some(resource);
                         actions.push((
                             requirement.node.clone(),
                             export_action(export, intent.intended.attachment_generation)?,
@@ -371,7 +387,31 @@ impl OnlineWorker {
                 }
             }
             StepPhase::Grow => {
-                let plan = self.host.grow_plan(intent, disk).await?;
+                let mut plan = self.host.grow_plan(intent, disk).await?;
+                if let Some(candidate) = plan
+                    .replicas
+                    .first()
+                    .and_then(|replica| replica.backing.drbd.as_ref())
+                {
+                    let resource = self.pinned_resource(claim, step, intent, candidate).await?;
+                    for replica in &mut plan.replicas {
+                        if replica.backing.drbd.is_some() {
+                            replica.backing.drbd = Some(resource.clone());
+                        }
+                        if let Some(target) = &mut replica.target {
+                            if target.drbd_resource.is_some() {
+                                target.drbd_resource = Some(resource.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(MapRequest {
+                    path: AttachmentPath::DrbdDiskless(resource),
+                    ..
+                }) = &mut plan.attachment
+                {
+                    *resource = self.pinned_resource(claim, step, intent, resource).await?;
+                }
                 check_plan(&plan, intent, disk)?;
                 let admitted = self
                     .repo
@@ -401,6 +441,27 @@ impl OnlineWorker {
                 action,
             })
             .collect())
+    }
+
+    async fn pinned_resource(
+        &self,
+        claim: &WorkerClaim,
+        step: &CommittedStep,
+        intent: &DiskIntent,
+        candidate: &DrbdResource,
+    ) -> Result<DrbdResource, ApiError> {
+        let consumer = intent
+            .intended
+            .attachment
+            .as_ref()
+            .filter(|a| a.is_diskless() && crate::replication::has_consumer(candidate));
+        Ok(self
+            .repo
+            .pin_replication(claim, step, intent, consumer, async {
+                Ok(crate::replication::online_topology(candidate.clone()))
+            })
+            .await?
+            .resource)
     }
 }
 

@@ -13,14 +13,41 @@ use cv_storage::{
     model::{DiskRecord, IoLimits, NodeBoot, RequestedLimits},
     online::{GrowPlan, GrowReplica, OnlineHost, OnlineTransport, OnlineWorker},
     operation::{CommittedStep, DiskIntent, EvidenceRequirement, StepPhase, WorkerClaim},
-    StorageMutation, StorageRepo,
+    MutationRequest, StorageMutation, StorageRepo,
 };
 use cv_storage_model::{
-    DrbdResource, ExportEvidence, Geometry, Namespace, NamespaceBacking, NamespaceEvidence,
-    NvmetConfig, OnNoQuorum, Protocol, Quorum, SecretRef, Subsystem,
+    DrbdBacking, DrbdNode, DrbdPeer, DrbdResource, DrbdRole, DrbdVolume, ExportEvidence, Geometry,
+    Namespace, NamespaceBacking, NamespaceEvidence, NvmetConfig, OnNoQuorum, Protocol, Quorum,
+    SecretRef, Subsystem,
 };
 
-struct Host;
+const PEER_SECRET: &str = "cv129-distinctive-plaintext-drbd-secret";
+
+fn peer_secret(
+    peer: &DrbdPeer,
+) -> Result<zeroize::Zeroizing<String>, cv_storage_model::StorageError> {
+    if peer.credential.version.get() != 17 {
+        return Err(cv_storage_model::StorageError::Secret);
+    }
+    let [a, b] = peer.node_ids;
+    Ok(zeroize::Zeroizing::new(format!("{PEER_SECRET}-{a}-{b}")))
+}
+
+struct Host {
+    store: Arc<cv_meta::MemStore>,
+    register: bool,
+    promotion_version: u64,
+}
+
+impl Host {
+    fn new(store: Arc<cv_meta::MemStore>) -> Self {
+        Self {
+            store,
+            register: true,
+            promotion_version: 17,
+        }
+    }
+}
 
 #[async_trait::async_trait]
 impl OnlineHost for Host {
@@ -37,6 +64,9 @@ impl OnlineHost for Host {
             logical_block_size: 512,
         };
         let resource = simulated_resource(intent);
+        if self.register {
+            register_drbd_pins(&*self.store, intent, &resource).await;
+        }
         let nqn = format!("nqn.2026-01.test:{}", disk.uid);
         let replicas = intent
             .placement
@@ -130,7 +160,14 @@ impl OnlineHost for Host {
         step: &CommittedStep,
         _: &EvidenceRequirement,
     ) -> Result<DrbdResource, cv_api::ApiError> {
-        Ok(simulated_resource(&step.transition.disks[0]))
+        let mut resource = simulated_resource(&step.transition.disks[0]);
+        for peer in &mut resource.peers {
+            peer.credential.version = self.promotion_version.try_into().unwrap();
+        }
+        if self.register {
+            register_drbd_pins(&*self.store, &step.transition.disks[0], &resource).await;
+        }
+        Ok(resource)
     }
 
     async fn primary_export(
@@ -161,31 +198,60 @@ impl OnlineHost for Host {
 }
 
 fn simulated_resource(intent: &DiskIntent) -> DrbdResource {
+    let nodes: Vec<_> = intent
+        .placement
+        .members
+        .iter()
+        .enumerate()
+        .map(|(id, member)| {
+            let diskful = member.record.backing.is_some();
+            DrbdNode {
+                host: member.boot.node_id.clone(),
+                node_id: id as u8,
+                address: ([192, 0, 2, 1 + id as u8], 7788).into(),
+                role: if diskful {
+                    DrbdRole::Diskful
+                } else {
+                    DrbdRole::Tiebreaker
+                },
+                backing: diskful
+                    .then(|| {
+                        (
+                            0,
+                            DrbdBacking {
+                                data: format!("/dev/fixture/cv-{}", intent.intended.uid.simple())
+                                    .into(),
+                                metadata: None,
+                            },
+                        )
+                    })
+                    .into_iter()
+                    .collect(),
+            }
+        })
+        .collect();
+    let peers = nodes
+        .iter()
+        .enumerate()
+        .flat_map(|(index, left)| {
+            nodes[index + 1..].iter().map(move |right| DrbdPeer {
+                node_ids: [left.node_id, right.node_id],
+                credential: drbd_pin(intent.intended.uid, [left.node_id, right.node_id], 0, 17),
+            })
+        })
+        .collect();
     DrbdResource {
         name: format!("cv-{}", intent.intended.uid.simple()),
         port: 7788,
         protocol: Protocol::C,
         quorum: Quorum::Majority,
         on_no_quorum: OnNoQuorum::IoError,
-        nodes: intent
-            .placement
-            .members
-            .iter()
-            .enumerate()
-            .map(|(id, member)| cv_storage_model::DrbdNode {
-                host: member.boot.node_id.clone(),
-                node_id: id as u8,
-                address: ([192, 0, 2, 1 + id as u8], 7788).into(),
-                role: if member.record.backing.is_some() {
-                    cv_storage_model::DrbdRole::Diskful
-                } else {
-                    cv_storage_model::DrbdRole::Tiebreaker
-                },
-                backing: Default::default(),
-            })
-            .collect(),
-        volumes: vec![],
-        peers: vec![],
+        nodes,
+        volumes: vec![DrbdVolume {
+            number: 0,
+            minor: 1,
+        }],
+        peers,
     }
 }
 
@@ -194,6 +260,7 @@ struct Simulation {
     commands: Vec<StorageCommand>,
     fail_action: Option<&'static str>,
     fail_occurrence: usize,
+    legacy_action: Option<&'static str>,
     guest_bytes: u64,
     limits: Option<IoLimits>,
     missing_observation: Option<&'static str>,
@@ -209,6 +276,10 @@ impl OnlineTransport for Transport {
         use StorageObservation as O;
         let mut host = self.0.lock().unwrap();
         host.commands.push(command.clone());
+        if host.legacy_action == Some(command.action.name()) {
+            host.legacy_action = None;
+            return Err(cv_storage::fabric::StorageFailure::LegacyDrbdJournal.status());
+        }
         if host.fail_action == Some(command.action.name()) {
             host.fail_occurrence -= 1;
             if host.fail_occurrence == 0 {
@@ -228,6 +299,10 @@ impl OnlineTransport for Transport {
             A::GrowBacking(grow) => O::OwnedBacking(Some(grow.target.size_bytes)),
             A::ResizeDrbd(grow) => O::DrbdGeometry(grow.size_bytes),
             A::AdjustDrbd(resource) | A::Promote(resource) => {
+                let resolved = resource.resolve(None, peer_secret).unwrap();
+                assert!(resolved
+                    .render()
+                    .contains(&format!("shared-secret \"{PEER_SECRET}-0-1\";")));
                 let local = resource
                     .nodes
                     .iter()
@@ -379,7 +454,7 @@ async fn online_changes_hold_reservations_until_observed() {
     })));
     let worker = OnlineWorker::new(
         Arc::new(StorageRepo::new(f.meta.clone())),
-        Arc::new(Host),
+        Arc::new(Host::new(f.meta.clone())),
         transport.clone(),
     );
     assert!(worker.reconcile(&claim).await.is_err());
@@ -530,7 +605,7 @@ async fn stale_online_receipts_block_resume_and_publication_until_host_converges
     })));
     let worker = OnlineWorker::new(
         Arc::new(StorageRepo::new(f.meta.clone())),
-        Arc::new(Host),
+        Arc::new(Host::new(f.meta.clone())),
         transport.clone(),
     );
     let claim = f.repo.claim(&grow.name).await.unwrap();
@@ -588,7 +663,7 @@ async fn stale_online_receipts_block_resume_and_publication_until_host_converges
 }
 
 async fn interrupted_online_change_at_verify(
-    mutation: StorageMutation,
+    request: &MutationRequest,
     blocked_probe: &'static str,
 ) -> (Fixture, WorkerClaim, OnlineWorker, Arc<RegisteredTransport>) {
     let f = Fixture::new().await;
@@ -596,11 +671,7 @@ async fn interrupted_online_change_at_verify(
     ready_vm(&f, VM, f.compute().await).await;
     let initial = create_ready(&f, DISK, 10).await;
     attach_disk(&f, DISK, VM).await;
-    let operation = f
-        .repo
-        .admit(&f.owner, &request(DISK, mutation), &Checks)
-        .await
-        .unwrap();
+    let operation = f.repo.admit(&f.owner, request, &Checks).await.unwrap();
     let claim = f.repo.claim(&operation.name).await.unwrap();
     let transport = Arc::new(RegisteredTransport {
         registry: cv_registry::RegistryRepo::new(f.meta.clone(), REGION).unwrap(),
@@ -614,7 +685,7 @@ async fn interrupted_online_change_at_verify(
     });
     let worker = OnlineWorker::new(
         Arc::new(StorageRepo::new(f.meta.clone())),
-        Arc::new(Host),
+        Arc::new(Host::new(f.meta.clone())),
         transport.clone(),
     );
     assert!(worker.reconcile(&claim).await.is_err());
@@ -631,8 +702,11 @@ async fn interrupted_online_change_at_verify(
 
 async fn interrupted_grow_at_verify(
 ) -> (Fixture, WorkerClaim, OnlineWorker, Arc<RegisteredTransport>) {
-    interrupted_online_change_at_verify(StorageMutation::Grow { size_gib: 20 }, "resize-export")
-        .await
+    interrupted_online_change_at_verify(
+        &request(DISK, StorageMutation::Grow { size_gib: 20 }),
+        "resize-export",
+    )
+    .await
 }
 
 #[tokio::test]
@@ -739,13 +813,16 @@ async fn secondary_reboot_at_verify_replays_grow_and_probes_the_new_boot() {
 #[tokio::test]
 async fn compute_reboot_at_verify_replays_performance_limits() {
     let (f, claim, worker, transport) = interrupted_online_change_at_verify(
-        StorageMutation::Performance {
-            class: PerformanceClass::Standard,
-            limits: RequestedLimits {
-                iops: Some(1000),
-                mbps: Some(99),
+        &request(
+            DISK,
+            StorageMutation::Performance {
+                class: PerformanceClass::Standard,
+                limits: RequestedLimits {
+                    iops: Some(1000),
+                    mbps: Some(99),
+                },
             },
-        },
+        ),
         "set-limits",
     )
     .await;
@@ -823,6 +900,153 @@ async fn compute_reboot_at_verify_replays_grow_and_rejects_a_stale_probe_receipt
         c.binding.recipient == boot && matches!(&c.action, StorageAction::ObserveOnline(action) if matches!(**action, StorageAction::GrowMapping(_)))
     }).unwrap();
     assert!(map < probe);
+}
+
+#[tokio::test]
+async fn rebooted_primary_promotion_resumes_with_pinned_credentials() {
+    let request = request(DISK, StorageMutation::Grow { size_gib: 20 });
+    let (f, claim, worker, transport) =
+        interrupted_online_change_at_verify(&request, "resize-export").await;
+    let grow = claim.operation_id().to_owned();
+    let prior = f.repo.current_step(&grow).await.unwrap();
+    let primary = prior.observed_disks[0].primary.as_ref().unwrap();
+    let boot = reboot_node(&f, &primary.node.node_id).await.boot_id;
+    {
+        let mut host = transport.host.0.lock().unwrap();
+        host.fail_action = Some("promote");
+        host.fail_occurrence = 1;
+    }
+    assert!(worker.reconcile(&claim).await.is_err());
+    let pending = f.repo.current_step(&grow).await.unwrap();
+    assert_eq!(pending.transition.phase, StepPhase::Promote);
+    let key = format!("/storage/online-effects/{}/{}", grow, pending.step_id).into_bytes();
+    let saved = f.meta.get(&key).await.unwrap().unwrap().value;
+    let mut legacy: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(legacy["completed"].as_array().unwrap().len(), 1);
+    let peer = &mut legacy["commands"][1]["action"]["promote"]["peers"][0];
+    assert_eq!(peer["credential"]["version"], 17);
+    peer.as_object_mut().unwrap().remove("credential");
+    peer["secret"] = serde_json::json!(PEER_SECRET);
+    f.meta
+        .put(key.clone(), serde_json::to_vec(&legacy).unwrap(), None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        worker.reconcile(&claim).await,
+        Err(cv_api::ApiError::Internal(_))
+    ));
+    f.meta.put(key, saved, None).await.unwrap();
+
+    f.repo.release_claim(claim).await.unwrap();
+    let claim = f.repo.claim(&grow).await.unwrap();
+    let resumed = OnlineWorker::new(
+        Arc::new(StorageRepo::new(f.meta.clone())),
+        Arc::new(Host::new(f.meta.clone())),
+        transport.clone(),
+    );
+    resumed.reconcile(&claim).await.unwrap();
+    assert_eq!(
+        f.repo
+            .admit(&f.owner, &request, &Checks)
+            .await
+            .unwrap()
+            .name,
+        grow
+    );
+
+    for prefix in [b"/storage/".as_slice(), b"/api/operations/", b"/api/idem/"] {
+        let (records, _) = f.meta.range(prefix, 1_000).await.unwrap();
+        assert!(!records.is_empty());
+        for record in records {
+            assert!(
+                !record
+                    .value
+                    .windows(PEER_SECRET.len())
+                    .any(|bytes| bytes == PEER_SECRET.as_bytes()),
+                "secret in {}",
+                String::from_utf8_lossy(&record.key)
+            );
+        }
+    }
+    let (steps, _) = f
+        .meta
+        .range(format!("/storage/steps/{}/", grow).as_bytes(), 100)
+        .await
+        .unwrap();
+    let step = steps
+        .into_iter()
+        .find_map(|entry| {
+            let step: CommittedStep = serde_json::from_slice(&entry.value).unwrap();
+            step.receipts
+                .iter()
+                .any(|receipt| receipt.proof.get("observation").is_some())
+                .then_some(step)
+        })
+        .unwrap();
+    let mut encoded = serde_json::to_value(&step).unwrap();
+    encoded["receipts"][0]["proof"]["observation"]["drbd"]["secret"] =
+        serde_json::json!(PEER_SECRET);
+    assert!(serde_json::from_value::<CommittedStep>(encoded.clone()).is_err());
+    let mut step = step;
+    step.receipts[0].proof = encoded["receipts"][0]["proof"].take();
+    assert!(serde_json::to_vec(&step).is_err());
+    let finished = f.repo.current_step(&grow).await.unwrap();
+    let accepted = finished.observed_disks[0].primary.as_ref().unwrap();
+    assert_eq!(accepted.node.boot_id, boot);
+    assert_eq!(accepted.epoch, primary.epoch + 1);
+    assert_eq!(finished.observed_disks[0].applied.unwrap().size_gib, 20);
+    let simulated = transport.host.0.lock().unwrap();
+    let (promote, export) = simulated
+        .commands
+        .iter()
+        .position(|c| matches!(c.action, StorageAction::Promote(_)))
+        .zip(
+            simulated
+                .commands
+                .iter()
+                .position(|c| matches!(c.action, StorageAction::Export(_))),
+        )
+        .unwrap();
+    let reconnect = simulated
+        .commands
+        .iter()
+        .position(|c| matches!(c.action, StorageAction::ReconnectGrowNvme(_)))
+        .unwrap();
+    let grow_mapping = simulated
+        .commands
+        .iter()
+        .position(|c| matches!(c.action, StorageAction::GrowMapping(_)))
+        .unwrap();
+    assert!(promote < export && export < reconnect && reconnect < grow_mapping);
+    assert_eq!(
+        simulated.commands[reconnect].binding.recipient,
+        finished.observed_disks[0]
+            .attachment
+            .as_ref()
+            .unwrap()
+            .compute
+    );
+    assert_eq!(
+        simulated.commands[promote].binding.primary_epoch,
+        accepted.epoch
+    );
+    assert_eq!(simulated.commands[export].binding.recipient.boot_id, boot);
+    assert_eq!(
+        simulated
+            .commands
+            .iter()
+            .filter(|c| c.action.name() == "adjust-drbd" && c.step == pending.step_id)
+            .count(),
+        1
+    );
+    let attempts: Vec<_> = simulated
+        .commands
+        .iter()
+        .filter(|c| c.action.name() == "promote")
+        .collect();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].action, attempts[1].action);
+    assert_ne!(attempts[0].worker_claim_id, attempts[1].worker_claim_id);
 }
 
 #[tokio::test]
@@ -906,4 +1130,247 @@ async fn plausible_promotion_proof_must_match_the_journaled_node_receipt() {
         Err(cv_api::ApiError::FailedPrecondition(_))
     ));
     commit_phase(&f.repo, &claim, "mapped", StepPhase::Map).await;
+}
+
+#[tokio::test]
+async fn unassigned_pins_do_not_commit_an_online_command() {
+    let f = Fixture::new().await;
+    f.storage_nodes().await;
+    ready_vm(&f, VM, f.compute().await).await;
+    create_ready(&f, DISK, 10).await;
+    attach_disk(&f, DISK, VM).await;
+    let grow = f
+        .repo
+        .admit(
+            &f.owner,
+            &request(DISK, StorageMutation::Grow { size_gib: 20 }),
+            &Checks,
+        )
+        .await
+        .unwrap();
+    let claim = f.repo.claim(&grow.name).await.unwrap();
+    let transport = Arc::new(Transport::default());
+    let worker = OnlineWorker::new(
+        Arc::new(StorageRepo::new(f.meta.clone())),
+        Arc::new(Host {
+            register: false,
+            ..Host::new(f.meta.clone())
+        }),
+        transport.clone(),
+    );
+    let error = worker.reconcile(&claim).await.unwrap_err();
+    assert!(
+        matches!(error, cv_api::ApiError::FailedPrecondition(message) if message == "DRBD version is not registered in Secrets")
+    );
+    let step = f.repo.current_step(&grow.name).await.unwrap();
+    let disk = &step.transition.disks[0];
+    let resource = simulated_resource(disk);
+    register_fixture_pins(&*f.meta, disk, &resource, true).await;
+    for peer in &resource.peers {
+        assert!(cv_secrets::registered_version(
+            &*f.meta,
+            peer.credential.id,
+            peer.credential.version
+        )
+        .await
+        .unwrap()
+        .0
+        .contains("/secrets/unrelated-"));
+    }
+    let error = worker.reconcile(&claim).await.unwrap_err();
+    assert!(
+        matches!(error, cv_api::ApiError::FailedPrecondition(message) if message == "DRBD secret is outside the disk's assigned Secrets resource")
+    );
+    assert!(transport.0.lock().unwrap().commands.is_empty());
+    let operation_effects = format!("/storage/online-effects/{}/", grow.name);
+    for prefix in [
+        b"/storage/drbd-pin/".as_slice(),
+        operation_effects.as_bytes(),
+    ] {
+        assert!(f.meta.range(prefix, 1).await.unwrap().0.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn legacy_grow_effect_does_not_block_another_replica_check() {
+    let f = Fixture::new().await;
+    f.storage_nodes().await;
+    ready_vm(&f, VM, f.compute().await).await;
+    create_ready(&f, DISK, 10).await;
+    attach_disk(&f, DISK, VM).await;
+    let grow = f
+        .repo
+        .admit(
+            &f.owner,
+            &request(DISK, StorageMutation::Grow { size_gib: 20 }),
+            &Checks,
+        )
+        .await
+        .unwrap();
+    let claim = f.repo.claim(&grow.name).await.unwrap();
+    let transport = Arc::new(Transport(Mutex::new(Simulation {
+        legacy_action: Some("check-grow"),
+        ..Simulation::default()
+    })));
+    let worker = OnlineWorker::new(
+        Arc::new(StorageRepo::new(f.meta.clone())),
+        Arc::new(Host::new(f.meta.clone())),
+        transport.clone(),
+    );
+    for attempt in 0..2 {
+        assert!(matches!(worker.reconcile(&claim).await,
+            Err(cv_api::ApiError::FailedPrecondition(message))
+                if message == cv_storage::fabric::StorageFailure::LegacyDrbdJournal.status().message()));
+        let host = transport.0.lock().unwrap();
+        let [legacy, independent, resumed @ ..] = host.commands.as_slice() else {
+            panic!("expected a check on each replica");
+        };
+        assert_eq!(legacy.action.name(), "check-grow");
+        assert_eq!(independent.action.name(), "check-grow");
+        assert_ne!(legacy.binding.recipient, independent.binding.recipient);
+        assert_eq!(resumed.len(), attempt);
+        if let [probe] = resumed {
+            assert_eq!(probe.binding, independent.binding);
+            assert_eq!(
+                probe.action,
+                StorageAction::ObserveOnline(Box::new(independent.action.clone()))
+            );
+        }
+    }
+    assert_eq!(
+        f.repo
+            .current_step(&grow.name)
+            .await
+            .unwrap()
+            .transition
+            .phase,
+        StepPhase::Grow
+    );
+}
+
+async fn reboot(f: &Fixture, node: &str) -> uuid::Uuid {
+    let registered = f.registry.get(node).await.unwrap().unwrap();
+    let agent = registered.record.agent.unwrap();
+    let mut inventory = registered.inventory.unwrap();
+    let boot = uuid::Uuid::new_v4();
+    inventory.boot_id = Some(boot);
+    f.registry
+        .register(
+            &registered.record.assignment,
+            &cv_registry::RegistrationRequest {
+                expected_generation: agent.generation,
+                request_id: uuid::Uuid::new_v4(),
+                agent: agent.fields,
+                inventory,
+            },
+        )
+        .await
+        .unwrap();
+    boot
+}
+
+#[tokio::test]
+async fn promotion_reissue_retains_pins_and_rejects_cross_volume_release() {
+    let f = Fixture::new().await;
+    f.storage_nodes().await;
+    ready_vm(&f, VM, f.compute().await).await;
+    create_ready(&f, DISK, 10).await;
+    attach_disk(&f, DISK, VM).await;
+    let grow = f
+        .repo
+        .admit(
+            &f.owner,
+            &request(DISK, StorageMutation::Grow { size_gib: 20 }),
+            &Checks,
+        )
+        .await
+        .unwrap();
+    let claim = f.repo.claim(&grow.name).await.unwrap();
+    for (label, phase) in [
+        ("prepare", StepPhase::Prepare),
+        ("grow", StepPhase::Grow),
+        ("verify", StepPhase::Verify),
+    ] {
+        commit_phase(&f.repo, &claim, label, phase).await;
+    }
+    let step = f.repo.current_step(&grow.name).await.unwrap();
+    let node = &step.observed_disks[0]
+        .primary
+        .as_ref()
+        .unwrap()
+        .node
+        .node_id;
+    reboot(&f, node).await;
+    let transport = Arc::new(Transport(Mutex::new(Simulation {
+        fail_action: Some("promote"),
+        fail_occurrence: 1,
+        ..Simulation::default()
+    })));
+    let repo = Arc::new(StorageRepo::new(f.meta.clone()));
+    let worker = OnlineWorker::new(
+        repo.clone(),
+        Arc::new(Host::new(f.meta.clone())),
+        transport.clone(),
+    );
+    assert!(worker.reconcile(&claim).await.is_err());
+    let pending = repo.current_step(&grow.name).await.unwrap();
+    assert_eq!(pending.transition.phase, StepPhase::Promote);
+    let first = transport.0.lock().unwrap().commands.last().unwrap().clone();
+    let StorageAction::Promote(resource) = &first.action else {
+        panic!("expected promotion")
+    };
+    let local = resource
+        .nodes
+        .iter()
+        .find(|member| member.host == *node)
+        .unwrap()
+        .node_id;
+    let peer = resource
+        .peers
+        .iter()
+        .find(|peer| peer.node_ids.contains(&local))
+        .unwrap();
+    repo.authorize_drbd_peer(&first.binding, resource, local, peer)
+        .await
+        .unwrap();
+    let mut other_binding = first.binding.clone();
+    other_binding.disk_uid = uuid::Uuid::new_v4();
+    let mut other_resource = resource.clone();
+    other_resource.name = format!("cv-{}", other_binding.disk_uid.simple());
+    assert!(repo
+        .authorize_drbd_peer(&other_binding, &other_resource, local, peer)
+        .await
+        .is_err());
+    let mut wrong_peer = peer.clone();
+    wrong_peer.credential.version = 18.try_into().unwrap();
+    assert!(repo
+        .authorize_drbd_peer(&first.binding, resource, local, &wrong_peer)
+        .await
+        .is_err());
+
+    let boot = reboot(&f, node).await;
+    repo.reissue_step(&claim, &pending.step_id, node)
+        .await
+        .unwrap();
+    f.repo.release_claim(claim).await.unwrap();
+    let claim = f.repo.claim(&grow.name).await.unwrap();
+    let worker = OnlineWorker::new(
+        repo,
+        Arc::new(Host {
+            promotion_version: 18,
+            ..Host::new(f.meta.clone())
+        }),
+        transport.clone(),
+    );
+    worker.reconcile(&claim).await.unwrap();
+    let host = transport.0.lock().unwrap();
+    let attempts: Vec<_> = host
+        .commands
+        .iter()
+        .filter(|c| matches!(c.action, StorageAction::Promote(_)))
+        .collect();
+    assert_eq!(attempts.len(), 2);
+    assert_ne!(attempts[1].step, first.step);
+    assert_eq!(attempts[1].binding.recipient.boot_id, boot);
+    assert_eq!(attempts[1].action, first.action);
 }

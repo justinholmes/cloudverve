@@ -258,9 +258,66 @@ impl Secrets {
         name: &str,
         selector: &str,
     ) -> Result<(Version, Payload)> {
-        let (record, id, entry, mut compares) = self
+        let selected = self
             .select(caller, name, selector, "secrets:versions.access")
             .await?;
+        self.access_selected(selected).await
+    }
+
+    /// Pin a numbered version under the Secrets metadata permission.
+    pub async fn pin_version(
+        &self,
+        caller: &Principal,
+        name: &str,
+        version: std::num::NonZeroU64,
+    ) -> Result<Uuid> {
+        let (record, _, _, mut compares) = self
+            .select(caller, name, &version.to_string(), "secrets:versions.get")
+            .await?;
+        let key = crate::generation_key(record.value.generation);
+        let ops = match self.entry::<String>(&key).await? {
+            Some(index) if index.value == name => {
+                compares.push(index.compare());
+                vec![]
+            }
+            Some(_) => return Err(invalid_metadata()),
+            None => {
+                compares.push(Compare::Missing(key.clone()));
+                vec![put(key, &name)?]
+            }
+        };
+        self.commit(compares, ops).await?;
+        Ok(record.value.generation)
+    }
+
+    /// Access the exact resource generation and numbered version under IAM.
+    pub async fn access_pinned(
+        &self,
+        caller: &Principal,
+        generation: Uuid,
+        version: std::num::NonZeroU64,
+    ) -> Result<Payload> {
+        let index = crate::generation_entry(&*self.store, generation).await?;
+        let mut selected = self
+            .select(
+                caller,
+                &index.value,
+                &version.to_string(),
+                "secrets:versions.access",
+            )
+            .await?;
+        if selected.0.value.generation != generation || selected.1 != version.get() {
+            return Err(crate::secret_missing());
+        }
+        selected.3.push(index.compare());
+        let (_, payload) = self.access_selected(selected).await?;
+        Ok(payload)
+    }
+
+    async fn access_selected(
+        &self,
+        (record, id, entry, mut compares): (Entry<Record>, u64, Entry<VersionStatus>, Vec<Compare>),
+    ) -> Result<(Version, Payload)> {
         let key = VersionKey::new(&record, id);
         let version = key.view(entry.value)?;
         if version.state != State::Enabled {

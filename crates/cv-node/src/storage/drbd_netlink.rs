@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use cv_storage_model::DrbdPeerSecret;
+use cv_storage_model::drbd::MAX_DRBD_PEER_SECRET_LEN;
 use rustix::{
     fd::OwnedFd,
     io::Errno,
@@ -99,7 +99,7 @@ impl Client {
         name: Option<&str>,
         secret: &[u8],
     ) -> Result<(), Status> {
-        if secret.is_empty() || secret.len() > DrbdPeerSecret::MAX_LEN || secret.contains(&0) {
+        if secret.is_empty() || secret.len() > MAX_DRBD_PEER_SECRET_LEN || secret.contains(&0) {
             return Err(Status::invalid_argument(
                 "invalid DRBD peer credential length",
             ));

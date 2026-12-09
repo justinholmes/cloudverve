@@ -49,6 +49,15 @@ struct Lab {
     wrong_key: AtomicBool,
 }
 
+impl cv_node::storage::drbd::DrbdCredentials for Lab {
+    fn release(
+        &self,
+        _: cv_node::storage::drbd::DrbdRelease<'_>,
+    ) -> Result<zeroize::Zeroizing<String>, tonic::Status> {
+        Err(cv_storage::fabric::StorageFailure::DrbdCredentialUnavailable.status())
+    }
+}
+
 impl SecretSource for Lab {
     fn resolve(&self, reference: &SecretRef) -> Option<String> {
         fs::read_to_string(self.secret_files.get(&reference.0)?)
@@ -256,11 +265,13 @@ async fn kernel_failed_unlock_and_stop_leave_no_open_mapping() {
         BTreeMap::from([(
             hostname,
             AssignedDrbdHost {
+                node_id: "lab".into(),
                 storage_address: endpoints.first().unwrap().ip(),
                 storage: true,
                 diskless_compute: false,
             },
         )]),
+        lab.clone(),
         lab.clone(),
     )
     .unwrap();

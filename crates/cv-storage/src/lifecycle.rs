@@ -129,6 +129,7 @@ pub struct LifecycleWorker {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Dispatch {
     claim: Uuid,
     step: String,
@@ -144,6 +145,7 @@ struct Dispatch {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct DispatchKey {
     request: KeyRequest,
     envelope: cv_kms::WrappedDek,
@@ -195,6 +197,7 @@ impl StorageRepo {
             return crate::repair::validate_retirement_dispatch(self, &mut draft, command).await;
         }
         let dispatch = load_dispatch(&mut draft, &command.operation, &command.step).await?;
+        crate::replication::validate_command(&mut draft, command).await?;
         if dispatch.digest != command_digest(command)? || !draft.validate().await? {
             return Err(denied());
         }
@@ -234,6 +237,7 @@ impl StorageRepo {
             .iter()
             .find(|intent| intent.intended.uid == command.binding.disk_uid)
             .ok_or_else(denied)?;
+        crate::replication::validate_command(&mut draft, command).await?;
         let disk_revision = claim
             .disk_revisions()
             .get(&intent.name)
@@ -689,6 +693,29 @@ fn recorded_key(name: &str, envelope: &cv_kms::WrappedDek) -> Result<cv_kms::Key
 }
 
 impl LifecycleWorker {
+    pub(crate) async fn replication(
+        &self,
+        claim: &WorkerClaim,
+        step: &CommittedStep,
+        disk: &DiskIntent,
+        consumer: Option<&Attachment>,
+    ) -> Result<Replication, ApiError> {
+        if consumer.is_some() {
+            self.repo
+                .pin_replication(claim, step, disk, None, self.config.replication(disk, None))
+                .await?;
+        }
+        self.repo
+            .pin_replication(
+                claim,
+                step,
+                disk,
+                consumer,
+                self.config.replication(disk, consumer),
+            )
+            .await
+    }
+
     pub fn new(
         repo: Arc<StorageRepo>,
         transport: Arc<dyn LifecycleTransport>,
@@ -707,6 +734,11 @@ impl LifecycleWorker {
             match self.advance(claim, &step).await {
                 Ok(StepPhase::Finalize) => return Ok(()),
                 Ok(_) => {}
+                Err(error)
+                    if error == crate::fabric::StorageFailure::LegacyDrbdJournal.worker_error() =>
+                {
+                    return Err(error)
+                }
                 Err(error) => {
                     let mut candidates: Vec<_> = step
                         .transition
@@ -762,14 +794,18 @@ impl LifecycleWorker {
             binding,
             deadline_unix_ms: unix_ms()?.checked_add(COMMAND_MS).ok_or_else(internal)?,
             worker_claim_id: None,
-            action,
+            action: action.without_unused_drbd_credentials(),
         };
         self.repo.authorize_dispatch(claim, &command).await?;
-        let receipt =
-            self.transport
-                .execute(command.clone())
-                .await
-                .map_err(|status| match status.code() {
+        let receipt = self
+            .transport
+            .execute(command.clone())
+            .await
+            .map_err(|status| {
+                if let Some(failure) = crate::fabric::StorageFailure::from_status(&status) {
+                    return failure.worker_error();
+                }
+                match status.code() {
                     Code::FailedPrecondition => {
                         precondition("Storage host postcondition is unverified")
                     }
@@ -777,7 +813,8 @@ impl LifecycleWorker {
                         ApiError::PermissionDenied("Storage command authority was denied".into())
                     }
                     _ => ApiError::Unavailable("Storage host evidence is unavailable".into()),
-                })?;
+                }
+            })?;
         if !receipt.matches(&command) {
             return Err(precondition(
                 "Storage receipt differs from the committed command",
@@ -1208,11 +1245,12 @@ impl DiskWork<'_> {
                     .filter(|member| fence::is_excluded(self.step, &member.boot))
                     .map(|member| member.boot.clone())
                     .collect();
-                let request = self
+                let mut request = self
                     .worker
                     .config
                     .mapping(self.record, attachment, &excluded)
                     .await?;
+                self.pin_mapping(&mut request, attachment).await?;
                 self.verify_mapping(&request, attachment)?;
                 self.open_targets(&request).await?;
                 let action = StorageAction::Map(request);
@@ -1297,7 +1335,7 @@ impl DiskWork<'_> {
                 )
                 .await?;
                 if self.replicated() {
-                    let replication = self.replication(None).await?;
+                    let replication = self.teardown_replication(None).await?;
                     self.send(
                         new,
                         &formatter.boot,
@@ -1322,7 +1360,7 @@ impl DiskWork<'_> {
                             .attachment
                             .as_ref()
                             .filter(|attachment| attachment.method == AttachMethod::DrbdDiskless);
-                        let resource = self.replication(consumer).await?.resource;
+                        let resource = self.teardown_replication(consumer).await?.resource;
                         self.send(
                             new,
                             &primary.node,
@@ -1352,13 +1390,27 @@ impl DiskWork<'_> {
     }
 
     async fn replication(&self, consumer: Option<&Attachment>) -> Result<Replication, ApiError> {
-        let replication = self
-            .worker
-            .config
-            .replication(self.intent, consumer)
-            .await?;
-        replication.validate(self.intent, consumer)?;
-        Ok(replication)
+        self.worker
+            .replication(self.claim, self.step, self.intent, consumer)
+            .await
+    }
+
+    async fn teardown_replication(
+        &self,
+        consumer: Option<&Attachment>,
+    ) -> Result<Replication, ApiError> {
+        let mut draft = Draft::new(&*self.worker.repo.store);
+        let topology = match crate::replication::load(&mut draft, self.intent, consumer).await? {
+            Some(topology) => topology,
+            None => {
+                self.worker
+                    .config
+                    .replication(self.intent, consumer)
+                    .await?
+            }
+        };
+        topology.validate_layout(self.intent, consumer)?;
+        Ok(topology)
     }
 
     async fn backing(&self, member: &PlacedReplica) -> Result<BackingVolume, ApiError> {
@@ -1477,7 +1529,7 @@ impl DiskWork<'_> {
         let new = &self.intent.intended;
         let formatter = self.formatter()?;
         let (resource, device) = if self.replicated() {
-            let replication = self.replication(None).await?;
+            let replication = self.teardown_replication(None).await?;
             for member in self.members() {
                 let state = self
                     .observe(new, &member.boot, &replication, "verify-replica")
@@ -1545,7 +1597,7 @@ impl DiskWork<'_> {
     async fn verify_creation(&mut self, receipts: &mut Vec<StepReceipt>) -> Result<(), ApiError> {
         let new = &self.intent.intended;
         if self.replicated() {
-            let replication = self.replication(None).await?;
+            let replication = self.teardown_replication(None).await?;
             self.send(
                 new,
                 &self.formatter()?.boot,
@@ -1621,11 +1673,14 @@ impl DiskWork<'_> {
             "withdraw-vm",
         )
         .await?;
-        let mapping = self
+        let mut mapping = self
             .worker
             .config
             .mapping(self.record, attachment, &[])
             .await?;
+        if let crate::fabric::AttachmentPath::DrbdDiskless(resource) = &mut mapping.path {
+            *resource = self.teardown_replication(Some(attachment)).await?.resource;
+        }
         self.verify_mapping(&mapping, attachment)?;
         self.send(
             identity,
@@ -1634,6 +1689,17 @@ impl DiskWork<'_> {
             "unmap",
         )
         .await?;
+        Ok(())
+    }
+
+    async fn pin_mapping(
+        &self,
+        mapping: &mut MapRequest,
+        attachment: &Attachment,
+    ) -> Result<(), ApiError> {
+        if let crate::fabric::AttachmentPath::DrbdDiskless(resource) = &mut mapping.path {
+            *resource = self.replication(Some(attachment)).await?.resource;
+        }
         Ok(())
     }
 
@@ -1687,7 +1753,7 @@ impl DiskWork<'_> {
                     .attachment
                     .as_ref()
                     .filter(|attachment| attachment.is_diskless());
-                let replication = self.replication(consumer).await?;
+                let replication = self.teardown_replication(consumer).await?;
                 let scope = outgoing
                     .diskless_primary()
                     .map(|primary| fence::writer_scope(self.intent, outgoing, &primary.node));
@@ -1764,7 +1830,7 @@ impl DiskWork<'_> {
                                 .is_some_and(|old| next.node != old.node)
                         }))
             }) {
-                let resource = self.replication(None).await?.resource;
+                let resource = self.teardown_replication(None).await?.resource;
                 let observed = self
                     .send(
                         &fence_identity,
@@ -1812,7 +1878,7 @@ impl DiskWork<'_> {
                     takeover_primary = Some(primary);
                     fence_identity.primary_epoch = epoch;
                 }
-                let replication = self.replication(None).await?;
+                let replication = self.teardown_replication(None).await?;
                 self.observe_outgoing_secondary(&fence_identity, &outgoing.node, &replication)
                     .await?;
                 kernel = fence::exclude(
@@ -1938,7 +2004,9 @@ impl DiskWork<'_> {
         let Some(primary) = outgoing.diskless_primary() else {
             return Ok((vec![], None));
         };
-        let replication = self.replication(outgoing.attachment.as_ref()).await?;
+        let replication = self
+            .teardown_replication(outgoing.attachment.as_ref())
+            .await?;
         let mut intent = self.intent.clone();
         intent.old = Some(outgoing.clone());
         intent.intended.clone_from(authority);
@@ -2035,7 +2103,9 @@ impl DiskWork<'_> {
             WriterFenceEvidence::Kernel { writer, .. } => writer,
             WriterFenceEvidence::Isolated(proof) => &proof.scope.writer,
         };
-        let replication = self.replication(writer.attachment.as_ref()).await?;
+        let replication = self
+            .teardown_replication(writer.attachment.as_ref())
+            .await?;
         self.observe_outgoing_secondary(&self.intent.intended, &writer.node, &replication)
             .await?;
         Ok(())
@@ -2293,7 +2363,7 @@ impl DiskWork<'_> {
     async fn remove(&self, receipts: &mut Vec<StepReceipt>) -> Result<(), ApiError> {
         let identity = &self.intent.intended;
         if self.replicated() {
-            let replication = self.replication(None).await?;
+            let replication = self.teardown_replication(None).await?;
             for member in self.members() {
                 self.send(
                     identity,

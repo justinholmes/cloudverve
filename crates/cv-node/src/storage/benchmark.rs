@@ -79,6 +79,8 @@ pub struct LinuxQualificationPath {
     mapping: QualificationMapping,
     disposable: Mutex<BTreeSet<Uuid>>,
     qualification: Mutex<()>,
+    #[cfg(test)]
+    fixture: Option<PathBuf>,
 }
 
 impl LinuxQualificationPath {
@@ -130,15 +132,27 @@ impl LinuxQualificationPath {
             mapping,
             disposable: Mutex::new(BTreeSet::new()),
             qualification: Mutex::new(()),
+            #[cfg(test)]
+            fixture: None,
         })
     }
 
     fn media_devices(&self) -> Result<Vec<MediaDevice>, StorageError> {
-        let device = block_number(&self.thin_pool.path).map_err(|_| invalid_device())?;
-        let path = Path::new("/sys/dev/block").join(device);
+        let path = self.thin_pool.block_sys_path()?;
+        let devices = Path::new("/sys/devices");
+        #[cfg(test)]
+        let fixture_devices = self.fixture.as_ref().map(|root| root.join("devices"));
+        #[cfg(test)]
+        let devices = fixture_devices.as_deref().unwrap_or(devices);
         let mut visited = BTreeSet::new();
         let mut leaves = Vec::new();
-        read_media_leaves(&path, &self.protected_media, &mut visited, &mut leaves)?;
+        read_media_leaves(
+            &path,
+            devices,
+            &self.protected_media,
+            &mut visited,
+            &mut leaves,
+        )?;
         if leaves.is_empty() {
             return Err(invalid_device());
         }
@@ -162,6 +176,11 @@ impl LinuxQualificationPath {
             ]);
         }
         let link = Path::new("/sys/class/net").join(&self.link);
+        #[cfg(test)]
+        let link = self
+            .fixture
+            .as_ref()
+            .map_or(link, |root| root.join(&self.link));
         let number = |field| -> Result<u64, StorageError> {
             let value = fs::read_to_string(link.join(field)).map_err(|_| invalid_device())?;
             value
@@ -202,8 +221,14 @@ impl LinuxQualificationPath {
             return Ok(None);
         }
         let dir = Path::new("/run/cloudverve");
+        let owner = 0;
+        #[cfg(test)]
+        let (dir, owner) = self.fixture.as_ref().map_or((dir, owner), |root| {
+            (root.as_path(), rustix::process::geteuid().as_raw())
+        });
         let dir_metadata = fs::symlink_metadata(dir).map_err(|_| invalid_device())?;
-        if !dir_metadata.is_dir() || dir_metadata.uid() != 0 || dir_metadata.mode() & 0o022 != 0 {
+        if !dir_metadata.is_dir() || dir_metadata.uid() != owner || dir_metadata.mode() & 0o022 != 0
+        {
             return Err(invalid_device());
         }
         let file = fs::File::from(
@@ -215,7 +240,7 @@ impl LinuxQualificationPath {
             .map_err(|_| invalid_device())?,
         );
         let metadata = file.metadata().map_err(|_| invalid_device())?;
-        if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o077 != 0 {
+        if !metadata.is_file() || metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
             return Err(invalid_device());
         }
         flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(|_| StorageError::Busy)?;
@@ -279,8 +304,8 @@ impl LinuxQualificationPath {
                     return Err(invalid_device());
                 }
                 let mut fingerprint = Sha256::new();
-                let render = zeroize::Zeroizing::new(volume.resource.render());
-                fingerprint.update(render.as_bytes());
+                fingerprint
+                    .update(serde_json::to_vec(&volume.resource).map_err(|_| invalid_device())?);
                 fingerprint
                     .update(serde_json::to_vec(&volume.paths).map_err(|_| invalid_device())?);
                 Ok(MappingProfile {
@@ -323,15 +348,16 @@ impl LinuxQualificationPath {
             QualificationMapping::Replicated(volume) if volume.uid == uid => {
                 self.checked_replica(volume)?;
                 let mut disposable = self.disposable.lock().map_err(|_| invalid_device())?;
-                if disposable.contains(&uid)
-                    || !volume
-                        .initiator
-                        .disconnected(&volume.paths, uid)
-                        .map_err(|_| invalid_device())?
-                {
+                if disposable.contains(&uid) || !self.namespace_disconnected(volume)? {
                     return Err(invalid_device());
                 }
                 disposable.insert(uid);
+                #[cfg(test)]
+                if let Some(root) = &self.fixture {
+                    fs::write(root.join("namespace-connected"), uid.to_string())
+                        .map_err(|_| invalid_device())?;
+                    return PinnedDevice::fixture_descriptor(root, VolumeIdentity::Namespace(uid));
+                }
                 let path = volume
                     .initiator
                     .connect(&volume.paths, uid)
@@ -346,6 +372,35 @@ impl LinuxQualificationPath {
             }
             _ => Err(invalid_device()),
         }
+    }
+
+    fn namespace_disconnected(
+        &self,
+        volume: &ReplicatedQualification,
+    ) -> Result<bool, StorageError> {
+        #[cfg(test)]
+        if let Some(root) = &self.fixture {
+            return Ok(!root.join("namespace-connected").exists());
+        }
+        volume
+            .initiator
+            .disconnected(&volume.paths, volume.uid)
+            .map_err(|_| invalid_device())
+    }
+
+    fn disconnect_namespace(&self, volume: &ReplicatedQualification) -> Result<(), StorageError> {
+        #[cfg(test)]
+        if let Some(root) = &self.fixture {
+            return match fs::remove_file(root.join("namespace-connected")) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(_) => Err(invalid_device()),
+            };
+        }
+        volume
+            .initiator
+            .disconnect(&volume.paths, volume.uid)
+            .map_err(|_| invalid_device())
     }
 
     fn create_local(&self, uid: Uuid) -> Result<PinnedDevice, StorageError> {
@@ -385,15 +440,8 @@ impl LinuxQualificationPath {
                 .remove_qualification(&self.pool, uid)
                 .map_err(|_| invalid_device())?,
             QualificationMapping::Replicated(volume) => {
-                volume
-                    .initiator
-                    .disconnect(&volume.paths, uid)
-                    .map_err(|_| invalid_device())?;
-                if !volume
-                    .initiator
-                    .disconnected(&volume.paths, uid)
-                    .map_err(|_| invalid_device())?
-                {
+                self.disconnect_namespace(volume)?;
+                if !self.namespace_disconnected(volume)? {
                     return Err(invalid_device());
                 }
             }
@@ -414,12 +462,13 @@ struct MediaDevice {
 
 fn read_media_leaves(
     path: &Path,
+    devices: &Path,
     protected: &BTreeSet<String>,
     visited: &mut BTreeSet<PathBuf>,
     leaves: &mut Vec<MediaDevice>,
 ) -> Result<(), StorageError> {
     let path = path.canonicalize().map_err(|_| invalid_device())?;
-    if !path.starts_with("/sys/devices") || visited.len() >= 128 {
+    if !path.starts_with(devices) || visited.len() >= 128 {
         return Err(invalid_device());
     }
     if !visited.insert(path.clone()) {
@@ -428,6 +477,7 @@ fn read_media_leaves(
     if path.join("partition").exists() {
         return read_media_leaves(
             path.parent().ok_or_else(invalid_device)?,
+            devices,
             protected,
             visited,
             leaves,
@@ -439,7 +489,7 @@ fn read_media_leaves(
         .map_err(|_| invalid_device())?;
     if !children.is_empty() {
         for child in children {
-            read_media_leaves(&child.path(), protected, visited, leaves)?;
+            read_media_leaves(&child.path(), devices, protected, visited, leaves)?;
         }
         return Ok(());
     }
@@ -512,7 +562,7 @@ pub fn qualify_pool(
             return Err(error);
         }
     };
-    let measured = measure(&mut pin);
+    let measured = measure(|workload| pin.run(workload));
     let settled = pin.settled;
     drop(pin);
     if settled {
@@ -552,8 +602,10 @@ struct Measurements {
     rebuild: MeasuredIo,
 }
 
-fn measure(device: &mut PinnedDevice) -> Result<Measurements, StorageError> {
-    device.run(Workload {
+fn measure(
+    mut run: impl FnMut(Workload) -> Result<Sample, StorageError>,
+) -> Result<Measurements, StorageError> {
+    run(Workload {
         block: 1 << 20,
         jobs: 1,
         read_percent: 0,
@@ -561,7 +613,7 @@ fn measure(device: &mut PinnedDevice) -> Result<Measurements, StorageError> {
         prepare: true,
     })?;
     let mut trial = |random, block, jobs, read_percent| {
-        let sample = device.run(Workload {
+        let sample = run(Workload {
             block,
             jobs,
             read_percent,
@@ -684,6 +736,8 @@ fn invalid_device() -> StorageError {
 /// The assigned path is the pool target, distinct from its thin volumes.
 pub struct ThinPoolDevice {
     path: PathBuf,
+    #[cfg(test)]
+    block_fixture: Option<PathBuf>,
 }
 
 impl ThinPoolDevice {
@@ -691,12 +745,24 @@ impl ThinPoolDevice {
         if !path.starts_with("/dev/mapper") || path.file_name().is_none() {
             return Err(StorageError::Invalid("invalid thin-pool target"));
         }
-        Ok(Self { path })
+        Ok(Self {
+            path,
+            #[cfg(test)]
+            block_fixture: None,
+        })
+    }
+
+    fn block_sys_path(&self) -> Result<PathBuf, StorageError> {
+        #[cfg(test)]
+        if let Some(path) = &self.block_fixture {
+            return Ok(path.clone());
+        }
+        let number = block_number(&self.path).map_err(|_| invalid_device())?;
+        Ok(Path::new("/sys/dev/block").join(number))
     }
 
     pub fn sample(&self) -> Result<(String, ThinPoolUsage), StorageError> {
-        let number = block_number(&self.path).map_err(|_| invalid_device())?;
-        let uuid = fs::read_to_string(Path::new("/sys/dev/block").join(number).join("dm/uuid"))
+        let uuid = fs::read_to_string(self.block_sys_path()?.join("dm/uuid"))
             .map_err(|_| invalid_device())?;
         let table = self.dm("table")?;
         let status = self.dm("status")?;
@@ -792,6 +858,8 @@ pub async fn maintain_qualification(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod drbd;
 
     #[test]
     fn thin_pool_status_uses_separate_data_and_metadata_block_sizes() {

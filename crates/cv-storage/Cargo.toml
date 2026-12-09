@@ -16,6 +16,7 @@ cv-kms = { path = "../cv-kms" }
 cv-meta = { path = "../cv-meta", default-features = false }
 cv-node-inventory = { path = "../cv-node-inventory" }
 cv-registry = { path = "../cv-registry" }
+cv-secrets = { path = "../cv-secrets" }
 cv-storage-model = { path = "../cv-storage-model" }
 prost = "0.14"
 serde = { version = "1", features = ["derive"] }

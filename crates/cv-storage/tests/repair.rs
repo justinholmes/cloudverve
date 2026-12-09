@@ -11,15 +11,15 @@ use common::*;
 use cv_meta::MetaStore;
 use cv_registry::Role;
 use cv_storage::{
-    fabric::IntentAuthority,
-    lifecycle::LifecycleWorker,
+    fabric::{IntentAuthority, StorageAction, StorageFailure},
+    lifecycle::{LifecycleConfig, LifecycleWorker},
     model::{Redundancy, SnapshotRecord},
     operation::{CommittedStep, StepPhase},
     repair::RepairWorker,
     snapshot::SnapshotWorker,
 };
 use cv_storage::{StorageMutation, StorageRepo};
-use harness::{controller, work, worker};
+use harness::{controller, work, worker, Config};
 use serde_json::json;
 
 async fn create_disk(f: &Fixture, lifecycle: &LifecycleWorker) -> CommittedStep {
@@ -252,6 +252,16 @@ async fn repair_rebinds_replacement_and_reconciles_retired_charges() {
     assert!(repairs.reconcile(&claim).await.is_err());
     let initializing = f.repo.current_step(&op).await.unwrap();
     assert_eq!(initializing.transition.phase, StepPhase::Initialize);
+    transport.host.lock().unwrap().pin_version = 2;
+    let configured = Config(transport.clone())
+        .replication(&initializing.transition.disks[0], None)
+        .await
+        .unwrap();
+    assert!(configured
+        .resource
+        .peers
+        .iter()
+        .all(|peer| peer.credential.version.get() == 2));
     let rebooted = reboot_node(&f, "store-d").await;
     let survivor = reboot_node(&f, &survivor.node_id).await;
     {
@@ -275,6 +285,24 @@ async fn repair_rebinds_replacement_and_reconciles_retired_charges() {
                 && command.binding.recipient == rebooted
                 && command.step != initializing.step_id
         }));
+    {
+        let host = transport.host.lock().unwrap();
+        let (resource, previous) = host
+            .actions
+            .iter()
+            .find_map(|command| match &command.action {
+                StorageAction::RepairDrbd {
+                    resource, previous, ..
+                } => Some((resource, previous)),
+                _ => None,
+            })
+            .unwrap();
+        assert!(resource.peers.iter().chain(&previous.peers).all(|peer| peer
+            .credential
+            .version
+            .get()
+            == 1));
+    }
     assert!(transport
         .host
         .lock()
@@ -292,6 +320,7 @@ async fn repair_rebinds_replacement_and_reconciles_retired_charges() {
         .unwrap();
     assert_eq!(held[0].value, before[0].value);
     assert!(repairs.reconcile_retired().await.is_err());
+    transport.host.lock().unwrap().pin_version = 3;
     {
         let mut host = transport.host.lock().unwrap();
         host.failed.clear();
@@ -304,6 +333,31 @@ async fn repair_rebinds_replacement_and_reconciles_retired_charges() {
         before[0].value
     );
     let returned = reboot_node(&f, &retiring.node_id).await;
+    let saved_rows = remove_rows(&*f.meta, &[b"/storage/drbd-", b"/secrets/"]).await;
+    let (rows, _) = f.meta.range(b"/storage/retired/", 1).await.unwrap();
+    let queued = &rows[0];
+    let mut legacy: serde_json::Value = serde_json::from_slice(&queued.value).unwrap();
+    legacy.as_object_mut().unwrap().remove("outgoing_topology");
+    let update = |value| cv_meta::Op::Put {
+        key: queued.key.clone(),
+        value,
+        lease: None,
+    };
+    f.meta
+        .txn(
+            vec![],
+            vec![update(serde_json::to_vec(&legacy).unwrap())],
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(repairs.reconcile_retired().await,
+        Err(cv_api::ApiError::FailedPrecondition(message))
+            if message == StorageFailure::DrbdTopologyUnavailable.status().message()));
+    f.meta
+        .txn(vec![], vec![update(queued.value.clone())], vec![])
+        .await
+        .unwrap();
     transport.host.lock().unwrap().failed.clear();
     repairs.reconcile_retired().await.unwrap();
     repairs.reconcile_retired().await.unwrap();
@@ -314,6 +368,11 @@ async fn repair_rebinds_replacement_and_reconciles_retired_charges() {
                 command.action.name() == action && command.binding.recipient == returned
             }));
         }
+        assert!(host.actions.iter().any(|command| {
+            command.binding.recipient == returned
+                && matches!(&command.action, StorageAction::RemoveDrbd(resource)
+                    if resource.peers.iter().all(|peer| peer.credential.version.get() == 1))
+        }));
     }
     assert!(f
         .meta
@@ -338,6 +397,7 @@ async fn repair_rebinds_replacement_and_reconciles_retired_charges() {
 
     // The retired host is registered and has capacity again, but the
     // surviving agents have permanently excluded its kernel endpoint.
+    f.meta.txn(vec![], saved_rows, vec![]).await.unwrap();
     f.node("store-e", Role::Storage, |_, _| {}).await;
     let final_step = f.repo.current_step(&op).await.unwrap();
     let next_retiring = final_step.transition.disks[0]
@@ -360,6 +420,92 @@ async fn repair_rebinds_replacement_and_reconciles_retired_charges() {
         .unwrap();
     let record: serde_json::Value = serde_json::from_slice(&repair.value).unwrap();
     assert_eq!(record["replacement"]["boot"]["node_id"], "store-e");
+}
+
+#[tokio::test]
+async fn repair_replays_a_fence_through_dispatch_with_outgoing_metadata_removed() {
+    let f = Fixture::new().await;
+    f.storage_nodes().await;
+    let (lifecycle, transport) = worker(&f);
+    let placed = create_disk(&f, &lifecycle).await;
+    let retiring = placed.transition.disks[0].placement.members[0].boot.clone();
+    f.node("store-d", Role::Storage, |_, _| {}).await;
+    let repairs = RepairWorker::new(lifecycle);
+    let operation = repairs
+        .admit(&controller(&f).await, DISK, &retiring, &Checks)
+        .await
+        .unwrap();
+    let claim = f.repo.claim(&operation).await.unwrap();
+    transport.host.lock().unwrap().fail_after_one_exclusion = true;
+    assert!(repairs.reconcile(&claim).await.is_err());
+    let prior = transport
+        .host
+        .lock()
+        .unwrap()
+        .actions
+        .iter()
+        .find(|command| command.operation == operation && command.action.name() == "exclude-drbd")
+        .cloned()
+        .unwrap();
+
+    remove_rows(
+        &*f.meta,
+        &[
+            b"/storage/drbd-pin/",
+            b"/storage/drbd-resource/",
+            b"/secrets/",
+        ],
+    )
+    .await;
+    let key = format!("/storage/repair/{operation}").into_bytes();
+    let saved = f.meta.get(&key).await.unwrap().unwrap();
+    let writing = |value| cv_meta::Op::Put {
+        key: key.clone(),
+        value,
+        lease: None,
+    };
+    let mut legacy: serde_json::Value = serde_json::from_slice(&saved.value).unwrap();
+    legacy.as_object_mut().unwrap().remove("outgoing_topology");
+    remove_rows(&*f.meta, &[b"/storage/drbd-topology/"]).await;
+    f.meta
+        .txn(
+            vec![],
+            vec![writing(serde_json::to_vec(&legacy).unwrap())],
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(repairs.reconcile(&claim).await,
+        Err(cv_api::ApiError::FailedPrecondition(message))
+            if message == StorageFailure::DrbdTopologyUnavailable.status().message()));
+    f.meta
+        .txn(vec![], vec![writing(saved.value)], vec![])
+        .await
+        .unwrap();
+    transport.host.lock().unwrap().fail_after_one_exclusion = false;
+    assert!(repairs.reconcile(&claim).await.is_err());
+    let replayed = transport
+        .host
+        .lock()
+        .unwrap()
+        .actions
+        .iter()
+        .filter(|command| {
+            command.action == prior.action
+                && command.binding == prior.binding
+                && command.step == prior.step
+        })
+        .count();
+    assert_eq!(replayed, 2);
+    assert_eq!(
+        f.repo
+            .current_step(&operation)
+            .await
+            .unwrap()
+            .transition
+            .phase,
+        StepPhase::Initialize
+    );
 }
 
 #[tokio::test]

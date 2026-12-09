@@ -49,6 +49,7 @@ cv-iam = { path = "../cv-iam", features = ["test-support"] }
 cv-node-inventory = { path = "../cv-node-inventory" }
 hyper-util = { version = "0.1", features = ["tokio"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 aws-lc-rs = "1"
