@@ -18,7 +18,8 @@ cv-registry = { path = "../cv-registry" }
 cv-kms = { path = "../cv-kms" }
 cv-storage = { path = "../cv-storage" }
 cv-storage-model = { path = "../cv-storage-model" }
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "net"] }
+shlex = "2"
 zeroize = "1"
 cv-tls = { path = "../cv-tls" }
 futures = "0.3"

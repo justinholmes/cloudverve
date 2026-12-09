@@ -4,7 +4,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::PathBuf,
-    process::Command,
 };
 
 use cv_storage::{
@@ -16,7 +15,10 @@ use serde::{Deserialize, Serialize};
 use tonic::Status;
 use uuid::Uuid;
 
-use super::{drbd::Drbd, host_command, load_json, persist_json};
+use super::{
+    drbd::{setup, Drbd},
+    load_json, persist_json,
+};
 
 fn seed_path(drbd: &Drbd, uid: DiskUid) -> PathBuf {
     drbd.state_dir.join(format!("drbd-source-{uid}.json"))
@@ -175,12 +177,13 @@ pub(super) fn seed(drbd: &Drbd, resource: &DrbdResource, uid: DiskUid) -> Result
             if source == local.node_id && initial == state => {}
         Some(_) => return Err(unverified()),
     }
-    host_command(
-        Command::new("drbdsetup").args([
+    setup(
+        resource,
+        &[
             "new-current-uuid",
             &resource.volumes[0].minor.to_string(),
             "--force-resync",
-        ]),
+        ],
         "could not select the initial DRBD source",
     )?;
     Ok(())
@@ -340,13 +343,15 @@ pub(super) fn exclude(
     if before.peers.iter().any(|seen| seen.node_id == peer_id) {
         let id = peer_id.to_string();
         if peer.role == DrbdRole::Consumer {
-            host_command(
-                Command::new("drbdsetup").args(["disconnect", &resource.name, &id]),
+            setup(
+                resource,
+                &["disconnect", &resource.name, &id],
                 "could not disconnect the fenced DRBD peer",
             )?;
         }
-        host_command(
-            Command::new("drbdsetup").args(["del-peer", &resource.name, &id]),
+        setup(
+            resource,
+            &["del-peer", &resource.name, &id],
             "could not remove the fenced DRBD peer paths",
         )?;
     }
