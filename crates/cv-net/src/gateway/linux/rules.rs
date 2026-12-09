@@ -27,7 +27,7 @@ pub(super) fn ingress(config: &LinuxGatewayConfig, table: &str) -> String {
     let inbound = format!("iifname {link} ip daddr {address}");
     format!(
         "table ip {table} {{\n\
-         chain reset {{ type filter hook prerouting priority -310; policy accept;\n\
+         chain reset_mark {{ type filter hook prerouting priority -310; policy accept;\n\
          {inbound} meta mark set meta mark & {CLEAR_CLASSIFIED}\n}}\n\
          chain unclassified {{ type filter hook prerouting priority -290; policy accept;\n\
          {inbound} meta mark & {CLASSIFIED} != 0 return\n\

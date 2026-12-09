@@ -6,17 +6,21 @@ mod rules;
 mod transit;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fs::{self, File},
     future::Future,
-    io::{self, Write},
+    io::{self, Seek, Write},
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, ChildStdin, Command, Output, Stdio},
+    sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, Weak},
+    thread,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::{oneshot, Mutex as AsyncMutex, OwnedMutexGuard};
 use transit::{TransitIdentity, VerifiedTransit};
 use uuid::Uuid;
 
@@ -32,7 +36,7 @@ use crate::{
 
 /// Identity of one provisioned transit path. Keep it across writer sessions
 /// and use a new generation when provisioning a replacement.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct TransitPathKey {
     pub id: Uuid,
     pub generation: u64,
@@ -42,6 +46,87 @@ impl TransitPathKey {
     fn is_valid(self) -> bool {
         !self.id.is_nil() && self.generation != 0
     }
+
+    fn writer_lock(self) -> Arc<AsyncMutex<()>> {
+        type PathLocks = HashMap<TransitPathKey, Weak<AsyncMutex<()>>>;
+        static LOCKS: OnceLock<Mutex<PathLocks>> = OnceLock::new();
+        let mut locks = LOCKS
+            .get_or_init(Mutex::default)
+            .lock()
+            .expect("NAT path locks");
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let entry = locks.entry(self).or_default();
+        if let Some(lock) = entry.upgrade() {
+            return lock;
+        }
+        let lock = Arc::new(AsyncMutex::new(()));
+        *entry = Arc::downgrade(&lock);
+        lock
+    }
+}
+
+const RECOVERY_WAIT: Duration = Duration::from_secs(5);
+const KERNEL_WORK_WAIT: Duration = Duration::from_secs(30);
+const CARRIER_WAIT: Duration = Duration::from_secs(2);
+
+fn lock_writer(path: TransitPathKey) -> Result<OwnedMutexGuard<()>, NetError> {
+    path.writer_lock()
+        .try_lock_owned()
+        .map_err(|_| NetError::PathBusy)
+}
+
+// The caller may run Tokio without its time driver. Disconnect the timer's
+// private channel as soon as the operation completes or is canceled.
+async fn with_deadline<T>(
+    wait: Duration,
+    operation: &'static str,
+    work: impl Future<Output = T>,
+) -> Result<T, NetError> {
+    let (cancel, canceled) = mpsc::channel::<()>();
+    let (expire, expired) = oneshot::channel();
+    thread::Builder::new()
+        .name("nat-path-deadline".into())
+        .spawn(move || {
+            if matches!(
+                canceled.recv_timeout(wait),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                let _ = expire.send(());
+            }
+        })
+        .map_err(kernel_error)?;
+    let result = tokio::select! {
+        biased;
+        _ = expired => Err(deadline_error(operation)),
+        value = work => Ok(value),
+    };
+    drop(cancel);
+    result
+}
+
+fn deadline_error(operation: &str) -> NetError {
+    NetError::Pending(format!("timed out {operation}"))
+}
+
+async fn blocking_path_work<T: Send + 'static>(
+    wait: Duration,
+    operation: &'static str,
+    work: impl FnOnce() -> Result<T, NetError> + Send + 'static,
+) -> Result<T, NetError> {
+    let deadline = Instant::now() + wait;
+    with_deadline(wait, operation, async move {
+        // The work owns the path guard so a timeout or cancellation cannot
+        // hand the path to a new writer while a syscall is still in progress.
+        tokio::task::spawn_blocking(move || {
+            if Instant::now() >= deadline {
+                return Err(deadline_error(operation));
+            }
+            work()
+        })
+        .await
+        .map_err(kernel_error)?
+    })
+    .await?
 }
 
 /// Supply preverified project-owned links from the host writer. Provision the
@@ -120,6 +205,70 @@ pub struct LinuxGateway {
     record: Option<Record>,
     allocator: Option<allocator::Allocator>,
     closed_rules: Option<(Vec<u8>, Vec<u8>, Vec<u8>)>,
+    // The journal and allocator are cached by this writer. Keep ownership
+    // through withdrawal and release it only after the allocator has stopped.
+    path_writer: Arc<OwnedMutexGuard<()>>,
+}
+
+type RecoveryWriters = HashMap<TransitPathKey, Option<LinuxGateway>>;
+
+fn recovery_writers() -> MutexGuard<'static, RecoveryWriters> {
+    static WRITERS: OnceLock<Mutex<RecoveryWriters>> = OnceLock::new();
+    WRITERS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+// Reserve a slot before opening the gate. A canceled receiver drops the
+// handoff into that slot without releasing the writer or its queue.
+struct RecoveryHandoff {
+    writer: Option<LinuxGateway>,
+    path: Option<TransitPathKey>,
+}
+
+impl RecoveryHandoff {
+    fn reserve(path: TransitPathKey) -> Result<(), NetError> {
+        let mut writers = recovery_writers();
+        if writers.contains_key(&path) {
+            return Err(NetError::PathBusy);
+        }
+        writers.try_reserve(1).map_err(kernel_error)?;
+        writers.insert(path, None);
+        Ok(())
+    }
+
+    fn take(path: TransitPathKey, config: &LinuxGatewayConfig) -> Result<Option<Self>, NetError> {
+        let mut writers = recovery_writers();
+        let Some(slot) = writers.get_mut(&path) else {
+            return Ok(None);
+        };
+        let writer = slot.as_ref().ok_or(NetError::PathBusy)?;
+        check_session_change(&writer.config, config)?;
+        Ok(Some(Self {
+            writer: slot.take(),
+            path: Some(path),
+        }))
+    }
+
+    fn claim(mut self) -> LinuxGateway {
+        self.writer
+            .take()
+            .expect("recovery handoff owns the writer")
+    }
+}
+
+impl Drop for RecoveryHandoff {
+    fn drop(&mut self) {
+        if let Some(path) = self.path {
+            let mut writers = recovery_writers();
+            if let Some(writer) = self.writer.take() {
+                *writers.get_mut(&path).expect("reserved recovery slot") = Some(writer);
+            } else {
+                writers.remove(&path);
+            }
+        }
+    }
 }
 
 impl LinuxGateway {
@@ -132,13 +281,50 @@ impl LinuxGateway {
         R: Future<Output = Result<GatewayRecoveryState, NetError>>,
     {
         config.validate()?;
+        let path = config.path_key()?;
+        let parked = RecoveryHandoff::take(path, &config)?;
+        let path_writer = parked.is_none().then(|| lock_writer(path)).transpose()?;
+        let (writer, request) =
+            blocking_path_work(KERNEL_WORK_WAIT, "preparing NAT path recovery", move || {
+                let mut writer = if let Some(parked) = parked {
+                    let mut writer = parked.claim();
+                    writer.config = config;
+                    writer
+                } else {
+                    let record = Self::load_record(&config)?;
+                    Self::new(config, path_writer.expect("fresh path guard"), record)
+                };
+                let request = writer.prepare_recovery();
+                writer.finish_or_fence(request)
+            })
+            .await?;
+        let Some(request) = request else {
+            return Ok(writer);
+        };
+        let state = with_deadline(
+            RECOVERY_WAIT,
+            "waiting for NAT path recovery",
+            recover(request.clone()),
+        )
+        .await
+        .and_then(|response| response);
+        blocking_path_work(KERNEL_WORK_WAIT, "reconciling the NAT path", move || {
+            let mut writer = writer;
+            let decision = state.and_then(|state| writer.recover_journal(&request, state));
+            writer.finish_recovery(decision, Self::release_transit)
+        })
+        .await
+        .map(RecoveryHandoff::claim)
+    }
+
+    fn load_record(config: &LinuxGatewayConfig) -> Result<Option<Record>, NetError> {
         let journal_error = |reason: &dyn std::fmt::Display| {
             kernel_error(format!(
                 "gateway journal {}: {reason}",
                 config.journal.display()
             ))
         };
-        let loaded = match fs::read(&config.journal) {
+        match fs::read(&config.journal) {
             Ok(data) => {
                 let record: Record =
                     serde_json::from_slice(&data).map_err(|err| journal_error(&err))?;
@@ -151,12 +337,19 @@ impl LinuxGateway {
                         &"missing or invalid transit ownership markers",
                     ));
                 }
-                check_session_change(&record.config, &config)?;
-                Some(record)
+                check_session_change(&record.config, config)?;
+                Ok(Some(record))
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-            Err(err) => return Err(journal_error(&err)),
-        };
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(journal_error(&err)),
+        }
+    }
+
+    fn new(
+        config: LinuxGatewayConfig,
+        path_writer: OwnedMutexGuard<()>,
+        record: Option<Record>,
+    ) -> Self {
         let path_name = format!(
             "{:08x}_{}",
             u32::from(config.uplink),
@@ -171,38 +364,25 @@ impl LinuxGateway {
         let ingress_table = format!("cv_nat_ingress_{:08x}_{link}", u32::from(config.uplink));
         let local_table = format!("cv_nat_routes_{}", config.project.replace('-', "_"));
         let gate_table = format!("cv_nat_gate_{path_name}");
-        let mut writer = Self {
+        Self {
             config,
             table,
             ingress_table,
             local_table,
             gate_table,
             gated_transit: None,
-            record: None,
+            record,
             allocator: None,
             closed_rules: None,
-        };
-        let decision = match loaded {
-            Some(record) => {
-                writer.record = Some(record);
-                writer.recover_journal(recover).await
-            }
-            None => writer.verify_uninstalled(),
-        };
-        if let Err(error) = decision {
-            return match writer.fence_failed_recovery() {
-                Ok(()) => Err(error),
-                Err(fence) => Err(kernel_error(format!("{error}; {fence}"))),
-            };
+            path_writer: Arc::new(path_writer),
         }
-        Ok(writer)
     }
 
-    async fn recover_journal<F, R>(&mut self, recover: F) -> Result<(), NetError>
-    where
-        F: FnOnce(GatewayRecoveryRequest) -> R,
-        R: Future<Output = Result<GatewayRecoveryState, NetError>>,
-    {
+    fn prepare_recovery(&mut self) -> Result<Option<GatewayRecoveryRequest>, NetError> {
+        if self.record.is_none() {
+            self.verify_uninstalled()?;
+            return Ok(None);
+        }
         let request = self
             .recovery_request()
             .ok_or_else(|| kernel_error("gateway journal has no committed path"))?;
@@ -210,33 +390,97 @@ impl LinuxGateway {
             // The kernel gate outlives this future and the writer process.
             self.hold_recovery_transit(request.gateway.transit)?;
         }
-        let state = recover(request.clone()).await?;
+        Ok(Some(request))
+    }
+
+    fn recover_journal(
+        &mut self,
+        request: &GatewayRecoveryRequest,
+        state: GatewayRecoveryState,
+    ) -> Result<(), NetError> {
         if !self.withdrawn() {
             // The remaining path operations use the configured names.
             self.verified_transit()?.require_configured_names()?;
         }
-        self.recover_path(&request, state)?;
-        if !self.withdrawn() {
-            self.restore_allocator()?;
-            self.release_transit()?;
+        self.recover_path(request, state)
+    }
+
+    fn finish_recovery(
+        self,
+        decision: Result<(), NetError>,
+        release_gate: impl FnOnce(&mut Self) -> Result<(), NetError>,
+    ) -> Result<RecoveryHandoff, NetError> {
+        let mut handoff = RecoveryHandoff {
+            writer: Some(self),
+            path: None,
+        };
+        let decision = decision.and_then(|()| {
+            let writer = handoff
+                .writer
+                .as_mut()
+                .expect("recovery handoff owns the writer");
+            if !writer.withdrawn() {
+                writer.restore_allocator()?;
+                let path = writer.config.path_key()?;
+                RecoveryHandoff::reserve(path)?;
+                handoff.path = Some(path);
+                release_gate(writer)?;
+            }
+            Ok(())
+        });
+        match decision {
+            Ok(()) => Ok(handoff),
+            Err(error) => Err(handoff.claim().recovery_error(error)),
+        }
+    }
+
+    fn finish_or_fence<T>(mut self, decision: Result<T, NetError>) -> Result<(Self, T), NetError> {
+        match decision {
+            Ok(value) => Ok((self, value)),
+            Err(error) => Err(self.recovery_error(error)),
+        }
+    }
+
+    fn recovery_error(&mut self, error: NetError) -> NetError {
+        match self.fence_failed_recovery() {
+            Ok(()) => error,
+            Err(fence) => kernel_error(format!("{error}; {fence}")),
+        }
+    }
+
+    fn stop_allocator(&mut self) -> Result<(), NetError> {
+        if let Some(allocator) = &mut self.allocator {
+            allocator.shutdown()?;
+            self.allocator = None;
         }
         Ok(())
     }
 
     fn restore_allocator(&mut self) -> Result<(), NetError> {
-        let plan = self
-            .record
+        if self
+            .allocator
             .as_ref()
-            .filter(|record| record.retired.is_none() && record.installed_rules.is_some())
-            .and_then(|record| record.active.as_ref())
-            .filter(|plan| allocator::needed(&plan.gateway));
-        if let Some(plan) = plan {
+            .is_some_and(allocator::Allocator::running)
+        {
+            return Ok(());
+        }
+        self.stop_allocator()?;
+        if let Some(plan) = self.allocator_plan() {
             self.allocator = Some(allocator::Allocator::start(
                 plan.gateway.clone(),
                 plan.zone,
+                self.path_writer.clone(),
             )?);
         }
         Ok(())
+    }
+
+    fn allocator_plan(&self) -> Option<&GatewayPlan> {
+        self.record
+            .as_ref()
+            .filter(|record| record.retired.is_none() && record.installed_rules.is_some())
+            .and_then(|record| record.active.as_ref())
+            .filter(|plan| allocator::needed(&plan.gateway))
     }
 
     fn verify_uninstalled(&self) -> Result<(), NetError> {
@@ -366,11 +610,13 @@ impl LinuxGateway {
             ));
         }
         if let Some(rules) = record.installed_rules.as_deref() {
-            if record.fenced
-                || record.path_identity.is_none()
-                || !self.rules_match(Some(rules))?
-                || !self.path_ready(&active.gateway)?
-            {
+            if record.fenced || record.path_identity.is_none() || !self.rules_match(Some(rules))? {
+                return Err(kernel_error(
+                    "gateway path could not be verified for adoption",
+                ));
+            }
+            self.restore_active_transit(&active.gateway)?;
+            if !self.path_ready(&active.gateway)? {
                 return Err(kernel_error(
                     "gateway path could not be verified for adoption",
                 ));
@@ -392,7 +638,7 @@ impl LinuxGateway {
             return Ok(());
         }
         let fenced = self.fence_transit_links();
-        self.allocator = None;
+        self.stop_allocator()?;
         let missing = match fenced {
             Ok(present) => !present,
             Err(_) if matches!(self.host_transit(), Ok(None)) => true,
@@ -671,10 +917,46 @@ impl LinuxGateway {
             })?
             .ok_or_else(transit::missing_host_transit)?;
         self.hold_verified_transit(&transit)?;
-        if let Some(route) = route {
+        if let Some(route) = route.filter(|_| transit.project_up) {
             let route = route?;
             host.bring_up()?;
-            self.run(false, "ip", &["-4", "route", "restore"], Some(&route))?;
+            self.restore_saved_route(&route)?;
+        }
+        Ok(())
+    }
+
+    fn restore_active_transit(&self, gateway: &GatewaySnapshot) -> Result<(), NetError> {
+        let transit = self.verified_transit()?;
+        transit.require_configured_names()?;
+        let host = self
+            .host_transit()?
+            .ok_or_else(transit::missing_host_transit)?;
+        host.verify_pair(&transit)?;
+        let fenced = !host.up || !transit.project_up;
+        if fenced {
+            // The journal identity, installed rules and committed intent were
+            // verified while the transit gate was closed.
+            if !transit.project_up {
+                transit.bring_project_up()?;
+            }
+            if !host.up {
+                host.bring_up()?;
+            }
+        }
+        let deadline = Instant::now() + CARRIER_WAIT;
+        loop {
+            if self.link_flag(false, &self.config.host_transit_link, "LOWER_UP")?
+                && self.link_flag(true, &self.config.project_transit_link, "LOWER_UP")?
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(deadline_error("waiting for restored NAT transit carrier"));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        if fenced {
+            self.restore_transit_routes(gateway.transit)?;
         }
         Ok(())
     }
@@ -706,8 +988,17 @@ impl LinuxGateway {
 
     fn release_transit(&mut self) -> Result<(), NetError> {
         if self.gated_transit.is_some() {
-            self.verified_transit()?.require_configured_names()?;
-            self.nft(false, &format!("delete table ip {}\n", self.gate_table))?;
+            let transit = self.verified_transit()?;
+            transit.require_configured_names()?;
+            let remove_gate = || self.nft(false, &format!("delete table ip {}\n", self.gate_table));
+            if self.allocator_plan().is_some() {
+                self.allocator
+                    .as_ref()
+                    .ok_or_else(|| kernel_error("NAT allocator missing at transit gate release"))?
+                    .with_live_queue(remove_gate)?;
+            } else {
+                remove_gate()?;
+            }
             self.gated_transit = None;
         }
         Ok(())
@@ -786,6 +1077,14 @@ impl LinuxGateway {
         self.ip(true, &["link", "set", "dev", from_ns, "up"])?;
         self.ip(false, &["addr", "replace", &peer, "dev", from_host])?;
         self.ip(true, &["addr", "replace", &transit, "dev", from_ns])?;
+        self.restore_transit_routes(plan.gateway.transit)
+    }
+
+    fn restore_transit_routes(&self, address: Ipv4Addr) -> Result<(), NetError> {
+        let config = &self.config;
+        let transit = format!("{address}/32");
+        let from_host = &config.host_transit_link;
+        let from_ns = &config.project_transit_link;
         self.ip(
             false,
             &[
@@ -847,7 +1146,7 @@ impl LinuxGateway {
 
     fn fence_transit(&mut self) -> Result<(), NetError> {
         let fenced = self.fence_transit_links();
-        self.allocator = None;
+        self.stop_allocator()?;
         fenced?
             .then_some(())
             .ok_or_else(transit::missing_host_transit)
@@ -941,6 +1240,16 @@ impl LinuxGateway {
         self.run(namespace, "ip", args, None).map(drop)
     }
 
+    fn restore_saved_route(&self, route: &[u8]) -> Result<(), NetError> {
+        let mut command = bounded_command("ip");
+        command.args(["-4", "route", "restore"]);
+        checked(
+            "ip",
+            command_output(command, CommandInput::Seekable(route))?,
+        )
+        .map(drop)
+    }
+
     fn run(
         &self,
         namespace: bool,
@@ -959,35 +1268,17 @@ impl LinuxGateway {
         input: Option<&[u8]>,
     ) -> Result<Output, NetError> {
         let mut command = if namespace {
-            let mut ip = Command::new("ip");
-            ip.args(["netns", "exec", &self.config.namespace, program]);
-            ip
+            let mut command = bounded_command("ip");
+            command.args(["netns", "exec", &self.config.namespace, program]);
+            command
         } else {
-            Command::new(program)
+            bounded_command(program)
         };
-        command
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(input) = input {
-            command.stdin(Stdio::piped());
-            let mut child = command.spawn().map_err(kernel_error)?;
-            // Write concurrently with output collection. nft can report an error
-            // before consuming the rest of a large transaction.
-            let mut stdin = child.stdin.take().expect("piped stdin");
-            let writer = std::thread::scope(|scope| {
-                let writer = scope.spawn(move || stdin.write_all(input));
-                let output = child.wait_with_output();
-                (writer.join().expect("nft input writer"), output)
-            });
-            let output = writer.1.map_err(kernel_error)?;
-            if output.status.success() {
-                writer.0.map_err(kernel_error)?;
-            }
-            Ok(output)
-        } else {
-            command.output().map_err(kernel_error)
-        }
+        command.args(args);
+        command_output(
+            command,
+            input.map_or(CommandInput::None, CommandInput::Pipe),
+        )
     }
 }
 
@@ -1058,10 +1349,11 @@ impl GatewayKernel for LinuxGateway {
                         .as_ref()
                         .is_some_and(allocator::Allocator::running)
                 {
-                    self.allocator = None;
+                    self.stop_allocator()?;
                     self.allocator = Some(allocator::Allocator::start(
                         plan.gateway.clone(),
                         plan.zone,
+                        self.path_writer.clone(),
                     )?);
                 }
                 return Ok(());
@@ -1086,12 +1378,13 @@ impl GatewayKernel for LinuxGateway {
             gateway_revision_floor: plan.gateway.revision,
         })?;
         self.tables(Some(plan), &plan.gateway, plan.zone, true)?;
-        self.allocator = None;
+        self.stop_allocator()?;
         self.configure_path(plan)?;
         if allocator::needed(&plan.gateway) {
             self.allocator = Some(allocator::Allocator::start(
                 plan.gateway.clone(),
                 plan.zone,
+                self.path_writer.clone(),
             )?);
         }
         self.tables(Some(plan), &plan.gateway, plan.zone, false)?;
@@ -1127,7 +1420,7 @@ impl GatewayKernel for LinuxGateway {
                 Err(fence) => Err(kernel_error(format!("{error}; {fence}"))),
             };
         }
-        self.allocator = None;
+        self.stop_allocator()?;
         self.closed_rules = Some((
             self.read_table(false)?,
             self.read_table(true)?,
@@ -1299,6 +1592,11 @@ impl LinuxGateway {
 }
 
 impl LinuxGatewayConfig {
+    fn path_key(&self) -> Result<TransitPathKey, NetError> {
+        self.transit_path
+            .ok_or_else(|| NetError::InvalidArgument("Missing gateway transit path key".into()))
+    }
+
     fn validate(&self) -> Result<(), NetError> {
         let valid_name = |name: &str, max: usize| {
             !name.is_empty()
@@ -1425,6 +1723,73 @@ fn checked(program: &str, output: Output) -> Result<Vec<u8>, NetError> {
     }
 }
 
+fn bounded_command(program: &str) -> Command {
+    let mut command = Command::new("timeout");
+    command.args(["--kill-after=1s", "5s", program]);
+    command
+}
+
+enum CommandInput<'a> {
+    None,
+    Pipe(&'a [u8]),
+    Seekable(&'a [u8]),
+}
+
+fn command_output(mut command: Command, input: CommandInput<'_>) -> Result<Output, NetError> {
+    match input {
+        CommandInput::None => command.output().map_err(kernel_error),
+        CommandInput::Seekable(input) => {
+            // ip route restore seeks on stdin.
+            let mut stdin = tempfile::tempfile().map_err(kernel_error)?;
+            stdin.write_all(input).map_err(kernel_error)?;
+            stdin.rewind().map_err(kernel_error)?;
+            command.stdin(stdin).output().map_err(kernel_error)
+        }
+        CommandInput::Pipe(input) => {
+            let child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(kernel_error)?;
+            pipe_output(child, |scope, mut stdin| {
+                thread::Builder::new()
+                    .name("nat-command-input".into())
+                    .spawn_scoped(scope, move || stdin.write_all(input))
+            })
+        }
+    }
+}
+
+fn pipe_output<'env>(
+    mut child: Child,
+    spawn_writer: impl for<'scope> FnOnce(
+            &'scope thread::Scope<'scope, 'env>,
+            ChildStdin,
+        ) -> io::Result<thread::ScopedJoinHandle<'scope, io::Result<()>>>
+        + 'env,
+) -> Result<Output, NetError> {
+    let stdin = child.stdin.take().expect("piped stdin");
+    thread::scope(|scope| {
+        let writer = match spawn_writer(scope, stdin) {
+            Ok(writer) => writer,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(NetError::PipeWriterSpawn(error));
+            }
+        };
+        // Drain output concurrently because nft can reject input early.
+        let output = child.wait_with_output().map_err(kernel_error);
+        let write = writer.join().expect("gateway input writer");
+        let output = output?;
+        if output.status.success() {
+            write.map_err(kernel_error)?;
+        }
+        Ok(output)
+    })
+}
+
 fn kernel_error(error: impl std::fmt::Display) -> NetError {
     NetError::Kernel(error.to_string())
 }
@@ -1433,9 +1798,8 @@ fn kernel_error(error: impl std::fmt::Display) -> NetError {
 mod tests {
     use super::*;
 
-    #[test]
-    fn recovered_retirement_keeps_original_obligation_across_restarts() {
-        let mut pending: Record = serde_json::from_value(serde_json::json!({
+    fn pending_retirement() -> Record {
+        serde_json::from_value(serde_json::json!({
             "config": {
                 "project": "project-one",
                 "session": {"node": "node-one", "generation": 1},
@@ -1462,7 +1826,231 @@ mod tests {
             "installed_rules": null,
             "tenant_addresses": []
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn recovery_of_withdrawn_record_serializes_per_transit_path() {
+        use tokio::sync::oneshot;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut record = pending_retirement();
+        record.withdrawn = true;
+        record.config.journal = directory.path().join("first.json");
+        fs::write(&record.config.journal, serde_json::to_vec(&record).unwrap()).unwrap();
+        let config = record.config.clone();
+
+        let (started, recovering) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let first = tokio::spawn(LinuxGateway::open(config.clone(), |request| async move {
+            started.send(()).unwrap();
+            released.await.unwrap();
+            recovered_withdrawal(request).await
+        }));
+        recovering.await.unwrap();
+
+        let reopen = || LinuxGateway::open(config.clone(), recovered_withdrawal);
+        assert!(matches!(reopen().await, Err(NetError::PathBusy)));
+
+        record.config.journal = directory.path().join("other.json");
+        record.config.transit_path.as_mut().unwrap().id = Uuid::new_v4();
+        fs::write(&record.config.journal, serde_json::to_vec(&record).unwrap()).unwrap();
+        let other = LinuxGateway::open(record.config, recovered_withdrawal)
+            .await
+            .unwrap();
+        assert!(other.withdrawal_proof().is_some());
+
+        release.send(()).unwrap();
+        let mut first = first.await.unwrap().unwrap();
+        assert!(matches!(reopen().await, Err(NetError::PathBusy)));
+        super::complete_withdrawal(&mut first).unwrap();
+        drop(first);
+        let second = reopen().await.unwrap();
+        assert!(second.withdrawal_proof().is_some());
+    }
+
+    #[test]
+    fn deadlines_and_blocking_work_on_a_runtime_without_a_timer() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let path = TransitPathKey {
+                id: Uuid::new_v4(),
+                generation: 1,
+            };
+            let other = TransitPathKey {
+                id: Uuid::new_v4(),
+                generation: 1,
+            };
+            let guard = lock_writer(path).unwrap();
+            let (started, running) = oneshot::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let (finish, finished) = oneshot::channel();
+            let blocked = tokio::spawn(blocking_path_work(
+                Duration::from_millis(300),
+                "testing a stalled journal operation",
+                move || {
+                    started.send(()).unwrap();
+                    released.recv().unwrap();
+                    drop(guard);
+                    finish.send(()).unwrap();
+                    Ok(())
+                },
+            ));
+            running.await.unwrap();
+            assert!(matches!(lock_writer(path), Err(NetError::PathBusy)));
+            assert!(lock_writer(other).is_ok());
+            assert!(matches!(blocked.await.unwrap(), Err(NetError::Pending(_))));
+            assert!(matches!(lock_writer(path), Err(NetError::PathBusy)));
+            assert!(lock_writer(other).is_ok());
+            release.send(()).unwrap();
+            finished.await.unwrap();
+            assert!(lock_writer(path).is_ok());
+            assert!(matches!(
+                with_deadline(
+                    Duration::from_millis(1),
+                    "waiting for recovery",
+                    std::future::pending::<()>()
+                )
+                .await,
+                Err(NetError::Pending(_))
+            ));
+        });
+    }
+
+    #[tokio::test]
+    async fn late_recovery_releases_the_gate_on_success_only() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let directory = tempfile::tempdir().unwrap();
+        for success in [true, false] {
+            let mut record = pending_retirement();
+            record.config.journal = directory.path().join("gateway.json");
+            let path = record.config.transit_path.as_mut().unwrap();
+            path.id = Uuid::new_v4();
+            let path = *path;
+            let writer = LinuxGateway::new(
+                record.config.clone(),
+                lock_writer(path).unwrap(),
+                Some(record),
+            );
+            let gate_released = Arc::new(AtomicBool::new(false));
+            let worker_released = gate_released.clone();
+            let (started, running) = oneshot::channel();
+            let (resume, resumed) = mpsc::channel::<()>();
+            let (finish, finished) = oneshot::channel();
+            let caller = tokio::spawn(blocking_path_work(
+                Duration::from_millis(300),
+                "reconciling the NAT path",
+                move || {
+                    started.send(()).unwrap();
+                    resumed.recv().unwrap();
+                    let result = if success {
+                        Ok(())
+                    } else {
+                        Err(kernel_error("recovery failed"))
+                    };
+                    let result = writer.finish_recovery(result, |_| {
+                        assert!(matches!(lock_writer(path), Err(NetError::PathBusy)));
+                        worker_released.store(true, Ordering::Relaxed);
+                        Ok(())
+                    });
+                    let success = result.is_ok();
+                    drop(result);
+                    finish.send(success).unwrap();
+                    Ok(())
+                },
+            ));
+
+            running.await.unwrap();
+            assert!(matches!(caller.await.unwrap(), Err(NetError::Pending(_))));
+            assert!(!gate_released.load(Ordering::Relaxed));
+            assert!(matches!(lock_writer(path), Err(NetError::PathBusy)));
+            resume.send(()).unwrap();
+            assert_eq!(finished.await.unwrap(), success);
+            assert_eq!(gate_released.load(Ordering::Relaxed), success);
+            if success {
+                assert!(matches!(lock_writer(path), Err(NetError::PathBusy)));
+                let config = {
+                    let writers = recovery_writers();
+                    writers[&path].as_ref().unwrap().config.clone()
+                };
+                let writer = RecoveryHandoff::take(path, &config)
+                    .unwrap()
+                    .unwrap()
+                    .claim();
+                assert!(matches!(lock_writer(path), Err(NetError::PathBusy)));
+                drop(writer);
+            }
+            assert!(lock_writer(path).is_ok());
+        }
+    }
+
+    #[test]
+    fn gateway_commands_use_a_pipe_except_for_seekable_route_input() {
+        let mut config = pending_retirement().config;
+        config.transit_path.as_mut().unwrap().id = Uuid::new_v4();
+        let guard = lock_writer(config.path_key().unwrap()).unwrap();
+        let gateway = LinuxGateway::new(config, guard, None);
+        let data = b"saved route or nftables transaction\n";
+        let output = gateway
+            .run(
+                false,
+                "sh",
+                &["-c", "test -p /proc/self/fd/0 && cat"],
+                Some(data),
+            )
+            .unwrap();
+        assert_eq!(output, data);
+
+        let mut command = Command::new("sh");
+        command.args(["-c", "test -f /proc/self/fd/0 && cat"]);
+        let output = command_output(command, CommandInput::Seekable(data)).unwrap();
+        assert_eq!(checked("sh", output).unwrap(), data);
+    }
+
+    #[test]
+    fn pipe_writer_spawn_failure_kills_and_reaps_the_child() {
+        let child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        let result = pipe_output(child, |_, _| {
+            Err(io::Error::from_raw_os_error(libc::EAGAIN))
+        });
+        assert!(matches!(
+            result,
+            Err(NetError::PipeWriterSpawn(error)) if error.raw_os_error() == Some(libc::EAGAIN)
+        ));
+        // SAFETY: waitpid accepts a null status pointer and a known child PID.
+        assert_eq!(
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    async fn recovered_withdrawal(
+        request: GatewayRecoveryRequest,
+    ) -> Result<GatewayRecoveryState, NetError> {
+        Ok(GatewayRecoveryState::Withdraw {
+            gateway: request.gateway,
+            original: request.previous,
+            finalized: true,
+        })
+    }
+
+    #[test]
+    fn recovered_retirement_keeps_original_obligation_across_restarts() {
+        let mut pending = pending_retirement();
 
         let original = pending.config.clone();
         let successor = NodeSession {

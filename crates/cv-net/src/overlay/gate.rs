@@ -4,8 +4,54 @@ use std::{collections::BTreeMap, fmt::Write as _};
 
 use serde_json::{json, Value};
 
-use super::{hex, kernel, policy_entries, table, Transaction};
+use super::{hex, kernel, nft, policy_entries, table, table_definition, Transaction};
 use crate::{journal::digest, kernel::NetError};
+
+pub(super) enum Verifier {
+    Owner,
+    Host,
+}
+
+impl Verifier {
+    fn reference_name(&self) -> &'static str {
+        match self {
+            Self::Owner => "cv-gate-check-owner",
+            Self::Host => "cv-gate-check-host",
+        }
+    }
+}
+
+pub(super) fn reference_gate(verifier: Verifier, rules: &str) -> Result<String, NetError> {
+    read_reference_gate(
+        verifier,
+        rules,
+        |script| nft("", script),
+        |name| table("bridge", name),
+    )
+}
+
+fn read_reference_gate(
+    verifier: Verifier,
+    rules: &str,
+    transact: impl Fn(&str) -> Result<(), NetError>,
+    read: impl FnOnce(&str) -> Result<Option<Value>, NetError>,
+) -> Result<String, NetError> {
+    // The host and firewall owner serialize their own requests. Each gets a
+    // separate slot, replaced atomically if a previous run died.
+    let name = verifier.reference_name();
+    let definition = table_definition("bridge", name, rules, "dormant");
+    transact(&format!(
+        "add table bridge {name}\ndelete table bridge {name}\ncreate {definition}"
+    ))?;
+    let reference = read(name).and_then(|snapshot| {
+        let snapshot = snapshot.ok_or_else(|| kernel("missing dormant gate reference"))?;
+        policy_fingerprint(&snapshot, None)
+    });
+    let cleaned = transact(&format!("delete table bridge {name}\n"));
+    let reference = reference?;
+    cleaned?;
+    Ok(reference)
+}
 
 pub(super) fn reference_policy(
     vni: u32,
@@ -90,4 +136,53 @@ pub(super) fn policy_fingerprint(policy: &Value, vtep: Option<&Value>) -> Result
     };
     let entries = (normalize(policy)?, vtep.map(normalize).transpose()?);
     Ok(hex(&digest(&entries)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    #[test]
+    fn retry_replaces_the_same_dormant_reference_after_failed_cleanup() {
+        let tables = RefCell::new(std::collections::BTreeSet::new());
+        let run = |verifier, fail_cleanup| {
+            read_reference_gate(
+                verifier,
+                "",
+                |script| {
+                    let table_name =
+                        |line: &str| line.split_whitespace().nth(3).unwrap().to_owned();
+                    let mut tables = tables.borrow_mut();
+                    let mut lines = script.lines();
+                    let first = lines.next().unwrap();
+                    let name = table_name(first);
+                    if first.starts_with("add table ") {
+                        assert_eq!(lines.next().unwrap(), format!("delete table bridge {name}"));
+                        let create = lines.next().unwrap();
+                        assert!(create.contains("flags dormant;"));
+                        assert_eq!(table_name(create), name);
+                        tables.replace(name);
+                    } else if fail_cleanup {
+                        return Err(kernel("reference cleanup failed"));
+                    } else {
+                        assert!(tables.remove(&name));
+                    }
+                    Ok(())
+                },
+                |name| {
+                    assert!(tables.borrow().contains(name));
+                    Ok(Some(json!({"nftables": [{"table": {"name": name}}]})))
+                },
+            )
+        };
+        assert!(run(Verifier::Host, true).is_err());
+        assert!(run(Verifier::Host, true).is_err());
+        assert_eq!(tables.borrow().len(), 1);
+        assert!(run(Verifier::Owner, false).is_ok());
+        assert_eq!(tables.borrow().len(), 1);
+        assert!(run(Verifier::Host, false).is_ok());
+        assert!(tables.borrow().is_empty());
+    }
 }

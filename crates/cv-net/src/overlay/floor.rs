@@ -65,7 +65,13 @@ impl FloorWatch {
     }
 
     pub(super) fn refresh(&self) -> Result<(), NetError> {
-        self.refresh_locked(&mut self.state.lock().expect("bridge floor lock"))
+        self.refresh_locked(&mut self.state.lock().expect("bridge floor lock"), links)
+    }
+
+    pub(super) fn refresh_startup(&self) -> Result<(), NetError> {
+        self.refresh_locked(&mut self.state.lock().expect("bridge floor lock"), || {
+            super::fence::startup_links(&self.health)
+        })
     }
 
     pub(super) fn require(&self) -> Result<FloorGuard<'_>, NetError> {
@@ -78,7 +84,11 @@ impl FloorWatch {
         Ok(guard)
     }
 
-    fn refresh_locked(&self, state: &mut FloorState) -> Result<(), NetError> {
+    fn refresh_locked(
+        &self,
+        state: &mut FloorState,
+        inventory: impl Fn() -> Result<Vec<Value>, NetError>,
+    ) -> Result<(), NetError> {
         let repaired = state.refresh(
             || {
                 bridge_floor()?;
@@ -93,7 +103,7 @@ impl FloorWatch {
                     .lock()
                     .expect("path health lock")
                     .floor_unready = true;
-                fence_owned_links(&self.health)
+                fence_owned_links(&self.health, inventory)
             },
             || {
                 replace_bridge_floor()?;
@@ -119,7 +129,7 @@ pub(super) struct FloorGuard<'a> {
 impl FloorGuard<'_> {
     fn check(&self, state: &mut FloorState) -> Result<(), NetError> {
         self.watch
-            .refresh_locked(state)
+            .refresh_locked(state, links)
             .map_err(|error| NetError::Quarantined(error.to_string()))?;
         if state.generation != self.generation {
             return Err(NetError::Quarantined(
@@ -212,8 +222,11 @@ fn needs_fence(link: &Value) -> bool {
     !link["flags"].is_array() || has_flag(link, "UP")
 }
 
-fn fence_owned_links(health: &PathHealth) -> Result<(), NetError> {
-    let mut owned = links()?;
+fn fence_owned_links(
+    health: &PathHealth,
+    inventory: impl Fn() -> Result<Vec<Value>, NetError>,
+) -> Result<(), NetError> {
+    let mut owned = inventory()?;
     // Lower the switches first, then all ports, including orphaned TAPs.
     owned.sort_by_key(|link| link["linkinfo"]["info_kind"] != "bridge");
     let mut result = Ok(());
@@ -231,7 +244,7 @@ fn fence_owned_links(health: &PathHealth) -> Result<(), NetError> {
         }
     }
     result?;
-    for link in links()? {
+    for link in inventory()? {
         if link_project(&link).is_some() && (needs_fence(&link) || !has_tenant_group(&link)) {
             return Err(kernel(
                 "owned link is not verified down and grouped after bridge floor loss",
