@@ -19,6 +19,7 @@ steps:
     depends_on: []
     environment:
       CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
     commands:
       - cargo clippy --workspace --all-targets -- -D warnings
 
@@ -27,5 +28,9 @@ steps:
     depends_on: []
     environment:
       CARGO_TERM_COLOR: never
+      # Agent disks are small: no debug info or incremental state in test builds.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     commands:
       - bash scripts/ci/verify-tests.sh
