@@ -271,6 +271,14 @@ impl Cluster {
     }
 
     async fn start_with(count: u64, configure: impl Fn(&mut MetaConfig)) -> Self {
+        Self::start_with_clock(count, configure, Default::default).await
+    }
+
+    async fn start_with_clock(
+        count: u64,
+        configure: impl Fn(&mut MetaConfig),
+        clock: impl Fn() -> super::lease::LeaderClock,
+    ) -> Self {
         let (root, configs, service) = cluster_configs(count, count).await;
         let mut nodes = Vec::new();
         for (mut cfg, listener) in configs {
@@ -278,7 +286,7 @@ impl Cluster {
             nodes.push(check(
                 cfg.node_id,
                 "start RaftStore",
-                RaftStore::start_with_listener(cfg, listener).await,
+                RaftStore::start_with_listener(cfg, listener, clock()).await,
             ));
         }
         let mut cluster = Self { nodes, _root: root };
@@ -1730,6 +1738,59 @@ async fn watch_batch(node: u64, step: &str, watch: &mut crate::WatchStream) -> c
     let item = check(node, step, timeout(WAIT, watch.next()).await)
         .unwrap_or_else(|| panic!("node {node}, {step}: watch ended"));
     check(node, step, item)
+}
+
+#[tokio::test]
+async fn raft_write_respects_the_rpc_deadline_while_waiting_to_submit() {
+    let root = tempfile::tempdir().unwrap();
+    let certs = Certificates::new(root.path(), "rpc-deadline-ca");
+    let mut cfg = raft_config::config(
+        &root.path().join("raft"),
+        1,
+        "node-1",
+        "127.0.0.1:0".parse().unwrap(),
+        certs.meta_peer(root.path(), "node-1"),
+        &BTreeMap::from([(1, member(1, "localhost:1234"))]),
+    );
+    cfg.rpc_timeout_ms = RPC_TIMEOUT_MS;
+    let node = super::Node::start_with_incoming(&cfg, cfg.listen, |_, _, _| {
+        Ok(stream::pending::<
+            Result<server::Connection<DuplexStream>, io::Error>,
+        >())
+    })
+    .await
+    .unwrap();
+    let store = RaftStore::from_node(node);
+    let key = b"rpc-deadline";
+    assert!(store.get(key).await.unwrap().is_none());
+
+    let gate = store.node().protocol.write().await;
+    let local = store.leader_local();
+    tokio::time::pause();
+    {
+        let deadline = Instant::now() + Duration::from_millis(cfg.rpc_timeout_ms);
+        // Tokio's timer wheel resolves durations to milliseconds.
+        let precision = Duration::from_millis(1);
+        let write = local.put(key.to_vec(), vec![1], None);
+        tokio::pin!(write);
+        assert!(futures::poll!(&mut write).is_pending());
+        tokio::time::sleep_until(deadline - precision).await;
+        assert!(futures::poll!(&mut write).is_pending());
+        let result = tokio::time::timeout_at(deadline + precision, &mut write)
+            .await
+            .expect("write still pending after the configured RPC deadline");
+        assert!(matches!(
+            result,
+            Err(MetaError::Unavailable(message)) if message.contains("proposal deadline elapsed")
+        ));
+    }
+    tokio::time::resume();
+    drop(gate);
+
+    assert!(store.get(key).await.unwrap().is_none());
+    local.put(key.to_vec(), vec![1], None).await.unwrap();
+    drop(local);
+    store.shutdown().await.unwrap();
 }
 
 #[tokio::test]

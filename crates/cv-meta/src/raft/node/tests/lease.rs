@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use tokio::time::{interval, timeout};
 
 use crate::{
@@ -285,21 +287,35 @@ async fn lease_expires_after_ttl_on_leader_commit() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn keepalive_extends() {
-    let cluster = Cluster::start(3).await;
+    const EPOCH_MS: u64 = 1_000_000;
+    const TTL_MS: u64 = 20_000;
+    const RENEW_AT_MS: u64 = 4_000;
+    let start = tokio::time::Instant::now();
+    let elapsed_ms = Arc::new(AtomicU64::new(0));
+    let cluster = Cluster::start_with_clock(
+        3,
+        |_| {},
+        || {
+            let elapsed_ms = elapsed_ms.clone();
+            lease::LeaderClock::new(|| EPOCH_MS).with_monotonic_clock(move || {
+                start + Duration::from_millis(elapsed_ms.load(Ordering::Acquire))
+            })
+        },
+    )
+    .await;
     let leader_index = cluster.leader().await;
     let leader = &cluster.nodes[leader_index];
     let follower = &cluster.nodes[(leader_index + 1) % 3];
+    let clock = &leader.node().lease_clock;
+    timeout(WAIT, clock.initial_reset.notified()).await.unwrap();
     let lease = follower.lease_grant(20).await.unwrap();
     let original = applied_lease(&leader.node().state, lease).deadline;
+    assert_eq!(original, EPOCH_MS + TTL_MS);
 
-    // Aim for 16 seconds remaining to allow for scheduling and forwarding delays.
-    wait_until("reach the renewal point", || {
-        (lease::lease_deadline(0) >= original - 16_000).then_some(())
-    })
-    .await;
+    elapsed_ms.store(RENEW_AT_MS, Ordering::Release);
     assert_eq!(follower.lease_keepalive(lease).await, Ok(20));
     let renewed = applied_lease(&leader.node().state, lease).deadline;
-    assert!(renewed > original);
+    assert_eq!(renewed, original + RENEW_AT_MS);
 
     let revision = follower
         .put(b"leased".to_vec(), vec![], Some(lease))
@@ -307,16 +323,22 @@ async fn keepalive_extends() {
         .unwrap();
     let mut watch = follower.watch(b"leased", revision + 1).await.unwrap();
 
-    wait_until("pass the original lease deadline", || {
-        (lease::lease_deadline(0) > original).then(|| {
-            // The leader's applied state can be checked without an RPC in this window.
-            assert!(leader.node().state.get(b"leased").unwrap().is_some());
-        })
-    })
-    .await;
+    let before_expiry = renewed - 1;
+    let mut scan = clock.expiry_scan.subscribe();
+    elapsed_ms.store(before_expiry - EPOCH_MS, Ordering::Release);
+    timeout(WAIT, scan.wait_for(|&at| at == before_expiry))
+        .await
+        .unwrap()
+        .unwrap();
+    // Commit past any expiry the scheduler proposed during that scan.
+    timeout(WAIT, leader.node().raft.write_blank())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(leader.node().state.get(b"leased").unwrap().is_some());
 
+    elapsed_ms.store(renewed - EPOCH_MS, Ordering::Release);
     let expired = watch_batch(id(follower), "apply expiry after keepalive", &mut watch).await;
-    assert!(lease::lease_deadline(0) >= renewed);
     assert_eq!(expired.revision, revision + 1);
     assert_eq!(follower.get(b"leased").await, Ok(None));
     drop(watch);

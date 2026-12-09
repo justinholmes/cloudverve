@@ -23,7 +23,7 @@ tracing = "0.1"
 uuid = { version = "1", default-features = false, features = ["serde"] }
 
 [dev-dependencies]
-cv-meta = { path = "../cv-meta", features = ["raft"] }
+cv-meta = { path = "../cv-meta", features = ["test-support"] }
 futures = "0.3"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tempfile = "3"

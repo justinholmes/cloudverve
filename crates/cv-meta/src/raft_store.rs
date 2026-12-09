@@ -18,6 +18,7 @@ use crate::{
     apply::validate_key,
     raft::{
         admin::default_promotion_max_lag,
+        lease::LeaderClock,
         network::{public_address, unavailable, PeerAddress, WriteAttempt, WriteFailure},
         node::{self, Node},
         service_identity::MetaCall,
@@ -262,12 +263,41 @@ impl RaftStore {
         let listener = TcpListener::bind(config.listen)
             .await
             .map_err(unavailable)?;
-        Self::start_with_listener(config, listener).await
+        Self::start_with_clock(config, listener, LeaderClock::default()).await
     }
 
+    /// Start a real Raft node with test-controlled lease time and normal RPC timers.
+    #[cfg(feature = "test-support")]
+    pub async fn start_with_lease_clock(
+        config: MetaConfig,
+        now: impl Fn() -> Instant + Send + Sync + 'static,
+    ) -> Result<Self, MetaError> {
+        let listener = TcpListener::bind(config.listen)
+            .await
+            .map_err(unavailable)?;
+        let budget = std::time::Duration::from_millis(config.rpc_timeout_ms);
+        let clock = LeaderClock::default().with_monotonic_clock(now);
+        let store = Self::start_with_clock(config, listener, clock).await?;
+        // Keep the test clock fixed until the leader has applied its initial lease reset.
+        tokio::time::timeout(budget, store.node.lease_clock.initial_reset.notified())
+            .await
+            .map_err(|_| unavailable("waiting for initial lease reset"))?;
+        Ok(store)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn start_with_listener(
         config: MetaConfig,
         listener: TcpListener,
+        lease_clock: LeaderClock,
+    ) -> Result<Self, MetaError> {
+        Self::start_with_clock(config, listener, lease_clock).await
+    }
+
+    async fn start_with_clock(
+        config: MetaConfig,
+        listener: TcpListener,
+        lease_clock: LeaderClock,
     ) -> Result<Self, MetaError> {
         if config.data_dir.as_os_str().is_empty() {
             return Err(MetaError::InvalidArgument(
@@ -289,7 +319,7 @@ impl RaftStore {
                 ));
             }
         }
-        let node = Node::start(&config, listener).await?;
+        let node = Node::start(&config, listener, lease_clock).await?;
         Ok(Self::from_node(node))
     }
 

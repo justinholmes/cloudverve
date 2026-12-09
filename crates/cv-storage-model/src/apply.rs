@@ -174,17 +174,27 @@ pub(crate) fn apply_node_fixture(
     state_dir: &Path,
     desired: &NvmetConfig,
     secrets: &dyn SecretSource,
-    node: NodeApply<'_>,
+    nqn: &str,
+    deletion: Option<DeletionFence<'_>>,
+    prepare_namespace: &mut dyn FnMut(&Namespace) -> Result<(), StorageError>,
 ) -> Result<ApplyReport, StorageError> {
-    apply_checked(
-        root,
-        state_dir,
-        desired,
-        secrets,
-        &|_| Ok(()),
-        true,
-        Some(node),
-    )
+    let now = Instant::now();
+    crate::state::with_fixed_deadline_time(now, || {
+        apply_checked(
+            root,
+            state_dir,
+            desired,
+            secrets,
+            &|_| Ok(()),
+            true,
+            Some(NodeApply {
+                nqn,
+                deletion,
+                deadline: now + std::time::Duration::from_secs(5),
+                prepare_namespace,
+            }),
+        )
+    })
 }
 
 fn apply_checked(
@@ -1621,8 +1631,12 @@ fn verify_device(ns: &Namespace, deadline: Option<Instant>) -> Result<Geometry, 
 fn time_left(deadline: Option<Instant>) -> Result<Option<std::time::Duration>, StorageError> {
     deadline
         .map(|deadline| {
+            #[cfg(test)]
+            let now = crate::state::deadline_now();
+            #[cfg(not(test))]
+            let now = Instant::now();
             deadline
-                .checked_duration_since(Instant::now())
+                .checked_duration_since(now)
                 .filter(|d| !d.is_zero())
                 .ok_or(StorageError::Deadline)
         })

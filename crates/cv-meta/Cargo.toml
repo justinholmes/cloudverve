@@ -7,6 +7,7 @@ publish.workspace = true
 
 [features]
 default = ["raft"]
+test-support = ["raft"]
 sim = ["raft", "dep:openraft-rt-tokio", "dep:rand"]
 raft = [
     "cv-meta-core/raft", "dep:cv-fabric", "dep:cv-iam", "dep:cv-token", "dep:cv-tls", "dep:hyper-util", "dep:openraft", "dep:prost", "dep:redb",
@@ -61,7 +62,7 @@ cv-config = { path = "../cv-config" }
 h2 = "0.4"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }
 
 [target.'cfg(tokio_unstable)'.dev-dependencies]
 turmoil = "0.7"

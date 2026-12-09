@@ -54,6 +54,11 @@ type Leader = CommittedLeaderIdOf<TypeConfig>;
 pub(crate) struct LeaderClock {
     current: Mutex<Option<(Leader, Anchor)>>,
     epoch_ms: Box<dyn Fn() -> u64 + Send + Sync>,
+    now: Box<dyn Fn() -> Instant + Send + Sync>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) initial_reset: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(super) expiry_scan: tokio::sync::watch::Sender<u64>,
 }
 
 impl Default for LeaderClock {
@@ -69,10 +74,6 @@ struct Anchor {
 }
 
 impl Anchor {
-    fn now_ms(self) -> u64 {
-        self.at(Instant::now())
-    }
-
     fn at(self, now: Instant) -> u64 {
         self.base_ms
             .saturating_add(millis(now.saturating_duration_since(self.started)))
@@ -84,13 +85,33 @@ impl LeaderClock {
         Self {
             current: Mutex::default(),
             epoch_ms: Box::new(epoch_ms),
+            now: Box::new(Instant::now),
+            #[cfg(any(test, feature = "test-support"))]
+            initial_reset: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            expiry_scan: tokio::sync::watch::Sender::new(0),
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn with_monotonic_clock(
+        self,
+        now: impl Fn() -> Instant + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            now: Box::new(now),
+            ..self
+        }
+    }
+
+    fn now_ms(&self, anchor: Anchor) -> u64 {
+        anchor.at((self.now)())
     }
 
     fn anchor(&self, leader: Leader) -> Option<Anchor> {
         self.anchor_with(leader, || Anchor {
             base_ms: (self.epoch_ms)(),
-            started: Instant::now(),
+            started: (self.now)(),
         })
     }
 
@@ -117,17 +138,17 @@ pub(super) fn stamp_time(
         command, as_of_ms, ..
     } = command
     {
-        *as_of_ms = clock
+        let anchor = clock
             .anchor(leader)
-            .ok_or_else(|| unavailable("leadership changed"))?
-            .now_ms();
+            .ok_or_else(|| unavailable("leadership changed"))?;
+        *as_of_ms = clock.now_ms(anchor);
         return stamp_time(state, clock, leader, command);
     }
     if let Command::TimedTxn { as_of_ms, .. } = command {
         let anchor = clock
             .anchor(leader)
             .ok_or_else(|| unavailable("leadership changed"))?;
-        *as_of_ms = anchor.now_ms();
+        *as_of_ms = clock.now_ms(anchor);
         return Ok(());
     }
     let (ttl_s, deadline) = match command {
@@ -145,7 +166,9 @@ pub(super) fn stamp_time(
     let anchor = clock
         .anchor(leader)
         .ok_or_else(|| unavailable("lease leadership changed"))?;
-    *deadline = anchor.now_ms().saturating_add(u64::from(ttl_s) * 1_000);
+    *deadline = clock
+        .now_ms(anchor)
+        .saturating_add(u64::from(ttl_s) * 1_000);
     Ok(())
 }
 
@@ -187,7 +210,7 @@ pub(super) async fn run(
             let still_running = tokio::select! {
                 biased;
                 result = lost => result,
-                () = run_term(&raft, &state, &protocol, rpc_timeout, leader, anchor) => unreachable!(),
+                () = run_term(&raft, &state, &protocol, rpc_timeout, leader, &clock, anchor) => unreachable!(),
             };
             if !still_running {
                 return;
@@ -204,19 +227,21 @@ async fn run_term(
     protocol: &RwLock<()>,
     rpc_timeout: Duration,
     leader: Leader,
-    clock: Anchor,
+    clock: &LeaderClock,
+    anchor: Anchor,
 ) {
     let mut tick = interval(TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let propose = |command, option| propose(raft, protocol, rpc_timeout, command, option);
     let term = WriteOption::expect_leader(leader);
+    let now_ms = || clock.now_ms(anchor);
     loop {
         tick.tick().await;
         let machine = state.clone();
         let Ok(Ok(leases)) = super::blocking_task(move || machine.leases()).await else {
             continue;
         };
-        let now = clock.now_ms();
+        let now = now_ms();
         let mut by_ttl = BTreeMap::<u32, Vec<LeaseId>>::new();
         for (id, lease) in leases {
             by_ttl.entry(lease.ttl_s).or_default().push(id);
@@ -242,6 +267,8 @@ async fn run_term(
             }
         }
         if reset {
+            #[cfg(any(test, feature = "test-support"))]
+            clock.initial_reset.notify_one();
             break;
         }
     }
@@ -249,13 +276,24 @@ async fn run_term(
     loop {
         tick.tick().await;
         let machine = state.clone();
-        let now = clock.now_ms();
+        let now = now_ms();
         let Ok(ids) = super::blocking(move || machine.due_leases(now, BATCH)).await else {
             continue;
         };
         if !ids.is_empty() {
-            expire(raft, state, protocol, rpc_timeout, ids, term.clone(), clock).await;
+            expire(
+                raft,
+                state,
+                protocol,
+                rpc_timeout,
+                ids,
+                term.clone(),
+                &now_ms,
+            )
+            .await;
         }
+        #[cfg(test)]
+        clock.expiry_scan.send_replace(now);
     }
 }
 
@@ -266,14 +304,14 @@ async fn expire(
     budget: Duration,
     ids: Vec<LeaseId>,
     term: WriteOption<TypeConfig>,
-    clock: Anchor,
+    now_ms: impl FnOnce() -> u64,
 ) {
     let state = state.clone();
     let _ = timeout(budget, async {
         // Drain in-flight proposals and exclude new ones until expiry is submitted. This gives
         // expiry a chance to proceed under sustained writes. Release the gate before commit.
         let _protocol = protocol.write().await;
-        let now = clock.now_ms();
+        let now = now_ms();
         let Ok((Some(applied), ids)) =
             super::blocking(move || state.check_due_leases(ids, now)).await
         else {

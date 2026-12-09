@@ -148,7 +148,9 @@ async fn new_nodes(
 }
 
 async fn start((cfg, listener): (MetaConfig, TcpListener)) -> RaftStore {
-    RaftStore::start_with_listener(cfg, listener).await.unwrap()
+    RaftStore::start_with_listener(cfg, listener, Default::default())
+        .await
+        .unwrap()
 }
 
 async fn wait_for_fixture_leader(leader: &RaftStore) {

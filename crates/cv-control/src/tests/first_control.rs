@@ -11,7 +11,7 @@ use cv_fabric::{
     transport, CredentialKind, ServerBinding,
 };
 use cv_iam::{ComponentKind, InstanceSpec, ServiceResource};
-use cv_meta::{MetaConfig, TlsPaths};
+use cv_meta::{MetaConfig, MetaError, TlsPaths};
 use cv_node_inventory::{Component, ComponentStatus, Cpu, Inventory, Memory};
 use cv_registry::{
     service::{
@@ -606,18 +606,16 @@ async fn first_control_raft_genesis_seeds_once() {
         "meta-peer",
         Uuid::new_v4(),
     );
-    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = socket.local_addr().unwrap();
-    drop(socket);
     let config: MetaConfig = serde_json::from_value(json!({
         "node_id": 1,
-        "listen": addr,
+        "listen": "127.0.0.1:0",
         "data_dir": dir.path().join("raft"),
         "initial_members": {"1": CONTROL},
         "cluster_token": "first-control-test",
-        "peers": {"1": {"addr": addr, "node_id": CONTROL}},
+        "peers": {"1": {"addr": "localhost:1234", "node_id": CONTROL}},
         "peer_identities": [CONTROL],
         "peer_assignments": { CONTROL: assignments[0].assignment_id().to_string() },
+        "rpc_timeout_ms": 30000,
         "tls": TlsPaths { ca: ca.pem, cert: files.cert, key: files.key }
     }))
     .unwrap();
@@ -646,6 +644,20 @@ async fn first_control_raft_genesis_seeds_once() {
     for attempt in 0..2 {
         let raft = RaftStore::start(config.clone()).await.unwrap();
         let local: Arc<dyn MetaStore> = Arc::new(raft.leader_local());
+        timeout(Duration::from_secs(60), async {
+            loop {
+                if raft.is_local_leader() {
+                    match local.get(b"nodes/").await {
+                        Ok(_) => break,
+                        Err(MetaError::NotLeader { .. } | MetaError::Unavailable(_)) => {}
+                        Err(error) => panic!("Raft readiness read failed: {error}"),
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("first Raft voter did not become ready");
         let issuer = ServiceTokens::new(
             config_service(),
             ISSUER.into(),
@@ -654,13 +666,9 @@ async fn first_control_raft_genesis_seeds_once() {
             [(REGION.into(), local.clone())].into(),
         )
         .unwrap();
-        timeout(
-            Duration::from_secs(20),
-            init_system(local.clone(), Some(&raft), Some(&issuer), Some(&settings)),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        init_system(local.clone(), Some(&raft), Some(&issuer), Some(&settings))
+            .await
+            .unwrap();
         let repo = RegistryRepo::new(local, REGION).unwrap();
         assert_eq!(repo.list().await.unwrap().len(), 3);
         assert_eq!(

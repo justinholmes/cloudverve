@@ -22,6 +22,8 @@ use epoch::IamEpoch;
 pub mod network_retirement;
 mod resources;
 mod system;
+#[cfg(feature = "test-support")]
+pub use credentials::with_test_hash_admission;
 pub use credentials::{AccessKeyMetadata, PreparedAccessKey};
 pub use epoch::IamEpochRetries;
 pub use resources::{

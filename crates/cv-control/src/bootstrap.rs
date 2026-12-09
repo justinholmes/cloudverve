@@ -211,6 +211,12 @@ pub async fn init_system(
     if raft.is_none() {
         return attempt().await.map(|_| ());
     }
+    retry_system_bootstrap(attempt).await
+}
+
+async fn retry_system_bootstrap(
+    attempt: impl AsyncFn() -> Result<bool, SystemBootstrapError>,
+) -> Result<(), SystemBootstrapError> {
     tokio::time::timeout(STARTUP_TIMEOUT, async {
         let mut delay = RETRY_INITIAL;
         loop {
@@ -231,6 +237,15 @@ pub async fn init_system(
     })
     .await
     .map_err(|_| SystemBootstrapError::StartupTimeout)?
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn system_bootstrap_times_out_without_readiness() {
+    let started = tokio::time::Instant::now();
+    let result = retry_system_bootstrap(|| async { Ok(false) }).await;
+    assert!(matches!(result, Err(SystemBootstrapError::StartupTimeout)));
+    assert_eq!(started.elapsed(), Duration::from_secs(20));
 }
 
 pub async fn init_admin(

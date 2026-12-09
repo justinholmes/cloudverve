@@ -1811,7 +1811,7 @@ fn drbd_rejects_metacharacters_in_peer_secrets() {
 
 #[test]
 fn node_export_stages_credentials_only_after_the_fence_and_before_the_mapper() {
-    use crate::{apply::apply_node_fixture, NodeApply};
+    use crate::apply::apply_node_fixture;
 
     let target = Target::new();
     let mut granted = secured();
@@ -1823,30 +1823,27 @@ fn node_export_stages_credentials_only_after_the_fence_and_before_the_mapper() {
             target.state(),
             cfg,
             keys,
-            NodeApply {
-                nqn: SUBSYSTEM,
-                deletion: None,
-                deadline: std::time::Instant::now() + Duration::from_secs(5),
-                prepare_namespace: &mut |_| {
-                    assert_attr(
-                        target.path(),
-                        Path::new("hosts").join(HOST).join("dhchap_key"),
-                        &test_key(&SecretRef("initiator".into())).unwrap(),
-                    );
-                    assert_attr(
-                        target.path(),
-                        Path::new("hosts").join(HOST).join("dhchap_ctrl_key"),
-                        &test_key(&SecretRef("controller".into())).unwrap(),
-                    );
-                    assert!(target
-                        .path()
-                        .join("ports/1/subsystems")
-                        .join(SUBSYSTEM)
-                        .symlink_metadata()
-                        .is_err());
-                    calls.set(calls.get() + 1);
-                    Ok(())
-                },
+            SUBSYSTEM,
+            None,
+            &mut |_| {
+                assert_attr(
+                    target.path(),
+                    Path::new("hosts").join(HOST).join("dhchap_key"),
+                    &test_key(&SecretRef("initiator".into())).unwrap(),
+                );
+                assert_attr(
+                    target.path(),
+                    Path::new("hosts").join(HOST).join("dhchap_ctrl_key"),
+                    &test_key(&SecretRef("controller".into())).unwrap(),
+                );
+                assert!(target
+                    .path()
+                    .join("ports/1/subsystems")
+                    .join(SUBSYSTEM)
+                    .symlink_metadata()
+                    .is_err());
+                calls.set(calls.get() + 1);
+                Ok(())
             },
         )
     };
@@ -1882,7 +1879,7 @@ fn node_export_stages_credentials_only_after_the_fence_and_before_the_mapper() {
 fn node_deletion_attests_commanded_generation_after_interrupted_drain() {
     use crate::{
         apply::{apply_fixture_authenticated, apply_node_fixture, failpoints},
-        DeletionFence, NodeApply,
+        DeletionFence,
     };
 
     let target = Target::new();
@@ -1899,16 +1896,13 @@ fn node_deletion_attests_commanded_generation_after_interrupted_drain() {
             target.state(),
             &NvmetConfig::default(),
             &test_key,
-            NodeApply {
+            SUBSYSTEM,
+            Some(DeletionFence {
                 nqn: SUBSYSTEM,
-                deletion: Some(DeletionFence {
-                    nqn: SUBSYSTEM,
-                    disk_uid,
-                    generation: 4,
-                }),
-                deadline: std::time::Instant::now() + Duration::from_secs(5),
-                prepare_namespace: &mut |_| panic!("deletion must not prepare a mapper"),
-            },
+                disk_uid,
+                generation: 4,
+            }),
+            &mut |_| panic!("deletion must not prepare a mapper"),
         )
     };
     failpoints::fail("persist", target.state().join("nvmet-state"), 1);
@@ -1927,10 +1921,7 @@ fn node_deletion_attests_commanded_generation_after_interrupted_drain() {
 
 #[test]
 fn dormant_sibling_restores_the_same_acl_generation_after_reboot() {
-    use crate::{
-        apply::{apply_fixture_authenticated, apply_node_fixture},
-        NodeApply,
-    };
+    use crate::apply::{apply_fixture_authenticated, apply_node_fixture};
 
     let target = Target::new();
     let granted = secured();
@@ -1947,12 +1938,9 @@ fn dormant_sibling_restores_the_same_acl_generation_after_reboot() {
             target.state(),
             config,
             &test_key,
-            NodeApply {
-                nqn,
-                deletion: None,
-                deadline: std::time::Instant::now() + Duration::from_secs(5),
-                prepare_namespace: &mut |_| Ok(()),
-            },
+            nqn,
+            None,
+            &mut |_| Ok(()),
         )
     };
     let mut first = granted.clone();
@@ -1978,10 +1966,7 @@ fn dormant_sibling_restores_the_same_acl_generation_after_reboot() {
 
 #[test]
 fn node_export_rejects_disabled_namespace_before_changing_a_live_export() {
-    use crate::{
-        apply::{apply_fixture_authenticated, apply_node_fixture},
-        NodeApply,
-    };
+    use crate::apply::{apply_fixture_authenticated, apply_node_fixture};
 
     let target = Target::new();
     let mut config = secured();
@@ -2002,12 +1987,9 @@ fn node_export_rejects_disabled_namespace_before_changing_a_live_export() {
         target.state(),
         &config,
         &test_key,
-        NodeApply {
-            nqn: SUBSYSTEM,
-            deletion: None,
-            deadline: std::time::Instant::now() + Duration::from_secs(5),
-            prepare_namespace: &mut |_| panic!("disabled export must fail preflight"),
-        },
+        SUBSYSTEM,
+        None,
+        &mut |_| panic!("disabled export must fail preflight"),
     );
     assert!(matches!(
         result,
