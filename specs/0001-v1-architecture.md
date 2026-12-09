@@ -242,6 +242,12 @@ M3–M6 can partly overlap after M2, subject to their listed dependencies.
 | M13 | Cross-region replication and recovery | M12 |
 | M14 | Production readiness, deployment and upgrade guides, benchmarks, envelope tests, security review and first tagged release | M0–M13 |
 
+## Security
+
+The [Cloudverve threat model](../docs/security/threat-model.md) records the
+assets, attackers, trust boundaries, current controls and residual risks.
+Its boundary ranking informs review priorities.
+
 ## Revisions
 
 Revised to remove vendor references and adopt spec 0003 naming.
