@@ -396,6 +396,7 @@ impl StorageAction {
 /// Stable typed failures carried in the storage RPC status details.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StorageFailure {
+    NodeStateUnavailable,
     DrbdCredentialUnavailable,
     DrbdTopologyUnavailable,
     DrbdFingerprintUnavailable,
@@ -405,15 +406,21 @@ pub enum StorageFailure {
 
 impl StorageFailure {
     pub(crate) fn worker_error(self) -> cv_api::ApiError {
-        if self == Self::DrbdFingerprintUnavailable {
-            cv_api::ApiError::Unavailable(self.status().message().into())
+        let status = self.status();
+        if status.code() == Code::Unavailable {
+            cv_api::ApiError::Unavailable(status.message().into())
         } else {
-            cv_api::ApiError::FailedPrecondition(self.status().message().into())
+            cv_api::ApiError::FailedPrecondition(status.message().into())
         }
     }
 
     pub fn status(self) -> Status {
         let (code, message, details): (_, _, &'static [u8]) = match self {
+            Self::NodeStateUnavailable => (
+                Code::Unavailable,
+                "node storage state is unavailable",
+                b"cv.storage.node-state-unavailable",
+            ),
             Self::DrbdCredentialUnavailable => (
                 Code::FailedPrecondition,
                 "DRBD peer credential unavailable",
@@ -445,6 +452,9 @@ impl StorageFailure {
 
     pub fn from_status(status: &Status) -> Option<Self> {
         match (status.code(), status.details()) {
+            (Code::Unavailable, b"cv.storage.node-state-unavailable") => {
+                Some(Self::NodeStateUnavailable)
+            }
             (Code::FailedPrecondition, b"cv.storage.drbd-credential-unavailable") => {
                 Some(Self::DrbdCredentialUnavailable)
             }

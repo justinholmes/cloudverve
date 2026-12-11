@@ -5,14 +5,18 @@ use std::{
 
 use cv_fabric::{
     service::{NodeTarget, RpcTarget, ServiceAuthError, ServiceVerifier},
-    transport,
+    transport::{self, MAX_MESSAGE_BYTES},
 };
 use cv_iam::Member;
 use cv_registry::service::command_method;
 use cv_storage::{
     fabric::{
+        wire::{
+            node_storage_server::{NodeStorage, NodeStorageServer},
+            ExecuteReply, ExecuteRequest, ValidateDrbdReply, ValidateDrbdRequest,
+        },
         AuthorizedCaller, IntentAuthority, MappedDisk, NvmePaths, NvmeTarget, ServiceAuthority,
-        ServiceCall, ServiceRequest, StorageCommand, StorageObservation,
+        ServiceCall, ServiceRequest, StorageCommand, StorageFailure, StorageObservation,
     },
     keys::KeyRequest,
     model::IoLimits,
@@ -20,7 +24,7 @@ use cv_storage::{
 use cv_storage_model::{SecretRef, SecretSource};
 use tonic::{
     transport::{server::Router, Server},
-    Status,
+    Request, Response, Status,
 };
 use zeroize::Zeroizing;
 
@@ -32,20 +36,30 @@ use crate::{
         host::{LinuxStorage, NodeKeys, Workloads},
         lvm::ThinVolumes,
         nvme::{Credentials, Initiator, Target},
-        state::{descriptor_path, open_state_directory},
+        state::{descriptor_path, prepare_state_directory},
         HostDeadline,
     },
 };
 
 const JOURNAL_CAPACITY: usize = 4096;
 
-pub fn command_server(commands: Commands, storage: StorageAgent) -> Router {
-    Server::builder()
+pub fn command_server(commands: Commands, storage: Result<StorageAgent, Box<dyn Error>>) -> Router {
+    let server = Server::builder()
         .timeout(transport::RPC_TIMEOUT)
         .max_connection_age(Duration::from_secs(30 * 60))
         .max_connection_age_grace(transport::RPC_TIMEOUT)
-        .add_service(commands.into_rpc())
-        .add_service(storage.into_rpc())
+        .add_service(commands.clone().into_rpc());
+    match storage {
+        Ok(storage) => server.add_service(storage.into_rpc()),
+        Err(error) => {
+            tracing::error!(%error, "Could not initialize node storage services");
+            server.add_service(
+                NodeStorageServer::new(UnavailableStorage(commands))
+                    .max_decoding_message_size(MAX_MESSAGE_BYTES)
+                    .max_encoding_message_size(MAX_MESSAGE_BYTES),
+            )
+        }
+    }
 }
 
 pub fn open_storage(
@@ -55,7 +69,7 @@ pub fn open_storage(
     verifier: ServiceVerifier,
     state_directory: &Path,
 ) -> Result<StorageAgent, Box<dyn Error>> {
-    let directory = open_state_directory(state_directory, true)?;
+    let directory = prepare_state_directory(state_directory)?;
     let state_directory = descriptor_path(&directory);
     let closed = Arc::new(Uncommissioned);
     let host = LinuxStorage::new(
@@ -85,6 +99,29 @@ pub fn open_storage(
             verifier,
         }),
     )?)
+}
+
+struct UnavailableStorage(Commands);
+
+#[tonic::async_trait]
+impl NodeStorage for UnavailableStorage {
+    async fn execute(
+        &self,
+        request: Request<ExecuteRequest>,
+    ) -> Result<Response<ExecuteReply>, Status> {
+        self.0.authorize_storage_method(request, "Execute").await?;
+        Err(StorageFailure::NodeStateUnavailable.status())
+    }
+
+    async fn validate_drbd(
+        &self,
+        request: Request<ValidateDrbdRequest>,
+    ) -> Result<Response<ValidateDrbdReply>, Status> {
+        self.0
+            .authorize_storage_method(request, "ValidateDrbd")
+            .await?;
+        Err(StorageFailure::NodeStateUnavailable.status())
+    }
 }
 
 struct CommandService {

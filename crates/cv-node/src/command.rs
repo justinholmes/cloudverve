@@ -21,6 +21,7 @@ use cv_fabric::{
 };
 use cv_node_inventory::Role;
 use cv_registry::service::{command_method, wire_roles};
+use cv_storage::fabric::service_headers;
 use futures::{stream::try_unfold, Stream};
 use tokio::{
     sync::watch,
@@ -162,6 +163,20 @@ impl Commands {
         NodeServer::new(self)
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES)
+    }
+
+    pub(crate) async fn authorize_storage_method<T>(
+        &self,
+        request: Request<T>,
+        method: &'static str,
+    ) -> Result<(), Status> {
+        let peer = BoundPeer::from_request(&request, &self.node_id)?;
+        let (_, delegation) = service_headers(&request)?;
+        peer.require_kind(CredentialKind::Command)?;
+        if method == "Execute" && delegation.is_none() {
+            return Err(Status::permission_denied("storage delegation required"));
+        }
+        self.authorize(&request.map(|_| ()), &peer, method).await
     }
 
     async fn authorize<T: Any + Sync>(

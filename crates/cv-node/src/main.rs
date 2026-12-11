@@ -150,7 +150,7 @@ async fn run(settings: Settings) -> Result<(), Box<dyn Error>> {
         &assignment,
         verifier.clone(),
         &storage_state,
-    )?;
+    );
     let commands = Commands::new(
         &settings.node_id,
         &settings.region,

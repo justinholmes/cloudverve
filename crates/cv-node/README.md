@@ -29,14 +29,16 @@ The command listener also serves `NodeStorage/Execute` and
 `storage-worker` command CA. The registry checks the worker's
 `system.storage-worker` grant for the requested method and live target.
 
-The Linux storage agent keeps its command journal and host state in an
-directory owned by the agent and accessible only to that user. The default is
-`/var/lib/cv-node/storage`. To override it,
-set an absolute path in `storage.state_directory` or
-`CV_NODE__STORAGE__STATE_DIRECTORY`. The parent must exist on trusted local
-storage and allow the node agent to create the directory with mode `0700`,
-or the operator can provision a private directory for the node agent. Every
-component of the configured path must be a real directory.
+The Linux storage agent keeps its command journal and host state in a private
+directory owned by the agent. At the default path, `/var/lib/cv-node/storage`,
+startup creates the root-owned `/var/lib/cv-node` directory with mode `0755`
+if needed and requires it to prohibit group and other writes. Startup creates
+`storage` with mode `0700`. For a custom path, set an absolute path in
+`storage.state_directory` or `CV_NODE__STORAGE__STATE_DIRECTORY` and provide a
+parent on trusted local storage. Every path component must be a real directory.
+If storage setup fails, authorized storage calls return `UNAVAILABLE` with
+reason `cv.storage.node-state-unavailable`. The agent continues to serve
+`Ping` and `Describe`.
 
 Live storage commissioning remains closed. The binary starts without qualified
 pools, assigned storage endpoints or a committed-intent authority.

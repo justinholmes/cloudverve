@@ -190,7 +190,7 @@ impl Settings {
         self.storage
             .state_directory
             .clone()
-            .unwrap_or_else(|| PathBuf::from("/var/lib/cv-node/storage"))
+            .unwrap_or_else(|| PathBuf::from(crate::storage::state::DEFAULT_STATE_DIRECTORY))
     }
 
     fn validate(&self) -> Result<(), Box<dyn Error>> {

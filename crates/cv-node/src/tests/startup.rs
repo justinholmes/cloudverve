@@ -5,7 +5,7 @@ use cv_storage::{
     fabric::{
         encode,
         wire::{node_storage_client::NodeStorageClient, ExecuteRequest, ValidateDrbdRequest},
-        CommandBinding, StorageAction, StorageCommand,
+        CommandBinding, StorageAction, StorageCommand, StorageFailure,
     },
     model::NodeBoot,
 };
@@ -49,7 +49,13 @@ async fn startup_serves_storage_on_the_authenticated_command_server() {
             methods: [
                 (
                     fixture.command_ca.thumbprint(),
-                    ["Ping".into(), "Execute".into(), "ValidateDrbd".into()].into(),
+                    [
+                        "Ping".into(),
+                        "Describe".into(),
+                        "Execute".into(),
+                        "ValidateDrbd".into(),
+                    ]
+                    .into(),
                 ),
                 (
                     fixture.storage_ca.thumbprint(),
@@ -69,7 +75,7 @@ async fn startup_serves_storage_on_the_authenticated_command_server() {
     );
     assert!(state_dir.join("commands.json.lock").is_file());
     let (_, roles) = watch::channel(vec![Role::Compute]);
-    let commands = Commands::new(NODE, REGION, &assignment_id, verifier, roles);
+    let commands = Commands::new(NODE, REGION, &assignment_id, verifier.clone(), roles);
 
     let mut anonymous = cv_tls::client_config(fixture.ca.roots(), None);
     Arc::make_mut(&mut anonymous).alpn_protocols = vec![b"h2".to_vec()];
@@ -81,9 +87,9 @@ async fn startup_serves_storage_on_the_authenticated_command_server() {
     );
     assert!(handshake.is_err());
 
-    let server = command_server(commands, storage.clone());
+    let server = command_server(commands.clone(), Ok(storage.clone()));
     let agent = storage;
-    let fabric = Fabric::start(tls, |incoming| {
+    let fabric = Fabric::start(tls.clone(), |incoming| {
         tokio::spawn(async move { server.serve_with_incoming(incoming).await.unwrap() })
     });
     let recipient = NodeBoot {
@@ -304,6 +310,72 @@ async fn startup_serves_storage_on_the_authenticated_command_server() {
         .unwrap_err();
     assert_eq!(validation.code(), Code::InvalidArgument);
     assert_eq!(validation.message(), "invalid DRBD candidate");
+
+    let failed_storage = open_storage(
+        NODE,
+        REGION,
+        &assignment_id,
+        verifier,
+        &temp.path().join("missing-parent/storage"),
+    );
+    assert!(failed_storage.is_err());
+    let server = command_server(commands, failed_storage);
+    let degraded = Fabric::start(tls, |incoming| {
+        tokio::spawn(async move { server.serve_with_incoming(incoming).await.unwrap() })
+    });
+    let channel = degraded
+        .service_channel(
+            &controller,
+            ServiceResource::NodeAgent,
+            &fixture.ca,
+            NODE,
+            "node-agent",
+        )
+        .await
+        .unwrap();
+    let mut diagnostics = NodeClient::new(channel.clone());
+    diagnostics
+        .ping(command_request(CONTROL, PingRequest {}))
+        .await
+        .unwrap();
+    let description = diagnostics
+        .describe(command_request(CONTROL, DescribeRequest {}))
+        .await
+        .unwrap();
+    assert_eq!(description.into_inner().node_id, NODE);
+    let denied = NodeStorageClient::new(channel)
+        .execute(command_request(CONTROL, execute.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), Code::PermissionDenied);
+
+    let channel = degraded
+        .service_channel(
+            &worker,
+            ServiceResource::NodeAgent,
+            &fixture.ca,
+            NODE,
+            "node-agent",
+        )
+        .await
+        .unwrap();
+    let mut unavailable = NodeStorageClient::new(channel);
+    for error in [
+        unavailable
+            .execute(command_request(STORAGE_WORKER, execute.clone()))
+            .await
+            .unwrap_err(),
+        unavailable
+            .validate_drbd(command_request(STORAGE_WORKER, validate.clone()))
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(error.code(), Code::Unavailable);
+        assert_eq!(
+            StorageFailure::from_status(&error),
+            Some(StorageFailure::NodeStateUnavailable)
+        );
+    }
 
     // The node's registry still has generation one. A stale decision must deny
     // every method even on the existing mTLS channel with a valid token.
