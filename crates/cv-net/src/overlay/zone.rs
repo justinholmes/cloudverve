@@ -2,10 +2,11 @@
 
 use std::{collections::BTreeSet, fs, io};
 
+use cv_hostcmd::{args, Tool};
 use serde_json::{json, Value};
 
 use super::{
-    bridge_floor_digest, bridge_name, command_error, json_command, kernel, output, run,
+    bridge_floor_digest, bridge_name, checked, command_error, kernel, output, output_in_namespace,
     TENANT_BRIDGE_PREFIX,
 };
 use crate::{
@@ -35,19 +36,10 @@ fn routing_objects(zone: u16) -> Result<Vec<Value>, NetError> {
 }
 
 fn namespace_table(namespace: &str) -> Result<Option<Value>, NetError> {
-    let listed = output(
-        "ip",
-        &[
-            "netns",
-            "exec",
-            namespace,
-            "/usr/sbin/nft",
-            "-jsn",
-            "list",
-            "table",
-            "inet",
-            ROUTING_TABLE,
-        ],
+    let listed = output_in_namespace(
+        namespace,
+        Tool::Nft,
+        &args!["-jsn", "list", "table", "inet", ROUTING_TABLE,],
     )?;
     if listed.status.success() {
         return serde_json::from_slice(&listed.stdout)
@@ -57,7 +49,7 @@ fn namespace_table(namespace: &str) -> Result<Option<Value>, NetError> {
     if String::from_utf8_lossy(&listed.stderr).contains("No such file or directory") {
         return Ok(None);
     }
-    Err(command_error("nft", &listed))
+    Err(command_error(Tool::Nft, &listed))
 }
 
 pub(super) fn namespace_matches(namespace: &str, zone: u16) -> Result<bool, NetError> {
@@ -71,19 +63,13 @@ pub(super) fn namespace_matches(namespace: &str, zone: u16) -> Result<bool, NetE
         return Ok(false);
     }
     // Older JSON printers omit dormant flags.
-    let text = run(
-        "ip",
-        &[
-            "netns",
-            "exec",
+    let text = checked(
+        Tool::Nft,
+        output_in_namespace(
             namespace,
-            "/usr/sbin/nft",
-            "-s",
-            "list",
-            "table",
-            "inet",
-            ROUTING_TABLE,
-        ],
+            Tool::Nft,
+            &args!["-s", "list", "table", "inet", ROUTING_TABLE,],
+        )?,
     )?;
     Ok(!String::from_utf8_lossy(&text)
         .lines()
@@ -107,17 +93,9 @@ pub(super) fn install_namespace(namespace: &str, zone: u16) -> Result<(), NetErr
         .path()
         .to_str()
         .ok_or_else(|| kernel("invalid nftables script path"))?;
-    run(
-        "ip",
-        &[
-            "netns",
-            "exec",
-            namespace,
-            "/usr/sbin/nft",
-            "-j",
-            "-f",
-            file_path,
-        ],
+    checked(
+        Tool::Nft,
+        output_in_namespace(namespace, Tool::Nft, &args!["-j", "-f", file_path,])?,
     )?;
     if !namespace_matches(namespace, zone)? {
         return Err(kernel(
@@ -135,25 +113,13 @@ fn prepare_in(reserved: &BTreeSet<u16>, namespaces: &[String]) -> Result<u16, Ne
     let mut selectors = BTreeSet::new();
     for namespace in std::iter::once(None).chain(namespaces.iter().map(|name| Some(name.as_str())))
     {
-        let (binary, args) = namespace.map_or_else(
-            || ("nft", vec!["-j", "-s", "list", "ruleset"]),
-            |name| {
-                (
-                    "ip",
-                    vec![
-                        "netns",
-                        "exec",
-                        name,
-                        "/usr/sbin/nft",
-                        "-j",
-                        "-s",
-                        "list",
-                        "ruleset",
-                    ],
-                )
-            },
-        );
-        collect_selectors(&json_command(binary, &args)?, &mut selectors)?;
+        let args = args!["-j", "-s", "list", "ruleset"];
+        let listed = match namespace {
+            Some(name) => output_in_namespace(name, Tool::Nft, &args)?,
+            None => output(Tool::Nft, &args)?,
+        };
+        let listed = serde_json::from_slice(&checked(Tool::Nft, listed)?).map_err(kernel)?;
+        collect_selectors(&listed, &mut selectors)?;
     }
     let zone = (1..=u16::MAX)
         .find(|zone| !reserved.contains(zone) && !selectors.contains(zone))
@@ -258,8 +224,8 @@ mod tests {
 
         nft("", "table inet tracking { chain input { type filter hook input priority 0; ct state established accept; } }").unwrap();
         run(
-            "conntrack",
-            &[
+            Tool::Conntrack,
+            &args![
                 "-I",
                 "-f",
                 "ipv4",
@@ -292,7 +258,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let list = || run("conntrack", &["-L", "-f", "ipv4", "--zone", "1"]).unwrap();
+        let list = || run(Tool::Conntrack, &args!["-L", "-f", "ipv4", "--zone", "1"]).unwrap();
         assert!(!list().is_empty());
         assert_eq!(prepare_in(&BTreeSet::new(), &[]).unwrap(), 1);
         assert!(list().is_empty());

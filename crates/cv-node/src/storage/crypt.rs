@@ -2,18 +2,18 @@
 
 use std::{
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read},
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 
+use cv_hostcmd::{args, HostCommand, Input, Tool};
 use cv_storage::{fabric::CryptVolume, model::DiskUid};
 use serde::{Deserialize, Serialize};
 use tonic::Status;
 use uuid::Uuid;
 
-use super::{bounded_command, check_exit, host_command, host_path, load_json, persist_json};
+use super::{host_command, host_path, load_json, persist_json, run_command};
 
 pub struct Crypt {
     state_dir: PathBuf,
@@ -112,19 +112,17 @@ impl Crypt {
         }
         if !self.formatted_on(uid, volume, device, key)? {
             key_command(
-                Command::new("cryptsetup")
-                    .args([
+                HostCommand::new(Tool::Cryptsetup)
+                    .args(args![
                         "luksFormat",
                         "--type",
                         "luks2",
                         "--batch-mode",
                         "--uuid",
                         &volume.luks_uuid.to_string(),
-                        "--key-file",
-                        "-",
-                        "--keyfile-size",
-                        "32",
                     ])
+                    .cryptsetup_key_stdin()
+                    .args(args!["--keyfile-size", "32"])
                     .arg(device),
                 key,
             )?;
@@ -152,16 +150,10 @@ impl Crypt {
         }
         let name = Self::name(uid);
         key_command(
-            Command::new("cryptsetup")
-                .args([
-                    "open",
-                    "--type",
-                    "luks2",
-                    "--key-file",
-                    "-",
-                    "--keyfile-size",
-                    "32",
-                ])
+            HostCommand::new(Tool::Cryptsetup)
+                .args(args!["open", "--type", "luks2",])
+                .cryptsetup_key_stdin()
+                .args(args!["--keyfile-size", "32"])
                 .arg(device)
                 .arg(&name),
             key,
@@ -176,8 +168,8 @@ impl Crypt {
             return Err(quarantined());
         }
         let output = host_command(
-            Command::new("cryptsetup")
-                .args(["luksDump", "--dump-json-metadata"])
+            HostCommand::new(Tool::Cryptsetup)
+                .args(args!["luksDump", "--dump-json-metadata"])
                 .arg(device),
             "could not verify LUKS payload extent",
         )?;
@@ -212,18 +204,13 @@ impl Crypt {
             return Err(quarantined());
         }
         let name = Self::name(uid);
-        let mut command = Command::new("cryptsetup");
-        command.args([
-            "open",
-            "--type",
-            "luks2",
-            "--key-file",
-            "-",
-            "--keyfile-size",
-            "32",
-        ]);
+        let mut command = HostCommand::new(Tool::Cryptsetup);
+        command
+            .args(args!["open", "--type", "luks2",])
+            .cryptsetup_key_stdin()
+            .args(args!["--keyfile-size", "32"]);
         if readonly {
-            command.arg("--readonly");
+            command.flag("--readonly");
         }
         key_command(command.arg(device).arg(name), key)?;
         Self::inspect(uid, device, uuid)?
@@ -309,7 +296,7 @@ impl Crypt {
     pub fn close(uid: DiskUid, uuid: Uuid) -> Result<(), Status> {
         if Self::mapping(uid, uuid)?.is_some() {
             host_command(
-                Command::new("cryptsetup").args(["close", &Self::name(uid)]),
+                HostCommand::new(Tool::Cryptsetup).args(args!["close", &Self::name(uid)]),
                 "could not close LUKS mapping",
             )?;
         }
@@ -323,7 +310,7 @@ impl Crypt {
         }
         if current < bytes {
             host_command(
-                Command::new("cryptsetup").args([
+                HostCommand::new(Tool::Cryptsetup).args(args![
                     "resize",
                     "--size",
                     &(bytes / 512).to_string(),
@@ -379,7 +366,9 @@ fn matches_uuid(device: &Path, uuid: Uuid) -> Result<bool, Status> {
 #[allow(clippy::result_large_err)]
 fn read_luks_uuid(device: &Path) -> Result<Uuid, Status> {
     let output = host_command(
-        Command::new("cryptsetup").arg("luksUUID").arg(device),
+        HostCommand::new(Tool::Cryptsetup)
+            .arg("luksUUID")
+            .arg(device),
         "could not verify LUKS identity",
     )?;
     std::str::from_utf8(&output.stdout)
@@ -392,17 +381,10 @@ fn read_luks_uuid(device: &Path) -> Result<Uuid, Status> {
 #[allow(clippy::result_large_err)]
 fn test_passphrase(device: &Path, key: &[u8; 32]) -> Result<bool, Status> {
     let status = key_status(
-        Command::new("cryptsetup")
-            .args([
-                "open",
-                "--type",
-                "luks2",
-                "--test-passphrase",
-                "--key-file",
-                "-",
-                "--keyfile-size",
-                "32",
-            ])
+        HostCommand::new(Tool::Cryptsetup)
+            .args(args!["open", "--type", "luks2", "--test-passphrase",])
+            .cryptsetup_key_stdin()
+            .args(args!["--keyfile-size", "32"])
             .arg(device),
         key,
     )?;
@@ -414,23 +396,15 @@ fn test_passphrase(device: &Path, key: &[u8; 32]) -> Result<bool, Status> {
 }
 
 #[allow(clippy::result_large_err)]
-fn key_status(command: &mut Command, key: &[u8; 32]) -> Result<std::process::ExitStatus, Status> {
-    let error = || Status::unavailable("could not run LUKS operation");
-    let mut child = bounded_command(command)?
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| error())?;
-    let written = child.stdin.take().expect("piped key input").write_all(key);
-    let status = child.wait().map_err(|_| error())?;
-    check_exit(status)?;
-    written.map_err(|_| error())?;
-    Ok(status)
+fn key_status(command: &HostCommand, key: &[u8; 32]) -> Result<std::process::ExitStatus, Status> {
+    let output = run_command(command, Input::Bytes(key), "could not run LUKS operation")?;
+    let _stdout = zeroize::Zeroizing::new(output.stdout);
+    let _stderr = zeroize::Zeroizing::new(output.stderr);
+    Ok(output.status)
 }
 
 #[allow(clippy::result_large_err)]
-fn key_command(command: &mut Command, key: &[u8; 32]) -> Result<(), Status> {
+fn key_command(command: &HostCommand, key: &[u8; 32]) -> Result<(), Status> {
     if !key_status(command, key)?.success() {
         return Err(Status::failed_precondition("LUKS operation failed"));
     }
@@ -458,7 +432,9 @@ pub(super) fn block_number(path: &Path) -> Result<String, Status> {
 #[allow(clippy::result_large_err)]
 pub(super) fn block_bytes(path: &Path) -> Result<u64, Status> {
     let output = host_command(
-        Command::new("blockdev").arg("--getsize64").arg(path),
+        HostCommand::new(Tool::Blockdev)
+            .flag("--getsize64")
+            .arg(path),
         "could not inspect device geometry",
     )?;
     std::str::from_utf8(&output.stdout)

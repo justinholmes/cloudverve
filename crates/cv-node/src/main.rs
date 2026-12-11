@@ -1,4 +1,11 @@
-use std::{error::Error, ffi::OsStr, io, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    error::Error,
+    ffi::OsStr,
+    io::{self, Read},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use clap::Parser;
 use cv_fabric::{
@@ -45,6 +52,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .next()
             .filter(|_| args.next().is_none())
             .ok_or_else(|| io::Error::other("missing storage watchdog state"))?;
+        // Node-configured paths travel on stdin across the cleared environment.
+        let mut paths = Vec::new();
+        io::stdin().take(64 * 1024 + 1).read_to_end(&mut paths)?;
+        if paths.len() > 64 * 1024 {
+            return Err(io::Error::other("oversized watchdog host tool configuration").into());
+        }
+        let paths: cv_hostcmd::ToolPaths = if paths.is_empty() {
+            cv_hostcmd::ToolPaths::default()
+        } else {
+            serde_json::from_slice(&paths)?
+        };
+        paths.init()?;
         return Ok(cv_node::storage::watchdog::run(path.into())?);
     }
     tracing_subscriber::fmt().with_writer(io::stderr).init();
@@ -59,6 +78,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 
 async fn run(settings: Settings) -> Result<(), Box<dyn Error>> {
+    settings.init_host_tools()?;
     let roots = cv_tls::load_roots(&settings.trust_roots)?;
     let mut command_methods = std::collections::BTreeMap::new();
     let command_cas = settings

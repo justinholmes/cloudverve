@@ -1,5 +1,6 @@
 //! The link layer is the independent safety path when nftables cannot be verified.
 
+use cv_hostcmd::{args, Tool};
 use serde_json::Value;
 
 use super::{
@@ -27,7 +28,11 @@ pub(super) fn quarantine_or_fence(
 }
 
 pub(super) fn links() -> Result<Vec<Value>, NetError> {
-    serde_json::from_value(json_command("ip", &["-j", "-d", "-N", "link", "show"])?).map_err(kernel)
+    serde_json::from_value(json_command(
+        Tool::Ip,
+        &args!["-j", "-d", "-N", "link", "show"],
+    )?)
+    .map_err(kernel)
 }
 
 pub(super) fn project(project: &str, vni: u32) -> Result<(), NetError> {
@@ -140,7 +145,7 @@ fn install_startup_gate_with(
 
 pub(super) fn remove_startup_gate() -> Result<(), NetError> {
     // List installed tables without querying a bridge family the host may lack.
-    let inventory = json_command("nft", &["-j", "list", "tables"])?;
+    let inventory = json_command(Tool::Nft, &args!["-j", "list", "tables"])?;
     let tables = inventory["nftables"]
         .as_array()
         .ok_or_else(|| kernel("invalid startup forwarding fence inventory"))?;
@@ -421,8 +426,8 @@ mod tests {
         let vni = 17;
         let canonical = bridge_name(vni);
         run(
-            "ip",
-            &[
+            Tool::Ip,
+            &args![
                 "link",
                 "add",
                 &canonical,
@@ -441,10 +446,18 @@ mod tests {
                 .unwrap()["ifindex"],
         )
         .unwrap();
-        run("ip", &["link", "set", &canonical, "name", "drifted"]).unwrap();
-        run("ip", &["link", "set", "drifted", "up"]).unwrap();
-        run("ip", &["link", "add", &canonical, "type", "bridge"]).unwrap();
-        run("ip", &["link", "set", &canonical, "up"]).unwrap();
+        run(
+            Tool::Ip,
+            &args!["link", "set", &canonical, "name", "drifted"],
+        )
+        .unwrap();
+        run(Tool::Ip, &args!["link", "set", "drifted", "up"]).unwrap();
+        run(
+            Tool::Ip,
+            &args!["link", "add", &canonical, "type", "bridge"],
+        )
+        .unwrap();
+        run(Tool::Ip, &args!["link", "set", &canonical, "up"]).unwrap();
 
         assert!(quarantine_or_fence(
             || verify_bridge_name(project, vni),

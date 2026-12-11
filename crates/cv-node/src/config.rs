@@ -7,6 +7,7 @@ use std::{
 };
 
 use cv_fabric::{transport::parse_address, valid_node_id};
+use cv_hostcmd::{Tool, ToolPaths};
 use cv_iam::resource::{valid_id, valid_uuid};
 use cv_node_inventory::{InventoryConfig, ProbeCommands, Role};
 use cv_node_pki::{AppRoleConfig, NodePkiConfig, OpenBaoConfig, FABRIC_NODE_ROLE};
@@ -56,6 +57,9 @@ pub struct Settings {
     pub roles_hint: Vec<Role>,
     pub service_identity: ServiceIdentity,
     pub inventory: InventorySettings,
+    /// Absolute paths for host tools, keyed by program name.
+    #[serde(default)]
+    pub host_tools: ToolPaths,
     pub network: Option<NetworkSettings>,
     pub pki: Pki,
     #[serde(default)]
@@ -93,11 +97,11 @@ impl Default for InventorySettings {
             memory_reserve_bytes: settings.memory_reserve_bytes,
             reserved_block_devices: settings.reserved_block_devices,
             poll_interval_seconds: 1,
-            ip: settings.commands.ip,
-            bpftool: settings.commands.bpftool,
-            cloud_hypervisor: settings.commands.cloud_hypervisor,
-            drbdadm: settings.commands.drbdadm,
-            nft: settings.commands.nft,
+            ip: Tool::Ip.default_path().into(),
+            bpftool: Tool::Bpftool.default_path().into(),
+            cloud_hypervisor: Tool::CloudHypervisor.default_path().into(),
+            drbdadm: Tool::DrbdAdm.default_path().into(),
+            nft: Tool::Nft.default_path().into(),
             command_timeout_seconds: settings.commands.timeout.as_secs(),
         }
     }
@@ -110,11 +114,6 @@ impl From<InventorySettings> for InventoryConfig {
             memory_reserve_bytes: settings.memory_reserve_bytes,
             reserved_block_devices: settings.reserved_block_devices,
             commands: ProbeCommands {
-                ip: settings.ip,
-                bpftool: settings.bpftool,
-                cloud_hypervisor: settings.cloud_hypervisor,
-                drbdadm: settings.drbdadm,
-                nft: settings.nft,
                 timeout: Duration::from_secs(settings.command_timeout_seconds),
             },
         }
@@ -164,6 +163,20 @@ struct AppRole {
 }
 
 impl Settings {
+    pub fn init_host_tools(&self) -> std::io::Result<()> {
+        let mut paths = self.host_tools.clone();
+        for (tool, legacy) in [
+            (Tool::Ip, &self.inventory.ip),
+            (Tool::Bpftool, &self.inventory.bpftool),
+            (Tool::CloudHypervisor, &self.inventory.cloud_hypervisor),
+            (Tool::DrbdAdm, &self.inventory.drbdadm),
+            (Tool::Nft, &self.inventory.nft),
+        ] {
+            paths.set_if_unconfigured(tool, legacy.clone());
+        }
+        paths.init()
+    }
+
     pub fn load(path: Option<&Path>) -> Result<Self, Box<dyn Error>> {
         let settings = cv_config::load::<Self>(path, "CV_NODE__")?;
         settings.validate()?;
@@ -323,6 +336,9 @@ mod tests {
             [inventory]
             reserved_block_devices = ["/dev/vdb"]
 
+            [host_tools]
+            drbdmeta = "/opt/drbd/drbdmeta"
+
             [service_identity]
             issuer = "https://issuer.example.internal"
             issuer_ca = "issuer-ca.pem"
@@ -347,5 +363,9 @@ mod tests {
             .reserved_block_devices
             .contains(Path::new("/dev/vdb")));
         assert_eq!(settings.service_identity.command_cas.len(), 1);
+        assert_eq!(
+            settings.host_tools.path(Tool::DrbdMeta),
+            Path::new("/opt/drbd/drbdmeta")
+        );
     }
 }

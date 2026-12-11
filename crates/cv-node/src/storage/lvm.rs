@@ -3,9 +3,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    process::Command,
 };
 
+use cv_hostcmd::{args, HostCommand, Tool};
 use cv_storage::{fabric::BackingVolume, model::DiskUid};
 use serde::Deserialize;
 use tonic::Status;
@@ -115,7 +115,7 @@ impl ThinVolumes {
         }
         let name = Self::name(uid);
         let output = host_command(
-            Command::new("lvs").args([
+            HostCommand::new(Tool::Lvs).args(args![
                 "--reportformat",
                 "json",
                 "--units",
@@ -260,8 +260,8 @@ impl ThinVolumes {
             {
                 if volume.lv_active != "active" {
                     host_command(
-                        Command::new("lvchange")
-                            .args(["--activate", "y"])
+                        HostCommand::new(Tool::Lvchange)
+                            .args(args!["--activate", "y"])
                             .arg(Self::device(&spec.volume_group, uid)),
                         "could not activate thin volume",
                     )?;
@@ -275,8 +275,8 @@ impl ThinVolumes {
             None => {
                 let pool = format!("{}/{}", spec.volume_group, spec.thin_pool);
                 let bytes = format!("{}b", spec.size_bytes);
-                let mut command = Command::new("lvcreate");
-                command.args([
+                let mut command = HostCommand::new(Tool::Lvcreate);
+                command.args(args![
                     "--yes",
                     "--type",
                     "thin",
@@ -290,9 +290,9 @@ impl ThinVolumes {
                     &name,
                 ]);
                 if let Some(tag) = &tag {
-                    command.args(["--addtag", tag]);
+                    command.args(args!["--addtag", tag]);
                 }
-                host_command(&mut command, "could not create thin volume")?;
+                host_command(&command, "could not create thin volume")?;
             }
         }
         Ok(())
@@ -346,7 +346,7 @@ impl ThinVolumes {
             qualification_tag(uid)
         );
         host_command(
-            Command::new("lvremove").args(["--yes", "--select", &selector]),
+            HostCommand::new(Tool::Lvremove).args(args!["--yes", "--select", &selector]),
             "could not remove disposable thin volume",
         )?;
         if self.inspect_assigned(spec, uid)?.is_some() {
@@ -358,7 +358,11 @@ impl ThinVolumes {
     pub fn remove(&self, spec: &BackingVolume, uid: DiskUid) -> Result<(), Status> {
         if let Some(lv) = self.inspect_assigned(spec, uid)? {
             host_command(
-                Command::new("lvremove").args(["--yes", "--select", &Self::selector(&lv)?]),
+                HostCommand::new(Tool::Lvremove).args(args![
+                    "--yes",
+                    "--select",
+                    &Self::selector(&lv)?
+                ]),
                 "could not remove thin volume",
             )?;
         }
@@ -377,8 +381,8 @@ impl ThinVolumes {
         match size(&current)?.cmp(&spec.size_bytes) {
             std::cmp::Ordering::Less => {
                 host_command(
-                    Command::new("lvextend")
-                        .args(["--size", &format!("{}b", spec.size_bytes)])
+                    HostCommand::new(Tool::Lvextend)
+                        .args(args!["--size", &format!("{}b", spec.size_bytes)])
                         .arg(Self::device(&spec.volume_group, uid)),
                     "could not grow thin volume",
                 )?;
@@ -565,8 +569,8 @@ impl ThinVolumes {
         if self.copy_volume(spec, None)?.is_none() {
             origin.verify_path()?;
             host_command(
-                Command::new("lvcreate")
-                    .args([
+                HostCommand::new(Tool::Lvcreate)
+                    .args(args![
                         "--snapshot",
                         "--permission",
                         "r",
@@ -575,7 +579,7 @@ impl ThinVolumes {
                         "--name",
                         &tags[0],
                     ])
-                    .args([
+                    .args(args![
                         "--addtag", &tags[0], "--addtag", &tags[1], "--addtag", &tags[2],
                     ])
                     .arg(Self::device(&spec.volume.volume_group, spec.disk_uid)),
@@ -625,7 +629,7 @@ impl ThinVolumes {
         }
         if lv.lv_active != "active" {
             host_command(
-                Command::new("lvchange").args([
+                HostCommand::new(Tool::Lvchange).args(args![
                     "--activate",
                     "y",
                     "--ignoreactivationskip",
@@ -653,7 +657,11 @@ impl ThinVolumes {
     ) -> Result<(), Status> {
         if let Some(lv) = self.copy_volume(spec, expected)? {
             host_command(
-                Command::new("lvremove").args(["--yes", "--select", &Self::selector(&lv)?]),
+                HostCommand::new(Tool::Lvremove).args(args![
+                    "--yes",
+                    "--select",
+                    &Self::selector(&lv)?
+                ]),
                 "could not remove captured LV",
             )?;
         }
@@ -668,15 +676,15 @@ impl ThinVolumes {
         if self.copy_volume(spec, None)?.is_none() {
             let pool = format!("{}/{}", spec.volume.volume_group, spec.volume.thin_pool);
             host_command(
-                Command::new("lvcreate")
-                    .args(["--yes", "--type", "thin", "--thinpool", &pool])
-                    .args([
+                HostCommand::new(Tool::Lvcreate)
+                    .args(args!["--yes", "--type", "thin", "--thinpool", &pool])
+                    .args(args![
                         "--virtualsize",
                         &format!("{}b", spec.volume.size_bytes),
                         "--name",
                         &tags[0],
                     ])
-                    .args([
+                    .args(args![
                         "--addtag", &tags[0], "--addtag", &tags[1], "--addtag", &tags[2],
                     ]),
                 "could not reserve rebuilt capture LV",
@@ -688,7 +696,7 @@ impl ThinVolumes {
             .ok_or_else(|| Status::failed_precondition("rebuild LV is absent or sealed"))?;
         if lv.lv_active != "active" {
             host_command(
-                Command::new("lvchange").args([
+                HostCommand::new(Tool::Lvchange).args(args![
                     "--activate",
                     "y",
                     "--ignoreactivationskip",
@@ -722,7 +730,7 @@ impl ThinVolumes {
         if !Self::readonly(&lv) {
             self.rebuild(spec)?.sync()?;
             host_command(
-                Command::new("lvchange").args([
+                HostCommand::new(Tool::Lvchange).args(args![
                     "--permission",
                     "r",
                     "--select",

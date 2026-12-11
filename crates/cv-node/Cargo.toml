@@ -6,6 +6,7 @@ license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
+cv-hostcmd = { path = "../cv-hostcmd" }
 aws-lc-rs = "1"
 clap = { version = "4", features = ["derive"] }
 cv-config = { path = "../cv-config" }
@@ -39,6 +40,7 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+cv-hostcmd = { path = "../cv-hostcmd", features = ["test-support"] }
 base64 = "0.22"
 cv-api = { path = "../cv-api", features = ["iam"] }
 cv-meta = { path = "../cv-meta", default-features = false }

@@ -4,9 +4,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     net::{IpAddr, SocketAddr},
     path::Path,
-    process::Command,
 };
 
+use cv_hostcmd::{args, HostCommand, Input, Tool};
 use cv_storage::{fabric::StorageFailure, model::DiskUid};
 use cv_storage_model::{DrbdNode, DrbdResource, OnNoQuorum, Protocol, Quorum};
 use serde::Deserialize;
@@ -14,7 +14,7 @@ use tonic::Status;
 use zeroize::Zeroizing;
 
 use super::{invalid_observation, CredentialFingerprint, Drbd};
-use crate::storage::{bounded_command, check_exit};
+use crate::storage::run_command;
 
 #[derive(Deserialize)]
 struct Resource<'a> {
@@ -180,17 +180,18 @@ impl Drbd {
         fingerprint_peer: Option<u8>,
     ) -> Result<Option<LiveConfiguration>, Status> {
         self.owned(resource, uid)?;
-        let output = bounded_command(Command::new("drbdsetup").args([
-            "show",
-            &resource.name,
-            "--json",
-            "--show-defaults",
-        ]))?
-        .output()
-        .map_err(|_| Status::unavailable("could not inspect DRBD configuration"))?;
+        let output = run_command(
+            HostCommand::new(Tool::DrbdSetup).args(args![
+                "show",
+                &resource.name,
+                "--json",
+                "--show-defaults",
+            ]),
+            Input::Null,
+            "could not inspect DRBD configuration",
+        )?;
         let stdout = Zeroizing::new(output.stdout);
         let _stderr = Zeroizing::new(output.stderr);
-        check_exit(output.status)?;
         if !output.status.success() {
             return Err(invalid_observation());
         }

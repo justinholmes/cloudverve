@@ -7,12 +7,12 @@ use std::{
     net::SocketAddr,
     os::fd::AsRawFd,
     path::{Path, PathBuf},
-    process::Command,
     sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
+use cv_hostcmd::{args, HostCommand, Tool};
 use cv_storage::{
     fabric::{
         wire::StorageFailureReason, CommandBinding, NvmePaths, NvmeTarget, StorageObservation,
@@ -868,7 +868,7 @@ impl Target {
                 configure_mapper(uid, block_bytes(&mapper_path(uid))?, None)?;
                 if namespace.is_none() {
                     host_command(
-                        Command::new("dmsetup").args(["remove", &mapper_name(uid)]),
+                        HostCommand::new(Tool::Dmsetup).args(args!["remove", &mapper_name(uid)]),
                         "could not remove drained NVMe backing",
                     )?;
                 }
@@ -1100,7 +1100,7 @@ pub(super) fn mapper_table(uid: DiskUid) -> Result<String, Status> {
         return Err(unverified());
     }
     let output = host_command(
-        Command::new("dmsetup").args(["table", &mapper_name(uid)]),
+        HostCommand::new(Tool::Dmsetup).args(args!["table", &mapper_name(uid)]),
         "could not verify NVMe backing",
     )?;
     std::str::from_utf8(&output.stdout)
@@ -1126,7 +1126,8 @@ fn configure_mapper(uid: DiskUid, bytes: u64, source: Option<&Path>) -> Result<(
     let name = mapper_name(uid);
     if !owned_mapper(uid)? {
         host_command(
-            Command::new("dmsetup").args(["create", &name, "--uuid", &name, "--table", &table]),
+            HostCommand::new(Tool::Dmsetup)
+                .args(args!["create", &name, "--uuid", &name, "--table", &table]),
             "could not create NVMe backing",
         )?;
     } else if mapper_suspended(uid)? || mapper_table(uid)? != table {
@@ -1136,19 +1137,19 @@ fn configure_mapper(uid: DiskUid, bytes: u64, source: Option<&Path>) -> Result<(
             ));
         }
         host_command(
-            Command::new("dmsetup").args(["reload", &name, "--table", &table]),
+            HostCommand::new(Tool::Dmsetup).args(args!["reload", &name, "--table", &table]),
             "could not stage NVMe backing",
         )?;
         if !mapper_suspended(uid)? {
             host_command(
-                Command::new("dmsetup").args(["suspend", &name]),
+                HostCommand::new(Tool::Dmsetup).args(args!["suspend", &name]),
                 "could not drain NVMe backing",
             )?;
         }
     }
     if mapper_suspended(uid)? {
         host_command(
-            Command::new("dmsetup").args(["resume", &name]),
+            HostCommand::new(Tool::Dmsetup).args(args!["resume", &name]),
             "could not activate NVMe backing",
         )?;
     }

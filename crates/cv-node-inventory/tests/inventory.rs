@@ -1,3 +1,4 @@
+use cv_hostcmd::{Argument, Tool};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -207,8 +208,12 @@ fn oversized_inventory_rejected() {
 struct FixtureCommands;
 
 impl CommandRunner for FixtureCommands {
-    fn run(&self, program: &str, args: &[&str]) -> io::Result<Option<Vec<u8>>> {
-        let output: &[u8] = match (program, args) {
+    fn run(&self, tool: Tool, args: &[Argument]) -> io::Result<Option<Vec<u8>>> {
+        let args: Vec<_> = args
+            .iter()
+            .map(|arg| arg.as_os_str().to_str().unwrap())
+            .collect();
+        let output: &[u8] = match (tool.name(), args.as_slice()) {
             ("ip", ["-j", "addr"]) => include_bytes!("fixtures/ip-addr.json"),
             ("bpftool", ["-j", "feature", "probe", "kernel"]) => {
                 include_bytes!("fixtures/bpftool-features.json")
@@ -216,7 +221,7 @@ impl CommandRunner for FixtureCommands {
             ("cloud-hypervisor", ["--version"]) => b"cloud-hypervisor 1.0.0\n",
             ("drbdadm", ["--version"]) => b"DRBD_KERNEL_VERSION=9.0.0\nDRBDADM_VERSION=9.0.1\n",
             ("nft", ["--version"]) => b"nftables v1.0.0\n",
-            _ => panic!("unexpected command {program} {args:?}"),
+            _ => panic!("unexpected command {tool} {args:?}"),
         };
         Ok(Some(output.to_vec()))
     }
@@ -264,14 +269,14 @@ fn real_probes_parse_fixture_command_outputs() {
 fn unavailable_capability_or_binary_is_reported_missing() {
     struct UnavailableCommands;
     impl CommandRunner for UnavailableCommands {
-        fn run(&self, program: &str, _: &[&str]) -> io::Result<Option<Vec<u8>>> {
-            match program {
+        fn run(&self, tool: Tool, _: &[Argument]) -> io::Result<Option<Vec<u8>>> {
+            match tool.name() {
                 "bpftool" => Ok(Some(
                     br#"{"program_types":{"have_xdp_prog_type":false}}"#.to_vec(),
                 )),
                 "nft" => Err(io::ErrorKind::NotFound.into()),
                 "drbdadm" => Ok(None),
-                _ => panic!("unexpected command {program}"),
+                _ => panic!("unexpected command {tool}"),
             }
         }
     }

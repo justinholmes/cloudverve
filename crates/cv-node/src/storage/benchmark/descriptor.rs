@@ -2,14 +2,14 @@
 
 use std::{
     fs::{self, File},
-    io::{self, Seek},
+    io::{self},
     os::unix::fs::{FileExt, FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
+use cv_hostcmd::HostCommand;
 use cv_node_inventory::storage::MeasuredIo;
 use cv_storage_model::StorageError;
 use rustix::{
@@ -83,16 +83,17 @@ impl PinnedDevice {
 
     pub(super) fn run(&mut self, workload: Workload) -> Result<Sample, StorageError> {
         #[cfg(test)]
-        if let Some(exe) = self.worker_fixture.clone() {
-            return self.run_worker(&exe, workload);
+        if let Some(exe) = self.worker_fixture.as_deref() {
+            let command = cv_hostcmd::test_support::worker_fixture(exe);
+            return self.run_worker(command, workload);
         }
-        let exe = std::env::current_exe().map_err(|_| invalid_device())?;
-        self.run_worker(&exe, workload)
+        let command = HostCommand::current_exe().map_err(|_| invalid_device())?;
+        self.run_worker(command, workload)
     }
 
-    pub(super) fn run_worker(
+    fn run_worker(
         &mut self,
-        exe: &Path,
+        mut command: HostCommand,
         workload: Workload,
     ) -> Result<Sample, StorageError> {
         if !self.settled {
@@ -100,48 +101,25 @@ impl PinnedDevice {
         }
         let payload =
             serde_json::to_string(&(&self.pin, workload)).map_err(|_| invalid_device())?;
-        let log = tempfile::tempfile().map_err(|_| invalid_device())?;
-        let out = log.try_clone().map_err(|_| invalid_device())?;
-        // dup preserves the opened block device. The worker never receives its path.
-        let input = self.file.try_clone().map_err(|_| invalid_device())?;
-        let child = Command::new(exe)
-            .args([WORKER_FLAG, &payload])
-            .stdin(Stdio::from(input))
-            .stdout(Stdio::from(out))
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| invalid_device())?;
-        let mut child = TrialChild(Some(child));
-        self.settled = false;
         let duration = if workload.prepare {
             120
         } else {
             WARMUP + WINDOW + 15
         };
-        let deadline = Instant::now() + Duration::from_secs(duration);
-        let status = loop {
-            match child
-                .0
-                .as_mut()
-                .expect("running qualification child")
-                .try_wait()
-            {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-                _ => break None,
-            }
-        };
-        let Some(status) = status else {
-            return Err(StorageError::Deadline);
-        };
-        child.0.take();
+        // dup preserves the opened block device. The worker never receives its path.
+        let input = self.file.try_clone().map_err(|_| invalid_device())?;
+        let child = command
+            .flag(WORKER_FLAG)
+            .arg(payload)
+            .spawn_with_descriptor(Duration::from_secs(duration), input)
+            .map_err(|_| invalid_device())?;
+        self.settled = false;
+        let output = child.wait().map_err(|_| StorageError::Deadline)?;
         self.settled = true;
-        if !status.success() || Instant::now() >= deadline {
+        if !output.status.success() {
             return Err(StorageError::Invalid("descriptor qualification I/O failed"));
         }
-        let mut log = log;
-        log.rewind().map_err(|_| invalid_device())?;
-        serde_json::from_reader(log).map_err(|_| invalid_device())
+        serde_json::from_slice(&output.stdout).map_err(|_| invalid_device())
     }
 
     #[cfg(test)]
@@ -160,24 +138,6 @@ impl PinnedDevice {
             settled: true,
             worker_fixture: Some(directory.join("benchmark-worker")),
         })
-    }
-}
-
-struct TrialChild(Option<Child>);
-
-impl Drop for TrialChild {
-    fn drop(&mut self) {
-        let Some(mut child) = self.0.take() else {
-            return;
-        };
-        let _ = child.kill();
-        // A stalled block syscall can outlive SIGKILL. Never wait in the
-        // caller or remove the volume while the child may still have it open.
-        let _ = thread::Builder::new()
-            .name("qualification-reaper".into())
-            .spawn(move || {
-                let _ = child.wait();
-            });
     }
 }
 

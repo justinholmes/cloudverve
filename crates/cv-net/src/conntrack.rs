@@ -180,7 +180,9 @@ fn zone_rule(path: ZonePath<'_>, zone: u16, interface: &str) -> Result<Vec<Value
 /// Call for each namespace that held the zone before releasing its reservation.
 #[cfg(target_os = "linux")]
 pub fn flush_conntrack_zone(namespace: Option<&str>, zone: u16) -> Result<(), NetError> {
-    use std::process::Command;
+    use std::time::Duration;
+
+    use cv_hostcmd::{args, HostCommand, Tool};
 
     validate_zone(zone)?;
     if namespace.is_some_and(|name| {
@@ -195,23 +197,15 @@ pub fn flush_conntrack_zone(namespace: Option<&str>, zone: u16) -> Result<(), Ne
             "Invalid conntrack namespace name".into(),
         ));
     }
-    let command = || {
-        let mut command = Command::new("/usr/bin/timeout");
-        command.args(["--kill-after=1s", "5s"]);
-        if let Some(namespace) = namespace {
-            command.args(["/usr/sbin/ip", "netns", "exec", namespace]);
-        }
-        command
-            .arg("/usr/sbin/conntrack")
-            .env_clear()
-            .env("LC_ALL", "C");
-        command
+    let command = || match namespace {
+        Some(name) => HostCommand::netns_exec(name, Tool::Conntrack),
+        None => HostCommand::new(Tool::Conntrack),
     };
     let zone = zone.to_string();
     for family in ["ipv4", "ipv6"] {
         let deleted = command()
-            .args(["-D", "-f", family, "--zone", &zone])
-            .output()
+            .args(args!["-D", "-f", family, "--zone", &zone])
+            .output(Duration::from_secs(5))
             .map_err(kernel_error)?;
         // conntrack -D reports status 1 for an already empty zone.
         let already_empty = deleted.status.code() == Some(1)
@@ -223,8 +217,8 @@ pub fn flush_conntrack_zone(namespace: Option<&str>, zone: u16) -> Result<(), Ne
     }
     for family in ["ipv4", "ipv6"] {
         let remaining = command()
-            .args(["-L", "-f", family, "--zone", &zone])
-            .output()
+            .args(args!["-L", "-f", family, "--zone", &zone])
+            .output(Duration::from_secs(5))
             .map_err(kernel_error)?;
         if !remaining.status.success() {
             return Err(kernel_error(String::from_utf8_lossy(&remaining.stderr)));

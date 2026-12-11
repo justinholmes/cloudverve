@@ -8,6 +8,8 @@ use std::{
 
 use serde_json::Value;
 
+use cv_hostcmd::{args, Tool};
+
 use super::{
     bridge_floor, has_flag, has_tenant_group, install_table, json_command, kernel, number,
     replace_bridge_floor, valid_project_id, verify_table, NetError, PathHealth,
@@ -211,7 +213,7 @@ fn link_project(link: &Value) -> Option<&str> {
 }
 
 fn links() -> Result<Vec<Value>, NetError> {
-    let mut links = json_command("ip", &["-j", "-d", "-N", "link", "show"])?;
+    let mut links = json_command(Tool::Ip, &args!["-j", "-d", "-N", "link", "show"])?;
     let links = links
         .as_array_mut()
         .ok_or_else(|| kernel("invalid Linux link dump"))?;

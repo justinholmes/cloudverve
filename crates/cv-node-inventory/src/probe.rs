@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, io, path::Path};
 
+use cv_hostcmd::{args, Argument, Tool};
 use rustix::fs::FileType;
 use serde::Deserialize;
 
@@ -59,7 +60,7 @@ impl NetlinkProbe for IpNetlinkProbe<'_> {
 
         let output = self
             .runner
-            .run("ip", &["-j", "addr"])
+            .run(Tool::Ip, &args!["-j", "addr"])
             .map_err(|source| Error::Command {
                 program: "ip",
                 source,
@@ -110,20 +111,23 @@ impl<'a> SystemComponentProbe<'a> {
         Self { runner }
     }
 
-    fn output(&self, program: &'static str, args: &[&str]) -> Result<Option<Vec<u8>>, Error> {
-        match self.runner.run(program, args) {
+    fn output(&self, tool: Tool, args: &[Argument]) -> Result<Option<Vec<u8>>, Error> {
+        match self.runner.run(tool, args) {
             Ok(output) => Ok(output),
             Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(source) => Err(Error::Command { program, source }),
+            Err(source) => Err(Error::Command {
+                program: tool.name(),
+                source,
+            }),
         }
     }
 
-    fn version(&self, program: &'static str) -> Result<ComponentStatus, Error> {
-        let Some(output) = self.output(program, &["--version"])? else {
+    fn version(&self, tool: Tool) -> Result<ComponentStatus, Error> {
+        let Some(output) = self.output(tool, &args!["--version"])? else {
             return Ok(ComponentStatus::Missing);
         };
         let output = String::from_utf8_lossy(&output);
-        let version = if program == "drbdadm" {
+        let version = if tool == Tool::DrbdAdm {
             output
                 .lines()
                 .find_map(|line| line.strip_prefix("DRBDADM_VERSION="))
@@ -138,7 +142,9 @@ impl<'a> SystemComponentProbe<'a> {
     }
 
     fn xdp(&self, kernel_version: &str) -> Result<ComponentStatus, Error> {
-        let Some(output) = self.output("bpftool", &["-j", "feature", "probe", "kernel"])? else {
+        let Some(output) =
+            self.output(Tool::Bpftool, &args!["-j", "feature", "probe", "kernel"])?
+        else {
             return Ok(ComponentStatus::Missing);
         };
         let features: serde_json::Value =
@@ -184,12 +190,12 @@ impl ComponentProbe for SystemComponentProbe<'_> {
         kernel_version: &str,
     ) -> Result<ComponentStatus, Error> {
         match component {
-            Component::CloudHypervisor => self.version("cloud-hypervisor"),
+            Component::CloudHypervisor => self.version(Tool::CloudHypervisor),
             Component::Drbd => module(root, "drbd"),
-            Component::Drbdadm => self.version("drbdadm"),
+            Component::Drbdadm => self.version(Tool::DrbdAdm),
             Component::Nvmet => module(root, "nvmet"),
             Component::Xdp => self.xdp(kernel_version),
-            Component::Nftables => self.version("nft"),
+            Component::Nftables => self.version(Tool::Nft),
         }
     }
 
@@ -251,7 +257,10 @@ impl ComponentProbe for SystemComponentProbe<'_> {
             .is_some_and(|value| value.trim() == "Y");
         storage.drbd_ready &= roles.contains(&Role::Storage)
             && drbd9
-            && matches!(self.version("drbdadm")?, ComponentStatus::Present { .. });
+            && matches!(
+                self.version(Tool::DrbdAdm)?,
+                ComponentStatus::Present { .. }
+            );
         storage.nvme_tcp_target &= roles.contains(&Role::Storage) && present("nvmet_tcp")?;
         storage.nvme_tcp_initiator &=
             roles.contains(&Role::Compute) && multipath && present("nvme_tcp")?;

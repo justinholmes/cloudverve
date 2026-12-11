@@ -9,7 +9,9 @@ use rustix::{
 };
 use serde_json::Value;
 
-use super::{bounded_command, checked, kernel_error, LinuxGateway, LinuxGatewayConfig, NetError};
+use cv_hostcmd::{args, Argument, HostCommand, Tool};
+
+use super::{checked, kernel_error, LinuxGateway, LinuxGatewayConfig, NetError, COMMAND_TIMEOUT};
 
 // Cloudverve's reserved rtnetlink device group.
 const CLOUDVERVE_DEVICE_GROUP: u32 = 0x4356;
@@ -47,7 +49,7 @@ impl LinuxGatewayConfig {
         unsafe { unshare_unsafe(UnshareFlags::NEWNET) }.map_err(kernel_error)?;
         let host = &self.host_transit_link;
         let group = CLOUDVERVE_DEVICE_GROUP.to_string();
-        run_ip(&[
+        run_ip(&args![
             "link",
             "add",
             "name",
@@ -66,9 +68,11 @@ impl LinuxGatewayConfig {
         ])?;
         // Some kernels ignore the alias on RTM_NEWLINK creation. Set both
         // attributes on the freshly created link in the private namespace.
-        run_ip(&["link", "set", "dev", host, "alias", alias, "group", &group])?;
+        run_ip(&args![
+            "link", "set", "dev", host, "alias", alias, "group", &group
+        ])?;
         self.verify_created_transit(alias)?;
-        run_ip(&["link", "set", "dev", host, "netns", root_namespace])?;
+        run_ip(&args!["link", "set", "dev", host, "netns", root_namespace])?;
         Ok(())
     }
 
@@ -219,7 +223,7 @@ impl LinuxGateway {
             .ok_or_else(missing_host_transit)?;
         let host_links = host_links()?;
         let host = marked_link(&host_links, &alias)?.ok_or_else(missing_host_transit)?;
-        let project_links = self.ip_json(true, &["-d", "link", "show"])?;
+        let project_links = self.ip_json(true, &args!["-d", "link", "show"])?;
         let current = fs::metadata(namespace_path).map_err(kernel_error)?;
         if (current.dev(), current.ino()) != namespace_id {
             return Err(kernel_error("gateway transit namespace identity changed"));
@@ -284,15 +288,15 @@ pub(super) fn missing_host_transit() -> NetError {
 }
 
 fn host_links() -> Result<Vec<Value>, NetError> {
-    serde_json::from_slice(&run_ip(&["-j", "-d", "-N", "link", "show"])?).map_err(kernel_error)
+    serde_json::from_slice(&run_ip(&args!["-j", "-d", "-N", "link", "show"])?).map_err(kernel_error)
 }
 
-fn run_ip(args: &[&str]) -> Result<Vec<u8>, NetError> {
+fn run_ip(args: &[Argument]) -> Result<Vec<u8>, NetError> {
     checked(
-        "ip",
-        bounded_command("ip")
-            .args(args)
-            .output()
+        Tool::Ip,
+        HostCommand::new(Tool::Ip)
+            .args(args.iter().cloned())
+            .output(COMMAND_TIMEOUT)
             .map_err(kernel_error)?,
     )
 }

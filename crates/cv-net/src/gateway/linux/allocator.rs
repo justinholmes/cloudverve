@@ -22,7 +22,9 @@ use rustix::{
     },
 };
 
-use super::{bounded_command, checked, kernel_error, OwnedMutexGuard};
+use cv_hostcmd::{args, HostCommand, Tool};
+
+use super::{checked, kernel_error, OwnedMutexGuard, COMMAND_TIMEOUT};
 use crate::{
     kernel::NetError,
     model::{GatewaySnapshot, NatSpace},
@@ -179,8 +181,8 @@ fn classify(gateway: &GatewaySnapshot, zone: u16, payload: &[u8]) -> Result<Opti
         NatSpace::Udp => "udp",
         NatSpace::IcmpEcho => "icmp",
     };
-    let output = bounded_command("conntrack")
-        .args([
+    let output = HostCommand::new(Tool::Conntrack)
+        .args(args![
             "-L",
             "-f",
             "ipv4",
@@ -193,9 +195,9 @@ fn classify(gateway: &GatewaySnapshot, zone: u16, payload: &[u8]) -> Result<Opti
             "-p",
             protocol,
         ])
-        .output()
+        .output(COMMAND_TIMEOUT)
         .map_err(kernel_error)?;
-    let output = checked("conntrack", output)?;
+    let output = checked(Tool::Conntrack, output)?;
     choose_identifier(&tuple, gateway.uplink, &spans, &output)
 }
 

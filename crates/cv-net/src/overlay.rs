@@ -15,10 +15,12 @@ use std::{
     net::Ipv4Addr,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
+use cv_hostcmd::{args, Argument, HostCommand, Tool};
 use cv_iam::{
     resource::{valid_id, valid_node_id, valid_project_id},
     ResourceKind, ResourceName,
@@ -188,7 +190,7 @@ fn bridge_floor_matches(snapshot: &Value) -> Result<bool, NetError> {
 
 fn unflagged_table(family: &str, name: &str) -> Result<bool, NetError> {
     // Older JSON printers omit table flags.
-    let listing = run("nft", &["-s", "list", "table", family, name])?;
+    let listing = run(Tool::Nft, &args!["-s", "list", "table", family, name])?;
     Ok(!String::from_utf8_lossy(&listing)
         .lines()
         .skip(1)
@@ -571,7 +573,9 @@ impl LinuxOverlay {
             check_guard(intent.commit_guard)?;
             install_table("inet", &overlay.bridge, filter)?;
             check_guard(intent.commit_guard)?;
-            floor.while_verified(|| run("ip", &["link", "set", "dev", &overlay.vxlan, "up"]))?;
+            floor.while_verified(|| {
+                run(Tool::Ip, &args!["link", "set", "dev", &overlay.vxlan, "up"])
+            })?;
             if !overlay.verify(topology, &self.underlay, true)?
                 || !verify_table("inet", &overlay.bridge, filter)?
             {
@@ -598,7 +602,10 @@ impl LinuxOverlay {
     /// Every remote path is probed independently when installing its project.
     pub fn local_mtu(underlay: &Underlay) -> Result<u32, NetError> {
         underlay.validate()?;
-        let link = json_command("ip", &["-j", "address", "show", "dev", &underlay.interface])?;
+        let link = json_command(
+            Tool::Ip,
+            &args!["-j", "address", "show", "dev", &underlay.interface],
+        )?;
         let address = underlay.endpoint.to_string();
         let link = link
             .as_array()
@@ -638,7 +645,10 @@ impl LinuxOverlay {
             {
                 return Err(kernel("configured remote ingress path is down"));
             }
-            let routes = json_command("ip", &["-j", "-4", "route", "get", &peer, "from", &source])?;
+            let routes = json_command(
+                Tool::Ip,
+                &args!["-j", "-4", "route", "get", &peer, "from", &source],
+            )?;
             let route = routes
                 .as_array()
                 .and_then(|routes| routes.first())
@@ -652,8 +662,8 @@ impl LinuxOverlay {
             }
             if probe {
                 run(
-                    "ping",
-                    &[
+                    Tool::Ping,
+                    &args![
                         "-4",
                         "-n",
                         "-M",
@@ -739,13 +749,12 @@ impl LinuxOverlay {
         let address = attachment.ip.to_string();
         let bridge = bridge_name(intent.vni);
         for selector in ["--orig-src", "--orig-dst", "--reply-src", "--reply-dst"] {
-            let args = ["-D", "-f", "ipv4", "--zone", &zone, selector, &address];
-            let deleted = output("conntrack", &args)?;
+            let mut args = args!["-D", "-f", "ipv4", "--zone", &zone].to_vec();
+            args.extend([Argument::flag(selector), Argument::value(&address)]);
+            let deleted = output(Tool::Conntrack, &args)?;
             verify_conntrack_deletion(&deleted)?;
             if namespace_exists(&bridge) {
-                let mut nested = vec!["netns", "exec", &bridge, "/usr/sbin/conntrack"];
-                nested.extend(args);
-                verify_conntrack_deletion(&output("ip", &nested)?)?;
+                verify_conntrack_deletion(&output_in_namespace(&bridge, Tool::Conntrack, &args)?)?;
             }
         }
         Ok(())
@@ -1274,7 +1283,7 @@ fn verify_conntrack_deletion(deleted: &Output) -> Result<(), NetError> {
     if deleted.status.success() || empty {
         Ok(())
     } else {
-        Err(command_error("conntrack", deleted))
+        Err(command_error(Tool::Conntrack, deleted))
     }
 }
 
@@ -1729,7 +1738,7 @@ fn policy_table(family: &str, name: &str) -> Result<Option<Value>, NetError> {
             .get("table")
             .is_some_and(|table| table.get("flags").is_none())
     }) {
-        let text = run("nft", &["-s", "list", "table", family, name])?;
+        let text = run(Tool::Nft, &args!["-s", "list", "table", family, name])?;
         if String::from_utf8_lossy(&text)
             .lines()
             .nth(1)
@@ -2091,12 +2100,12 @@ impl Overlay {
         self.link(
             &self.bridge,
             "bridge",
-            &["type", "bridge", "stp_state", "0", "mcast_snooping", "0"],
+            &args!["type", "bridge", "stp_state", "0", "mcast_snooping", "0"],
         )?;
         check_guard(guard)?;
         run(
-            "ip",
-            &[
+            Tool::Ip,
+            &args![
                 "link",
                 "set",
                 "dev",
@@ -2114,7 +2123,7 @@ impl Overlay {
         self.link(
             &self.vxlan,
             "vxlan",
-            &[
+            &args![
                 "type",
                 "vxlan",
                 "id",
@@ -2131,13 +2140,13 @@ impl Overlay {
             ],
         )?;
         if !namespace_exists(&self.bridge) {
-            run("ip", &["netns", "add", &self.bridge])?;
+            run(Tool::Ip, &args!["netns", "add", &self.bridge])?;
         }
         if link(&self.service)?.is_none() {
             let group = TENANT_DEVICE_GROUP.to_string();
             run(
-                "ip",
-                &[
+                Tool::Ip,
+                &args![
                     "link",
                     "add",
                     "name",
@@ -2156,8 +2165,8 @@ impl Overlay {
                 ],
             )?;
             run(
-                "ip",
-                &[
+                Tool::Ip,
+                &args![
                     "-n",
                     &self.bridge,
                     "link",
@@ -2177,8 +2186,8 @@ impl Overlay {
         check_guard(guard)?;
         zone::install_namespace(&self.bridge, zone)?;
         run(
-            "ip",
-            &[
+            Tool::Ip,
+            &args![
                 "-n",
                 &self.bridge,
                 "link",
@@ -2197,13 +2206,13 @@ impl Overlay {
         // Keep the pre-decap source mark attached to one inner packet.
         // Aggregating inner flows could combine different sending endpoints.
         check_guard(guard)?;
-        run("ethtool", &["-K", &self.vxlan, "gro", "off"])?;
+        run(Tool::Ethtool, &args!["-K", &self.vxlan, "gro", "off"])?;
         self.port(&self.vxlan, None)?;
-        self.configure_membership(topology, guard, &|args| run("bridge", args).map(drop))?;
+        self.configure_membership(topology, guard, &|args| run(Tool::Bridge, args).map(drop))?;
         floor.while_verified(|| {
             run(
-                "ip",
-                &[
+                Tool::Ip,
+                &args![
                     "link",
                     "set",
                     "dev",
@@ -2221,14 +2230,28 @@ impl Overlay {
         &self,
         topology: &ProjectSnapshot,
         guard: Option<&dyn Fn() -> Result<(), NetError>>,
-        write: &dyn Fn(&[&str]) -> Result<(), NetError>,
+        write: &dyn Fn(&[Argument]) -> Result<(), NetError>,
     ) -> Result<(), NetError> {
-        let write_fdb = |args: &[&str]| {
+        let write_fdb = |args: &[Argument]| {
             check_guard(guard)?;
             write(args)
         };
-        write_fdb(&["fdb", "flush", "dev", &self.vxlan, "self", "permanent"])?;
-        write_fdb(&["fdb", "flush", "dev", &self.vxlan, "master", "static"])?;
+        write_fdb(&args![
+            "fdb",
+            "flush",
+            "dev",
+            &self.vxlan,
+            "self",
+            "permanent"
+        ])?;
+        write_fdb(&args![
+            "fdb",
+            "flush",
+            "dev",
+            &self.vxlan,
+            "master",
+            "static"
+        ])?;
         let remote = self.remote_fdb(topology);
         for (address, endpoint) in remote {
             let address = mac(address);
@@ -2237,7 +2260,7 @@ impl Overlay {
             } else {
                 "replace"
             };
-            write_fdb(&[
+            write_fdb(&args![
                 "fdb",
                 verb,
                 &address,
@@ -2249,7 +2272,7 @@ impl Overlay {
                 "permanent",
             ])?;
             if verb == "replace" {
-                write_fdb(&[
+                write_fdb(&args![
                     "fdb",
                     "replace",
                     &address,
@@ -2265,12 +2288,12 @@ impl Overlay {
         Ok(())
     }
 
-    fn link(&self, name: &str, kind: &str, options: &[&str]) -> Result<(), NetError> {
+    fn link(&self, name: &str, kind: &str, options: &[Argument]) -> Result<(), NetError> {
         if let Some(current) = link(name)? {
             return verify_tenant_link(&current, kind, &self.owner);
         }
         let group = TENANT_DEVICE_GROUP.to_string();
-        let mut arguments = vec![
+        let mut arguments = args![
             "link",
             "add",
             "name",
@@ -2279,16 +2302,17 @@ impl Overlay {
             &self.owner,
             "group",
             &group,
-        ];
+        ]
+        .to_vec();
         arguments.extend_from_slice(options);
-        run("ip", &arguments)?;
+        run(Tool::Ip, &arguments)?;
         require_link(name, kind, &self.owner).map(drop)
     }
 
     fn port(&self, name: &str, floor: Option<&FloorGuard<'_>>) -> Result<(), NetError> {
         run(
-            "ip",
-            &[
+            Tool::Ip,
+            &args![
                 "link",
                 "set",
                 "dev",
@@ -2301,8 +2325,8 @@ impl Overlay {
         )?;
         set_bridge_pvid(name, "master")?;
         run(
-            "bridge",
-            &[
+            Tool::Bridge,
+            &args![
                 "link",
                 "set",
                 "dev",
@@ -2320,9 +2344,9 @@ impl Overlay {
             ],
         )?;
         if let Some(floor) = floor {
-            floor.while_verified(|| run("ip", &["link", "set", "dev", name, "up"]))?;
+            floor.while_verified(|| run(Tool::Ip, &args!["link", "set", "dev", name, "up"]))?;
         } else {
-            run("ip", &["link", "set", "dev", name, "down"])?;
+            run(Tool::Ip, &args!["link", "set", "dev", name, "down"])?;
         }
         Ok(())
     }
@@ -2331,10 +2355,13 @@ impl Overlay {
         let name = self.tap(attachment.key);
         let owner = tap_owner(&self.owner, attachment.key);
         if link(&name)?.is_none() {
-            run("ip", &["tuntap", "add", "dev", &name, "mode", "tap"])?;
             run(
-                "ip",
-                &[
+                Tool::Ip,
+                &args!["tuntap", "add", "dev", &name, "mode", "tap"],
+            )?;
+            run(
+                Tool::Ip,
+                &args![
                     "link",
                     "set",
                     "dev",
@@ -2399,7 +2426,7 @@ impl Overlay {
         {
             return Ok(false);
         }
-        let features = run("ethtool", &["-k", &self.vxlan])?;
+        let features = run(Tool::Ethtool, &args!["-k", &self.vxlan])?;
         let gro_disabled = String::from_utf8_lossy(&features).lines().any(|line| {
             let mut words = line.split_whitespace();
             words.next() == Some("generic-receive-offload:") && words.next() == Some("off")
@@ -2407,7 +2434,10 @@ impl Overlay {
         if !gro_disabled || !static_fdb(&self.service, self.local_mac)? {
             return Ok(false);
         }
-        let fdb = json_command("bridge", &["-j", "fdb", "show", "dev", &self.vxlan])?;
+        let fdb = json_command(
+            Tool::Bridge,
+            &args!["-j", "fdb", "show", "dev", &self.vxlan],
+        )?;
         let installed: BTreeSet<_> = fdb
             .as_array()
             .into_iter()
@@ -2972,8 +3002,8 @@ fn resource(name: &str, kind: ResourceKind, project: &str) -> bool {
 
 fn set_bridge_pvid(device: &str, scope: &str) -> Result<(), NetError> {
     run(
-        "bridge",
-        &[
+        Tool::Bridge,
+        &args![
             "vlan",
             "add",
             "dev",
@@ -2990,8 +3020,8 @@ fn set_bridge_pvid(device: &str, scope: &str) -> Result<(), NetError> {
 
 fn replace_static_fdb(port: &str, address: &str) -> Result<(), NetError> {
     run(
-        "bridge",
-        &[
+        Tool::Bridge,
+        &args![
             "fdb",
             "replace",
             address,
@@ -3008,7 +3038,7 @@ fn replace_static_fdb(port: &str, address: &str) -> Result<(), NetError> {
 
 fn static_fdb(port: &str, address: [u8; 6]) -> Result<bool, NetError> {
     let address = mac(address);
-    let entries = json_command("bridge", &["-j", "fdb", "show", "dev", port])?;
+    let entries = json_command(Tool::Bridge, &args!["-j", "fdb", "show", "dev", port])?;
     Ok(entries.as_array().into_iter().flatten().any(|entry| {
         entry["mac"] == address
             && entry["master"].is_string()
@@ -3031,12 +3061,15 @@ fn has_flag(link: &Value, flag: &str) -> bool {
 }
 
 fn link(name: &str) -> Result<Option<Value>, NetError> {
-    let output = output("ip", &["-j", "-d", "-N", "link", "show", "dev", name])?;
+    let output = output(
+        Tool::Ip,
+        &args!["-j", "-d", "-N", "link", "show", "dev", name],
+    )?;
     if !output.status.success() {
         if String::from_utf8_lossy(&output.stderr).contains("does not exist") {
             return Ok(None);
         }
-        return Err(command_error("ip", &output));
+        return Err(command_error(Tool::Ip, &output));
     }
     let mut links: Vec<Value> = serde_json::from_slice(&output.stdout).map_err(kernel)?;
     Ok(links.pop())
@@ -3076,7 +3109,7 @@ fn verify_link(link: &Value, kind: &str, owner: &str) -> Result<(), NetError> {
 fn down_link(name: &str, kind: &str, owner: &str) -> Result<(), NetError> {
     if let Some(link) = link(name)? {
         verify_link(&link, kind, owner)?;
-        run("ip", &["link", "set", "dev", name, "down"])?;
+        run(Tool::Ip, &args!["link", "set", "dev", name, "down"])?;
     }
     Ok(())
 }
@@ -3084,7 +3117,7 @@ fn down_link(name: &str, kind: &str, owner: &str) -> Result<(), NetError> {
 fn delete_link(name: &str, kind: &str, owner: &str) -> Result<(), NetError> {
     if let Some(link) = link(name)? {
         verify_link(&link, kind, owner)?;
-        run("ip", &["link", "delete", "dev", name])?;
+        run(Tool::Ip, &args!["link", "delete", "dev", name])?;
     }
     Ok(())
 }
@@ -3095,8 +3128,8 @@ fn namespace_exists(name: &str) -> bool {
 
 fn namespace_link(name: &str) -> Result<Value, NetError> {
     let mut links: Vec<Value> = serde_json::from_slice(&run(
-        "ip",
-        &["-n", name, "-j", "-d", "link", "show", "dev", "tenant"],
+        Tool::Ip,
+        &args!["-n", name, "-j", "-d", "link", "show", "dev", "tenant"],
     )?)
     .map_err(kernel)?;
     links
@@ -3109,7 +3142,7 @@ fn delete_namespace(name: &str, owner: &str) -> Result<(), NetError> {
         // Remove the namespace handle while the independently verified peer is
         // still present. A surviving process may hold the old namespace open.
         verify_link(&namespace_link(name)?, "veth", owner)?;
-        run("ip", &["netns", "delete", name])?;
+        run(Tool::Ip, &args!["netns", "delete", name])?;
     }
     Ok(())
 }
@@ -3237,7 +3270,11 @@ fn snapshot_matches(table: &Value, body: &str) -> bool {
 fn table(family: &str, name: &str) -> Result<Option<Value>, NetError> {
     // Read the floor group IDs numerically even when iproute2 names the group.
     let format = if name == BRIDGE_FLOOR { "-jsn" } else { "-js" };
-    let output = output("nft", &[format, "list", "table", family, name])?;
+    let output = HostCommand::new(Tool::Nft)
+        .flag(format)
+        .args(args!["list", "table", family, name])
+        .output(COMMAND_TIMEOUT)
+        .map_err(kernel)?;
     if output.status.success() {
         return serde_json::from_slice(&output.stdout)
             .map(Some)
@@ -3246,64 +3283,72 @@ fn table(family: &str, name: &str) -> Result<Option<Value>, NetError> {
     if String::from_utf8_lossy(&output.stderr).contains("No such file or directory") {
         return Ok(None);
     }
-    Err(command_error("nft", &output))
+    Err(command_error(Tool::Nft, &output))
 }
 
 fn delete_table(family: &str, name: &str) -> Result<(), NetError> {
     if table(family, name)?.is_some() {
-        run("nft", &["delete", "table", family, name])?;
+        run(Tool::Nft, &args!["delete", "table", family, name])?;
     }
     Ok(())
 }
 
-fn nft(mode: &str, script: &str) -> Result<(), NetError> {
+fn nft(mode: &'static str, script: &str) -> Result<(), NetError> {
     let mut file = tempfile::NamedTempFile::new().map_err(kernel)?;
     file.write_all(script.as_bytes()).map_err(kernel)?;
     let path = file
         .path()
         .to_str()
         .ok_or_else(|| kernel("invalid nftables script path"))?;
-    let mut args = vec!["-f", path];
+    let mut command = HostCommand::new(Tool::Nft);
     if !mode.is_empty() {
-        args.insert(0, mode);
+        command.flag(mode);
     }
-    run("nft", &args)?;
-    Ok(())
+    checked(
+        Tool::Nft,
+        command
+            .args(args!["-f", path])
+            .output(COMMAND_TIMEOUT)
+            .map_err(kernel)?,
+    )
+    .map(drop)
 }
 
-fn json_command(program: &str, args: &[&str]) -> Result<Value, NetError> {
-    serde_json::from_slice(&run(program, args)?).map_err(kernel)
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn json_command(tool: Tool, args: &[Argument]) -> Result<Value, NetError> {
+    serde_json::from_slice(&run(tool, args)?).map_err(kernel)
 }
 
-fn run(program: &str, args: &[&str]) -> Result<Vec<u8>, NetError> {
-    let output = output(program, args)?;
-    if !output.status.success() {
-        return Err(command_error(program, &output));
-    }
-    Ok(output.stdout)
+fn run(tool: Tool, args: &[Argument]) -> Result<Vec<u8>, NetError> {
+    checked(tool, output(tool, args)?)
 }
 
-fn output(program: &str, args: &[&str]) -> Result<Output, NetError> {
-    let binary = match program {
-        "ip" | "bridge" | "nft" | "conntrack" | "ethtool" => {
-            PathBuf::from("/usr/sbin").join(program)
-        }
-        "ping" => PathBuf::from("/usr/bin/ping"),
-        _ => return Err(kernel("unknown Linux networking command")),
-    };
-    Command::new("/usr/bin/timeout")
-        .args(["--kill-after=1s", "5s"])
-        .arg(binary)
-        .args(args)
-        .env_clear()
-        .env("LC_ALL", "C")
-        .output()
+fn output(tool: Tool, args: &[Argument]) -> Result<Output, NetError> {
+    HostCommand::new(tool)
+        .args(args.iter().cloned())
+        .output(COMMAND_TIMEOUT)
         .map_err(kernel)
 }
 
-fn command_error(program: &str, output: &Output) -> NetError {
+fn output_in_namespace(namespace: &str, tool: Tool, args: &[Argument]) -> Result<Output, NetError> {
+    HostCommand::netns_exec(namespace, tool)
+        .args(args.iter().cloned())
+        .output(COMMAND_TIMEOUT)
+        .map_err(kernel)
+}
+
+fn checked(tool: Tool, output: Output) -> Result<Vec<u8>, NetError> {
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(command_error(tool, &output))
+    }
+}
+
+fn command_error(tool: Tool, output: &Output) -> NetError {
     kernel(format!(
-        "{program} failed ({}): {}",
+        "{tool} failed ({}): {}",
         output.status,
         String::from_utf8_lossy(&output.stderr).trim()
     ))
@@ -3588,9 +3633,11 @@ mod tests {
                     Ok(())
                 }
             };
-            let write = |args: &[&str]| {
+            let write = |args: &[Argument]| {
                 assert_eq!(checks.get(), writes.borrow().len() + 1);
-                writes.borrow_mut().push(args[1].to_owned());
+                writes
+                    .borrow_mut()
+                    .push(args[1].as_os_str().to_str().unwrap().to_owned());
                 Ok(())
             };
             let result = overlay.configure_membership(&topology, Some(&guard), &write);

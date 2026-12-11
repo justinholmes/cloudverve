@@ -1,5 +1,6 @@
 //! Kernel postconditions for finish-forward online growth.
 
+use cv_hostcmd::args;
 use cv_storage::{
     fabric::{BackingGrow, DrbdGrow},
     model::DiskUid,
@@ -74,7 +75,7 @@ pub(super) fn grow_drbd(drbd: &Drbd, grow: &DrbdGrow, uid: DiskUid) -> Result<()
     }
     if grow.initiate && size < grow.size_bytes {
         setup(
-            &[
+            &args![
                 "resize",
                 &grow.resource.volumes[0].minor.to_string(),
                 "--size",

@@ -7,11 +7,11 @@ use std::{
         unix::fs::{FileExt, FileTypeExt, MetadataExt},
     },
     path::{Path, PathBuf},
-    process::Command,
     thread,
     time::{Duration, Instant},
 };
 
+use cv_hostcmd::{args, HostCommand, Tool};
 use cv_storage::{
     clone::{CopyChunk, CopyDestination, CopyRead, CopyWrite, COPY_CHUNK_BYTES},
     fabric::{StorageAction, StorageCommand, StorageObservation},
@@ -403,7 +403,7 @@ impl LinuxHost {
         Crypt::close_source(volume.snapshot_uid, &extent.descriptor_path())?;
         drop(extent);
         host_command(
-            Command::new("dmsetup").args(["remove", "--uuid", &name]),
+            HostCommand::new(Tool::Dmsetup).args(args!["remove", "--uuid", &name]),
             "could not remove the capture extent mapping",
         )?;
         Ok(())
@@ -453,7 +453,7 @@ fn source_extent(
     {
         let table = format!("0 {} linear {} 0", copy.length_bytes / 512, raw.number);
         host_command(
-            Command::new("dmsetup").args([
+            HostCommand::new(Tool::Dmsetup).args(args![
                 "create",
                 &name,
                 "--uuid",
@@ -479,7 +479,7 @@ fn existing_extent(
     let extent = PinnedBlock::dm(&path, &name, false)?;
     extent.verify_slave(raw)?;
     let table = host_command(
-        Command::new("dmsetup").args(["table", "--uuid", &name]),
+        HostCommand::new(Tool::Dmsetup).args(args!["table", "--uuid", &name]),
         "could not verify captured extent table",
     )?;
     let expected = format!("0 {} linear {} 0", copy.length_bytes / 512, raw.number);

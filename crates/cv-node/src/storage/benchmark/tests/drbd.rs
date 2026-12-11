@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     os::unix::fs::PermissionsExt,
+    process::Command,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
@@ -190,8 +191,9 @@ fn fake_tools(directory: &Path) {
         "drbdadm",
         r#"#!/bin/sh
 set -eu
-dir="${CV129_DRBD_TEST_DIR}"
+dir=${0%/*}
 printf '%s\n' "$@" >> "$dir/arguments"
+shift 4
 keys=$(sed -n 's/.*shared-secret "\([^"]*\)";/\1/p' "$2")
 printf '%s\n' "$keys" >&2
 if [ "$3" = "-d" ]; then
@@ -201,8 +203,8 @@ if [ "$3" = "-d" ]; then
     if [ -f "$dir/expected-consumer-version" ] && [ ! -f "$dir/consumer" ]; then
         version=$(cat "$dir/expected-consumer-version")
         test "$(printf '%s\n' "$keys" | wc -l)" -eq 3
-        test "$(printf '%s\n' "$keys" | tail -1)" = "${CV129_FIXTURE_SECRET}-3-v$version"
-        printf 'drbdsetup connect %s 3\n' "$5"
+        test "$(printf '%s\n' "$keys" | tail -1)" = "$(cat "$dir/../fixture-secret")-3-v$version"
+        printf '%s/drbdsetup connect %s 3\n' "$dir" "$5"
     fi
 else
     exit 1
@@ -213,7 +215,7 @@ fi
         "drbdsetup",
         r#"#!/bin/sh
 set -eu
-dir="${CV129_DRBD_TEST_DIR}"
+dir=${0%/*}
 name=$(cat "$dir/resource")
 printf '%s\n' "$@" >> "$dir/arguments"
 case "$1" in
@@ -253,11 +255,11 @@ esac
     );
     write(
         "show-kernel",
-        r#"import json, os
+        r#"import json
 from pathlib import Path
-directory = Path(os.environ["CV129_DRBD_TEST_DIR"])
+directory = Path(__file__).parent
 name = (directory / "resource").read_text()
-key = os.environ["CV129_FIXTURE_SECRET"]
+key = (directory.parent / "fixture-secret").read_text()
 def endpoint(octet):
     return {"family": "ipv4", "address": f"192.0.2.{octet}", "port": 7789}
 def connection(peer, version):
@@ -288,7 +290,7 @@ print(json.dumps([{"resource": name, "options": options, "_this_host": {"node-id
         "benchmark-worker",
         r#"#!/bin/sh
 set -eu
-dir="${CV129_DRBD_TEST_DIR}"
+dir=${0%/*}
 test -s "$dir/namespace-connected"
 printf '%s\n' "$@" >> "$dir/benchmark-arguments"
 printf '%s\n' '{"read": 300, "written": 300}' | tee -a "$dir/benchmark-output"
@@ -298,7 +300,7 @@ printf '%s\n' '{"read": 300, "written": 300}' | tee -a "$dir/benchmark-output"
         "dmsetup",
         r#"#!/bin/sh
 set -eu
-printf '%s\n' "$@" >> "${CV129_DRBD_TEST_DIR}/arguments"
+printf '%s\n' "$@" >> "${0%/*}/arguments"
 test "$2" = --target
 test "$3" = thin-pool
 test "$4" = /dev/mapper/test--vg-test--pool-tpool
@@ -312,8 +314,8 @@ esac
     write(
         "lvs",
         r#"#!/bin/sh
-printf '%s\n' "$@" >> "${CV129_DRBD_TEST_DIR}/arguments"
-cat "${CV129_DRBD_TEST_DIR}/lvm.json"
+printf '%s\n' "$@" >> "${0%/*}/arguments"
+cat "${0%/*}/lvm.json"
 "#,
     );
 }
@@ -321,15 +323,16 @@ cat "${CV129_DRBD_TEST_DIR}/lvm.json"
 #[tokio::test]
 async fn linux_commands_and_benchmark_keep_credentials_ephemeral_and_fence_after_revocation() {
     let Some(directory) = std::env::var_os(TEST_DIR).map(PathBuf::from) else {
-        let directory = tempfile::tempdir().unwrap();
-        fake_tools(directory.path());
-        let mut paths = vec![directory.path().to_path_buf()];
-        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        let fixture = tempfile::tempdir().unwrap();
+        let directory = fixture.path().join("run");
+        fs::create_dir(&directory).unwrap();
+        // Supply fixture input outside the directory scanned for credential leaks.
+        fs::write(fixture.path().join("fixture-secret"), MARKER).unwrap();
+        fake_tools(&directory);
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "storage::benchmark::tests::drbd::linux_commands_and_benchmark_keep_credentials_ephemeral_and_fence_after_revocation", "--nocapture"])
-            .env(TEST_DIR, directory.path())
+            .env(TEST_DIR, &directory)
             .env("CV129_FIXTURE_SECRET", MARKER)
-            .env("PATH", std::env::join_paths(paths).unwrap())
             .output().unwrap();
         scan(&output.stdout, &"test stdout");
         scan(&output.stderr, &"test stderr");
@@ -338,10 +341,11 @@ async fn linux_commands_and_benchmark_keep_credentials_ephemeral_and_fence_after
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(directory.path().join("down").exists());
-        assert!(directory.path().join("benchmark-arguments").exists());
+        assert!(directory.join("down").exists());
+        assert!(directory.join("benchmark-arguments").exists());
         return;
     };
+    cv_hostcmd::test_support::use_tools_in_test_process(&directory);
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::TRACE)
         .try_init()

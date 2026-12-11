@@ -9,15 +9,16 @@ use std::{
     collections::{BTreeSet, HashMap},
     fs::{self, File},
     future::Future,
-    io::{self, Seek, Write},
+    io::{self, Write},
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Output, Stdio},
+    process::Output,
     sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, Weak},
     thread,
     time::{Duration, Instant},
 };
 
+use cv_hostcmd::{args, Argument, HostCommand, Input, Tool};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{oneshot, Mutex as AsyncMutex, OwnedMutexGuard};
@@ -708,8 +709,8 @@ impl LinuxGateway {
         };
         let dump = self.run(
             false,
-            "conntrack",
-            &[
+            Tool::Conntrack,
+            &args![
                 "-L",
                 "-f",
                 "ipv4",
@@ -718,7 +719,6 @@ impl LinuxGateway {
                 "--orig-src",
                 &plan.gateway.transit.to_string(),
             ],
-            None,
         )?;
         capacity::pressure(&plan.gateway, &dump)
     }
@@ -734,7 +734,7 @@ impl LinuxGateway {
             self.link_flag(false, &self.config.host_transit_link, "LOWER_UP")?
                 && self.link_flag(false, &self.config.uplink_link, "LOWER_UP")?
                 && self.link_flag(true, &self.config.project_transit_link, "LOWER_UP")?
-                && self.run(false, "sysctl", &["-n", "net.ipv4.ip_forward"], None)? == b"1\n"
+                && self.run(false, Tool::Sysctl, &args!["-n", "net.ipv4.ip_forward"])? == b"1\n"
                 && self
                     .addresses(false, &self.config.uplink_link)?
                     .iter()
@@ -792,7 +792,7 @@ impl LinuxGateway {
         let transit = self.verified_transit()?;
         transit.require_configured_names()?;
         let interface = |ns, name: &str| {
-            self.ip_json(ns, &["link", "show", "dev", name])?
+            self.ip_json(ns, &args!["link", "show", "dev", name])?
                 .first()
                 .and_then(|link| link["ifindex"].as_u64())
                 .ok_or_else(|| kernel_error("gateway interface identity is unavailable"))
@@ -876,7 +876,12 @@ impl LinuxGateway {
     }
 
     fn nft(&self, namespace: bool, commands: &str) -> Result<(), NetError> {
-        self.run(namespace, "nft", &["-f", "-"], Some(commands.as_bytes()))?;
+        let output = self
+            .command(namespace, Tool::Nft)
+            .nft_stdin()
+            .output_with_input(COMMAND_TIMEOUT, Input::Bytes(commands.as_bytes()))
+            .map_err(kernel_error)?;
+        checked(Tool::Nft, output)?;
         Ok(())
     }
 
@@ -894,8 +899,8 @@ impl LinuxGateway {
         let route = host.up.then(|| {
             self.run(
                 false,
-                "ip",
-                &[
+                Tool::Ip,
+                &args![
                     "-4",
                     "route",
                     "save",
@@ -906,7 +911,6 @@ impl LinuxGateway {
                     "dev",
                     &host.name,
                 ],
-                None,
             )
         });
         let transit = host
@@ -1011,9 +1015,8 @@ impl LinuxGateway {
     fn read_nft(&self, namespace: bool, table: &str) -> Result<Vec<u8>, NetError> {
         let dump = self.run(
             namespace,
-            "nft",
-            &["-s", "-j", "list", "table", "ip", table],
-            None,
+            Tool::Nft,
+            &args!["-s", "-j", "list", "table", "ip", table],
         )?;
         canonical_rules(&dump)
     }
@@ -1023,7 +1026,7 @@ impl LinuxGateway {
     }
 
     fn table_exists_named(&self, namespace: bool, table: &str) -> Result<bool, NetError> {
-        let data = self.run(namespace, "nft", &["-j", "list", "tables"], None)?;
+        let data = self.run(namespace, Tool::Nft, &args!["-j", "list", "tables"])?;
         let output: serde_json::Value = serde_json::from_slice(&data).map_err(kernel_error)?;
         let tables = output["nftables"]
             .as_array()
@@ -1041,13 +1044,16 @@ impl LinuxGateway {
         let from_ns = &config.project_transit_link;
         let from_host = &config.host_transit_link;
 
-        self.run(true, "sysctl", &["-w", "net.ipv4.ip_forward=1"], None)?;
+        self.run(true, Tool::Sysctl, &args!["-w", "net.ipv4.ip_forward=1"])?;
         for interface in ["all", tenant, from_ns] {
             let setting = format!("net/ipv4/conf/{interface}/send_redirects=0");
-            self.run(true, "sysctl", &["-w", &setting], None)?;
+            self.run(true, Tool::Sysctl, &args!["-w", &setting])?;
         }
         let mac = plan.mac.map(|byte| format!("{byte:02x}")).join(":");
-        self.ip(true, &["link", "set", "dev", tenant, "address", &mac, "up"])?;
+        self.ip(
+            true,
+            &args!["link", "set", "dev", tenant, "address", &mac, "up"],
+        )?;
 
         let wanted = tenant_addresses(plan);
         let record = self.record.as_ref().expect("install intent is journaled");
@@ -1056,14 +1062,14 @@ impl LinuxGateway {
             if current.contains(&(address, prefix)) {
                 self.ip(
                     true,
-                    &["addr", "del", &format!("{address}/{prefix}"), "dev", tenant],
+                    &args!["addr", "del", &format!("{address}/{prefix}"), "dev", tenant],
                 )?;
             }
         }
         for (address, prefix) in wanted {
             self.ip(
                 true,
-                &[
+                &args![
                     "addr",
                     "replace",
                     &format!("{address}/{prefix}"),
@@ -1073,10 +1079,10 @@ impl LinuxGateway {
             )?;
         }
 
-        self.ip(false, &["link", "set", "dev", from_host, "up"])?;
-        self.ip(true, &["link", "set", "dev", from_ns, "up"])?;
-        self.ip(false, &["addr", "replace", &peer, "dev", from_host])?;
-        self.ip(true, &["addr", "replace", &transit, "dev", from_ns])?;
+        self.ip(false, &args!["link", "set", "dev", from_host, "up"])?;
+        self.ip(true, &args!["link", "set", "dev", from_ns, "up"])?;
+        self.ip(false, &args!["addr", "replace", &peer, "dev", from_host])?;
+        self.ip(true, &args!["addr", "replace", &transit, "dev", from_ns])?;
         self.restore_transit_routes(plan.gateway.transit)
     }
 
@@ -1087,13 +1093,11 @@ impl LinuxGateway {
         let from_ns = &config.project_transit_link;
         self.ip(
             false,
-            &[
-                "route", "replace", &transit, "dev", from_host, "scope", "link",
-            ],
+            &args!["route", "replace", &transit, "dev", from_host, "scope", "link",],
         )?;
         self.ip(
             true,
-            &[
+            &args![
                 "route",
                 "replace",
                 "default",
@@ -1118,7 +1122,7 @@ impl LinuxGateway {
         if routes.iter().any(|entry| {
             entry["dst"] == route || (!namespace && entry["dst"] == address.to_string())
         }) {
-            self.ip(namespace, &["route", "del", &route, "dev", link])?;
+            self.ip(namespace, &args!["route", "del", &route, "dev", link])?;
         }
         let address = if namespace {
             address
@@ -1128,7 +1132,7 @@ impl LinuxGateway {
         if self.addresses(namespace, link)?.contains(&(address, 32)) {
             self.ip(
                 namespace,
-                &["addr", "del", &format!("{address}/32"), "dev", link],
+                &args!["addr", "del", &format!("{address}/32"), "dev", link],
             )?;
         }
         Ok(())
@@ -1136,7 +1140,7 @@ impl LinuxGateway {
 
     fn fence_link(&self, namespace: bool, link: &str) -> Result<(), NetError> {
         if self.link_up(namespace, link)? {
-            self.ip(namespace, &["link", "set", "dev", link, "down"])?;
+            self.ip(namespace, &args!["link", "set", "dev", link, "down"])?;
         }
         if self.link_up(namespace, link)? {
             return Err(kernel_error("gateway transit link remains up"));
@@ -1163,7 +1167,7 @@ impl LinuxGateway {
     }
 
     fn link_flag(&self, namespace: bool, link: &str, flag: &str) -> Result<bool, NetError> {
-        let links = self.ip_json(namespace, &["link", "show"])?;
+        let links = self.ip_json(namespace, &args!["link", "show"])?;
         Ok(links.iter().any(|entry| {
             entry["ifname"] == link
                 && entry["flags"]
@@ -1174,7 +1178,7 @@ impl LinuxGateway {
 
     fn routes(&self, namespace: bool, link: &str) -> Result<Vec<serde_json::Value>, NetError> {
         Ok(self
-            .ip_json(namespace, &["-4", "route", "show", "table", "all"])?
+            .ip_json(namespace, &args!["-4", "route", "show", "table", "all"])?
             .into_iter()
             .filter(|entry| entry["dev"] == link)
             .collect())
@@ -1182,7 +1186,7 @@ impl LinuxGateway {
 
     fn addresses(&self, namespace: bool, link: &str) -> Result<BTreeSet<(Ipv4Addr, u8)>, NetError> {
         let mut addresses = BTreeSet::new();
-        for entry in self.ip_json(namespace, &["-4", "addr", "show"])? {
+        for entry in self.ip_json(namespace, &args!["-4", "addr", "show"])? {
             if entry["ifname"] != link {
                 continue;
             }
@@ -1211,74 +1215,63 @@ impl LinuxGateway {
             NatStage::Project => (true, "--reply-dst"),
             NatStage::Uplink => (false, "--orig-src"),
         };
-        let args = [
-            if delete { "-D" } else { "-L" },
-            "-f",
-            "ipv4",
-            "-w",
-            &zone.to_string(),
-            selector,
-            &gateway.transit.to_string(),
-        ];
-        let output = self.output(namespace, "conntrack", &args, None)?;
+        let mut args = args!["-f", "ipv4", "-w", &zone.to_string(),].to_vec();
+        args.insert(0, Argument::flag(if delete { "-D" } else { "-L" }));
+        args.extend([
+            Argument::flag(selector),
+            Argument::value(gateway.transit.to_string()),
+        ]);
+        let output = self.output(namespace, Tool::Conntrack, &args)?;
         // Deleting zero entries is commonly reported as exit 1. A separate
         // successful dump, required for both stages, determines emptiness.
         if delete {
             Ok(output.stdout)
         } else {
-            checked("conntrack", output)
+            checked(Tool::Conntrack, output)
         }
     }
 
-    fn ip_json(&self, namespace: bool, args: &[&str]) -> Result<Vec<serde_json::Value>, NetError> {
-        let mut command = vec!["-j"];
-        command.extend(args);
-        serde_json::from_slice(&self.run(namespace, "ip", &command, None)?).map_err(kernel_error)
+    fn ip_json(
+        &self,
+        namespace: bool,
+        args: &[Argument],
+    ) -> Result<Vec<serde_json::Value>, NetError> {
+        let mut command = vec![Argument::flag("-j")];
+        command.extend_from_slice(args);
+        serde_json::from_slice(&self.run(namespace, Tool::Ip, &command)?).map_err(kernel_error)
     }
 
-    fn ip(&self, namespace: bool, args: &[&str]) -> Result<(), NetError> {
-        self.run(namespace, "ip", args, None).map(drop)
+    fn ip(&self, namespace: bool, args: &[Argument]) -> Result<(), NetError> {
+        self.run(namespace, Tool::Ip, args).map(drop)
     }
 
     fn restore_saved_route(&self, route: &[u8]) -> Result<(), NetError> {
-        let mut command = bounded_command("ip");
-        command.args(["-4", "route", "restore"]);
-        checked(
-            "ip",
-            command_output(command, CommandInput::Seekable(route))?,
-        )
-        .map(drop)
+        // ip route restore seeks on stdin.
+        let input = Input::seekable(route).map_err(kernel_error)?;
+        let output = HostCommand::new(Tool::Ip)
+            .args(args!["-4", "route", "restore"])
+            .output_with_input(COMMAND_TIMEOUT, input)
+            .map_err(kernel_error)?;
+        checked(Tool::Ip, output).map(drop)
     }
 
-    fn run(
-        &self,
-        namespace: bool,
-        program: &str,
-        args: &[&str],
-        input: Option<&[u8]>,
-    ) -> Result<Vec<u8>, NetError> {
-        checked(program, self.output(namespace, program, args, input)?)
+    fn run(&self, namespace: bool, tool: Tool, args: &[Argument]) -> Result<Vec<u8>, NetError> {
+        checked(tool, self.output(namespace, tool, args)?)
     }
 
-    fn output(
-        &self,
-        namespace: bool,
-        program: &str,
-        args: &[&str],
-        input: Option<&[u8]>,
-    ) -> Result<Output, NetError> {
-        let mut command = if namespace {
-            let mut command = bounded_command("ip");
-            command.args(["netns", "exec", &self.config.namespace, program]);
-            command
+    fn output(&self, namespace: bool, tool: Tool, args: &[Argument]) -> Result<Output, NetError> {
+        self.command(namespace, tool)
+            .args(args.iter().cloned())
+            .output(COMMAND_TIMEOUT)
+            .map_err(kernel_error)
+    }
+
+    fn command(&self, namespace: bool, tool: Tool) -> HostCommand {
+        if namespace {
+            HostCommand::netns_exec(&self.config.namespace, tool)
         } else {
-            bounded_command(program)
-        };
-        command.args(args);
-        command_output(
-            command,
-            input.map_or(CommandInput::None, CommandInput::Pipe),
-        )
+            HostCommand::new(tool)
+        }
     }
 }
 
@@ -1712,83 +1705,18 @@ fn sync_parent(path: &Path) -> Result<(), NetError> {
         .map_err(kernel_error)
 }
 
-fn checked(program: &str, output: Output) -> Result<Vec<u8>, NetError> {
+fn checked(tool: Tool, output: Output) -> Result<Vec<u8>, NetError> {
     if output.status.success() {
         Ok(output.stdout)
     } else {
         Err(kernel_error(format!(
-            "{program}: {}",
+            "{tool}: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )))
     }
 }
 
-fn bounded_command(program: &str) -> Command {
-    let mut command = Command::new("timeout");
-    command.args(["--kill-after=1s", "5s", program]);
-    command
-}
-
-enum CommandInput<'a> {
-    None,
-    Pipe(&'a [u8]),
-    Seekable(&'a [u8]),
-}
-
-fn command_output(mut command: Command, input: CommandInput<'_>) -> Result<Output, NetError> {
-    match input {
-        CommandInput::None => command.output().map_err(kernel_error),
-        CommandInput::Seekable(input) => {
-            // ip route restore seeks on stdin.
-            let mut stdin = tempfile::tempfile().map_err(kernel_error)?;
-            stdin.write_all(input).map_err(kernel_error)?;
-            stdin.rewind().map_err(kernel_error)?;
-            command.stdin(stdin).output().map_err(kernel_error)
-        }
-        CommandInput::Pipe(input) => {
-            let child = command
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(kernel_error)?;
-            pipe_output(child, |scope, mut stdin| {
-                thread::Builder::new()
-                    .name("nat-command-input".into())
-                    .spawn_scoped(scope, move || stdin.write_all(input))
-            })
-        }
-    }
-}
-
-fn pipe_output<'env>(
-    mut child: Child,
-    spawn_writer: impl for<'scope> FnOnce(
-            &'scope thread::Scope<'scope, 'env>,
-            ChildStdin,
-        ) -> io::Result<thread::ScopedJoinHandle<'scope, io::Result<()>>>
-        + 'env,
-) -> Result<Output, NetError> {
-    let stdin = child.stdin.take().expect("piped stdin");
-    thread::scope(|scope| {
-        let writer = match spawn_writer(scope, stdin) {
-            Ok(writer) => writer,
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(NetError::PipeWriterSpawn(error));
-            }
-        };
-        // Drain output concurrently because nft can reject input early.
-        let output = child.wait_with_output().map_err(kernel_error);
-        let write = writer.join().expect("gateway input writer");
-        let output = output?;
-        if output.status.success() {
-            write.map_err(kernel_error)?;
-        }
-        Ok(output)
-    })
-}
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn kernel_error(error: impl std::fmt::Display) -> NetError {
     NetError::Kernel(error.to_string())
@@ -1985,57 +1913,6 @@ mod tests {
             }
             assert!(lock_writer(path).is_ok());
         }
-    }
-
-    #[test]
-    fn gateway_commands_use_a_pipe_except_for_seekable_route_input() {
-        let mut config = pending_retirement().config;
-        config.transit_path.as_mut().unwrap().id = Uuid::new_v4();
-        let guard = lock_writer(config.path_key().unwrap()).unwrap();
-        let gateway = LinuxGateway::new(config, guard, None);
-        let data = b"saved route or nftables transaction\n";
-        let output = gateway
-            .run(
-                false,
-                "sh",
-                &["-c", "test -p /proc/self/fd/0 && cat"],
-                Some(data),
-            )
-            .unwrap();
-        assert_eq!(output, data);
-
-        let mut command = Command::new("sh");
-        command.args(["-c", "test -f /proc/self/fd/0 && cat"]);
-        let output = command_output(command, CommandInput::Seekable(data)).unwrap();
-        assert_eq!(checked("sh", output).unwrap(), data);
-    }
-
-    #[test]
-    fn pipe_writer_spawn_failure_kills_and_reaps_the_child() {
-        let child = Command::new("sleep")
-            .arg("60")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let pid = libc::pid_t::try_from(child.id()).unwrap();
-        let result = pipe_output(child, |_, _| {
-            Err(io::Error::from_raw_os_error(libc::EAGAIN))
-        });
-        assert!(matches!(
-            result,
-            Err(NetError::PipeWriterSpawn(error)) if error.raw_os_error() == Some(libc::EAGAIN)
-        ));
-        // SAFETY: waitpid accepts a null status pointer and a known child PID.
-        assert_eq!(
-            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
-            -1
-        );
-        assert_eq!(
-            io::Error::last_os_error().raw_os_error(),
-            Some(libc::ECHILD)
-        );
     }
 
     async fn recovered_withdrawal(

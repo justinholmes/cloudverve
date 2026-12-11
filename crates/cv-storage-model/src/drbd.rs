@@ -269,7 +269,7 @@ impl DrbdResource {
 }
 
 impl ResolvedDrbd<'_> {
-    pub fn peer_secrets(&self) -> impl Iterator<Item = ([u8; 2], &str)> {
+    pub fn peer_secrets(&self) -> impl Iterator<Item = ([u8; 2], &str)> + Clone {
         self.secrets
             .iter()
             .map(|(&pair, secret)| (pair, secret.as_str()))

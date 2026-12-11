@@ -2,21 +2,21 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    os::unix::{fs::OpenOptionsExt, process::CommandExt},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use cv_hostcmd::{args, HostCommand, Input, Tool, ToolPaths};
 use cv_storage::snapshot::{BarrierObservation, CaptureBarrier, CaptureReceipt};
 use serde::{Deserialize, Serialize};
 use tonic::Status;
 use uuid::Uuid;
 
 use super::{
-    before_mutation, bounded_command, check_exit, copy::PinnedBlock, host_command, load_json,
-    persist_json, HostDeadline,
+    before_mutation, command_error, copy::PinnedBlock, host_command, load_json, persist_json,
+    spawn_command, HostDeadline,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -215,18 +215,17 @@ impl Watchdog {
     }
 
     fn spawn(&self) -> Result<(), Status> {
-        let executable = std::env::current_exe().map_err(|_| unverified())?;
-        let mut command = Command::new(executable);
-        command
-            .arg("--storage-watchdog")
+        const WATCHDOG_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+        let paths = serde_json::to_vec(ToolPaths::configured()).map_err(|_| unverified())?;
+        let input = Input::seekable(&paths).map_err(|_| unverified())?;
+        let child = HostCommand::current_exe()
+            .map_err(|_| unverified())?
+            .flag("--storage-watchdog")
             .arg(&self.path)
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let mut child = command.spawn().map_err(|_| unverified())?;
-        // Reap normal exits, while the helper remains independent if this
-        // process is killed. A persistent decision is made only by the helper.
+            .spawn(WATCHDOG_TIMEOUT, input)
+            .map_err(|_| unverified())?;
+        // The helper keeps ownership of the persisted recovery decision if
+        // the agent exits. Its monitor reaps it while the agent stays alive.
         thread::spawn(move || {
             let _ = child.wait();
         });
@@ -364,20 +363,19 @@ fn start_suspend<T>(
 fn suspend_command(
     watchdog: &Watchdog,
     barrier: &CaptureBarrier,
-    command: Command,
+    command: HostCommand,
 ) -> Result<(), Status> {
     // The state lock orders launch against invalidation. The per-gate
     // lock orders that command's completion against its own resume.
-    let mut child = start_suspend(watchdog, barrier, || {
-        bounded_command(&command)?
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| unverified())
+    const OPERATION: &str = "could not suspend the snapshot gate";
+    let child = start_suspend(watchdog, barrier, || {
+        spawn_command(&command, Input::Null, OPERATION)
     })?;
-    let status = child.wait().map_err(|_| unverified())?;
-    check_exit(status)?;
+    let status = child
+        .wait()
+        .map_err(|error| command_error(error, OPERATION))?
+        .status;
+    before_mutation()?;
     if !status.success() {
         return Err(unverified());
     }
@@ -471,7 +469,7 @@ fn resume_dm(hold: &Hold) -> Result<(), Status> {
         let pinned = gate.pin()?;
         if pinned.suspended()? {
             host_command(
-                &mut dm_command(gate, "resume")?,
+                &dm_command(gate, "resume")?,
                 "could not resume the snapshot submission gate",
             )?;
         }
@@ -489,7 +487,7 @@ fn resume_drbd(hold: &Hold) -> Result<(), Status> {
             return Ok(());
         }
         host_command(
-            &mut drbd_command(*minor, "resume-io"),
+            &drbd_command(*minor, "resume-io"),
             "could not resume the DRBD capture gate",
         )?;
         if drbd_state(name, *minor)? == Some(true) {
@@ -500,11 +498,11 @@ fn resume_drbd(hold: &Hold) -> Result<(), Status> {
 }
 
 #[allow(clippy::result_large_err)]
-fn dm_command(device: &Device, action: &str) -> Result<Command, Status> {
+fn dm_command(device: &Device, action: &str) -> Result<HostCommand, Status> {
     let pinned = device.pin()?;
     pinned.verify_path()?;
-    let mut command = Command::new("dmsetup");
-    command.args([
+    let mut command = HostCommand::new(Tool::Dmsetup);
+    command.args(args![
         action,
         "--nolockfs",
         "--uuid",
@@ -513,16 +511,16 @@ fn dm_command(device: &Device, action: &str) -> Result<Command, Status> {
     Ok(command)
 }
 
-fn drbd_command(minor: u32, action: &str) -> Command {
-    let mut command = Command::new("drbdsetup");
-    command.args([action, &minor.to_string()]);
+fn drbd_command(minor: u32, action: &str) -> HostCommand {
+    let mut command = HostCommand::new(Tool::DrbdSetup);
+    command.args(args![action, &minor.to_string()]);
     command
 }
 
 #[allow(clippy::result_large_err)]
 fn drbd_state(name: &str, minor: u32) -> Result<Option<bool>, Status> {
     let status = host_command(
-        Command::new("drbdsetup").args(["events2", "--now", "--full", "all"]),
+        HostCommand::new(Tool::DrbdSetup).args(args!["events2", "--now", "--full", "all"]),
         "could not verify the DRBD capture gate",
     )?;
     let text = std::str::from_utf8(&status.stdout).map_err(|_| unverified())?;

@@ -5,11 +5,11 @@ use std::{
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    process::Command,
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use cv_hostcmd::{args, HostCommand, Tool};
 use cv_node_inventory::storage::{
     DataPathProfile, DiskfulMedia, MeasuredIo, MediaKind, PoolQualification, ReplicationMode,
     StorageInventory, ThinPoolUsage, WorkloadMeasurement,
@@ -775,8 +775,8 @@ impl ThinPoolDevice {
 
     fn dm(&self, verb: &str) -> Result<String, StorageError> {
         let output = host_command(
-            Command::new("dmsetup")
-                .args([verb, "--target", "thin-pool"])
+            HostCommand::new(Tool::Dmsetup)
+                .args(args![verb, "--target", "thin-pool"])
                 .arg(&self.path),
             "could not inspect thin-pool target",
         )

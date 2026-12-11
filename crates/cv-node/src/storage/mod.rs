@@ -24,10 +24,11 @@ use std::{
     future::Future,
     io::{self, BufWriter, Read, Write},
     path::Path,
-    process::{Command, ExitStatus, Output, Stdio},
+    process::Output,
     time::Duration,
 };
 
+use cv_hostcmd::{HostCommand, Input, RunningCommand};
 use tokio::time::{timeout_at, Instant};
 use tonic::Status;
 
@@ -104,48 +105,46 @@ fn sync_deadline() -> Option<std::time::Instant> {
     SYNC_DEADLINE.get().map(|deadline| deadline.0.into_std())
 }
 
-/// Limit the subprocess and its children to the remaining budget. The wrapper
-/// receives only command arguments. Cryptographic material uses pipes/memfds.
 #[allow(clippy::result_large_err)]
-fn bounded_command(command: &Command) -> Result<Command, Status> {
+fn spawn_command<'a>(
+    command: &HostCommand,
+    input: Input<'a>,
+    operation: &'static str,
+) -> Result<RunningCommand<'a>, Status> {
     let budget = SYNC_DEADLINE
         .get()
         .map(HostDeadline::remaining)
         .transpose()?
         .unwrap_or(Duration::from_secs(120));
-    let mut bounded = Command::new("timeout");
-    let time = format!("{}.{:09}", budget.as_secs(), budget.subsec_nanos());
-    bounded
-        .args(["--signal=KILL", "--", &time])
-        .env("LC_ALL", "C");
-    #[cfg(test)]
-    if let Some(bin) = test_host::path(Path::new("bin")) {
-        bounded
-            .arg(bin.join(command.get_program()))
-            .args(command.get_args());
-        return Ok(bounded);
+    command
+        .spawn(budget, input)
+        .map_err(|error| command_error(error, operation))
+}
+
+fn command_error(error: io::Error, operation: &'static str) -> Status {
+    if error.kind() == io::ErrorKind::TimedOut {
+        expired()
+    } else {
+        Status::unavailable(operation)
     }
-    bounded.arg(command.get_program()).args(command.get_args());
-    Ok(bounded)
 }
 
 #[allow(clippy::result_large_err)]
-fn check_exit(status: ExitStatus) -> Result<(), Status> {
-    if matches!(status.code(), Some(124 | 137))
-        || std::os::unix::process::ExitStatusExt::signal(&status) == Some(9)
-    {
-        return Err(expired());
-    }
-    before_mutation()
+fn run_command(
+    command: &HostCommand,
+    input: Input<'_>,
+    operation: &'static str,
+) -> Result<Output, Status> {
+    let output = spawn_command(command, input, operation)?
+        .wait()
+        .map_err(|error| command_error(error, operation))?;
+    before_mutation()?;
+    Ok(output)
 }
 
 #[allow(clippy::result_large_err)]
-fn host_command(command: &mut Command, operation: &'static str) -> Result<Output, Status> {
-    let output = bounded_command(command)?
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|_| Status::unavailable(operation))?;
-    check_exit(output.status)?;
+fn host_command(command: &HostCommand, operation: &'static str) -> Result<Output, Status> {
+    let output = run_command(command, Input::Null, operation)?;
     if !output.status.success() {
         return Err(Status::failed_precondition(operation));
     }
@@ -229,8 +228,8 @@ mod test_host {
                 ROOT.replace(self.0.take());
             }
         }
-        let _reset = Reset(ROOT.replace(Some(root)));
-        run()
+        let _reset = Reset(ROOT.replace(Some(root.clone())));
+        cv_hostcmd::test_support::with_tools(&root.join("bin"), run)
     }
 
     pub(super) fn path(relative: &std::path::Path) -> Option<PathBuf> {

@@ -8,10 +8,10 @@ use std::{
         symlink, DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
     },
     path::{Component, Path, PathBuf},
-    process::Command,
     time::Instant,
 };
 
+use cv_hostcmd::{args, HostCommand, Tool};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -1590,27 +1590,23 @@ fn verify_device(ns: &Namespace, deadline: Option<Instant>) -> Result<Geometry, 
         ));
     }
     if ns.backing == NamespaceBacking::Passive {
-        let mut command = if let Some(budget) = time_left(deadline)? {
-            let mut command = Command::new("timeout");
-            let budget = format!("{}.{:09}", budget.as_secs(), budget.subsec_nanos());
-            command.args(["--signal=KILL", "--", &budget, "dmsetup"]);
-            command
-        } else {
-            Command::new("dmsetup")
-        };
-        let result = io_at(
-            "inspect passive mapping",
-            path,
-            command
-                .args([
-                    "table",
-                    "-j",
-                    &libc::major(meta.rdev()).to_string(),
-                    "-m",
-                    &libc::minor(meta.rdev()).to_string(),
-                ])
-                .output(),
-        )?;
+        let budget = time_left(deadline)?.unwrap_or(std::time::Duration::from_secs(120));
+        let result = HostCommand::new(Tool::Dmsetup)
+            .args(args![
+                "table",
+                "-j",
+                &libc::major(meta.rdev()).to_string(),
+                "-m",
+                &libc::minor(meta.rdev()).to_string(),
+            ])
+            .output(budget);
+        if result
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::TimedOut)
+        {
+            return Err(StorageError::Deadline);
+        }
+        let result = io_at("inspect passive mapping", path, result)?;
         time_left(deadline)?;
         let expected = format!("0 {} error", ns.geometry.size_bytes / 512);
         if !result.status.success()

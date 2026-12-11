@@ -6,6 +6,7 @@ use std::{
     path::PathBuf,
 };
 
+use cv_hostcmd::args;
 use cv_storage::{
     fabric::{CommandBinding, DrbdObservation, DrbdWriter, StorageFailure},
     model::DiskUid,
@@ -193,7 +194,7 @@ pub(super) fn seed(drbd: &Drbd, resource: &DrbdResource, uid: DiskUid) -> Result
         Some(_) => return Err(unverified()),
     }
     setup(
-        &[
+        &args![
             "new-current-uuid",
             &resource.volumes[0].minor.to_string(),
             "--force-resync",
@@ -414,12 +415,12 @@ pub(super) fn exclude(
         let id = peer_id.to_string();
         if peer.role == DrbdRole::Consumer {
             setup(
-                &["disconnect", &resource.name, &id],
+                &args!["disconnect", &resource.name, &id],
                 "could not disconnect the fenced DRBD peer",
             )?;
         }
         setup(
-            &["del-peer", &resource.name, &id],
+            &args!["del-peer", &resource.name, &id],
             "could not remove the fenced DRBD peer paths",
         )?;
     }
